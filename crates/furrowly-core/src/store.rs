@@ -22,6 +22,8 @@ pub enum StoreError {
     Database(#[from] rusqlite::Error),
     #[error("invalid URL in store: {0}")]
     Url(#[from] url::ParseError),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
     #[error("document {0} not found")]
     NotFound(i64),
 }
