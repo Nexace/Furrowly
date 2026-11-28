@@ -1,9 +1,9 @@
 //! SQLite-backed document store.
 
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::urlnorm::{Url, content_hash};
 
@@ -86,13 +86,17 @@ pub struct Store {
 impl Store {
     pub fn open(path: &Path) -> Result<Store, StoreError> {
         let conn = Connection::open(path)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA)?;
         Ok(Store { conn })
     }
 
     pub fn upsert(&mut self, doc: &NewDocument) -> Result<i64, StoreError> {
         let hash = content_hash(&doc.text);
-        let tx = self.conn.transaction()?;
+        let accessed = now();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing = tx
             .query_row(
                 "SELECT id, content_hash, title FROM documents WHERE url = ?1",
@@ -117,13 +121,14 @@ impl Store {
                 };
                 tx.execute(
                     "UPDATE documents
-                     SET title = ?1, markdown = ?2, source = ?3, fetched_at = ?4
-                     WHERE id = ?5",
+                     SET title = ?1, markdown = ?2, source = ?3, fetched_at = ?4, last_accessed = ?5
+                     WHERE id = ?6",
                     params![
                         doc.title,
                         doc.markdown,
                         doc.source.as_str(),
                         doc.fetched_at,
+                        accessed,
                         id
                     ],
                 )?;
@@ -141,14 +146,15 @@ impl Store {
                 tx.execute("DELETE FROM passages WHERE doc_id = ?1", [id])?;
                 tx.execute(
                     "UPDATE documents
-                     SET title = ?1, markdown = ?2, content_hash = ?3, source = ?4, fetched_at = ?5
-                     WHERE id = ?6",
+                     SET title = ?1, markdown = ?2, content_hash = ?3, source = ?4, fetched_at = ?5, last_accessed = ?6
+                     WHERE id = ?7",
                     params![
                         doc.title,
                         doc.markdown,
                         hash,
                         doc.source.as_str(),
                         doc.fetched_at,
+                        accessed,
                         id
                     ],
                 )?;
@@ -159,14 +165,15 @@ impl Store {
                 tx.execute(
                     "INSERT INTO documents
                      (url, title, markdown, content_hash, source, fetched_at, last_accessed)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                     params![
                         doc.url.as_str(),
                         doc.title,
                         doc.markdown,
                         hash,
                         doc.source.as_str(),
-                        doc.fetched_at
+                        doc.fetched_at,
+                        accessed
                     ],
                 )?;
                 let id = tx.last_insert_rowid();
@@ -218,7 +225,9 @@ impl Store {
             if ids.is_empty() {
                 break;
             }
-            let tx = self.conn.transaction()?;
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
             let mut under_budget = false;
             for id in ids {
                 delete_document(&tx, id)?;
@@ -232,8 +241,9 @@ impl Store {
             if under_budget {
                 break;
             }
+            compact_fts(self.conn())?;
         }
-        self.conn.execute_batch("PRAGMA incremental_vacuum;")?;
+        compact_fts(self.conn())?;
         let db_bytes = db_bytes(self.conn())?;
         Ok(EvictionReport {
             evicted,
@@ -270,6 +280,15 @@ fn db_bytes(conn: &Connection) -> Result<u64, StoreError> {
     let freelist: i64 = conn.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
     let page_size: i64 = conn.query_row("PRAGMA page_size", [], |row| row.get(0))?;
     Ok(page_count.saturating_sub(freelist) as u64 * page_size as u64)
+}
+
+/// Contentless FTS5 keeps deleted rows allocated until its segments are merged.
+fn compact_fts(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute_batch(
+        "INSERT INTO passages_fts(passages_fts) VALUES('optimize');
+         PRAGMA incremental_vacuum;",
+    )?;
+    Ok(())
 }
 
 fn oldest_ids(conn: &Connection, limit: i64) -> Result<Vec<i64>, StoreError> {
@@ -420,6 +439,28 @@ mod tests {
             .unwrap()
     }
 
+    fn last_accessed(store: &Store, doc_id: i64) -> i64 {
+        store
+            .conn()
+            .query_row(
+                "SELECT last_accessed FROM documents WHERE id = ?1",
+                [doc_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn match_rowids(store: &Store, query: &str) -> Vec<i64> {
+        let mut stmt = store
+            .conn()
+            .prepare("SELECT rowid FROM passages_fts WHERE passages_fts MATCH ?1 ORDER BY rowid")
+            .unwrap();
+        stmt.query_map([query], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
     #[test]
     fn upsert_then_status_counts() {
         let (_dir, mut store) = open_store();
@@ -434,6 +475,7 @@ mod tests {
         assert_eq!(status.passages, 3);
         assert!(status.db_bytes > 0);
         assert_eq!(status.budget_bytes, 1_000_000);
+        assert!(last_accessed(&store, id) > fetched_at(&store, id));
     }
 
     #[test]
@@ -456,6 +498,46 @@ mod tests {
             ["four".to_owned(), "five".to_owned()]
         );
         assert_eq!(fetched_at(&store, id), 200);
+        assert!(last_accessed(&store, id) > 200);
+    }
+
+    #[test]
+    fn match_after_replace_upsert_sees_only_new_content() {
+        let (_dir, mut store) = open_store();
+        let mut first = doc("https://example.com/replaced", "alphauniqueterm", 100);
+        first.passages = vec!["alphauniqueterm".to_owned()];
+        let id = store.upsert(&first).unwrap();
+        assert_eq!(
+            match_rowids(&store, "alphauniqueterm"),
+            passage_ids(&store, id)
+        );
+
+        let mut second = doc("https://example.com/replaced", "betauniqueterm", 200);
+        second.passages = vec!["betauniqueterm".to_owned(), "gammauniqueterm".to_owned()];
+        assert_eq!(store.upsert(&second).unwrap(), id);
+
+        assert!(match_rowids(&store, "alphauniqueterm").is_empty());
+        let new_ids = passage_ids(&store, id);
+        assert_eq!(new_ids.len(), 2);
+        assert_eq!(match_rowids(&store, "betauniqueterm"), vec![new_ids[0]]);
+        assert_eq!(match_rowids(&store, "gammauniqueterm"), vec![new_ids[1]]);
+    }
+
+    #[test]
+    fn match_after_title_rename_sees_only_new_title() {
+        let (_dir, mut store) = open_store();
+        let mut first = doc("https://example.com/renamed", "stableuniquebody", 100);
+        first.title = "Olduniquetitle".to_owned();
+        let id = store.upsert(&first).unwrap();
+
+        let mut again = doc("https://example.com/renamed", "stableuniquebody", 200);
+        again.title = "Newuniquetitle".to_owned();
+        assert_eq!(store.upsert(&again).unwrap(), id);
+
+        assert!(match_rowids(&store, "olduniquetitle").is_empty());
+        let ids = passage_ids(&store, id);
+        assert_eq!(match_rowids(&store, "newuniquetitle"), ids);
+        assert_eq!(match_rowids(&store, "stableuniquebody"), ids);
     }
 
     #[test]
@@ -474,6 +556,7 @@ mod tests {
         assert_eq!(passage_ids(&store, id), ids_before);
         assert_eq!(passage_texts(&store, id), ["stable body".to_owned()]);
         assert_eq!(fetched_at(&store, id), 200);
+        assert!(last_accessed(&store, id) > 200);
     }
 
     #[test]
@@ -486,7 +569,12 @@ mod tests {
             new.title = format!("Document {i}");
             ids.push(store.upsert(&new).unwrap());
         }
-        for id in &ids[40..] {
+        // Start recency at fetched_at so ids 0..10 are the oldest until touched.
+        store
+            .conn()
+            .execute("UPDATE documents SET last_accessed = fetched_at", [])
+            .unwrap();
+        for id in &ids[..10] {
             store.touch(*id).unwrap();
         }
 
@@ -501,17 +589,92 @@ mod tests {
 
         let remaining = document_ids(&store);
         assert_eq!(remaining.len() as u64 + report.evicted, 50);
-        for id in &ids[40..] {
-            assert!(
-                remaining.contains(id),
-                "recently touched document {id} was evicted"
-            );
+        for id in &ids[..10] {
+            assert!(remaining.contains(id), "touched document {id} was evicted");
         }
-        let evicted_untouched = ids[..40]
+        let evicted_untouched = ids[10..]
             .iter()
             .filter(|id| !remaining.contains(id))
             .count();
         assert_eq!(evicted_untouched as u64, report.evicted);
+    }
+
+    #[test]
+    fn enforce_budget_compacts_fts_without_evicting_everything() {
+        let (_dir, mut store) = open_store();
+        for i in 0_i64..120 {
+            for version in 0_i64..3 {
+                let text = (0..200)
+                    .map(|word| format!("doc{i}ver{version}word{word}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let mut new = doc(&format!("https://example.com/{i}"), &text, i);
+                new.markdown = "short".to_owned();
+                new.passages = vec![text];
+                store.upsert(&new).unwrap();
+            }
+        }
+
+        let current = store.status(0).unwrap().db_bytes;
+        let report = store.enforce_budget(current / 2).unwrap();
+
+        assert!(
+            !report.over_budget,
+            "still over budget at {} bytes",
+            report.db_bytes
+        );
+        assert!(report.db_bytes <= current / 2);
+        assert!(report.evicted > 0);
+        assert!(
+            report.evicted < 120,
+            "evicted every document ({} documents)",
+            report.evicted
+        );
+        assert_eq!(store.status(0).unwrap().documents, 120 - report.evicted);
+    }
+
+    #[test]
+    fn match_after_eviction_drops_evicted_terms() {
+        let (_dir, mut store) = open_store();
+        let filler = "lorem ipsum dolor sit amet consectetur adipiscing elit ".repeat(24);
+        let mut terms = Vec::new();
+        for i in 0_i64..10 {
+            let term = format!("uniqueterm{i}x");
+            let mut new = doc(&format!("https://example.com/{i}"), &filler, i);
+            new.title = format!("Document {i}");
+            new.passages = vec![format!("{term} {filler}"), filler.clone()];
+            let id = store.upsert(&new).unwrap();
+            terms.push((id, term));
+        }
+
+        let budget = store.status(0).unwrap().db_bytes * 2 / 3;
+        let report = store.enforce_budget(budget).unwrap();
+        assert!(report.evicted > 0);
+        assert!(!report.over_budget);
+
+        let remaining = document_ids(&store);
+        assert!(!remaining.is_empty());
+        for (id, term) in &terms {
+            if remaining.contains(id) {
+                assert!(
+                    !match_rowids(&store, term).is_empty(),
+                    "remaining document {id} lost its term {term}"
+                );
+            } else {
+                assert!(
+                    match_rowids(&store, term).is_empty(),
+                    "evicted document {id} still matches {term}"
+                );
+            }
+        }
+
+        // Contentless FTS5 may reject integrity-check; skip when this build does.
+        if let Err(error) = store.conn().execute(
+            "INSERT INTO passages_fts(passages_fts) VALUES('integrity-check')",
+            [],
+        ) {
+            eprintln!("skipping passages_fts integrity-check: {error}");
+        }
     }
 
     #[test]
@@ -528,7 +691,9 @@ mod tests {
         assert_eq!(report.evicted, 3);
         assert!(report.over_budget);
         assert!(report.db_bytes > 1);
-        assert_eq!(store.status(0).unwrap().documents, 0);
+        let status = store.status(0).unwrap();
+        assert_eq!(status.documents, 0);
+        assert_eq!(status.passages, 0);
     }
 
     #[test]

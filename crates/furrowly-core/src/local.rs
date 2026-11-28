@@ -373,6 +373,11 @@ mod tests {
             &["nothing to see"],
             100,
         );
+        // Upserts stamp last_accessed with now(); rewind so touch is provable.
+        store
+            .conn()
+            .execute("UPDATE documents SET last_accessed = fetched_at", [])
+            .unwrap();
 
         let before = last_accessed(&store, "https://example.com/tokio");
         let hits = search_docs(&store, "tokio", 10).unwrap();
