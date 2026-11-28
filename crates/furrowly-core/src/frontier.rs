@@ -74,8 +74,9 @@ pub struct Lease {
     pub pinned: bool,
     pub refresh_interval_secs: Option<i64>,
     pub fail_count: u32,
-    /// Times this row was deferred or taken over after an expired lease.
+    /// Failed tries counted by `defer_with(.., true)` and expired-lease takeovers.
     pub attempts: u32,
+    pub title_hint: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -128,6 +129,7 @@ fn lease_row(row: &Row<'_>) -> rusqlite::Result<Lease> {
         refresh_interval_secs: row.get(9)?,
         fail_count: row.get(10)?,
         attempts: row.get(11)?,
+        title_hint: row.get(12)?,
     })
 }
 
@@ -307,8 +309,8 @@ impl Store {
             let mut stmt = tx.prepare(
                 "SELECT f.url, f.host, f.priority, f.source, f.depth, d.id, d.etag, d.last_modified,
                         COALESCE(d.pinned, 0), d.refresh_interval_secs, COALESCE(d.fail_count, 0),
-                        f.attempts
-                 FROM (SELECT url, host, priority, source, depth, added_at, attempts,
+                        f.attempts, f.title_hint
+                 FROM (SELECT url, host, priority, source, depth, added_at, attempts, title_hint,
                               ROW_NUMBER() OVER (PARTITION BY host
                                                  ORDER BY priority DESC, added_at, url) AS rn
                        FROM frontier
@@ -353,12 +355,23 @@ impl Store {
         Ok(())
     }
 
-    /// Releases the lease and retries no sooner than `not_before`.
+    /// Releases the lease and retries no sooner than `not_before`, counting an attempt.
     pub fn defer(&mut self, url: &Url, not_before: i64) -> Result<(), StoreError> {
+        self.defer_with(url, not_before, true)
+    }
+
+    /// Like [`Store::defer`]; `count_attempt` is false for put-offs that are not failures
+    /// (rate limits, bandwidth allowance), so they never count toward `gone`/`dead`.
+    pub fn defer_with(
+        &mut self,
+        url: &Url,
+        not_before: i64,
+        count_attempt: bool,
+    ) -> Result<(), StoreError> {
         self.conn().execute(
-            "UPDATE frontier SET leased_until = 0, not_before = ?2, attempts = attempts + 1
+            "UPDATE frontier SET leased_until = 0, not_before = ?2, attempts = attempts + ?3
              WHERE url = ?1",
-            params![url.as_str(), not_before],
+            params![url.as_str(), not_before, i64::from(count_attempt)],
         )?;
         Ok(())
     }
@@ -938,6 +951,23 @@ mod tests {
         assert!(store.lease_due(3_000_000, 5).unwrap().is_empty());
         let leases = store.lease_due(5_000_000, 5).unwrap();
         assert_eq!(leases[0].priority, 60);
+    }
+
+    #[test]
+    fn defer_with_counts_attempts_only_when_asked() {
+        let (_d, mut store) = open_store();
+        add(&mut store, "https://a.com/1", 20, 0);
+        store.set_host_delay("a.com", 0).unwrap();
+        let lease = store.lease_due(1_000_000, 5).unwrap().remove(0);
+        assert_eq!((lease.attempts, lease.title_hint), (0, None));
+        store.defer_with(&lease.url, 2_000, false).unwrap();
+        let lease = store.lease_due(2_000_000, 5).unwrap().remove(0);
+        assert_eq!(lease.attempts, 0);
+        store.defer_with(&lease.url, 3_000, true).unwrap();
+        let lease = store.lease_due(3_000_000, 5).unwrap().remove(0);
+        assert_eq!(lease.attempts, 1);
+        store.defer(&lease.url, 4_000).unwrap();
+        assert_eq!(store.frontier_list(4_000, 5).unwrap()[0].attempts, 2);
     }
 
     #[test]

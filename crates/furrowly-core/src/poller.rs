@@ -473,6 +473,7 @@ async fn poll_one(
             last_modified: feed.last_modified.clone(),
         },
         max_bytes,
+        ..FetchOptions::default()
     };
     let result = ctx.fetcher.fetch_with(&url, &opts).await;
     let now = ctx.clock.now();

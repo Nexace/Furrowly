@@ -11,6 +11,7 @@ use furrowly_core::crawler::{CrawlDeps, CrawlReport, CrawlScope, Crawler, RunMod
 use furrowly_core::fetch::{FetchLimits, Fetcher};
 use furrowly_core::frontier::{ApprovedDomain, Candidate, FrontierCaps};
 use furrowly_core::governor::{FixedPower, PauseReason, PowerState};
+use furrowly_core::prefs::RuleAction;
 use furrowly_core::robots::RobotsCache;
 use furrowly_core::schedule::{Clock, DAY, ManualClock, SystemClock, priority};
 use furrowly_core::snapshots::list_snapshots;
@@ -18,7 +19,7 @@ use furrowly_core::store::{ContentKind, CrawlStatus, DocSource, Store};
 use furrowly_core::worker::{Isolation, WorkerPool};
 use tempfile::TempDir;
 use url::Url;
-use wiremock::matchers::{header, method, path};
+use wiremock::matchers::{any, header, method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 // 2023-11-16 22:13:20 UTC.
@@ -744,4 +745,334 @@ async fn max_pages_limits_a_foreground_run() {
         .await;
     assert_eq!(report.fetched, 2, "{report:?}");
     assert_eq!(h.frontier(), 1);
+}
+
+fn redirect(to: &str) -> ResponseTemplate {
+    ResponseTemplate::new(301).insert_header("location", to)
+}
+
+/// Mounts `first` for the first `n` requests to `at`, then `then`.
+async fn sequence(
+    server: &MockServer,
+    at: &str,
+    first: ResponseTemplate,
+    n: u64,
+    then: ResponseTemplate,
+) {
+    Mock::given(method("GET"))
+        .and(path(at))
+        .respond_with(first)
+        .up_to_n_times(n)
+        .with_priority(1)
+        .mount(server)
+        .await;
+    serve(server, at, then).await;
+}
+
+#[tokio::test]
+async fn redirected_doc_refresh_moves_out() {
+    let h = Harness::new();
+    let site = MockServer::start().await;
+    sequence(
+        &site,
+        "/a",
+        html(&page("A", "Original page A.", "")),
+        1,
+        redirect("/b"),
+    )
+    .await;
+    serve(
+        &site,
+        "/b",
+        html(&page("B", "Page B now holds the content.", "")),
+    )
+    .await;
+    let a = format!("{}/a", site.uri());
+    h.enqueue(&a);
+    h.foreground().await;
+
+    h.clock.advance(8 * DAY);
+    let report = h.foreground().await;
+    assert_eq!(report.indexed, 1, "{report:?}");
+    let doc = h.doc(&a).unwrap();
+    assert_eq!(doc.refresh_interval_secs, 14 * DAY);
+    assert!(
+        doc.next_refresh_at >= NOW + 22 * DAY,
+        "{}",
+        doc.next_refresh_at
+    );
+
+    h.clock.advance(8 * DAY);
+    h.foreground().await;
+    assert_eq!(
+        page_requests(&site, "/a").await,
+        2,
+        "A is not refetched every run"
+    );
+}
+
+#[tokio::test]
+async fn rate_limits_then_404_not_gone() {
+    let h = Harness::new();
+    let site = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/p"))
+        .respond_with(html(&page("P", "Rate limit accounting.", "")))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&site)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/p"))
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "60"))
+        .up_to_n_times(2)
+        .with_priority(2)
+        .mount(&site)
+        .await;
+    serve(&site, "/p", ResponseTemplate::new(404)).await;
+    let url = format!("{}/p", site.uri());
+    h.enqueue(&url);
+    h.foreground().await;
+    h.clock.advance(8 * DAY);
+    for _ in 0..2 {
+        let report = h.foreground().await;
+        assert_eq!((report.deferred, report.failed), (1, 0), "{report:?}");
+        assert_eq!(h.sql::<i64>("SELECT attempts FROM frontier"), 0);
+        h.clock.advance(61);
+    }
+    assert_eq!(h.foreground().await.failed, 1);
+    let doc = h.doc(&url).unwrap();
+    assert_eq!((doc.fail_count, doc.crawl_status), (1, CrawlStatus::Ok));
+    assert_eq!(page_requests(&site, "/p").await, 4);
+}
+
+#[tokio::test]
+async fn busy_allowance_waits_instead_of_deferring() {
+    let mut h = Harness::new();
+    h.config.resources.daily_bandwidth_bytes = 300_000;
+    let a = MockServer::start().await;
+    let b = MockServer::start().await;
+    serve(
+        &a,
+        "/p",
+        html(&page("A", "Host A page.", "")).set_delay(Duration::from_millis(300)),
+    )
+    .await;
+    serve(
+        &b,
+        "/p",
+        html(&page("B", "Host B page.", "")).set_delay(Duration::from_millis(300)),
+    )
+    .await;
+    h.enqueue(&format!("{}/p", a.uri()));
+    h.enqueue(&format!("{}/p", b.uri()));
+    let report = h
+        .run(RunMode::Background {
+            max_runtime: Duration::from_secs(600),
+        })
+        .await;
+    // One fetch at a time holds the whole remaining allowance; the other waits for it.
+    assert_eq!((report.indexed, report.deferred), (2, 0), "{report:?}");
+    assert!(!report.budget_exhausted);
+    assert_eq!(h.frontier(), 0);
+}
+
+#[tokio::test]
+async fn blocked_domain_doc_never_fetched() {
+    let h = Harness::new();
+    let site = MockServer::start().await;
+    serve(&site, "/p", html(&page("P", "Soon blocked.", ""))).await;
+    let url = format!("{}/p", site.uri());
+    h.enqueue(&url);
+    h.foreground().await;
+    h.store(|s| s.set_rule("127.0.0.1", RuleAction::Block).unwrap());
+    site.reset().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&site)
+        .await;
+
+    h.clock.advance(8 * DAY);
+    let report = h.foreground().await;
+    assert_eq!((report.fetched, report.skipped), (0, 1), "{report:?}");
+    assert!(site.received_requests().await.unwrap().is_empty());
+    assert_eq!(h.frontier(), 0);
+    assert!(h.doc(&url).unwrap().next_refresh_at >= NOW + 22 * DAY);
+}
+
+#[tokio::test]
+async fn redirect_to_uncrawlable_target_not_downloaded() {
+    let h = Harness::new();
+    let site = MockServer::start().await;
+    serve(&site, "/r", redirect("/big.zip")).await;
+    let big = page("Zip", &"filler words ".repeat(8_000), "");
+    serve(&site, "/big.zip", html(&big)).await;
+    h.enqueue(&format!("{}/r", site.uri()));
+    let report = h.foreground().await;
+    assert_eq!((report.indexed, report.skipped), (0, 1), "{report:?}");
+    assert!(report.bytes < 1_000, "{report:?}");
+    assert_eq!(h.documents(), 0);
+}
+
+#[tokio::test]
+async fn mutual_canonicals_terminate() {
+    let h = Harness::new();
+    let site = MockServer::start().await;
+    let base = site.uri();
+    let canonical = |to: &str| format!("<link rel=\"canonical\" href=\"{base}{to}\">");
+    serve(
+        &site,
+        "/a",
+        html(&page("A", "Page A text.", &canonical("/b"))),
+    )
+    .await;
+    serve(
+        &site,
+        "/b",
+        html(&page("B", "Page B text.", &canonical("/a"))),
+    )
+    .await;
+    h.enqueue(&format!("{base}/a"));
+    let report = tokio::time::timeout(Duration::from_secs(20), h.foreground())
+        .await
+        .expect("canonical loop terminates");
+    assert_eq!(report.indexed, 1, "{report:?}");
+    assert_eq!(h.documents(), 1);
+    assert_eq!(h.frontier(), 0);
+}
+
+#[tokio::test]
+async fn scheme_only_canonical_indexed() {
+    let h = Harness::new();
+    let site = MockServer::start().await;
+    let url = format!("{}/p", site.uri());
+    let https = url.replacen("http://", "https://", 1);
+    let extra = format!("<link rel=\"canonical\" href=\"{https}/\">");
+    serve(&site, "/p", html(&page("P", "Scheme canonical.", &extra))).await;
+    h.enqueue(&url);
+    let report = h.foreground().await;
+    assert_eq!((report.indexed, report.failed), (1, 0), "{report:?}");
+    assert!(h.doc(&url).is_some());
+    assert_eq!(h.frontier(), 0);
+}
+
+#[tokio::test]
+async fn prune_day_write_failure_does_not_fail_run() {
+    let h = Harness::new();
+    std::fs::create_dir(h.dir.path().join("crawl.prune-day")).unwrap();
+    let site = MockServer::start().await;
+    serve(&site, "/p", html(&page("P", "Prune file test.", ""))).await;
+    h.enqueue(&format!("{}/p", site.uri()));
+    let report = h
+        .crawler()
+        .run(RunMode::Foreground {
+            wait_for_due: false,
+            max_pages: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.indexed, 1);
+    assert!(report.eviction.is_some());
+    assert!(
+        report.errors.iter().any(|e| e.contains("prune")),
+        "{report:?}"
+    );
+}
+
+#[tokio::test]
+async fn pdf_refused_without_isolation() {
+    let mut h = Harness::new();
+    h.config.resources.isolate_workers = false;
+    let site = MockServer::start().await;
+    serve(
+        &site,
+        "/paper.pdf",
+        ResponseTemplate::new(200).set_body_raw(pdf("Not parsed in process"), "application/pdf"),
+    )
+    .await;
+    serve(
+        &site,
+        "/page",
+        html(&page("Page", "HTML still runs in process.", "")),
+    )
+    .await;
+    h.enqueue(&format!("{}/paper.pdf", site.uri()));
+    h.enqueue(&format!("{}/page", site.uri()));
+    let report = h.foreground().await;
+    assert_eq!(
+        (report.indexed, report.skipped, report.failed),
+        (1, 1, 0),
+        "{report:?}"
+    );
+    assert!(
+        report.errors.iter().any(|e| e.contains("isolated worker")),
+        "{report:?}"
+    );
+    assert_eq!(h.frontier(), 0);
+}
+
+#[tokio::test]
+async fn robots_disallow_skips_without_fetch() {
+    let h = Harness::new();
+    let site = MockServer::start().await;
+    serve(
+        &site,
+        "/robots.txt",
+        ResponseTemplate::new(200).set_body_string("User-agent: *\nDisallow: /private\n"),
+    )
+    .await;
+    serve(&site, "/private", html(&page("Private", "Disallowed.", ""))).await;
+    h.enqueue(&format!("{}/private", site.uri()));
+    let report = h.foreground().await;
+    assert_eq!((report.fetched, report.skipped), (0, 1), "{report:?}");
+    assert_eq!(page_requests(&site, "/private").await, 0);
+    assert_eq!(h.frontier(), 0);
+}
+
+/// Records the injected clock at each page request.
+struct ClockStamps(Arc<ManualClock>, Arc<Mutex<Vec<i64>>>);
+
+impl Respond for ClockStamps {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        self.1.lock().unwrap().push(self.0.now_ms());
+        html(&page(
+            "Delayed",
+            &format!("Crawl delay page {}.", request.url.path()),
+            "",
+        ))
+    }
+}
+
+#[tokio::test]
+async fn crawl_delay_honoured() {
+    let mut h = Harness::new();
+    h.config.crawl.per_host_delay_ms = 100;
+    let site = MockServer::start().await;
+    serve(
+        &site,
+        "/robots.txt",
+        ResponseTemplate::new(200).set_body_string("User-agent: *\nCrawl-delay: 3\n"),
+    )
+    .await;
+    let stamps = Arc::new(Mutex::new(Vec::new()));
+    for n in 1..=2 {
+        let p = format!("/d{n}");
+        serve(
+            &site,
+            &p,
+            ClockStamps(Arc::clone(&h.clock), Arc::clone(&stamps)),
+        )
+        .await;
+        h.enqueue(&format!("{}{p}", site.uri()));
+    }
+    assert_eq!(h.foreground().await.indexed, 2);
+    let stamps = stamps.lock().unwrap();
+    assert!(stamps[1] - stamps[0] >= 3_000, "{stamps:?}");
+    let host = Url::parse(&site.uri()).unwrap();
+    let host = format!("{}:{}", host.host_str().unwrap(), host.port().unwrap());
+    assert_eq!(
+        h.sql::<i64>(&format!("SELECT delay_ms FROM hosts WHERE host = '{host}'")),
+        3_000
+    );
 }

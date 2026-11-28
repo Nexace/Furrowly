@@ -25,6 +25,8 @@ use reqwest::redirect;
 use url::{Host, Url};
 
 use crate::feeds::MAX_SITEMAP_DECOMPRESSED;
+use crate::prefs::Prefs;
+use crate::urlpolicy::is_crawlable;
 
 const USER_AGENT: &str = "Furrowly/0.1";
 const META_SNIFF_BYTES: usize = 1024;
@@ -98,6 +100,9 @@ pub struct FetchOptions {
     pub validators: Validators,
     /// Lowers the per-type size cap for this call (the daily bandwidth allowance).
     pub max_bytes: Option<usize>,
+    /// Crawl path: the URL after redirects must be crawlable and not blocked by these
+    /// preferences, checked from the response headers before any body byte is read.
+    pub crawl_prefs: Option<Arc<Prefs>>,
 }
 
 #[derive(Debug, Clone)]
@@ -337,6 +342,14 @@ impl Fetcher {
         let mut resp = req.send().await.map_err(map_err)?;
         let status = resp.status();
         let final_url = resp.url().clone();
+        if let Some(prefs) = &opts.crawl_prefs
+            && (!is_crawlable(&final_url)
+                || final_url.host_str().is_some_and(|h| prefs.is_blocked(h)))
+        {
+            return Err(FetchError::Blocked(
+                "redirect target is not crawlable".into(),
+            ));
+        }
         let validators = Validators {
             etag: header_string(&resp, ETAG),
             last_modified: header_string(&resp, LAST_MODIFIED),

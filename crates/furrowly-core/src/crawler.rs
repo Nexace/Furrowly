@@ -63,6 +63,11 @@ const MAX_ERROR_CHARS: usize = 200;
 /// A scoped run fetches at most this many URLs per page it may index.
 const SCOPED_FETCHES_PER_PAGE: u32 = 4;
 const MAX_SCOPED_QUEUE: usize = 10_000;
+/// `title_hint` of a row queued as another page's canonical URL. Feed title hints have control
+/// characters stripped, so this cannot collide; it lets a canonical hop end there (no loops).
+const CANONICAL_HOP: &str = "\u{1}canonical-hop";
+/// CPU samples averaged for the governor (every 2 s, so about 10 s).
+const CPU_WINDOW: usize = 5;
 
 pub enum RunMode {
     Foreground {
@@ -131,8 +136,13 @@ impl CrawlReport {
 
     fn error(&mut self, url: &Url, reason: &str) {
         self.failed += 1;
+        self.note(&format!("{url}: {reason}"));
+    }
+
+    /// Records a problem that is not a URL failure.
+    fn note(&mut self, text: &str) {
         if self.errors.len() < MAX_ERRORS {
-            self.errors.push(sanitize(&format!("{url}: {reason}")));
+            self.errors.push(sanitize(text));
         }
     }
 }
@@ -181,12 +191,14 @@ pub struct Crawler {
 /// What a run shares with its lease tasks.
 struct Ctx {
     deps: CrawlDeps,
-    prefs: Prefs,
+    prefs: Arc<Prefs>,
     caps: FrontierCaps,
     /// Background runs fetch within the daily allowance.
     background: bool,
     /// Allowance granted to fetches in flight, not yet charged to the ledger.
     reserved: Arc<Mutex<u64>>,
+    /// Signalled whenever a reservation is released.
+    released: tokio::sync::Notify,
     pacer: tokio::sync::Mutex<Pacer>,
 }
 
@@ -203,6 +215,8 @@ struct Target {
     interval: Option<i64>,
     /// Consecutive failures so far.
     failures: u32,
+    /// Queued as another page's canonical URL: index it even if it names yet another.
+    via_canonical: bool,
 }
 
 impl From<Lease> for Target {
@@ -222,13 +236,18 @@ impl From<Lease> for Target {
             interval: l.refresh_interval_secs,
             // A URL without a document keeps its failures only in the frontier row's attempts.
             failures: l.fail_count.max(l.attempts),
+            via_canonical: l.title_hint.as_deref() == Some(CANONICAL_HOP),
         }
     }
 }
 
 enum Next {
     Complete,
-    Defer(i64),
+    /// Retry at this second; `failure` counts it toward `gone`/`dead`.
+    Defer {
+        at: i64,
+        failure: bool,
+    },
     /// Skipped for its same-host canonical URL, which is crawled instead.
     Canonical(Url),
 }
@@ -238,13 +257,13 @@ struct Processed {
     /// Links and feeds of a parsed HTML page, with the URL it was stored under.
     signals: Option<(Url, PageSignals)>,
     report: CrawlReport,
+    /// The target's own document was written (indexed or restamped by a 304).
+    wrote: bool,
 }
 
 enum Grant {
     /// Fetch, reading at most this many bytes (`None`: uncapped foreground run).
     Go(Option<usize>),
-    /// Fetches in flight hold the rest of today's allowance; retry shortly.
-    Busy,
     Exhausted,
 }
 
@@ -285,20 +304,21 @@ impl Crawler {
         let prefs = blocking(&deps.store, move |s| s.load_prefs(personalize)).await?;
         let ctx = Arc::new(Ctx {
             deps: deps.clone(),
-            prefs,
+            prefs: Arc::new(prefs),
             caps: FrontierCaps {
                 max_total: config.crawl.max_frontier,
                 max_per_host: config.crawl.max_frontier_per_host,
             },
             background,
             reserved: Arc::new(Mutex::new(0)),
+            released: tokio::sync::Notify::new(),
             pacer: tokio::sync::Mutex::new(Pacer::new(config.resources.bandwidth_bytes_per_sec)),
         });
         match mode {
             RunMode::Scoped(scope) => run_scoped(&ctx, &scope, &mut report).await?,
             mode => self.run_frontier(&ctx, &mode, &mut report).await?,
         }
-        report.eviction = enforce(&ctx, &report).await?;
+        report.eviction = enforce(&ctx, &mut report).await?;
         Ok(report)
     }
 
@@ -388,12 +408,19 @@ impl Crawler {
         // Owned by this future: aborting the run aborts every lease task with it.
         let mut tasks: JoinSet<Result<CrawlReport, EngineError>> = JoinSet::new();
         let (mut started, mut stop, mut idle_spins) = (0_u32, false, 0_u32);
+        let mut cpu_window = VecDeque::with_capacity(CPU_WINDOW);
 
         loop {
             let now_ms = clock.now_ms();
             if now_ms.saturating_sub(last_governor) >= GOVERNOR_EVERY_MS {
+                // The governor wants CPU averaged over ~10 s, not one 2 s sample.
                 let (cpu, rss) = self.sample();
-                allowed = governor.update(cpu, rss);
+                if cpu_window.len() == CPU_WINDOW {
+                    cpu_window.pop_front();
+                }
+                cpu_window.push_back(cpu);
+                let mean = cpu_window.iter().sum::<f64>() / cpu_window.len() as f64;
+                allowed = governor.update(mean, rss);
                 last_governor = now_ms;
             }
             if ctx.background && !stop {
@@ -489,7 +516,7 @@ async fn crawl_lease(ctx: Arc<Ctx>, lease: Lease) -> Result<CrawlReport, EngineE
     let url = target.url.clone();
     let (canonical, defer) = match processed.next {
         Next::Complete => (None, None),
-        Next::Defer(at) => (None, Some(at)),
+        Next::Defer { at, failure } => (None, Some((at, failure))),
         Next::Canonical(c) => {
             let candidate = Candidate {
                 url: c,
@@ -497,7 +524,7 @@ async fn crawl_lease(ctx: Arc<Ctx>, lease: Lease) -> Result<CrawlReport, EngineE
                 source: target.source,
                 depth: target.depth,
                 not_before: now,
-                title_hint: None,
+                title_hint: Some(CANONICAL_HOP.into()),
             };
             (Some(candidate), None)
         }
@@ -508,7 +535,7 @@ async fn crawl_lease(ctx: Arc<Ctx>, lease: Lease) -> Result<CrawlReport, EngineE
             s.enqueue(&c, &ctx2.prefs, &ctx2.caps, now)?;
         }
         match defer {
-            Some(at) => s.defer(&url, at),
+            Some((at, failure)) => s.defer_with(&url, at, failure),
             None => s.complete(&url),
         }
     })
@@ -578,9 +605,20 @@ fn blocked(prefs: &Prefs, url: &Url) -> bool {
     url.host_str().is_some_and(|h| prefs.is_blocked(h))
 }
 
+/// Same origin (scheme, host, port) and a path under the pattern's path, on a segment
+/// boundary; a pattern starting with `/` is a path only.
 fn matches_scope(url: &Url, pattern: &str) -> bool {
-    url.as_str().starts_with(pattern)
-        || (pattern.starts_with('/') && url.path().starts_with(pattern))
+    if pattern.starts_with('/') {
+        return path_under(url.path(), pattern);
+    }
+    Url::parse(pattern)
+        .is_ok_and(|p| p.origin() == url.origin() && path_under(url.path(), p.path()))
+}
+
+fn path_under(path: &str, prefix: &str) -> bool {
+    path == prefix
+        || (path.starts_with(prefix)
+            && (prefix.ends_with('/') || path.as_bytes().get(prefix.len()) == Some(&b'/')))
 }
 
 fn in_scope(scope: &CrawlScope, url: &Url) -> bool {
@@ -596,9 +634,9 @@ async fn run_scoped(
     let (store, clock) = (&ctx.deps.store, &*ctx.deps.clock);
     let seed = canonicalize(scope.seed.as_str()).unwrap_or_else(|_| scope.seed.clone());
     let mut seen = HashSet::from([seed.to_string()]);
-    let mut queue = VecDeque::from([(seed, 0_u8)]);
+    let mut queue = VecDeque::from([(seed, 0_u8, false)]);
     let max_fetches = scope.max_pages.saturating_mul(SCOPED_FETCHES_PER_PAGE);
-    while let Some((url, depth)) = queue.pop_front() {
+    while let Some((url, depth, via_canonical)) = queue.pop_front() {
         if report.indexed >= scope.max_pages || report.fetched >= max_fetches {
             break;
         }
@@ -635,26 +673,27 @@ async fn run_scoped(
             pinned: doc.as_ref().is_some_and(|d| d.pinned),
             interval: doc.as_ref().map(|d| d.refresh_interval_secs),
             failures: doc.as_ref().map_or(0, |d| d.fail_count),
+            via_canonical,
         };
         let processed = process(ctx, &target).await?;
         report.absorb(processed.report);
-        let mut push = |url: Url, depth: u8| {
+        let mut push = |url: Url, depth: u8, hop: bool| {
             if queue.len() < MAX_SCOPED_QUEUE
                 && in_scope(scope, &url)
                 && seen.insert(url.to_string())
             {
-                queue.push_back((url, depth));
+                queue.push_back((url, depth, hop));
             }
         };
         if let Next::Canonical(c) = processed.next {
-            push(c, depth);
+            push(c, depth, true);
         }
         if let Some((_, signals)) = processed.signals
             && depth < scope.max_depth
             && !signals.nofollow
         {
             for link in signals.links.into_iter().take(MAX_LINKS_PER_PAGE) {
-                push(link, depth.saturating_add(1));
+                push(link, depth.saturating_add(1), false);
             }
         }
     }
@@ -667,11 +706,26 @@ fn next_day(now: i64) -> i64 {
 }
 
 impl Ctx {
-    /// Reserves up to `cap` bytes of today's allowance (background runs only).
+    /// Reserves up to `cap` bytes of today's allowance (background runs only). While fetches
+    /// in flight hold the rest, waits for one of them to release its reservation.
     async fn reserve(&self, cap: usize) -> Result<Grant, EngineError> {
         if !self.background {
             return Ok(Grant::Go(None));
         }
+        loop {
+            // Registered before looking, so a release in between is not missed.
+            let released = self.released.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            match self.try_reserve(cap).await? {
+                Some(grant) => return Ok(grant),
+                None => released.await,
+            }
+        }
+    }
+
+    /// `None` while reservations in flight hold what is left today.
+    async fn try_reserve(&self, cap: usize) -> Result<Option<Grant>, EngineError> {
         let daily = self.deps.config.resources.daily_bandwidth_bytes;
         let day = utc_day(self.deps.clock.now());
         let reserved = Arc::clone(&self.reserved);
@@ -683,10 +737,10 @@ impl Ctx {
             Ok(match fetch_allowance(daily, used, cap) {
                 Some(n) => {
                     *reserved += n as u64;
-                    Grant::Go(Some(n))
+                    Some(Grant::Go(Some(n)))
                 }
-                None if *reserved > 0 => Grant::Busy,
-                None => Grant::Exhausted,
+                None if *reserved > 0 => None,
+                None => Some(Grant::Exhausted),
             })
         })
         .await
@@ -715,7 +769,11 @@ impl Ctx {
             }
             Ok(())
         })
-        .await
+        .await?;
+        if grant.is_some() {
+            self.released.notify_waiters();
+        }
+        Ok(())
     }
 }
 
@@ -725,6 +783,7 @@ impl Processed {
             next: Next::Complete,
             signals: None,
             report: CrawlReport::default(),
+            wrote: false,
         }
     }
 
@@ -735,17 +794,13 @@ impl Processed {
     fn defer(&mut self, at: i64, exhausted: bool) {
         self.report.deferred += 1;
         self.report.budget_exhausted |= exhausted;
-        self.next = Next::Defer(at);
+        self.next = Next::Defer { at, failure: false };
     }
 
     /// The byte cap to fetch with, or `None` after deferring the URL.
     fn grant(&mut self, grant: Grant, now: i64) -> Option<Option<usize>> {
         match grant {
             Grant::Go(cap) => Some(cap),
-            Grant::Busy => {
-                self.defer(now, false);
-                None
-            }
             Grant::Exhausted => {
                 self.defer(next_day(now), true);
                 None
@@ -755,11 +810,38 @@ impl Processed {
 }
 
 /// Robots, allowance, conditional fetch, parse and index for one URL. Frontier bookkeeping
-/// (complete, defer, link enqueues) is the caller's.
+/// (complete, defer, link enqueues) is the caller's. A finished URL whose own document was
+/// not written (redirected, canonical elsewhere, noindex, duplicate, skipped) has that
+/// document's refresh pushed out as if unchanged, so it is not queued again every run.
 async fn process(ctx: &Ctx, t: &Target) -> Result<Processed, EngineError> {
+    let out = fetch_and_index(ctx, t).await?;
+    let finished = matches!(out.next, Next::Complete | Next::Canonical(_));
+    if let Some(doc_id) = t.doc_id
+        && finished
+        && !out.wrote
+        && out.report.failed == 0
+    {
+        let now = ctx.deps.clock.now();
+        let prev = t.interval.unwrap_or(INITIAL_PAGE_INTERVAL);
+        let interval = next_page_interval(prev, RefreshOutcome::Unchanged, t.pinned);
+        blocking(&ctx.deps.store, move |s| {
+            s.set_refresh(doc_id, interval, now.saturating_add(interval))
+        })
+        .await?;
+    }
+    Ok(out)
+}
+
+async fn fetch_and_index(ctx: &Ctx, t: &Target) -> Result<Processed, EngineError> {
     let deps = &ctx.deps;
     let clock = &*deps.clock;
     let mut out = Processed::new();
+
+    // The row may predate a block rule or a URL policy change: never contact the host then.
+    if !is_crawlable(&t.url) || blocked(&ctx.prefs, &t.url) {
+        out.skip();
+        return Ok(out);
+    }
 
     // 3.1 robots.txt, through the allowance like every other fetch.
     let Some(cap) = out.grant(ctx.reserve(ROBOTS_MAX_BYTES).await?, clock.now()) else {
@@ -791,6 +873,7 @@ async fn process(ctx: &Ctx, t: &Target) -> Result<Processed, EngineError> {
         accept: Accept::Page,
         validators: t.validators.clone(),
         max_bytes: cap,
+        crawl_prefs: Some(Arc::clone(&ctx.prefs)),
     };
     let result = deps.fetcher.fetch_with(&t.url, &options).await;
     let bytes = match &result {
@@ -904,6 +987,7 @@ async fn not_modified(
     })
     .await?;
     out.report.not_modified += 1;
+    out.wrote = true;
     Ok(out)
 }
 
@@ -940,7 +1024,10 @@ async fn fail(
     out.next = if terminal {
         Next::Complete
     } else {
-        Next::Defer(retry)
+        Next::Defer {
+            at: retry,
+            failure: true,
+        }
     };
     Ok(out)
 }
@@ -959,6 +1046,7 @@ async fn index(
     now: i64,
 ) -> Result<Processed, EngineError> {
     let url = canonicalize(page.final_url.as_str()).unwrap_or_else(|_| page.final_url.clone());
+    let own = url == t.url;
     if !is_crawlable(&url) || blocked(&ctx.prefs, &url) {
         out.skip();
         return Ok(out);
@@ -968,6 +1056,13 @@ async fn index(
             html,
             base: url.clone(),
         },
+        // A hostile PDF can overflow the parser's stack: never parse one in this process.
+        Body::Pdf(_) if !ctx.deps.config.resources.isolate_workers => {
+            out.skip();
+            out.report
+                .note(&format!("{url}: PDF requires isolated worker"));
+            return Ok(out);
+        }
         Body::Pdf(bytes) => Job::ExtractPdf {
             bytes,
             base: url.clone(),
@@ -988,7 +1083,8 @@ async fn index(
                 out,
                 now,
             )
-            .await;
+            .await
+            .map(|out| written(out, own));
         }
         Body::Xml(_) => {
             out.skip();
@@ -997,10 +1093,11 @@ async fn index(
     };
     let (extracted, kind) = match ctx.deps.workers.run(job).await {
         Ok(JobOutput::Html { extracted, signals }) => {
-            let canonical = signals
-                .canonical
-                .clone()
-                .filter(|c| *c != url && host_key(c) == host_key(&url));
+            // Followed only once per hop and never to the same page under another scheme or
+            // trailing slash, so mutual canonicals cannot loop.
+            let canonical = signals.canonical.clone().filter(|c| {
+                !t.via_canonical && host_key(c) == host_key(&url) && !same_page(c, &url)
+            });
             if let Some(c) = canonical {
                 out.next = Next::Canonical(c);
                 out.skip();
@@ -1018,7 +1115,22 @@ async fn index(
         Ok(JobOutput::Pdf { extracted }) => (extracted, ContentKind::Pdf),
         Err(error) => return fail(ctx, t, out, &error.to_string(), false, now).await,
     };
-    store(ctx, t, url, extracted, kind, page.validators, out, now).await
+    store(ctx, t, url, extracted, kind, page.validators, out, now)
+        .await
+        .map(|out| written(out, own))
+}
+
+/// Marks the target's document written when `store` indexed it under the target's own URL.
+fn written(mut out: Processed, own: bool) -> Processed {
+    out.wrote = own && out.report.indexed > 0;
+    out
+}
+
+/// The same page apart from scheme, default port and a trailing slash.
+fn same_page(a: &Url, b: &Url) -> bool {
+    host_key(a) == host_key(b)
+        && a.path().trim_end_matches('/') == b.path().trim_end_matches('/')
+        && a.query() == b.query()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1104,7 +1216,10 @@ async fn store(
 
 /// Step 5: the storage budget, skipped when the run wrote nothing, the database fits and
 /// snapshots were already pruned today.
-async fn enforce(ctx: &Ctx, report: &CrawlReport) -> Result<Option<EvictionReport>, EngineError> {
+async fn enforce(
+    ctx: &Ctx,
+    report: &mut CrawlReport,
+) -> Result<Option<EvictionReport>, EngineError> {
     let config = &ctx.deps.config;
     let now = ctx.deps.clock.now();
     let today = utc_day(now);
@@ -1126,8 +1241,12 @@ async fn enforce(ctx: &Ctx, report: &CrawlReport) -> Result<Option<EvictionRepor
         s.enforce_budget_with(budget, &policy, now).map(Some)
     })
     .await?;
-    if prune_due && eviction.is_some() {
-        fs::write(&prune_path, &today)?;
+    // Losing the marker only means pruning again next run; it must not fail this one.
+    if prune_due
+        && eviction.is_some()
+        && let Err(error) = fs::write(&prune_path, &today)
+    {
+        report.note(&format!("could not record the snapshot prune day: {error}"));
     }
     Ok(eviction)
 }
@@ -1158,6 +1277,44 @@ mod tests {
         assert!(!in_scope(&scope, &u("https://d.example/a/1.0/src/y")));
         assert!(!in_scope(&scope, &u("https://d.example/b/")));
         assert!(!in_scope(&scope, &u("https://other.example/a/1.0/x")));
+    }
+
+    #[test]
+    fn scope_compares_origin_and_segments() {
+        let scope = CrawlScope {
+            seed: Url::parse("https://docs.example/").unwrap(),
+            prefix: "https://docs.example".into(),
+            exclude: vec!["https://docs.example/v1".into()],
+            max_pages: 1,
+            max_depth: 1,
+        };
+        let u = |s: &str| Url::parse(s).unwrap();
+        assert!(in_scope(&scope, &u("https://docs.example/guide")));
+        assert!(!in_scope(&scope, &u("https://docs.example.evil.net/guide")));
+        assert!(!in_scope(&scope, &u("http://docs.example/guide")));
+        assert!(!in_scope(&scope, &u("https://docs.example:8443/guide")));
+        assert!(!in_scope(&scope, &u("https://docs.example/v1/a")));
+        assert!(
+            in_scope(&scope, &u("https://docs.example/v10/a")),
+            "segment boundary"
+        );
+    }
+
+    #[test]
+    fn same_page_ignores_scheme_and_trailing_slash() {
+        let u = |s: &str| Url::parse(s).unwrap();
+        assert!(same_page(
+            &u("http://a.example/p"),
+            &u("https://a.example/p/")
+        ));
+        assert!(!same_page(
+            &u("http://a.example/p"),
+            &u("http://a.example/q")
+        ));
+        assert!(!same_page(
+            &u("http://a.example/p?x=1"),
+            &u("http://a.example/p")
+        ));
     }
 
     #[test]
