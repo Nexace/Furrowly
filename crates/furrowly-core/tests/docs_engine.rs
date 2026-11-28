@@ -695,8 +695,13 @@ async fn live_docs_smoke() {
     )
     .await
     .unwrap();
-    for spec in ["crates:itoa", "npm:left-pad@1.3.0"] {
+    for spec in [
+        "crates:itoa",
+        "npm:left-pad@1.3.0",
+        "npm:@types/node@22.10.0",
+    ] {
         let report = engine.index_docs(&spec_of(spec)).await.unwrap();
         assert!(report.documents > 0, "{spec}: {report:?}");
+        println!("{spec}: {} documents from {}", report.documents, report.source);
     }
 }

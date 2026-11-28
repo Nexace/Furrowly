@@ -61,8 +61,8 @@ impl RobotsCache {
         Self::default()
     }
 
-    /// Whether `url` may be indexed. 4xx (except 429) on robots.txt allows everything; 429, 5xx, a
-    /// network failure or a blocked fetch disallows everything.
+    /// Whether `url` may be indexed. 4xx (except 429) or a non-text 2xx on robots.txt allows
+    /// everything; 429, 5xx, a network failure or a blocked fetch disallows everything.
     pub async fn allowed(&self, fetcher: &Fetcher, url: &Url) -> bool {
         self.policy(fetcher, url).await.allowed
     }
@@ -177,7 +177,8 @@ async fn load(
                         .map_or(Policy::AllowAll, Policy::Rules);
                     (policy, TTL)
                 }
-                _ => (Policy::DisallowAll, FAILURE_TTL),
+                // Same as `UnsupportedType` below: a 2xx that is not text holds no rules.
+                _ => (Policy::AllowAll, TTL),
             };
             (Some(loaded), bytes_read)
         }
@@ -190,6 +191,9 @@ async fn load(
             };
             let loaded = match cause {
                 FetchError::AllowanceExhausted { .. } => None,
+                // A 2xx that is not text (npm serves a package named "robots.txt" as JSON) holds
+                // no robots rules, so nothing is disallowed.
+                FetchError::UnsupportedType(_) => Some((Policy::AllowAll, TTL)),
                 // 429 counts as unreachable (RFC 9309), like 5xx.
                 FetchError::Http(status) if status != 429 && (400..500).contains(&status) => {
                     Some((Policy::AllowAll, TTL))
@@ -232,11 +236,6 @@ mod tests {
         assert!(!allowed);
         assert_eq!(ttl, FAILURE_TTL);
 
-        let unsupported = ResponseTemplate::new(200).set_body_raw("x", "application/pdf");
-        let (allowed, ttl) = cached_ttl(unsupported).await;
-        assert!(!allowed);
-        assert_eq!(ttl, FAILURE_TTL);
-
         // 429 and 503 (now `RateLimited`) stay "unreachable": disallow, short cache.
         for status in [429, 503] {
             let (allowed, ttl) = cached_ttl(ResponseTemplate::new(status)).await;
@@ -252,5 +251,20 @@ mod tests {
         let (allowed, ttl) = cached_ttl(ok).await;
         assert!(allowed);
         assert_eq!(ttl, TTL);
+    }
+
+    /// registry.npmjs.org/robots.txt is a real npm package served as JSON: a 2xx body that is
+    /// not text holds no parsable rules, which is not a disallow.
+    #[tokio::test]
+    async fn non_text_robots_txt_has_no_rules_and_allows() {
+        for (body, content_type) in [
+            (r#"{"name":"robots.txt"}"#, "application/json"),
+            ("x", "application/pdf"),
+        ] {
+            let response = ResponseTemplate::new(200).set_body_raw(body, content_type);
+            let (allowed, ttl) = cached_ttl(response).await;
+            assert!(allowed, "{content_type}");
+            assert_eq!(ttl, TTL, "{content_type}");
+        }
     }
 }
