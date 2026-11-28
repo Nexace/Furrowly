@@ -169,6 +169,11 @@ impl WorkerPool {
         }
     }
 
+    /// Whether jobs run in a child process (abort-class failures cannot take the caller down).
+    pub fn is_isolated(&self) -> bool {
+        matches!(self.isolation, Isolation::Process { .. })
+    }
+
     /// Per-job wall-clock limits (HTML and debug jobs use `html`).
     pub fn with_timeouts(mut self, html: Duration, pdf: Duration) -> Self {
         self.html_timeout = html;

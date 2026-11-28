@@ -35,6 +35,11 @@ impl Env {
     }
 
     async fn with(tweak: impl FnOnce(&mut Config)) -> Env {
+        Env::custom(tweak, true, true).await
+    }
+
+    /// `allow_pdf`: parse PDFs in this process; `allow_private`: the fetcher may reach loopback.
+    async fn custom(tweak: impl FnOnce(&mut Config), allow_pdf: bool, allow_private: bool) -> Env {
         let dir = TempDir::new().unwrap();
         let mut config = Config {
             data_dir: dir.path().to_path_buf(),
@@ -46,11 +51,12 @@ impl Env {
             config,
             EngineOptions {
                 limits: FetchLimits {
-                    allow_private: true,
+                    allow_private,
                     timeout: Duration::from_secs(5),
                     ..FetchLimits::default()
                 },
                 isolation: Isolation::InProcess,
+                allow_in_process_pdf: allow_pdf,
                 clock: clock.clone(),
                 ..EngineOptions::default()
             },
@@ -749,8 +755,8 @@ async fn fetch_page_pdf_returns_text() {
     );
     assert_eq!(seen.doc.source, DocSource::AgentFetch);
 
-    // Without isolated workers a PDF is refused, never parsed in this process.
-    let env = Env::with(|c| c.resources.isolate_workers = false).await;
+    // A pool that is not isolated refuses PDFs whatever the config says.
+    let env = Env::custom(|_| {}, false, true).await;
     let err = env.engine.fetch_page(&url, false).await.unwrap_err();
     assert!(matches!(err, EngineError::Unsupported(_)), "{err}");
 }
@@ -867,4 +873,199 @@ async fn preferences_and_status_pass_through() {
         (0, 0, 0)
     );
     assert_eq!(env.engine.crawl_queue(1).await.unwrap().len(), 1);
+}
+
+async fn redirect_to(server: &MockServer, from: &str, to: &str) {
+    Mock::given(method("GET"))
+        .and(path(from))
+        .respond_with(ResponseTemplate::new(302).insert_header("location", to))
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn credential_urls_are_refused_before_any_request() {
+    let env = Env::new().await;
+    let site = MockServer::start().await;
+    serve(&site, "/x", &page("X", "A page about gannets.")).await;
+    let base = site.uri();
+    let userinfo = base.replace("http://", "http://user:hunter2@");
+    for bad in [
+        format!("{base}/x?access_token=sekret1"),
+        format!("{base}/x#access_token=sekret2"),
+        format!("{userinfo}/x"),
+    ] {
+        let out = env.engine.index_url(&bad).await.unwrap();
+        assert!(matches!(out, IndexOutcome::Skipped(_)), "{out:?}");
+        assert!(!env.engine.pin(&bad, true).await.unwrap());
+        let err = env.engine.fetch_page(&bad, true).await.unwrap_err();
+        assert!(matches!(err, EngineError::Refused(_)), "{err}");
+        let shown = format!("{err} {out:?}");
+        assert!(
+            !shown.contains("sekret") && !shown.contains("hunter2"),
+            "{shown}"
+        );
+    }
+    assert!(site.received_requests().await.unwrap().is_empty());
+    // A URL that is not crawlable at all (intranet name) is refused the same way.
+    let out = env.engine.index_url("http://intranet/x").await.unwrap();
+    assert!(matches!(out, IndexOutcome::Skipped(_)));
+    assert_eq!(env.count("SELECT count(*) FROM documents"), 0);
+}
+
+#[tokio::test]
+async fn redirect_to_credential_url_is_not_stored() {
+    let env = Env::new().await;
+    let site = MockServer::start().await;
+    serve(&site, "/landing", &page("Landing", "A page about skuas.")).await;
+    redirect_to(&site, "/start", "/landing?access_token=sekret3").await;
+    let url = format!("{}/start", site.uri());
+
+    let out = env.engine.index_url(&url).await.unwrap();
+    assert!(matches!(out, IndexOutcome::Skipped(_)), "{out:?}");
+    let fetched = env.engine.fetch_page(&url, true).await.unwrap();
+    assert!(matches!(fetched.indexed, IndexOutcome::Skipped(_)));
+    assert!(fetched.markdown.contains("skuas"));
+    assert!(!env.engine.pin(&url, true).await.unwrap());
+    assert_eq!(env.count("SELECT count(*) FROM documents"), 0);
+    assert_eq!(
+        env.count("SELECT count(*) FROM documents WHERE url LIKE '%sekret%'"),
+        0
+    );
+}
+
+#[tokio::test]
+async fn pin_stores_and_pins_the_final_url() {
+    let env = Env::new().await;
+    let site = MockServer::start().await;
+    serve(&site, "/b", &page("Moved", "A page about fulmars.")).await;
+    redirect_to(&site, "/a", "/b").await;
+    let from = format!("{}/a", site.uri());
+    let to = format!("{}/b", site.uri());
+    assert!(env.engine.pin(&from, true).await.unwrap());
+    assert!(env.engine.inspect(&to).await.unwrap().unwrap().doc.pinned);
+    assert!(env.engine.inspect(&from).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn pin_survives_a_tight_budget() {
+    let env = Env::with(|c| c.storage_budget_bytes = 1_000).await;
+    let (_site, url) = site("/p", &page("Tight", "A page about petrels.")).await;
+    assert!(env.engine.pin(&url, true).await.unwrap());
+    let seen = env.engine.inspect(&url).await.unwrap().unwrap();
+    assert!(seen.doc.pinned);
+}
+
+#[tokio::test]
+async fn forget_domain_takes_subdomain_approvals_hosts_and_null_host_docs() {
+    use furrowly_core::frontier::ApprovedDomain;
+    let env = Env::new().await;
+    let mut store = furrowly_core::store::Store::open(&env.dir.path().join("furrowly.db")).unwrap();
+    for domain in ["example.org", "docs.example.org", "other.net"] {
+        let d = ApprovedDomain {
+            domain: domain.into(),
+            max_pages: 10,
+            max_depth: 1,
+        };
+        store.approve_domain(&d, NOW).unwrap();
+    }
+    drop(store);
+    let db = env.db();
+    for host in ["example.org", "docs.example.org:8080", "other.net"] {
+        db.execute("INSERT INTO hosts (host) VALUES (?1)", [host])
+            .unwrap();
+    }
+    // A document whose host column is NULL (older rows) is matched by its URL.
+    db.execute(
+        "INSERT INTO documents (url, title, markdown, content_hash, source, fetched_at, \
+         last_accessed) VALUES ('https://docs.example.org/x', 't', 'm', 'h1', 'explicit', 1, 1)",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO documents (url, title, markdown, content_hash, source, fetched_at, \
+         last_accessed) VALUES ('https://other.net/x', 't', 'm', 'h2', 'explicit', 1, 1)",
+        [],
+    )
+    .unwrap();
+    drop(db);
+
+    let removed = env
+        .engine
+        .forget(ForgetTarget::Domain("example.org".into()))
+        .await
+        .unwrap();
+    assert_eq!(removed, 1);
+    let left: Vec<_> = env
+        .engine
+        .approved_domains()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|d| d.domain)
+        .collect();
+    assert_eq!(left, ["other.net"]);
+    assert_eq!(env.count("SELECT count(*) FROM hosts"), 1);
+    assert_eq!(env.count("SELECT count(*) FROM documents"), 1);
+}
+
+#[tokio::test]
+async fn import_skips_private_ip_literals() {
+    let urls = [
+        "http://192.168.1.5/a",
+        "http://10.0.0.1/a",
+        "http://172.16.5.5/a",
+        "http://127.0.0.1/a",
+        "http://169.254.1.1/a",
+        "http://[::1]/a",
+        "http://[fc00::1]/a",
+        "http://[fe80::1]/a",
+    ];
+    let items: Vec<_> = urls
+        .iter()
+        .chain(["http://93.184.216.34/a"].iter())
+        .map(|u| bookmark(u))
+        .collect();
+    let env = Env::custom(|_| {}, true, false).await;
+    let report = env.engine.import(items.clone()).await.unwrap();
+    assert_eq!(
+        (report.enqueued, report.skipped_other),
+        (1, 8),
+        "{report:?}"
+    );
+    // Tests that talk to loopback servers allow v4 literals explicitly (v6 literals are never
+    // crawlable: a host without a dot counts as intranet).
+    let env = Env::new().await;
+    assert_eq!(env.engine.import(items).await.unwrap().enqueued, 6);
+}
+
+#[tokio::test]
+async fn domain_errors_do_not_echo_secrets() {
+    let env = Env::new().await;
+    let err = env
+        .engine
+        .index_domain(
+            "http://user:hunter2@host.example/?token=sekret4",
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+    let shown = err.to_string();
+    assert!(
+        !shown.contains("hunter2") && !shown.contains("sekret4"),
+        "{shown}"
+    );
+    let err = env
+        .engine
+        .forget(ForgetTarget::Domain(
+            "user:hunter2@host.example/?token=sekret5".into(),
+        ))
+        .await
+        .unwrap_err();
+    let shown = err.to_string();
+    assert!(
+        !shown.contains("hunter2") && !shown.contains("sekret5"),
+        "{shown}"
+    );
 }

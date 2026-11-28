@@ -87,6 +87,22 @@ pub fn is_intranet_host(host: &str) -> bool {
             .any(|suffix| host_in_domain(&host, suffix))
 }
 
+/// True when `host` is an IP literal in a private, loopback, link-local or otherwise reserved
+/// range (v4 or v6, with or without brackets). The fetcher refuses these at connect time; this
+/// lets imports count them as skipped instead of queueing them.
+pub fn is_private_ip_host(host: &str) -> bool {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    bare.parse::<std::net::IpAddr>()
+        .is_ok_and(crate::fetch::is_blocked_ip)
+}
+
+/// Input with userinfo, query and fragment removed, safe to put in an error message.
+pub(crate) fn redact_input(input: &str) -> String {
+    let head = &input[..input.find(['?', '#']).unwrap_or(input.len())];
+    let head = head.rfind('@').map_or(head, |at| &head[at + 1..]);
+    head.chars().take(100).collect()
+}
+
 /// True when the URL may be fetched and indexed.
 pub fn is_crawlable(url: &Url) -> bool {
     if !matches!(url.scheme(), "http" | "https") || has_credentials(url) {
@@ -111,6 +127,46 @@ mod tests {
 
     fn u(s: &str) -> Url {
         Url::parse(s).unwrap()
+    }
+
+    #[test]
+    fn private_ip_literals_are_detected() {
+        for host in [
+            "10.1.2.3",
+            "172.16.0.1",
+            "172.31.255.255",
+            "192.168.1.1",
+            "127.0.0.1",
+            "169.254.1.1",
+            "[::1]",
+            "::1",
+            "fc00::1",
+            "fd12::1",
+            "fe80::1",
+            "[fe80::1]",
+        ] {
+            assert!(is_private_ip_host(host), "{host}");
+        }
+        for host in [
+            "8.8.8.8",
+            "172.32.0.1",
+            "example.org",
+            "2606:4700::1",
+            "[2606:4700::1]",
+        ] {
+            assert!(!is_private_ip_host(host), "{host}");
+        }
+    }
+
+    #[test]
+    fn redact_input_drops_userinfo_query_and_fragment() {
+        assert_eq!(
+            redact_input("http://u:pw@example.org/a?token=x#frag"),
+            "example.org/a"
+        );
+        assert_eq!(redact_input("ftp://a.b?secret=1"), "ftp://a.b");
+        assert_eq!(redact_input("plain.example"), "plain.example");
+        assert!(!redact_input("x:p@w@h/?k=v").contains('p'));
     }
 
     #[test]

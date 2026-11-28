@@ -145,7 +145,7 @@ pub enum DomainError {
 /// Reduces a domain or a pasted URL to a lowercase host (no scheme, credentials, port, path or
 /// trailing dot).
 fn parse_domain(input: &str) -> Result<String, DomainError> {
-    let invalid = || DomainError::Invalid(input.to_owned());
+    let invalid = || DomainError::Invalid(crate::urlpolicy::redact_input(input));
     let text = input.trim();
     let text = if text.contains("://") {
         text.to_owned()
