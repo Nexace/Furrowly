@@ -373,6 +373,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn assert_needs_full_disk_access(result: Result<Vec<ImportItem>, ImportError>) {
         match result {
             Err(ImportError::PermissionDenied(message)) => {

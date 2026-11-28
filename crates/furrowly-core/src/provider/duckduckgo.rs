@@ -385,8 +385,10 @@ mod tests {
 
         let starts = starts.lock().unwrap();
         assert_eq!(starts.len(), 2);
+        // The server stamps arrival, not send, time, so the gap can undershoot the 200 ms
+        // interval by scheduling jitter (199.6 ms seen on CI); 150 ms still proves the wait.
         assert!(
-            starts[1] - starts[0] >= Duration::from_millis(200),
+            starts[1] - starts[0] >= Duration::from_millis(150),
             "{:?}",
             starts[1] - starts[0]
         );
