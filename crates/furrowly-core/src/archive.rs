@@ -67,14 +67,13 @@ impl<R: Read> Read for CapReader<R> {
 
 impl<R: BufRead> BufRead for CapReader<R> {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
-        let remaining = self.remaining();
-        let err = self.too_large();
+        let (remaining, limit) = (self.remaining(), self.limit);
         let buf = self.inner.fill_buf()?;
         if buf.is_empty() {
             return Ok(buf);
         }
         if remaining == 0 {
-            return Err(err);
+            return Err(io::Error::other(ArchiveError::TooLarge { limit }));
         }
         let n = buf
             .len()
@@ -144,7 +143,9 @@ fn safe_name(name: &str) -> bool {
 }
 
 /// Regular files whose names pass `select`, read into memory as `(name, bytes)`.
-/// Links, directories and unsafe names are skipped.
+/// Links, directories and unsafe names are skipped. `r` must be a capped stream (e.g. from
+/// `gzip_decoder`): tar buffers PAX/GNU long-name payloads, and those headers do not count
+/// toward `max_entries`.
 pub fn read_selected_tar_entries<R: Read>(
     r: R,
     select: &dyn Fn(&str) -> bool,
