@@ -10,6 +10,7 @@ pub mod fetch;
 pub mod local;
 pub mod merge;
 pub mod pdf;
+pub mod prefs;
 pub mod provider;
 pub mod robots;
 pub mod schedule;
