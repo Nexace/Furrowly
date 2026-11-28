@@ -2,6 +2,7 @@
 
 pub mod crates_index;
 pub mod lockfile;
+pub mod rustdoc;
 
 use std::fmt;
 use std::str::FromStr;
