@@ -108,6 +108,7 @@ impl Fetcher {
             .user_agent(USER_AGENT)
             .timeout(limits.timeout)
             .redirect(policy)
+            .referer(false) // redirects must not leak the previous URL
             .no_proxy();
         if !allow_private {
             builder = builder.dns_resolver(Arc::new(GuardedResolver));
@@ -118,7 +119,13 @@ impl Fetcher {
         Ok(Fetcher { client, limits })
     }
 
-    /// The guarded client, for providers that need other requests with the same policy.
+    /// The underlying client, for providers calling trusted endpoints.
+    ///
+    /// Partly guarded only: hostnames (via `GuardedResolver`) and redirect hops (via the
+    /// redirect policy) are checked, but a literal-IP URL on the first request is NOT,
+    /// and no body cap or content-type check applies. Pass only trusted URLs (fixed or
+    /// user-config base URLs); anything from a page, a user query or an agent must go
+    /// through [`Fetcher::fetch`].
     pub fn client(&self) -> &reqwest::Client {
         &self.client
     }
@@ -163,6 +170,8 @@ impl Fetcher {
             final_url,
             status: status.as_u16(),
             content_type,
+            // max_bytes caps response bytes; the decoded String can be larger (U+FFFD is
+            // 3 bytes in UTF-8, so a fully malformed body can grow up to 3x).
             body: decode(&bytes, charset.as_deref()),
             fetched_at: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -216,7 +225,8 @@ pub(crate) fn is_allowed_target(url: &Url) -> bool {
 
 /// Loopback, private, link-local, CGNAT, unspecified, broadcast, multicast,
 /// documentation, reserved and benchmarking ranges, IPv6 ULA/link-local/site-local,
-/// and IPv6 forms that embed a blocked IPv4 address (mapped, compatible, NAT64).
+/// IPv6 discard/6to4/Teredo, and IPv6 forms that embed a blocked IPv4 address
+/// (mapped, compatible, IPv4-translated, NAT64).
 pub fn is_blocked_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_blocked_v4(v4),
@@ -227,8 +237,9 @@ pub fn is_blocked_ip(ip: IpAddr) -> bool {
             }
             let s = v6.segments();
             let o = v6.octets();
-            if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
-                // NAT64 well-known prefix: the gateway would dial the embedded IPv4.
+            // NAT64 64:ff9b::/96 (the gateway dials the embedded IPv4) and
+            // IPv4-translated ::ffff:0:a.b.c.d (::ffff:0:0:0/96).
+            if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] || s[..6] == [0, 0, 0, 0, 0xffff, 0] {
                 return is_blocked_v4(Ipv4Addr::new(o[12], o[13], o[14], o[15]));
             }
             v6.is_loopback()
@@ -239,6 +250,9 @@ pub fn is_blocked_ip(ip: IpAddr) -> bool {
                 || (s[0] & 0xffc0) == 0xfec0 // site-local fec0::/10 (deprecated)
                 || (s[0], s[1]) == (0x2001, 0x0db8) // documentation
                 || (s[0], s[1], s[2]) == (0x64, 0xff9b, 1) // local-use NAT64 64:ff9b:1::/48
+                || s[..4] == [0x100, 0, 0, 0] // discard 100::/64
+                || s[0] == 0x2002 // 6to4 2002::/16: tunnels to an embedded IPv4 via relays
+                || (s[0], s[1]) == (0x2001, 0) // Teredo 2001::/32
         }
     }
 }
@@ -255,6 +269,7 @@ fn is_blocked_v4(ip: Ipv4Addr) -> bool {
         || a == 0 // 0.0.0.0/8 "this network"
         || (a == 100 && (b & 0xc0) == 64) // CGNAT 100.64.0.0/10
         || (a == 192 && b == 0 && c == 0) // IETF protocol assignments 192.0.0.0/24
+        || (a == 192 && b == 88 && c == 99) // deprecated 6to4 relay anycast 192.88.99.0/24
         || (a == 198 && (b & 0xfe) == 18) // benchmarking 198.18.0.0/15
         || a >= 240 // reserved 240.0.0.0/4
 }
@@ -398,6 +413,12 @@ mod tests {
             "::ffff:10.0.0.1",
             "::ffff:169.254.169.254",
             "::",
+            // fix round 1: 6to4, Teredo, IPv4-translated, discard, 6to4 relay anycast
+            "2002:808:808::1",
+            "2001:0:4136:e378::1",
+            "::ffff:0:7f00:1",
+            "100::1",
+            "192.88.99.1",
         ] {
             assert!(is_blocked_ip(ip.parse().unwrap()), "{ip}");
         }

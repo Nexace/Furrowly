@@ -188,6 +188,11 @@ async fn follows_redirect_and_reports_final_url() {
         .expect("fetch");
     assert_eq!(page.final_url, url(&server, "/new"));
     assert_eq!(page.body, "moved");
+    let requests = server.received_requests().await.expect("recorded");
+    assert!(
+        requests[1].headers.get("referer").is_none(),
+        "referer leaked"
+    );
 }
 
 #[tokio::test]
