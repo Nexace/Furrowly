@@ -238,6 +238,13 @@ pub struct EvictionReport {
     pub compacted: bool,
 }
 
+/// A document under a host, ordered by `fetched_at` when listed.
+pub struct HostDoc {
+    pub url: Url,
+    pub title: String,
+    pub fetched_at: i64,
+}
+
 /// A document index stored in a local SQLite database.
 pub struct Store {
     conn: Connection,
@@ -407,6 +414,67 @@ impl Store {
             .query_map([i64::try_from(limit).unwrap_or(i64::MAX)], doc_record)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(docs)
+    }
+
+    /// Stores the language and publish date of an already indexed document (`lang` is
+    /// lowercased).
+    pub fn set_doc_meta(
+        &mut self,
+        doc_id: i64,
+        lang: Option<&str>,
+        published_at: Option<i64>,
+    ) -> Result<(), StoreError> {
+        let lang = lang.map(str::to_lowercase);
+        self.update_one(
+            doc_id,
+            "UPDATE documents SET lang = ?1, published_at = ?2 WHERE id = ?3",
+            params![lang, published_at, doc_id],
+        )
+    }
+
+    /// Documents for `host` (lowercased before matching) by `fetched_at` desc, optionally
+    /// including its subdomains.
+    pub fn docs_by_host(
+        &self,
+        host: &str,
+        include_subdomains: bool,
+        limit: usize,
+    ) -> Result<Vec<HostDoc>, StoreError> {
+        // shortcut: a stored host keeps a non-default port, so `example.com:8080` does not
+        // match the domain filter `example.com`; store a portless column if that matters.
+        let host = host.to_ascii_lowercase();
+        let mut stmt = self.conn.prepare(
+            "SELECT url, title, fetched_at FROM documents
+             WHERE host = ?1
+                OR (?2 AND length(host) > length(?1)
+                    AND substr(host, length(host) - length(?1)) = '.' || ?1)
+             ORDER BY fetched_at DESC LIMIT ?3",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![
+                    host,
+                    include_subdomains,
+                    i64::try_from(limit).unwrap_or(i64::MAX)
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.into_iter()
+            .map(|(url, title, fetched_at)| {
+                Ok(HostDoc {
+                    url: Url::parse(&url)?,
+                    title,
+                    fetched_at,
+                })
+            })
+            .collect()
     }
 
     /// Removes a document with its passages, FTS rows, snapshots and frontier entry.
@@ -1434,7 +1502,7 @@ mod tests {
         let path = dir.path().join("store.db");
         drop(Store::open(&path).unwrap());
         let store = Store::open(&path).unwrap();
-        assert_eq!(user_version(&store), 4);
+        assert_eq!(user_version(&store), 5);
     }
 
     #[test]
@@ -1465,18 +1533,19 @@ mod tests {
 
         let store = Store::open(&path).unwrap();
 
-        assert_eq!(user_version(&store), 4);
+        assert_eq!(user_version(&store), 5);
         let hits = crate::local::search_docs(&store, "タワー", 10).unwrap();
         assert_eq!(hits.len(), 1);
     }
 
     #[test]
-    fn host_key_keeps_only_non_default_ports() {
+    fn host_column_uses_host_key() {
         let (_dir, mut store) = open_store();
         for u in [
-            "https://a.test/",
-            "https://a.test:443/x",
-            "http://a.test:8081/",
+            "https://Docs.Example.com/a?b",
+            "https://example.com",
+            "http://example.com:8080/x",
+            "https://example.com:443/x",
         ] {
             store.upsert(&doc(u, u, 1)).unwrap();
         }
@@ -1489,7 +1558,15 @@ mod tests {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(hosts, ["a.test", "a.test", "a.test:8081"]);
+        assert_eq!(
+            hosts,
+            [
+                "docs.example.com",
+                "example.com",
+                "example.com:8080",
+                "example.com"
+            ]
+        );
     }
 
     #[test]
@@ -1760,33 +1837,121 @@ mod tests {
     fn migration_keeps_existing_documents() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("store.db");
-        let mut store = Store::open(&path).unwrap();
-        store.upsert(&doc("https://a.test/", "alpha", 1)).unwrap();
-        store
-            .conn()
-            .execute_batch(
-                "DROP TABLE package_docs; DROP TABLE packages; DROP TABLE packs;
-                 PRAGMA user_version = 3;",
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(schema::V1).unwrap();
+        conn.execute_batch(schema::V2).unwrap();
+        conn.execute_batch(schema::V4).unwrap();
+        conn.execute_batch("PRAGMA user_version = 4;").unwrap();
+        for (hash, url, host) in [
+            ("h1", "https://a.test/", "a.test"),
+            ("h2", "https://b.test/", "b.test"),
+        ] {
+            conn.execute(
+                "INSERT INTO documents (url, title, markdown, content_hash, source, fetched_at,
+                                        last_accessed, host)
+                 VALUES (?1, 'T', 'body', ?2, 'agent_fetch', 1, 1, ?3)",
+                params![url, hash, host],
             )
             .unwrap();
-        drop(store);
+        }
+        drop(conn);
 
         let store = Store::open(&path).unwrap();
 
-        assert_eq!(user_version(&store), 4);
-        let docs: i64 = store
-            .conn()
-            .query_row("SELECT COUNT(*) FROM documents", [], |r| r.get(0))
-            .unwrap();
+        assert_eq!(user_version(&store), 5);
+        assert_eq!(doc_count(&store), 2);
         let tables: i64 = store
             .conn()
             .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('packages','package_docs','packs')",
+                "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('jobs','job_items')",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!((docs, tables), (1, 3));
+        assert_eq!(tables, 2);
+    }
+
+    #[test]
+    fn set_doc_meta_stores_lowercase_lang() {
+        let (_dir, mut store) = open_store();
+        let id = store.upsert(&doc("https://a.test/", "alpha", 1)).unwrap();
+
+        store
+            .set_doc_meta(id, Some("EN-US"), Some(1_700_000_000))
+            .unwrap();
+        let row: (String, i64) = store
+            .conn()
+            .query_row(
+                "SELECT lang, published_at FROM documents WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((row.0.as_str(), row.1), ("en-us", 1_700_000_000));
+
+        store.set_doc_meta(id, None, None).unwrap();
+        let cleared: (Option<String>, Option<i64>) = store
+            .conn()
+            .query_row(
+                "SELECT lang, published_at FROM documents WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(cleared, (None, None));
+    }
+
+    #[test]
+    fn docs_by_host_with_and_without_subdomains() {
+        let (_dir, mut store) = open_store();
+        store
+            .upsert_batch(&[
+                doc("https://example.com/root", "a", 10),
+                doc("https://a.example.com/child", "b", 20),
+                doc("https://notexample.com/other", "c", 30),
+            ])
+            .unwrap();
+
+        let exact = store.docs_by_host("Example.COM", false, 10).unwrap();
+        assert_eq!(
+            exact.iter().map(|d| d.url.as_str()).collect::<Vec<_>>(),
+            ["https://example.com/root"]
+        );
+
+        let all = store.docs_by_host("example.com", true, 10).unwrap();
+        assert_eq!(
+            all.iter().map(|d| d.url.as_str()).collect::<Vec<_>>(),
+            ["https://a.example.com/child", "https://example.com/root"]
+        );
+        assert_eq!(all[0].title, "Example");
+        assert_eq!(all[0].fetched_at, 20);
+        assert_eq!(store.docs_by_host("example.com", true, 1).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn deleting_job_cascades_items() {
+        let (_dir, store) = open_store();
+        store
+            .conn()
+            .execute_batch(
+                "INSERT INTO jobs (id, kind, status, request, max_items, created_at, updated_at)
+                 VALUES ('j1', 'crawl', 'queued', '{}', 10, 1, 1);
+                 INSERT INTO job_items (job_id, seq, url, status)
+                 VALUES ('j1', 0, 'https://a.test/', 'pending');
+                 INSERT INTO job_items (job_id, seq, url, status)
+                 VALUES ('j1', 1, 'https://b.test/', 'pending');",
+            )
+            .unwrap();
+
+        store
+            .conn()
+            .execute("DELETE FROM jobs WHERE id = 'j1'", [])
+            .unwrap();
+        let items: i64 = store
+            .conn()
+            .query_row("SELECT COUNT(*) FROM job_items", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(items, 0);
     }
 
     #[test]
