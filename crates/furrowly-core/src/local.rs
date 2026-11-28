@@ -119,7 +119,7 @@ struct Ranked {
 fn terms(user: &str) -> Vec<String> {
     user.split_whitespace()
         .filter(|token| token.chars().any(char::is_alphanumeric))
-        .map(|token| format!("\"{}\"", token.replace('"', "\"\"")))
+        .map(crate::cjk::fts_term)
         .collect()
 }
 
@@ -229,6 +229,68 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap()
+    }
+
+    fn found(store: &Store, q: &str) -> usize {
+        search_docs(store, q, 10).unwrap().len()
+    }
+
+    #[test]
+    fn japanese_substring() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        add_doc(
+            &mut store,
+            "https://e.com/jp",
+            "東京",
+            &["東京タワーに行く"],
+            1,
+        );
+        assert_eq!(found(&store, "タワー"), 1);
+        assert_eq!(found(&store, "京"), 1);
+    }
+
+    #[test]
+    fn chinese_words() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        add_doc(
+            &mut store,
+            "https://e.com/zh",
+            "t",
+            &["我们在北京大学学习"],
+            1,
+        );
+        for q in ["北京", "大学", "京大"] {
+            assert_eq!(found(&store, q), 1, "{q}");
+        }
+    }
+
+    #[test]
+    fn korean_word() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        add_doc(
+            &mut store,
+            "https://e.com/ko",
+            "t",
+            &["서울특별시 여행 정보"],
+            1,
+        );
+        assert_eq!(found(&store, "서울"), 1);
+    }
+
+    #[test]
+    fn replace_with_cjk_text_leaves_no_ghost_hits() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        add_doc(
+            &mut store,
+            "https://e.com/x",
+            "東京",
+            &["東京タワーに行く"],
+            1,
+        );
+        assert_eq!(found(&store, "タワー"), 1);
+        add_doc(&mut store, "https://e.com/x", "plain", &["latin only"], 2);
+        assert_eq!(found(&store, "タワー"), 0);
+        assert_eq!(found(&store, "東京"), 0);
     }
 
     #[test]

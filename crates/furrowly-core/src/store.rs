@@ -8,6 +8,7 @@ use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, 
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::Serialize;
 
+use crate::cjk::segment_for_index;
 use crate::schema;
 use crate::urlnorm::{Url, content_hash, host_key};
 
@@ -676,7 +677,7 @@ fn insert_fts_row(
 ) -> Result<(), StoreError> {
     conn.execute(
         "INSERT INTO passages_fts (rowid, title, text) VALUES (?1, ?2, ?3)",
-        params![rowid, title, text],
+        params![rowid, segment_for_index(title), segment_for_index(text)],
     )?;
     Ok(())
 }
@@ -691,7 +692,7 @@ fn delete_fts_rows(
         conn.execute(
             "INSERT INTO passages_fts (passages_fts, rowid, title, text)
              VALUES ('delete', ?1, ?2, ?3)",
-            params![rowid, title, text],
+            params![rowid, segment_for_index(title), segment_for_index(text)],
         )?;
     }
     Ok(())
@@ -1158,7 +1159,40 @@ mod tests {
         let path = dir.path().join("store.db");
         drop(Store::open(&path).unwrap());
         let store = Store::open(&path).unwrap();
-        assert_eq!(user_version(&store), 2);
+        assert_eq!(user_version(&store), 3);
+    }
+
+    #[test]
+    fn v2_db_rebuilt_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(schema::V1).unwrap();
+        conn.execute_batch(schema::V2).unwrap();
+        conn.execute_batch("PRAGMA user_version = 2;").unwrap();
+        conn.execute(
+            "INSERT INTO documents (id, url, title, markdown, content_hash, source, fetched_at, last_accessed)
+             VALUES (1, 'http://a.test/', '東京', 'b', 'h', 'agent_fetch', 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO passages (id, doc_id, ordinal, text) VALUES (1, 1, 0, '東京タワーに行く')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO passages_fts (rowid, title, text) VALUES (1, '東京', '東京タワーに行く')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = Store::open(&path).unwrap();
+
+        assert_eq!(user_version(&store), 3);
+        let hits = crate::local::search_docs(&store, "タワー", 10).unwrap();
+        assert_eq!(hits.len(), 1);
     }
 
     #[test]

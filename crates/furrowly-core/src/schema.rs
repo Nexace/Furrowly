@@ -3,6 +3,7 @@
 
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 
+use crate::cjk::segment_for_index;
 use crate::store::StoreError;
 use crate::urlnorm::{Url, host_key};
 
@@ -73,7 +74,7 @@ CREATE TABLE bandwidth (day TEXT PRIMARY KEY, bytes INTEGER NOT NULL);
 
 type Step = fn(&Transaction) -> Result<(), StoreError>;
 
-const STEPS: [(i64, Step); 2] = [(1, step_v1), (2, step_v2)];
+const STEPS: [(i64, Step); 3] = [(1, step_v1), (2, step_v2), (3, step_v3)];
 
 fn step_v1(tx: &Transaction) -> Result<(), StoreError> {
     Ok(tx.execute_batch(V1)?)
@@ -96,6 +97,34 @@ fn step_v2(tx: &Transaction) -> Result<(), StoreError> {
                 rusqlite::params![host_key(&url), id],
             )?;
         }
+    }
+    Ok(())
+}
+
+/// Re-indexes every passage with CJK bigram segmentation.
+fn step_v3(tx: &Transaction) -> Result<(), StoreError> {
+    tx.execute(
+        "INSERT INTO passages_fts(passages_fts) VALUES('delete-all')",
+        [],
+    )?;
+    let rows = {
+        let mut stmt = tx.prepare(
+            "SELECT p.id, d.title, p.text FROM passages p JOIN documents d ON d.id = p.doc_id",
+        )?;
+        stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
+    for (id, title, text) in rows {
+        tx.execute(
+            "INSERT INTO passages_fts (rowid, title, text) VALUES (?1, ?2, ?3)",
+            rusqlite::params![id, segment_for_index(&title), segment_for_index(&text)],
+        )?;
     }
     Ok(())
 }
