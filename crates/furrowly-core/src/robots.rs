@@ -122,6 +122,13 @@ mod tests {
         assert!(!allowed);
         assert_eq!(ttl, FAILURE_TTL);
 
+        // 429 and 503 (now `RateLimited`) stay "unreachable": disallow, short cache.
+        for status in [429, 503] {
+            let (allowed, ttl) = cached_ttl(ResponseTemplate::new(status)).await;
+            assert!(!allowed, "{status}");
+            assert_eq!(ttl, FAILURE_TTL, "{status}");
+        }
+
         let (allowed, ttl) = cached_ttl(ResponseTemplate::new(404)).await;
         assert!(allowed);
         assert_eq!(ttl, TTL);
