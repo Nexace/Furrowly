@@ -2,6 +2,7 @@
 
 pub mod crates_index;
 pub mod lockfile;
+pub mod npm;
 pub mod rustdoc;
 
 use std::fmt;
