@@ -1,6 +1,7 @@
 //! Furrowly command-line interface.
 
 mod mcp;
+mod service;
 
 use std::path::PathBuf;
 use std::process::ExitCode;

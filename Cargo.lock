@@ -1056,6 +1056,7 @@ dependencies = [
  "assert_cmd",
  "clap",
  "furrowly-core",
+ "insta",
  "rmcp",
  "schemars",
  "serde",

@@ -1,0 +1,12 @@
+---
+source: crates/furrowly-cli/src/service.rs
+expression: service
+---
+[Service]
+Type=oneshot
+ExecStart="/opt/furrowly/bin/furrowly" crawl --background
+Nice=10
+IOSchedulingClass=idle
+CPUWeight=20
+MemoryHigh=200M
+MemoryMax=300M

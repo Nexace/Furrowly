@@ -1,0 +1,14 @@
+---
+source: crates/furrowly-cli/src/service.rs
+expression: "schtasks_create_args(Path::new(r\"C:\\Program Files\\Furrowly\\furrowly.exe\"),\n15).join(\"\\n\")"
+---
+/Create
+/F
+/SC
+MINUTE
+/MO
+15
+/TN
+Furrowly\Crawl
+/TR
+conhost.exe --headless "C:\Program Files\Furrowly\furrowly.exe" crawl --background
