@@ -12,6 +12,7 @@ pub mod merge;
 pub mod pdf;
 pub mod provider;
 pub mod robots;
+pub mod schedule;
 mod schema;
 pub mod store;
 pub mod urlnorm;
