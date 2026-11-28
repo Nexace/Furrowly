@@ -1,6 +1,7 @@
 //! Dependency version detection from project lockfiles.
 
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 
 use semver::Version;
@@ -24,19 +25,27 @@ pub fn detect_version(
         Ecosystem::Npm => ("package-lock.json", false),
     };
     let path = project_dir.join(file);
-    // shortcut: size is checked before the read; a file growing in between can exceed it.
-    match fs::metadata(&path) {
-        Ok(meta) if meta.len() > MAX_LOCKFILE_BYTES => {
-            return Err(parse_err(
-                &path,
-                &format!("larger than {MAX_LOCKFILE_BYTES} bytes"),
-            ));
-        }
-        Ok(_) => {}
+    // Open first, then check the handle: a FIFO or /dev/zero reports length 0 and must not be read.
+    let file = match fs::File::open(&path) {
+        Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(parse_err(&path, &e)),
+    };
+    let meta = file.metadata().map_err(|e| parse_err(&path, &e))?;
+    if !meta.is_file() {
+        return Err(parse_err(&path, &"not a regular file"));
     }
-    let text = fs::read_to_string(&path).map_err(|e| parse_err(&path, &e))?;
+    let mut text = String::new();
+    // The take() bounds the read even if the file grows after the metadata check.
+    file.take(MAX_LOCKFILE_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| parse_err(&path, &e))?;
+    if text.len() as u64 > MAX_LOCKFILE_BYTES {
+        return Err(parse_err(
+            &path,
+            &format!("larger than {MAX_LOCKFILE_BYTES} bytes"),
+        ));
+    }
     if cargo {
         cargo_version(&text, name, &path)
     } else {
@@ -229,6 +238,18 @@ version = "2.0.87"
             .unwrap()
             .set_len(MAX_LOCKFILE_BYTES + 1)
             .unwrap();
+        assert!(is_parse(detect_version(
+            dir.path(),
+            Ecosystem::Crates,
+            "syn"
+        )));
+    }
+
+    #[test]
+    fn non_regular_lockfile_is_error_not_read() {
+        let dir = tempdir();
+        // A directory stands in for a FIFO or device: anything but a regular file is refused unread.
+        fs::create_dir(dir.path().join("Cargo.lock")).unwrap();
         assert!(is_parse(detect_version(
             dir.path(),
             Ecosystem::Crates,

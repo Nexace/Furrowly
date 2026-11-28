@@ -414,6 +414,12 @@ impl Engine {
                 Ok((documents, over_budget))
             })
             .await?;
+        // Never an empty success: nothing linked and nothing evicted means nothing was indexed.
+        if documents == 0 && !over_budget {
+            return Err(
+                DocsError::NotAvailable("no documentation pages were indexed".into()).into(),
+            );
+        }
         Ok(DocsIndexReport {
             package: pkg,
             documents,
