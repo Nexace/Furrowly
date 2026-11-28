@@ -19,7 +19,8 @@ use super::{
 };
 use crate::chunk::chunk;
 use crate::docs::{DocsError, PackageRef, PackageSpec};
-use crate::engine::{Engine, EngineError};
+use crate::engine::{Engine, EngineError, enforce_configured};
+use crate::evict::EvictPolicy;
 use crate::store::{DocSource, ExportFilter, NewDocument, PackRecord, Store};
 
 /// Documents read per store lock while exporting.
@@ -96,7 +97,8 @@ impl Engine {
     pub async fn import_pack(&self, path: &Path) -> Result<ImportReport, EngineError> {
         let (store, path) = (Arc::clone(&self.store), path.to_owned());
         let (budget, now) = (self.config.storage_budget_bytes, self.clock.now());
-        blocking(move || import(&store, &path, budget, now)).await
+        let policy = self.evict_policy();
+        blocking(move || import(&store, &path, budget, policy, now)).await
     }
 }
 
@@ -250,6 +252,7 @@ fn import(
     store: &Mutex<Store>,
     path: &Path,
     budget: u64,
+    policy: EvictPolicy,
     now: i64,
 ) -> Result<ImportReport, PackError> {
     let (manifest, pack_id) = read_manifest(path)?;
@@ -324,7 +327,7 @@ fn import(
         created_at: manifest.created_at,
         documents: tally.imported,
     })?;
-    let over_budget = store.enforce_budget(budget)?.over_budget;
+    let over_budget = enforce_configured(&mut store, budget, policy, now)?.over_budget;
     Ok(ImportReport {
         pack_id,
         name: manifest.name,

@@ -36,8 +36,8 @@ use crate::snapshots::{
     ChangedDoc, PageDiff, SnapshotInfo, changed_since, diff_since, list_snapshots, record_snapshot,
 };
 use crate::store::{
-    Change, ContentKind, DocRecord, DocSource, FetchMeta, IndexStatus, NewDocument, Store,
-    StoreError, compact_fts,
+    Change, ContentKind, DocRecord, DocSource, EvictionReport, FetchMeta, IndexStatus,
+    NewDocument, Store, StoreError, compact_fts,
 };
 use crate::urlnorm::{Url, UrlError, canonicalize, host_key};
 use crate::urlpolicy::{
@@ -1209,15 +1209,7 @@ impl Engine {
         };
         let budget = self.config.storage_budget_bytes;
         let snapshots = self.config.snapshots.clone();
-        let policy = EvictPolicy {
-            topics: Vec::new(),
-            personalize: self.config.ranking.personalize,
-            snapshots: snapshots.clone(),
-            retention: self.config.retention.clone(),
-            // Per-document retention ran when the snapshot was recorded; the crawler's daily
-            // pass handles the rest.
-            prune_snapshots: false,
-        };
+        let policy = self.evict_policy();
         self.with_store(move |store| {
             let outcome = store.upsert_tracked(&doc, &meta)?;
             // Asking for a stored page again counts as an access.
@@ -1244,15 +1236,26 @@ impl Engine {
             if pinned {
                 store.set_pinned(&doc.url, true)?;
             }
-            let policy = EvictPolicy {
-                topics: store.load_prefs(policy.personalize)?.topics,
-                ..policy
-            };
-            store.enforce_budget_with(budget, &policy, fetched_at)?;
+            enforce_configured(store, budget, policy, fetched_at)?;
             Ok(())
         })
         .await?;
         Ok(IndexOutcome::Indexed)
+    }
+
+    /// The eviction policy the user's config describes (retention, snapshots, personalize), for
+    /// every path that enforces the budget after a write. Topics come from the stored
+    /// preferences under the store lock; see [`enforce_configured`].
+    pub(crate) fn evict_policy(&self) -> EvictPolicy {
+        EvictPolicy {
+            topics: Vec::new(),
+            personalize: self.config.ranking.personalize,
+            snapshots: self.config.snapshots.clone(),
+            retention: self.config.retention.clone(),
+            // Per-document retention ran when the snapshot was recorded; the crawler's daily
+            // pass handles the rest.
+            prune_snapshots: false,
+        }
     }
 
     /// Runs `f` on a blocking thread with the store locked.
@@ -1268,6 +1271,20 @@ impl Engine {
         }))
         .await?
     }
+}
+
+/// Evicts down to `budget` under `policy` plus the topics stored in the user's preferences.
+pub(crate) fn enforce_configured(
+    store: &mut Store,
+    budget: u64,
+    policy: EvictPolicy,
+    now: i64,
+) -> Result<EvictionReport, StoreError> {
+    let policy = EvictPolicy {
+        topics: store.load_prefs(policy.personalize)?.topics,
+        ..policy
+    };
+    store.enforce_budget_with(budget, &policy, now)
 }
 
 struct Parsed {

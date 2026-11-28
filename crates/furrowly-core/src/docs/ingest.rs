@@ -22,7 +22,7 @@ use super::{DocDraft, DocsError, Ecosystem, PackageRef, PackageSpec, validate_pa
 use crate::archive::{TarLimits, gzip_decoder, read_selected_tar_entries, zstd_decoder};
 use crate::chunk::chunk;
 use crate::crawler::{CrawlScope, RunMode};
-use crate::engine::{Engine, EngineError};
+use crate::engine::{Engine, EngineError, enforce_configured};
 use crate::fetch::{BytesResponse, FetchError};
 use crate::local::{PassageHit, search_package_passages};
 use crate::store::{DocSource, NewDocument, PackageRow};
@@ -399,6 +399,7 @@ impl Engine {
         link: Link,
     ) -> Result<DocsIndexReport, EngineError> {
         let budget = self.config.storage_budget_bytes;
+        let (policy, now) = (self.evict_policy(), self.clock.now());
         let (key, recorded, source_url) = (pkg.clone(), source.clone(), source_url.to_owned());
         let (documents, over_budget) = self
             .with_store(move |store| {
@@ -409,7 +410,7 @@ impl Engine {
                         store.link_docs_by_prefix(id, prefix)?;
                     }
                 }
-                let over_budget = store.enforce_budget(budget)?.over_budget;
+                let over_budget = enforce_configured(store, budget, policy, now)?.over_budget;
                 let documents = store.package_row(&key)?.map_or(0, |row| row.documents);
                 Ok((documents, over_budget))
             })

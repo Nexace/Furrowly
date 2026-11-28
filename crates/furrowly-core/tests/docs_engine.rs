@@ -11,6 +11,7 @@ use furrowly_core::docs::{DocsEndpoints, DocsError, PackageSpec, parse_spec};
 use furrowly_core::engine::{Engine, EngineError, EngineOptions};
 use furrowly_core::fetch::FetchLimits;
 use furrowly_core::schedule::ManualClock;
+use furrowly_core::store::{DocSource, NewDocument, Store};
 use furrowly_core::worker::Isolation;
 use sha2::{Digest, Sha512};
 use tempfile::TempDir;
@@ -638,6 +639,49 @@ async fn budget_enforced_after_docs_index() {
     assert_eq!(evicted.documents, 0, "{evicted:?}");
     assert_eq!(tiny.engine.status().await.unwrap().documents, 0);
     let _ = &tiny.dir;
+}
+
+#[tokio::test]
+async fn docs_index_honours_the_configured_history_retention() {
+    // 0 turns the History retention pass off; the default of 90 days must not apply instead.
+    let env = Env::with(|c| c.retention.history_unaccessed_days = 0).await;
+    {
+        let config = Config {
+            data_dir: env.dir.path().to_path_buf(),
+            ..Config::default()
+        };
+        let mut store = Store::open(&config.db_path()).unwrap();
+        store
+            .upsert_batch(&[NewDocument {
+                url: Url::parse("https://example.com/old-visit").unwrap(),
+                title: "Old visit".into(),
+                markdown: "A page visited long ago.".into(),
+                text: "A page visited long ago.".into(),
+                passages: vec!["A page visited long ago.".into()],
+                fetched_at: NOW,
+                source: DocSource::History,
+            }])
+            .unwrap();
+        // An insert stamps the real clock; make the visit 400 days old on the engine's.
+        rusqlite::Connection::open(config.db_path())
+            .unwrap()
+            .execute(
+                "UPDATE documents SET last_accessed = ?1",
+                [NOW - 400 * 86_400],
+            )
+            .unwrap();
+    }
+    env.serve_json("0.1.0", DEMO_JSON, None).await;
+    let report = env
+        .engine
+        .index_docs(&spec_of("crates:demo-crate@0.1.0"))
+        .await
+        .unwrap();
+    assert_eq!(
+        env.engine.status().await.unwrap().documents,
+        report.documents + 1,
+        "the old History document was evicted"
+    );
 }
 
 /// Rebuilds the committed `demo-1.0.0.tgz` (fixed mtimes, so the bytes are stable):

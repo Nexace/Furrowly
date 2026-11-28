@@ -74,13 +74,16 @@ impl Env {
         Env::open(|_| {}, |_| {}).await
     }
 
-    fn sql(&self) -> Connection {
-        let path = Config {
+    fn db_path(&self) -> std::path::PathBuf {
+        Config {
             data_dir: self.dir.path().to_path_buf(),
             ..Config::default()
         }
-        .db_path();
-        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap()
+        .db_path()
+    }
+
+    fn sql(&self) -> Connection {
+        Connection::open_with_flags(self.db_path(), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap()
     }
 
     fn markdown_of(&self, url: &str) -> Option<String> {
@@ -520,6 +523,35 @@ async fn reimport_same_pack_is_idempotent() {
         .await
         .unwrap();
     assert_eq!(found.package.unwrap().documents, 3);
+}
+
+#[tokio::test]
+async fn import_honours_the_configured_history_retention() {
+    let a = Env::source().await;
+    let (_dir, out, _) = a
+        .export("demo.fpack", packages(&["crates:demo@1.0.0"]))
+        .await;
+
+    // 0 turns the History retention pass off; the default of 90 days must not apply instead.
+    let old_visit = "https://example.com/old-visit";
+    let b = Env::open(
+        |store| {
+            let doc = new_doc(old_visit, "A page visited long ago.", DocSource::History);
+            store.upsert_batch(&[doc]).unwrap();
+        },
+        |c| c.retention.history_unaccessed_days = 0,
+    )
+    .await;
+    // An insert stamps the real clock; make the visit 400 days old on the engine's.
+    let conn = Connection::open(b.db_path()).unwrap();
+    conn.execute(
+        "UPDATE documents SET last_accessed = ?1",
+        [NOW - 400 * 86_400],
+    )
+    .unwrap();
+    drop(conn);
+    b.engine.import_pack(&out).await.unwrap();
+    assert!(b.markdown_of(old_visit).is_some(), "evicted by the import");
 }
 
 #[tokio::test]
