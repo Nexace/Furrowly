@@ -137,7 +137,7 @@ fn open_store(dir: &TempDir) -> Store {
 }
 
 #[tokio::test]
-async fn lists_eight_tools() {
+async fn lists_all_tools() {
     let dir = tempfile::tempdir().unwrap();
     let client = start(&dir).await;
     let mut names: Vec<String> = client
@@ -153,10 +153,12 @@ async fn lists_eight_tools() {
         names,
         [
             "fetch_page",
+            "index_docs",
             "index_inspect",
             "index_status",
             "index_url",
             "page_changes",
+            "search_docs",
             "search_local_index",
             "search_passages",
             "web_search"
