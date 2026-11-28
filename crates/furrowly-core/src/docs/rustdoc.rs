@@ -1,7 +1,7 @@
 //! Rustdoc JSON documents: one draft per public item, with item summaries and
 //! inherent/trait item docs appended.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::Read;
 
@@ -14,6 +14,9 @@ pub const MIN_RUSTDOC_FORMAT: u32 = 61;
 
 /// Per-item markdown cap; longer item docs are truncated at a char boundary.
 pub const MAX_ITEM_MARKDOWN: usize = 256 * 1024;
+
+/// Defensive cap on drafts from one document; larger rustdoc JSON is truncated.
+const MAX_DRAFTS: usize = 50_000;
 
 /// A parsed rustdoc JSON document.
 #[derive(Debug)]
@@ -36,6 +39,9 @@ pub fn rustdoc_json_url(base: &Url, name: &str, version: &semver::Version) -> Ur
 }
 
 /// Parse rustdoc JSON into one document per public item of the crate itself.
+///
+/// Callers must pass a buffered reader (e.g. [`std::io::BufReader`]): the JSON
+/// is consumed in a single `serde_json::from_reader` pass.
 pub fn rustdoc_documents<R: Read>(
     json: R,
     docs_rs: &Url,
@@ -50,13 +56,12 @@ pub fn rustdoc_documents<R: Read>(
         )));
     }
 
-    let mut base = docs_rs.clone();
-    if !base.path().ends_with('/') {
-        base.set_path(&format!("{}/", base.path()));
-    }
-
+    let version = version.to_string();
     let mut drafts = Vec::new();
     for (id, summary) in &root.paths {
+        if drafts.len() >= MAX_DRAFTS {
+            break;
+        }
         if summary.crate_id != 0 {
             continue;
         }
@@ -69,19 +74,24 @@ pub fn rustdoc_documents<R: Read>(
         let Some(item) = root.index.get(id) else {
             continue;
         };
-        let dir = if parents.is_empty() {
-            String::new()
-        } else {
-            format!("{}/", parents.join("/"))
+        let url = {
+            let mut url = docs_rs.clone();
+            let mut segments = url
+                .path_segments_mut()
+                .map_err(|_| DocsError::Parse(format!("docs base is not a base URL: {docs_rs}")))?;
+            segments.pop_if_empty();
+            segments.push(name);
+            segments.push(&version);
+            segments.extend(parents.iter().map(String::as_str));
+            if summary.kind == "module" {
+                segments.push(item_name);
+                segments.push("index.html");
+            } else {
+                segments.push(&format!("{prefix}.{item_name}.html"));
+            }
+            drop(segments);
+            url
         };
-        let file = if summary.kind == "module" {
-            format!("{dir}{item_name}/index.html")
-        } else {
-            format!("{dir}{prefix}.{item_name}.html")
-        };
-        let url = base
-            .join(&format!("{name}/{version}/{file}"))
-            .map_err(|e| DocsError::Parse(e.to_string()))?;
         let title = summary.path.join("::");
         drafts.push(DocDraft {
             url,
@@ -151,7 +161,7 @@ struct Impl {
 }
 
 /// Item id as rustdoc writes it: integers today, strings in some producers.
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, Hash, PartialEq, Eq)]
 #[serde(untagged)]
 enum Id {
     Str(String),
@@ -193,8 +203,15 @@ fn item_markdown(index: &HashMap<String, Item>, item: &Item, label: &str, title:
         markdown.push_str(docs.trim_end());
         markdown.push_str("\n\n");
     }
+    let mut seen = HashSet::new();
     for child_id in child_ids(index, &item.inner) {
-        let Some(child) = index.get(&child_id) else {
+        if markdown.len() >= MAX_ITEM_MARKDOWN {
+            break;
+        }
+        if !seen.insert(child_id) {
+            continue;
+        }
+        let Some(child) = index.get(&child_id.to_string()) else {
             continue;
         };
         let Some(child_name) = child.name.as_deref() else {
@@ -212,32 +229,28 @@ fn item_markdown(index: &HashMap<String, Item>, item: &Item, label: &str, title:
 }
 
 /// Inherent impl items for structs/enums/unions, or the trait's own items.
-fn child_ids(index: &HashMap<String, Item>, inner: &Inner) -> Vec<String> {
+/// Lazily yielded so a hostile list cannot force a huge allocation.
+fn child_ids<'a>(
+    index: &'a HashMap<String, Item>,
+    inner: &'a Inner,
+) -> impl Iterator<Item = &'a Id> + 'a {
     let container = inner
         .struct_
         .as_ref()
         .or(inner.enum_.as_ref())
         .or(inner.union_.as_ref());
-    if let Some(container) = container {
-        let mut ids = Vec::new();
-        for impl_id in &container.impls {
-            let Some(item) = index.get(&impl_id.to_string()) else {
-                continue;
-            };
-            let Some(imp) = &item.inner.impl_ else {
-                continue;
-            };
-            if imp.trait_.is_none() {
-                ids.extend(imp.items.iter().map(ToString::to_string));
-            }
-        }
-        return ids;
-    }
-    inner
-        .trait_
-        .as_ref()
-        .map(|trait_| trait_.items.iter().map(ToString::to_string).collect())
-        .unwrap_or_default()
+    let inherent = container.into_iter().flat_map(move |container| {
+        container
+            .impls
+            .iter()
+            .filter_map(move |impl_id| {
+                let item = index.get(&impl_id.to_string())?;
+                let imp = item.inner.impl_.as_ref()?;
+                imp.trait_.is_none().then_some(imp.items.as_slice())
+            })
+            .flatten()
+    });
+    inherent.chain(inner.trait_.iter().flat_map(|imp| imp.items.iter()))
 }
 
 /// Truncate at a char boundary at [`MAX_ITEM_MARKDOWN`].
@@ -330,7 +343,7 @@ mod tests {
     #[test]
     fn external_items_excluded() {
         let docs = demo_docs();
-        assert_eq!(docs.drafts.len(), 6);
+        assert_eq!(docs.drafts.len(), 9);
         assert!(docs.drafts.iter().all(|d| !d.title.contains("Send")));
         assert!(
             docs.drafts
@@ -374,8 +387,10 @@ mod tests {
 
     #[test]
     fn item_markdown_capped() {
-        // 300 KiB of two-byte chars, so the cap falls inside a character.
-        let docs_text = "é".repeat(300 * 1024 / 2);
+        // 300 KiB of 3-byte chars. The 26-byte header leaves a body offset of
+        // MAX_ITEM_MARKDOWN - 26, which is not a multiple of 3: the cap falls
+        // inside a character.
+        let docs_text = "€".repeat(300 * 1024 / 3);
         let json = serde_json::json!({
             "format_version": MIN_RUSTDOC_FORMAT,
             "index": {
@@ -397,9 +412,54 @@ mod tests {
         )
         .unwrap();
         let markdown = &docs.drafts[0].markdown;
+        assert!(markdown.len() > MAX_ITEM_MARKDOWN - 4);
         assert!(markdown.len() <= MAX_ITEM_MARKDOWN);
-        assert!(markdown.is_char_boundary(markdown.len()));
         assert!(std::str::from_utf8(markdown.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn urls_percent_encode_path_segments_and_drop_dotdot() {
+        let json = serde_json::json!({
+            "format_version": MIN_RUSTDOC_FORMAT,
+            "index": {
+                "1": { "name": "Evil?Item", "docs": null, "inner": { "struct": { "impls": [] } } }
+            },
+            "paths": {
+                "1": { "crate_id": 0, "path": ["demo_crate", "..", "Evil?Item"], "kind": "struct" }
+            }
+        });
+        let docs = rustdoc_documents(
+            json.to_string().as_bytes(),
+            &docs_rs(),
+            "demo-crate",
+            &v010(),
+        )
+        .unwrap();
+        let url = docs.drafts[0].url.as_str();
+        assert_eq!(
+            url,
+            "https://docs.rs/demo-crate/0.1.0/demo_crate/struct.Evil%3FItem.html"
+        );
+        assert!(url.starts_with("https://docs.rs/demo-crate/0.1.0/"));
+        assert!(!url.contains(".."));
+        assert!(!url.contains('?'));
+    }
+
+    #[test]
+    fn enum_macro_and_nested_module_drafts() {
+        let docs = demo_docs();
+        assert_eq!(
+            draft(&docs, "demo_crate::Mode").url.as_str(),
+            "https://docs.rs/demo-crate/0.1.0/demo_crate/enum.Mode.html"
+        );
+        assert_eq!(
+            draft(&docs, "demo_crate::make_mode").url.as_str(),
+            "https://docs.rs/demo-crate/0.1.0/demo_crate/macro.make_mode.html"
+        );
+        assert_eq!(
+            draft(&docs, "demo_crate::sync::detail").url.as_str(),
+            "https://docs.rs/demo-crate/0.1.0/demo_crate/sync/detail/index.html"
+        );
     }
 
     #[test]

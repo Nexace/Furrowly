@@ -32,7 +32,9 @@
             "1",
             "7",
             "9",
-            "10"
+            "10",
+            "12",
+            "13"
           ],
           "is_stripped": false
         }
@@ -64,7 +66,8 @@
         "module": {
           "is_crate": false,
           "items": [
-            "2"
+            "2",
+            "14"
           ],
           "is_stripped": false
         }
@@ -495,6 +498,96 @@
         }
       }
     },
+    "12": {
+      "id": "12",
+      "crate_id": 0,
+      "name": "Mode",
+      "span": {
+        "filename": "src/lib.rs",
+        "begin": [
+          31,
+          1
+        ],
+        "end": [
+          34,
+          2
+        ]
+      },
+      "visibility": "public",
+      "docs": "Execution modes.",
+      "links": {},
+      "attrs": [],
+      "deprecation": null,
+      "stability": null,
+      "const_stability": null,
+      "inner": {
+        "enum": {
+          "generics": {
+            "params": [],
+            "where_predicates": []
+          },
+          "has_stripped_variants": false,
+          "impls": [],
+          "items": []
+        }
+      }
+    },
+    "13": {
+      "id": "13",
+      "crate_id": 0,
+      "name": "make_mode",
+      "span": {
+        "filename": "src/lib.rs",
+        "begin": [
+          36,
+          1
+        ],
+        "end": [
+          38,
+          2
+        ]
+      },
+      "visibility": "public",
+      "docs": "Builds a mode value.",
+      "links": {},
+      "attrs": [],
+      "deprecation": null,
+      "stability": null,
+      "const_stability": null,
+      "inner": {
+        "macro": "macro_rules! make_mode { () => {}; }"
+      }
+    },
+    "14": {
+      "id": "14",
+      "crate_id": 0,
+      "name": "detail",
+      "span": {
+        "filename": "src/lib.rs",
+        "begin": [
+          40,
+          1
+        ],
+        "end": [
+          42,
+          2
+        ]
+      },
+      "visibility": "public",
+      "docs": "Implementation details.",
+      "links": {},
+      "attrs": [],
+      "deprecation": null,
+      "stability": null,
+      "const_stability": null,
+      "inner": {
+        "module": {
+          "is_crate": false,
+          "items": [],
+          "is_stripped": false
+        }
+      }
+    },
     "11": {
       "id": "11",
       "crate_id": 1,
@@ -581,6 +674,31 @@
         "Alias"
       ],
       "kind": "type_alias"
+    },
+    "12": {
+      "crate_id": 0,
+      "path": [
+        "demo_crate",
+        "Mode"
+      ],
+      "kind": "enum"
+    },
+    "13": {
+      "crate_id": 0,
+      "path": [
+        "demo_crate",
+        "make_mode"
+      ],
+      "kind": "macro"
+    },
+    "14": {
+      "crate_id": 0,
+      "path": [
+        "demo_crate",
+        "sync",
+        "detail"
+      ],
+      "kind": "module"
     },
     "11": {
       "crate_id": 1,
