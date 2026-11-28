@@ -1,0 +1,12 @@
+[package]
+name = "furrowly-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "furrowly"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
