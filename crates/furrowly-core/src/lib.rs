@@ -1,10 +1,12 @@
 //! Core library for Furrowly.
 
+pub mod archive;
 pub mod budget;
 pub mod chunk;
 pub mod cjk;
 pub mod config;
 pub mod crawler;
+pub mod docs;
 pub mod engine;
 pub mod evict;
 pub mod extract;
@@ -15,6 +17,7 @@ pub mod governor;
 pub mod imports;
 pub mod local;
 pub mod merge;
+pub mod pack;
 pub mod pdf;
 pub mod poller;
 pub mod power;
