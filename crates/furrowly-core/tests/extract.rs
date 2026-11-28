@@ -107,3 +107,30 @@ fn never_panics_on_odd_input() {
         let _ = extract(html, &base());
     }
 }
+
+#[test]
+fn deeply_nested_brackets_are_fast_and_do_not_panic() {
+    let n = 200_000;
+    let nested = format!("{}x{}", "[".repeat(n), "](a)".repeat(n));
+    let escaped = nested.replace('<', "&lt;");
+    for html in [
+        format!("<html><body><p>{escaped}</p></body></html>"),
+        format!("<html><body><pre><code>{escaped}</code></pre><p>{escaped}</p></body></html>"),
+        format!("<html><body><p>first <code>{escaped}</code> last</p></body></html>"),
+        format!("<html><body><p>{}</p></body></html>", "](".repeat(n)),
+    ] {
+        let start = std::time::Instant::now();
+        let e = extract(&html, &base());
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        let _ = e.text.len();
+    }
+}
+
+#[test]
+fn data_urls_do_not_survive() {
+    let html = r#"<html><body><article><p>Some real article text that is long enough to be kept as the main content of this page, with a <a href="data:text/html,<b>x</b>">data link</a> and an image <img src="data:image/png;base64,AAAA" alt="pixel"> inside.</p></article></body></html>"#;
+    let e = extract(html, &base());
+    assert!(!e.markdown.contains("data:"), "{}", e.markdown);
+    assert!(!e.text.contains("data:"), "{}", e.text);
+    assert!(e.text.contains("data link"));
+}

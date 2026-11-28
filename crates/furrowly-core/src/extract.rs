@@ -141,76 +141,49 @@ fn strip_block(mut line: &str) -> Option<String> {
     Some(strip_inline(&line))
 }
 
-/// Replace `[label](url)` and `![alt](url)` by their label, drop emphasis and
-/// code markers, and unescape backslash escapes.
+/// Drop link/image syntax but keep labels, drop emphasis and code markers, and
+/// unescape backslash escapes. Single pass, no recursion, linear time: htmd
+/// escapes literal `[`, `]`, `(`, `)` in text, so an unescaped `[` only opens a
+/// label, and `](` starts a destination that ends at the first unescaped `)`.
+/// Text inside code spans is kept verbatim (htmd does not escape it).
 fn strip_inline(s: &str) -> String {
     let chars: Vec<char> = s.chars().collect();
-    let mut out = String::new();
+    let mut out = String::with_capacity(s.len());
+    let mut in_code = false;
+    // Once a destination scan finds no `)`, no later scan can succeed either.
+    let mut no_close_left = false;
     let mut i = 0;
     while i < chars.len() {
-        match chars[i] {
-            '\\' if chars.get(i + 1).is_some_and(char::is_ascii_punctuation) => {
-                out.push(chars[i + 1]);
-                i += 2;
-            }
-            '`' | '*' => i += 1,
-            '~' if chars.get(i + 1) == Some(&'~') => i += 2,
-            '_' if chars.get(i + 1) == Some(&'_') => i += 2,
-            '!' if chars.get(i + 1) == Some(&'[') => i += 1,
-            '[' => match link_end(&chars, i) {
-                Some((label_end, dest_end)) => {
-                    out.push_str(&strip_inline(
-                        &chars[i + 1..label_end].iter().collect::<String>(),
-                    ));
-                    i = dest_end + 1;
-                }
-                None => {
-                    out.push('[');
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        i += 1;
+        if c == '`' {
+            in_code = !in_code;
+        } else if in_code {
+            out.push(c);
+        } else {
+            match c {
+                '\\' if next.is_some_and(|n| n.is_ascii_punctuation()) => {
+                    out.extend(next);
                     i += 1;
                 }
-            },
-            c => {
-                out.push(c);
-                i += 1;
+                '*' | '[' => {}
+                '!' if next == Some('[') => {}
+                '~' | '_' if next == Some(c) => i += 1,
+                ']' if next == Some('(') && !no_close_left => {
+                    let mut j = i + 1;
+                    while j < chars.len() && chars[j] != ')' {
+                        j += if chars[j] == '\\' { 2 } else { 1 };
+                    }
+                    if j < chars.len() {
+                        i = j + 1;
+                    } else {
+                        no_close_left = true;
+                    }
+                }
+                _ => out.push(c),
             }
         }
     }
     out
-}
-
-/// For `[label](dest)` starting at `open`, the indices of `]` and the closing `)`.
-fn link_end(chars: &[char], open: usize) -> Option<(usize, usize)> {
-    let mut depth = 0;
-    let mut i = open;
-    let label_end = loop {
-        match *chars.get(i)? {
-            '\\' => i += 1,
-            '[' => depth += 1,
-            ']' => {
-                depth -= 1;
-                if depth == 0 {
-                    break i;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    };
-    if chars.get(label_end + 1) != Some(&'(') {
-        return None;
-    }
-    let mut depth = 0;
-    for (j, &c) in chars.iter().enumerate().skip(label_end + 1) {
-        match c {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some((label_end, j));
-                }
-            }
-            _ => {}
-        }
-    }
-    None
 }
