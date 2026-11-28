@@ -126,7 +126,7 @@ pub fn parse_sitemap(bytes: &[u8]) -> Result<Sitemap, FeedError> {
                         field = Field::None;
                     }
                     "lastmod" if field == Field::Lastmod => {
-                        lastmod = parse_lastmod(text.trim());
+                        lastmod = parse_timestamp(text.trim());
                         field = Field::None;
                     }
                     "url" | "sitemap" => {
@@ -218,7 +218,7 @@ fn http_url(s: &str, base: Option<&Url>) -> Option<Url> {
 }
 
 /// `YYYY-MM-DD` or RFC 3339 (`...THH:MM:SS[.f](Z|+HH:MM)`) to unix seconds.
-fn parse_lastmod(s: &str) -> Option<i64> {
+pub(crate) fn parse_timestamp(s: &str) -> Option<i64> {
     let num = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
     let (y, m, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
     if s.as_bytes().get(4) != Some(&b'-') || s.as_bytes().get(7) != Some(&b'-') {
