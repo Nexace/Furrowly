@@ -32,12 +32,35 @@ impl SecretKey {
 }
 
 /// Loaded tokens. Unknown file keys are ignored.
-#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+///
+/// Deliberately NOT `Serialize`: a plaintext token must not be able to reach
+/// JSON, tracing or any other serializer by accident. `save_secret` writes the
+/// file through a private repr type instead. Do not add the derive.
+#[derive(Clone, Default, PartialEq, Deserialize)]
 pub struct Secrets {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub raindrop_token: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub github_token: Option<String>,
+}
+
+/// On-disk form, used only by `save_secret`.
+#[derive(Serialize)]
+struct FileRepr<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    raindrop_token: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    github_token: Option<&'a str>,
+}
+
+/// Trims; blank means unset; control characters (newline, NUL, ...) are an error.
+/// The error names the key, never the value.
+fn clean(name: &'static str, v: &str) -> Result<Option<String>, SecretsError> {
+    let v = v.trim();
+    if v.chars().any(char::is_control) {
+        return Err(SecretsError::InvalidToken(name));
+    }
+    Ok((!v.is_empty()).then(|| v.to_string()))
 }
 
 // Manual impl so tokens never reach logs through `Debug`.
@@ -71,12 +94,16 @@ impl Secrets {
         }
     }
 
-    fn normalize(&mut self) {
-        for t in [&mut self.raindrop_token, &mut self.github_token] {
-            if t.as_deref().is_some_and(|v| v.trim().is_empty()) {
-                *t = None;
+    fn normalize(&mut self) -> Result<(), SecretsError> {
+        for (name, t) in [
+            ("raindrop_token", &mut self.raindrop_token),
+            ("github_token", &mut self.github_token),
+        ] {
+            if let Some(v) = t.take() {
+                *t = clean(name, &v)?;
             }
         }
+        Ok(())
     }
 }
 
@@ -91,6 +118,10 @@ pub enum SecretsError {
     Symlink { path: PathBuf },
     #[error("credentials file is not valid: {0}")]
     Parse(String),
+    #[error("{} is not a regular file", path.display())]
+    NotRegularFile { path: PathBuf },
+    #[error("{0} contains control characters")]
+    InvalidToken(&'static str),
     #[error("token is empty")]
     Empty,
 }
@@ -115,8 +146,10 @@ pub fn load_secrets_with(
 ) -> Result<Secrets, SecretsError> {
     let mut secrets = read_file(path)?;
     for key in [SecretKey::Raindrop, SecretKey::Github] {
-        if let Some(v) = env(key.env_name()).map(|v| v.trim().to_string())
-            && !v.is_empty()
+        if let Some(v) = env(key.env_name())
+            .map(|v| clean(key.env_name(), &v))
+            .transpose()?
+            .flatten()
         {
             *secrets.slot(key) = Some(v);
         }
@@ -134,11 +167,15 @@ fn read_file(path: &Path) -> Result<Secrets, SecretsError> {
     if meta.file_type().is_symlink() {
         return Err(SecretsError::Symlink { path: path.into() });
     }
+    // Checked before open: opening a FIFO would block.
+    if !meta.is_file() {
+        return Err(SecretsError::NotRegularFile { path: path.into() });
+    }
     let mut file = File::open(path).map_err(|e| io_err(&e))?;
     // fstat the opened handle so the permission check applies to what we read.
     let meta = file.metadata().map_err(|e| io_err(&e))?;
     if !meta.is_file() {
-        return Err(SecretsError::Io("not a regular file".into()));
+        return Err(SecretsError::NotRegularFile { path: path.into() });
     }
     #[cfg(unix)]
     {
@@ -160,26 +197,31 @@ fn read_file(path: &Path) -> Result<Secrets, SecretsError> {
         });
         SecretsError::Parse(format!("invalid TOML near line {line}"))
     })?;
-    secrets.normalize();
+    secrets.normalize()?;
     Ok(secrets)
 }
 
 /// Stores one token (trimmed), keeping the other. Atomic: temp file in the same
 /// directory (0600 from creation on Unix), fsync, rename.
+///
+/// Known limits: read-modify-write is not locked, so two concurrent saves can
+/// lose one update (last rename wins). A crash between temp creation and rename
+/// leaves a `.credentials.toml.*.tmp` file behind; it is 0600 and holds a token,
+/// and is removed best-effort on every failure path inside this function.
 pub fn save_secret(path: &Path, key: SecretKey, value: &str) -> Result<(), SecretsError> {
-    let value = value.trim();
-    if value.is_empty() {
-        return Err(SecretsError::Empty);
-    }
+    let value = clean("token", value)?.ok_or(SecretsError::Empty)?;
     let dir = path
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     create_private_dir(dir)?;
     let mut secrets = read_file(path)?;
-    *secrets.slot(key) = Some(value.to_string());
-    let text =
-        toml::to_string(&secrets).map_err(|_| SecretsError::Parse("cannot serialize".into()))?;
+    *secrets.slot(key) = Some(value);
+    let text = toml::to_string(&FileRepr {
+        raindrop_token: secrets.raindrop_token.as_deref(),
+        github_token: secrets.github_token.as_deref(),
+    })
+    .map_err(|_| SecretsError::Parse("cannot serialize".into()))?;
 
     static COUNTER: AtomicU32 = AtomicU32::new(0);
     let tmp = dir.join(format!(
@@ -378,5 +420,65 @@ mod tests {
         let err = load_secrets_with(&path, &no_env).unwrap_err();
         assert!(matches!(err, SecretsError::Parse(_)));
         assert!(!format!("{err} {err:?}").contains("tok_leak"));
+    }
+
+    #[test]
+    fn tokens_trimmed_on_load() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = secrets_path(tmp.path());
+        fs::write(&path, "raindrop_token = \"  r \"\n").unwrap();
+        #[cfg(unix)]
+        chmod(&path, 0o600);
+        let env = |n: &str| (n == "FURROWLY_GITHUB_TOKEN").then(|| " g\t".to_string());
+        let s = load_secrets_with(&path, &env).unwrap();
+        assert_eq!(s.raindrop_token.as_deref(), Some("r"));
+        assert_eq!(s.github_token.as_deref(), Some("g"));
+    }
+
+    #[test]
+    fn control_characters_rejected_without_echo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = secrets_path(tmp.path());
+        for bad in ["tok\nen_x", "tok\ren_x", "tok\0en_x"] {
+            let err = save_secret(&path, SecretKey::Raindrop, bad).unwrap_err();
+            assert!(matches!(err, SecretsError::InvalidToken(_)));
+            assert!(!format!("{err} {err:?}").contains("en_x"));
+        }
+        assert!(!path.exists());
+        // From a file (TOML escape yields a real newline) and from env.
+        fs::write(&path, "github_token = \"tok\\nen_x\"\n").unwrap();
+        #[cfg(unix)]
+        chmod(&path, 0o600);
+        let err = load_secrets_with(&path, &no_env).unwrap_err();
+        assert!(matches!(err, SecretsError::InvalidToken("github_token")));
+        assert!(!format!("{err} {err:?}").contains("en_x"));
+        let env = |n: &str| (n == "FURROWLY_RAINDROP_TOKEN").then(|| "a\nb".to_string());
+        assert!(matches!(
+            load_secrets_with(&secrets_path(&tmp.path().join("none")), &env),
+            Err(SecretsError::InvalidToken("FURROWLY_RAINDROP_TOKEN"))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_is_refused_without_hanging() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = secrets_path(tmp.path());
+        let made = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !made {
+            eprintln!("mkfifo unavailable; skipping");
+            return;
+        }
+        assert!(matches!(
+            load_secrets_with(&path, &no_env),
+            Err(SecretsError::NotRegularFile { .. })
+        ));
+        assert!(matches!(
+            save_secret(&path, SecretKey::Raindrop, "x"),
+            Err(SecretsError::NotRegularFile { .. })
+        ));
     }
 }
