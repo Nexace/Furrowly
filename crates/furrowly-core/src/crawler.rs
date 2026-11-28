@@ -1,0 +1,1176 @@
+//! Polite incremental crawler: leases due URLs from the frontier, fetches them conditionally
+//! within robots.txt, per-host politeness, the bandwidth pacer and (in the background) the daily
+//! allowance, parses untrusted bytes only through the [`WorkerPool`], and indexes the result.
+
+use std::collections::{HashSet, VecDeque};
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use rusqlite::OptionalExtension;
+use serde::Serialize;
+use tokio::task::JoinSet;
+
+use crate::budget::{Pacer, fetch_allowance, utc_day};
+use crate::chunk::chunk;
+use crate::config::Config;
+use crate::engine::EngineError;
+use crate::evict::EvictPolicy;
+use crate::extract::{Extracted, MAX_LINKS_PER_PAGE, PageSignals};
+use crate::fetch::{
+    Accept, Body, FetchError, FetchOptions, FetchOutcome, Fetcher, PDF_MAX_BYTES, RawPage,
+    Validators,
+};
+use crate::frontier::{Candidate, EnqueueResult, FrontierCaps, Lease};
+use crate::governor::{Governor, PauseReason, PowerProbe, ProcessSampler, should_pause};
+use crate::poller::{Allowance, FeedKind, PollCtx, blocking, poll_due_feeds};
+use crate::prefs::Prefs;
+use crate::robots::RobotsCache;
+use crate::schedule::{
+    Clock, DAY, DEAD_AFTER_FAILURES, GONE_AFTER_404, INITIAL_PAGE_INTERVAL, RefreshOutcome,
+    host_backoff, host_delay, next_page_interval, priority, url_failure_backoff,
+};
+use crate::snapshots::record_snapshot;
+use crate::store::{
+    Change, ContentKind, CrawlStatus, DocSource, EvictionReport, FetchMeta, NewDocument, Store,
+    db_bytes,
+};
+use crate::urlnorm::{Url, canonicalize, content_hash, host_key};
+use crate::urlpolicy::{host_in_domain, is_crawlable};
+use crate::worker::{Isolation, Job, JobOutput, WorkerPool};
+
+/// Held for the whole run, so two crawlers never share a data directory.
+const LOCK_FILE: &str = "crawl.lock";
+/// UTC day (`YYYY-MM-DD`) of the last snapshot-retention pass; a file, so no schema change.
+const PRUNE_FILE: &str = "crawl.prune-day";
+const MAX_FEEDS_POLLED: usize = 20;
+const MAX_REFRESHES: usize = 500;
+/// `wait_for_due`: sleep for the next due URL when it is at most this far off.
+const WAIT_FOR_DUE_MS: i64 = 120_000;
+/// Otherwise only politeness gaps this short are waited out before the run ends.
+const POLITE_WAIT_MS: i64 = 5_000;
+const MIN_WAIT_MS: i64 = 10;
+/// Consecutive idle wake-ups with a past due time before giving up (guards a busy loop).
+const MAX_IDLE_SPINS: u32 = 100;
+const GOVERNOR_EVERY_MS: i64 = 2_000;
+const POWER_EVERY_MS: i64 = 30_000;
+/// robots.txt is read up to 512 KiB (robots.rs), so that is what its fetch reserves.
+const ROBOTS_MAX_BYTES: usize = 512 * 1024;
+const MAX_FEEDS_PER_PAGE: usize = 5;
+const MAX_ERRORS: usize = 20;
+const MAX_ERROR_CHARS: usize = 200;
+/// A scoped run fetches at most this many URLs per page it may index.
+const SCOPED_FETCHES_PER_PAGE: u32 = 4;
+const MAX_SCOPED_QUEUE: usize = 10_000;
+
+pub enum RunMode {
+    Foreground {
+        wait_for_due: bool,
+        max_pages: Option<u32>,
+    },
+    Background {
+        max_runtime: Duration,
+    },
+    Scoped(CrawlScope),
+}
+
+/// A one-off URL-prefix crawl from `seed` with an in-memory queue; never writes `frontier`,
+/// `domains` or `feeds`. `prefix` and `exclude` entries match the start of the URL, or of its
+/// path when they start with `/`.
+#[derive(Debug, Clone)]
+pub struct CrawlScope {
+    pub seed: Url,
+    pub prefix: String,
+    pub exclude: Vec<String>,
+    pub max_pages: u32,
+    pub max_depth: u8,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct CrawlReport {
+    /// Page requests sent (robots.txt and feeds not counted).
+    pub fetched: u32,
+    /// Documents written (new, changed or refetched unchanged).
+    pub indexed: u32,
+    pub not_modified: u32,
+    pub changed: u32,
+    pub failed: u32,
+    /// Robots-disallowed, noindex, empty, duplicate, canonical elsewhere or unsupported.
+    pub skipped: u32,
+    /// Put off without a failure: rate limits and the daily allowance.
+    pub deferred: u32,
+    /// Bytes downloaded and charged to the ledger: pages, robots.txt and feeds.
+    pub bytes: u64,
+    pub paused: Option<PauseReason>,
+    pub budget_exhausted: bool,
+    pub eviction: Option<EvictionReport>,
+    /// Another crawler holds `crawl.lock`; nothing was done.
+    pub another_crawler_active: bool,
+    /// The first few failures as `url: reason`, control characters stripped, 200 chars each.
+    pub errors: Vec<String>,
+}
+
+impl CrawlReport {
+    fn absorb(&mut self, other: CrawlReport) {
+        self.fetched += other.fetched;
+        self.indexed += other.indexed;
+        self.not_modified += other.not_modified;
+        self.changed += other.changed;
+        self.failed += other.failed;
+        self.skipped += other.skipped;
+        self.deferred += other.deferred;
+        self.bytes += other.bytes;
+        self.budget_exhausted |= other.budget_exhausted;
+        for error in other.errors {
+            if self.errors.len() < MAX_ERRORS {
+                self.errors.push(error);
+            }
+        }
+    }
+
+    fn error(&mut self, url: &Url, reason: &str) {
+        self.failed += 1;
+        if self.errors.len() < MAX_ERRORS {
+            self.errors.push(sanitize(&format!("{url}: {reason}")));
+        }
+    }
+}
+
+/// Untrusted text (worker and server messages) for reports and logs.
+fn sanitize(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_ERROR_CHARS)
+        .collect()
+}
+
+#[derive(Clone)]
+pub struct CrawlDeps {
+    pub store: Arc<Mutex<Store>>,
+    pub fetcher: Arc<Fetcher>,
+    pub robots: Arc<RobotsCache>,
+    pub workers: Arc<WorkerPool>,
+    pub power: Arc<dyn PowerProbe>,
+    pub clock: Arc<dyn Clock>,
+    pub config: Arc<Config>,
+}
+
+/// Worker isolation for the crawl path: a `program __worker` child when
+/// `resources.isolate_workers` (abort-class PDF failures must not take the crawler down).
+pub fn worker_isolation(config: &Config, program: PathBuf) -> Isolation {
+    if config.resources.isolate_workers {
+        Isolation::Process {
+            program,
+            args: vec!["__worker".into()],
+            memory_mb: config.resources.worker_memory_mb,
+            env: Vec::new(),
+        }
+    } else {
+        Isolation::InProcess
+    }
+}
+
+type Sampler = Box<dyn FnMut() -> (f64, u64) + Send>;
+
+pub struct Crawler {
+    deps: CrawlDeps,
+    sampler: Mutex<Sampler>,
+}
+
+/// What a run shares with its lease tasks.
+struct Ctx {
+    deps: CrawlDeps,
+    prefs: Prefs,
+    caps: FrontierCaps,
+    /// Background runs fetch within the daily allowance.
+    background: bool,
+    /// Allowance granted to fetches in flight, not yet charged to the ledger.
+    reserved: Arc<Mutex<u64>>,
+    pacer: tokio::sync::Mutex<Pacer>,
+}
+
+/// One URL to fetch, from a lease or a scoped queue.
+struct Target {
+    url: Url,
+    host: String,
+    priority: i32,
+    source: DocSource,
+    depth: u8,
+    doc_id: Option<i64>,
+    validators: Validators,
+    pinned: bool,
+    interval: Option<i64>,
+    /// Consecutive failures so far.
+    failures: u32,
+}
+
+impl From<Lease> for Target {
+    fn from(l: Lease) -> Self {
+        Target {
+            url: l.url,
+            host: l.host,
+            priority: l.priority,
+            source: l.source,
+            depth: l.depth,
+            doc_id: l.doc_id,
+            validators: Validators {
+                etag: l.etag,
+                last_modified: l.last_modified,
+            },
+            pinned: l.pinned,
+            interval: l.refresh_interval_secs,
+            // A URL without a document keeps its failures only in the frontier row's attempts.
+            failures: l.fail_count.max(l.attempts),
+        }
+    }
+}
+
+enum Next {
+    Complete,
+    Defer(i64),
+    /// Skipped for its same-host canonical URL, which is crawled instead.
+    Canonical(Url),
+}
+
+struct Processed {
+    next: Next,
+    /// Links and feeds of a parsed HTML page, with the URL it was stored under.
+    signals: Option<(Url, PageSignals)>,
+    report: CrawlReport,
+}
+
+enum Grant {
+    /// Fetch, reading at most this many bytes (`None`: uncapped foreground run).
+    Go(Option<usize>),
+    /// Fetches in flight hold the rest of today's allowance; retry shortly.
+    Busy,
+    Exhausted,
+}
+
+impl Crawler {
+    pub fn new(deps: CrawlDeps) -> Self {
+        let mut sampler = ProcessSampler::new();
+        Crawler {
+            deps,
+            sampler: Mutex::new(Box::new(move || sampler.sample())),
+        }
+    }
+
+    /// Replaces the CPU %/RSS MB source that drives the governor (tests).
+    pub fn with_sampler(mut self, sampler: impl FnMut() -> (f64, u64) + Send + 'static) -> Self {
+        self.sampler = Mutex::new(Box::new(sampler));
+        self
+    }
+
+    pub async fn run(&self, mode: RunMode) -> Result<CrawlReport, EngineError> {
+        let Some(_lock) = self.lock()? else {
+            return Ok(CrawlReport {
+                another_crawler_active: true,
+                ..CrawlReport::default()
+            });
+        };
+        let deps = &self.deps;
+        let config = &deps.config;
+        let mut report = CrawlReport::default();
+        let background = matches!(mode, RunMode::Background { .. });
+        if background
+            && let Some(reason) =
+                should_pause(&deps.power.sample(), config.resources.pause_on_battery)
+        {
+            report.paused = Some(reason);
+            return Ok(report);
+        }
+        let personalize = config.ranking.personalize;
+        let prefs = blocking(&deps.store, move |s| s.load_prefs(personalize)).await?;
+        let ctx = Arc::new(Ctx {
+            deps: deps.clone(),
+            prefs,
+            caps: FrontierCaps {
+                max_total: config.crawl.max_frontier,
+                max_per_host: config.crawl.max_frontier_per_host,
+            },
+            background,
+            reserved: Arc::new(Mutex::new(0)),
+            pacer: tokio::sync::Mutex::new(Pacer::new(config.resources.bandwidth_bytes_per_sec)),
+        });
+        match mode {
+            RunMode::Scoped(scope) => run_scoped(&ctx, &scope, &mut report).await?,
+            mode => self.run_frontier(&ctx, &mode, &mut report).await?,
+        }
+        report.eviction = enforce(&ctx, &report).await?;
+        Ok(report)
+    }
+
+    /// `Ok(None)` when another crawler holds the lock; dropping the file releases it.
+    fn lock(&self) -> Result<Option<File>, EngineError> {
+        let dir = &self.deps.config.data_dir;
+        fs::create_dir_all(dir)?;
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(LOCK_FILE))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+
+    fn sample(&self) -> (f64, u64) {
+        let mut sampler = self.sampler.lock().unwrap_or_else(PoisonError::into_inner);
+        sampler()
+    }
+
+    async fn run_frontier(
+        &self,
+        ctx: &Arc<Ctx>,
+        mode: &RunMode,
+        report: &mut CrawlReport,
+    ) -> Result<(), EngineError> {
+        let deps = &ctx.deps;
+        let (config, clock) = (&deps.config, &*deps.clock);
+
+        let poll_ctx = PollCtx {
+            store: &deps.store,
+            fetcher: &deps.fetcher,
+            robots: &deps.robots,
+            prefs: &ctx.prefs,
+            caps: ctx.caps,
+            clock,
+            allowance: if ctx.background {
+                Allowance::Daily(config.resources.daily_bandwidth_bytes)
+            } else {
+                Allowance::Unlimited
+            },
+            host_delay_ms: config.crawl.per_host_delay_ms,
+        };
+        report.bytes += poll_due_feeds(&poll_ctx, MAX_FEEDS_POLLED).await?.bytes;
+        let (now, caps) = (clock.now(), ctx.caps);
+        blocking(&deps.store, move |s| {
+            s.enqueue_due_refreshes(now, MAX_REFRESHES, &caps)
+        })
+        .await?;
+
+        let start_ms = clock.now_ms();
+        let (wait_limit, max_pages, deadline_ms) = match mode {
+            RunMode::Foreground {
+                wait_for_due,
+                max_pages,
+            } => (
+                if *wait_for_due {
+                    WAIT_FOR_DUE_MS
+                } else {
+                    POLITE_WAIT_MS
+                },
+                *max_pages,
+                None,
+            ),
+            RunMode::Background { max_runtime } => {
+                let mut runtime = *max_runtime;
+                if config.crawl.background_max_runtime_mins > 0 {
+                    let cap = u64::from(config.crawl.background_max_runtime_mins) * 60;
+                    runtime = runtime.min(Duration::from_secs(cap));
+                }
+                let ms = i64::try_from(runtime.as_millis()).unwrap_or(i64::MAX);
+                (POLITE_WAIT_MS, None, Some(start_ms.saturating_add(ms)))
+            }
+            RunMode::Scoped(_) => return Ok(()),
+        };
+        let mut governor = Governor::new(
+            config.crawl.concurrency,
+            config.resources.cpu_target_percent,
+            config.resources.memory_target_mb,
+        );
+        let mut allowed = config.crawl.concurrency.max(1);
+        let (mut last_governor, mut last_power) = (start_ms, start_ms);
+        // Owned by this future: aborting the run aborts every lease task with it.
+        let mut tasks: JoinSet<Result<CrawlReport, EngineError>> = JoinSet::new();
+        let (mut started, mut stop, mut idle_spins) = (0_u32, false, 0_u32);
+
+        loop {
+            let now_ms = clock.now_ms();
+            if now_ms.saturating_sub(last_governor) >= GOVERNOR_EVERY_MS {
+                let (cpu, rss) = self.sample();
+                allowed = governor.update(cpu, rss);
+                last_governor = now_ms;
+            }
+            if ctx.background && !stop {
+                if now_ms.saturating_sub(last_power) >= POWER_EVERY_MS {
+                    last_power = now_ms;
+                    let pause_on_battery = config.resources.pause_on_battery;
+                    if let Some(reason) = should_pause(&deps.power.sample(), pause_on_battery) {
+                        report.paused = Some(reason);
+                        stop = true;
+                    }
+                }
+                stop |= deadline_ms.is_some_and(|d| now_ms >= d);
+            }
+            stop |= report.budget_exhausted || max_pages.is_some_and(|m| started >= m);
+
+            let mut room = if stop {
+                0
+            } else {
+                allowed.saturating_sub(tasks.len())
+            };
+            if let Some(m) = max_pages {
+                room = room.min(usize::try_from(m.saturating_sub(started)).unwrap_or(0));
+            }
+            if room > 0 {
+                let leases = blocking(&deps.store, move |s| s.lease_due(now_ms, room)).await?;
+                if !leases.is_empty() {
+                    idle_spins = 0;
+                    for lease in leases {
+                        started += 1;
+                        tasks.spawn(crawl_lease(Arc::clone(ctx), lease));
+                    }
+                    continue;
+                }
+            }
+            if stop && tasks.is_empty() {
+                break;
+            }
+
+            // Nothing to start now: how long until something could be.
+            let mut wait = None;
+            if room > 0 {
+                let due = blocking(&deps.store, |s| s.next_due_ms()).await?;
+                if let Some(due) = due {
+                    let ms = due.saturating_sub(now_ms).max(MIN_WAIT_MS);
+                    let in_time = deadline_ms.is_none_or(|d| now_ms.saturating_add(ms) < d);
+                    if ms <= wait_limit && in_time {
+                        wait = Some(Duration::from_millis(ms.unsigned_abs()));
+                    }
+                    if due <= now_ms && tasks.is_empty() {
+                        idle_spins += 1;
+                        if idle_spins > MAX_IDLE_SPINS {
+                            break;
+                        }
+                    }
+                }
+            }
+            match (tasks.is_empty(), wait) {
+                (true, None) => break,
+                (true, Some(wait)) => clock.sleep(wait).await,
+                (false, None) => absorb(report, tasks.join_next().await)?,
+                (false, Some(wait)) => {
+                    tokio::select! {
+                        done = tasks.join_next() => absorb(report, done)?,
+                        () = clock.sleep(wait) => {}
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+type Joined = Option<Result<Result<CrawlReport, EngineError>, tokio::task::JoinError>>;
+
+fn absorb(report: &mut CrawlReport, done: Joined) -> Result<(), EngineError> {
+    match done {
+        Some(Ok(Ok(part))) => report.absorb(part),
+        Some(Ok(Err(error))) => return Err(error),
+        Some(Err(error)) => return Err(EngineError::Join(error.to_string())),
+        None => {}
+    }
+    Ok(())
+}
+
+/// One leased URL, start to finish: fetch and index, follow links, then release the lease.
+async fn crawl_lease(ctx: Arc<Ctx>, lease: Lease) -> Result<CrawlReport, EngineError> {
+    let target = Target::from(lease);
+    let processed = process(&ctx, &target).await?;
+    let now = ctx.deps.clock.now();
+    if let Some((page, signals)) = processed.signals {
+        follow(&ctx, &target, page, signals, now).await?;
+    }
+    let url = target.url.clone();
+    let (canonical, defer) = match processed.next {
+        Next::Complete => (None, None),
+        Next::Defer(at) => (None, Some(at)),
+        Next::Canonical(c) => {
+            let candidate = Candidate {
+                url: c,
+                priority: target.priority,
+                source: target.source,
+                depth: target.depth,
+                not_before: now,
+                title_hint: None,
+            };
+            (Some(candidate), None)
+        }
+    };
+    let ctx2 = Arc::clone(&ctx);
+    blocking(&ctx.deps.store, move |s| {
+        if let Some(c) = canonical {
+            s.enqueue(&c, &ctx2.prefs, &ctx2.caps, now)?;
+        }
+        match defer {
+            Some(at) => s.defer(&url, at),
+            None => s.complete(&url),
+        }
+    })
+    .await?;
+    Ok(processed.report)
+}
+
+/// Queues a page's links (approved domain, depth and page caps) and feeds.
+async fn follow(
+    ctx: &Arc<Ctx>,
+    target: &Target,
+    page: Url,
+    signals: PageSignals,
+    now: i64,
+) -> Result<(), EngineError> {
+    let ctx2 = Arc::clone(ctx);
+    let (depth, source) = (target.depth, target.source);
+    blocking(&ctx.deps.store, move |s| {
+        let host = page.host_str().unwrap_or_default();
+        let approved = s.approved_domain_for(host)?;
+        if let Some(domain) = &approved
+            && depth < domain.max_depth
+            && !signals.nofollow
+        {
+            let count = s.domain_page_count(&domain.domain)?;
+            let mut room = u64::from(domain.max_pages).saturating_sub(count);
+            for link in signals.links.iter().take(MAX_LINKS_PER_PAGE) {
+                if room == 0 {
+                    break;
+                }
+                if !link
+                    .host_str()
+                    .is_some_and(|h| host_in_domain(h, &domain.domain))
+                {
+                    continue;
+                }
+                let candidate = Candidate {
+                    url: link.clone(),
+                    priority: priority::LINK,
+                    source: DocSource::Link,
+                    depth: depth.saturating_add(1),
+                    not_before: now,
+                    title_hint: None,
+                };
+                if s.enqueue(&candidate, &ctx2.prefs, &ctx2.caps, now)? == EnqueueResult::Added {
+                    room -= 1;
+                }
+            }
+        }
+        let trusted = matches!(
+            source,
+            DocSource::Bookmark | DocSource::Starred | DocSource::Explicit
+        );
+        if approved.is_some() || trusted {
+            for feed in signals.feeds.iter().take(MAX_FEEDS_PER_PAGE) {
+                if is_crawlable(feed) && !blocked(&ctx2.prefs, feed) {
+                    s.add_feed(feed, FeedKind::Rss, now)?;
+                }
+            }
+        }
+        Ok(())
+    })
+    .await
+}
+
+fn blocked(prefs: &Prefs, url: &Url) -> bool {
+    url.host_str().is_some_and(|h| prefs.is_blocked(h))
+}
+
+fn matches_scope(url: &Url, pattern: &str) -> bool {
+    url.as_str().starts_with(pattern)
+        || (pattern.starts_with('/') && url.path().starts_with(pattern))
+}
+
+fn in_scope(scope: &CrawlScope, url: &Url) -> bool {
+    matches_scope(url, &scope.prefix) && !scope.exclude.iter().any(|e| matches_scope(url, e))
+}
+
+/// Breadth-first crawl under a URL prefix, without touching the frontier.
+async fn run_scoped(
+    ctx: &Arc<Ctx>,
+    scope: &CrawlScope,
+    report: &mut CrawlReport,
+) -> Result<(), EngineError> {
+    let (store, clock) = (&ctx.deps.store, &*ctx.deps.clock);
+    let seed = canonicalize(scope.seed.as_str()).unwrap_or_else(|_| scope.seed.clone());
+    let mut seen = HashSet::from([seed.to_string()]);
+    let mut queue = VecDeque::from([(seed, 0_u8)]);
+    let max_fetches = scope.max_pages.saturating_mul(SCOPED_FETCHES_PER_PAGE);
+    while let Some((url, depth)) = queue.pop_front() {
+        if report.indexed >= scope.max_pages || report.fetched >= max_fetches {
+            break;
+        }
+        if !in_scope(scope, &url) || !is_crawlable(&url) || blocked(&ctx.prefs, &url) {
+            report.skipped += 1;
+            continue;
+        }
+        let host = host_key(&url);
+        let key = host.clone();
+        let (backoff_until, next_allowed_ms) = blocking(store, move |s| s.host_state(&key)).await?;
+        if backoff_until > clock.now() {
+            report.skipped += 1;
+            continue;
+        }
+        let wait = next_allowed_ms.saturating_sub(clock.now_ms());
+        if wait > 0 {
+            clock
+                .sleep(Duration::from_millis(wait.unsigned_abs()))
+                .await;
+        }
+        let lookup = url.clone();
+        let doc = blocking(store, move |s| s.doc_by_url(&lookup)).await?;
+        let target = Target {
+            url,
+            host,
+            priority: priority::EXPLICIT,
+            source: DocSource::Explicit,
+            depth,
+            doc_id: doc.as_ref().map(|d| d.id),
+            validators: Validators {
+                etag: doc.as_ref().and_then(|d| d.etag.clone()),
+                last_modified: doc.as_ref().and_then(|d| d.last_modified.clone()),
+            },
+            pinned: doc.as_ref().is_some_and(|d| d.pinned),
+            interval: doc.as_ref().map(|d| d.refresh_interval_secs),
+            failures: doc.as_ref().map_or(0, |d| d.fail_count),
+        };
+        let processed = process(ctx, &target).await?;
+        report.absorb(processed.report);
+        let mut push = |url: Url, depth: u8| {
+            if queue.len() < MAX_SCOPED_QUEUE
+                && in_scope(scope, &url)
+                && seen.insert(url.to_string())
+            {
+                queue.push_back((url, depth));
+            }
+        };
+        if let Next::Canonical(c) = processed.next {
+            push(c, depth);
+        }
+        if let Some((_, signals)) = processed.signals
+            && depth < scope.max_depth
+            && !signals.nofollow
+        {
+            for link in signals.links.into_iter().take(MAX_LINKS_PER_PAGE) {
+                push(link, depth.saturating_add(1));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Start of the next UTC day, when the daily allowance resets.
+fn next_day(now: i64) -> i64 {
+    (now.div_euclid(DAY) + 1) * DAY
+}
+
+impl Ctx {
+    /// Reserves up to `cap` bytes of today's allowance (background runs only).
+    async fn reserve(&self, cap: usize) -> Result<Grant, EngineError> {
+        if !self.background {
+            return Ok(Grant::Go(None));
+        }
+        let daily = self.deps.config.resources.daily_bandwidth_bytes;
+        let day = utc_day(self.deps.clock.now());
+        let reserved = Arc::clone(&self.reserved);
+        blocking(&self.deps.store, move |s| {
+            // Read the ledger under the reservation lock, so a fetch that charges and releases
+            // in between cannot be counted as neither used nor reserved.
+            let mut reserved = reserved.lock().unwrap_or_else(PoisonError::into_inner);
+            let used = s.bandwidth_used(&day)?.saturating_add(*reserved);
+            Ok(match fetch_allowance(daily, used, cap) {
+                Some(n) => {
+                    *reserved += n as u64;
+                    Grant::Go(Some(n))
+                }
+                None if *reserved > 0 => Grant::Busy,
+                None => Grant::Exhausted,
+            })
+        })
+        .await
+    }
+
+    /// Charges `bytes` to the ledger and the report, then frees the reservation.
+    async fn charge(
+        &self,
+        report: &mut CrawlReport,
+        bytes: u64,
+        grant: Option<usize>,
+    ) -> Result<(), EngineError> {
+        report.bytes += bytes;
+        if bytes == 0 && grant.is_none() {
+            return Ok(());
+        }
+        let day = utc_day(self.deps.clock.now());
+        let reserved = Arc::clone(&self.reserved);
+        blocking(&self.deps.store, move |s| {
+            let mut reserved = reserved.lock().unwrap_or_else(PoisonError::into_inner);
+            if bytes > 0 {
+                s.add_bandwidth(&day, bytes)?;
+            }
+            if let Some(n) = grant {
+                *reserved = reserved.saturating_sub(n as u64);
+            }
+            Ok(())
+        })
+        .await
+    }
+}
+
+impl Processed {
+    fn new() -> Self {
+        Processed {
+            next: Next::Complete,
+            signals: None,
+            report: CrawlReport::default(),
+        }
+    }
+
+    fn skip(&mut self) {
+        self.report.skipped += 1;
+    }
+
+    fn defer(&mut self, at: i64, exhausted: bool) {
+        self.report.deferred += 1;
+        self.report.budget_exhausted |= exhausted;
+        self.next = Next::Defer(at);
+    }
+
+    /// The byte cap to fetch with, or `None` after deferring the URL.
+    fn grant(&mut self, grant: Grant, now: i64) -> Option<Option<usize>> {
+        match grant {
+            Grant::Go(cap) => Some(cap),
+            Grant::Busy => {
+                self.defer(now, false);
+                None
+            }
+            Grant::Exhausted => {
+                self.defer(next_day(now), true);
+                None
+            }
+        }
+    }
+}
+
+/// Robots, allowance, conditional fetch, parse and index for one URL. Frontier bookkeeping
+/// (complete, defer, link enqueues) is the caller's.
+async fn process(ctx: &Ctx, t: &Target) -> Result<Processed, EngineError> {
+    let deps = &ctx.deps;
+    let clock = &*deps.clock;
+    let mut out = Processed::new();
+
+    // 3.1 robots.txt, through the allowance like every other fetch.
+    let Some(cap) = out.grant(ctx.reserve(ROBOTS_MAX_BYTES).await?, clock.now()) else {
+        return Ok(out);
+    };
+    let robots = deps.robots.policy_metered(&deps.fetcher, &t.url, cap).await;
+    ctx.charge(&mut out.report, robots.bytes_read, cap).await?;
+    let Some(policy) = robots.policy else {
+        out.defer(next_day(clock.now()), true);
+        return Ok(out);
+    };
+    if !policy.allowed {
+        out.skip();
+        return Ok(out);
+    }
+    let delay = host_delay(deps.config.crawl.per_host_delay_ms, policy.crawl_delay);
+    let delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+    let host = t.host.clone();
+    blocking(&deps.store, move |s| s.set_host_delay(&host, delay_ms)).await?;
+
+    // 3.2 the page's share of the allowance.
+    let Some(cap) = out.grant(ctx.reserve(PDF_MAX_BYTES).await?, clock.now()) else {
+        return Ok(out);
+    };
+
+    // 3.3 conditional fetch.
+    out.report.fetched += 1;
+    let options = FetchOptions {
+        accept: Accept::Page,
+        validators: t.validators.clone(),
+        max_bytes: cap,
+    };
+    let result = deps.fetcher.fetch_with(&t.url, &options).await;
+    let bytes = match &result {
+        Ok(FetchOutcome::Fetched(page)) => page.bytes_read,
+        Ok(FetchOutcome::NotModified { .. }) => 0,
+        Err(error) => error.bytes_read(),
+    };
+    ctx.charge(&mut out.report, bytes, cap).await?;
+    let (now, now_ms) = (clock.now(), clock.now_ms());
+
+    let (mut host_ok, mut backoff) = (true, None);
+    let out = match result {
+        Ok(FetchOutcome::NotModified { .. }) => not_modified(ctx, t, out, now).await?,
+        Ok(FetchOutcome::Fetched(page)) => {
+            // Politeness counts from the response; parsing happens after.
+            host_done(ctx, &t.host, now_ms, true, None).await?;
+            let out = index(ctx, t, page, out, now).await?;
+            pace(ctx, bytes).await;
+            return Ok(out);
+        }
+        Err(error) => {
+            let reason = error.to_string();
+            let cause = match error {
+                FetchError::Interrupted { cause, .. } => *cause,
+                other => other,
+            };
+            match cause {
+                FetchError::AllowanceExhausted { .. } => {
+                    out.defer(next_day(now), true);
+                    out
+                }
+                FetchError::RateLimited { retry_after } => {
+                    let failures = host_failures(ctx, &t.host).await?;
+                    let wait = host_backoff(failures.saturating_add(1), retry_after);
+                    let wait = i64::try_from(wait.as_secs()).unwrap_or(i64::MAX);
+                    let until = now.saturating_add(wait);
+                    (host_ok, backoff) = (false, Some(until));
+                    out.defer(until, false);
+                    out
+                }
+                FetchError::UnsupportedType(_)
+                | FetchError::Blocked(_)
+                | FetchError::TooLarge { .. } => {
+                    out.skip();
+                    out
+                }
+                FetchError::Http(status @ (404 | 410)) => {
+                    fail(ctx, t, out, &format!("HTTP {status}"), true, now).await?
+                }
+                cause => {
+                    // A 4xx is the page's problem; 5xx, timeouts and network errors the host's.
+                    host_ok = matches!(cause, FetchError::Http(status) if status < 500);
+                    fail(ctx, t, out, &reason, false, now).await?
+                }
+            }
+        }
+    };
+    host_done(ctx, &t.host, now_ms, host_ok, backoff).await?;
+    pace(ctx, bytes).await;
+    Ok(out)
+}
+
+async fn host_failures(ctx: &Ctx, host: &str) -> Result<u32, EngineError> {
+    let host = host.to_owned();
+    blocking(&ctx.deps.store, move |s| {
+        Ok(s.conn()
+            .query_row(
+                "SELECT consecutive_failures FROM hosts WHERE host = ?1",
+                [&host],
+                |row| row.get::<_, u32>(0),
+            )
+            .optional()?
+            .unwrap_or(0))
+    })
+    .await
+}
+
+async fn host_done(
+    ctx: &Ctx,
+    host: &str,
+    now_ms: i64,
+    ok: bool,
+    backoff: Option<i64>,
+) -> Result<(), EngineError> {
+    let host = host.to_owned();
+    blocking(&ctx.deps.store, move |s| {
+        s.host_done(&host, now_ms, ok, backoff).map(drop)
+    })
+    .await
+}
+
+async fn pace(ctx: &Ctx, bytes: u64) {
+    ctx.pacer.lock().await.pace(bytes, &*ctx.deps.clock).await;
+}
+
+async fn not_modified(
+    ctx: &Ctx,
+    t: &Target,
+    out: Processed,
+    now: i64,
+) -> Result<Processed, EngineError> {
+    let mut out = out;
+    let Some(doc_id) = t.doc_id else {
+        out.skip();
+        return Ok(out);
+    };
+    let prev = t.interval.unwrap_or(INITIAL_PAGE_INTERVAL);
+    let interval = next_page_interval(prev, RefreshOutcome::Unchanged, t.pinned);
+    blocking(&ctx.deps.store, move |s| {
+        s.record_not_modified(doc_id, now, interval, now.saturating_add(interval))
+    })
+    .await?;
+    out.report.not_modified += 1;
+    Ok(out)
+}
+
+/// Counts a failure: `gone` after [`GONE_AFTER_404`] 404/410s, `dead` after
+/// [`DEAD_AFTER_FAILURES`], otherwise a retry after the URL back-off.
+async fn fail(
+    ctx: &Ctx,
+    t: &Target,
+    mut out: Processed,
+    reason: &str,
+    not_found: bool,
+    now: i64,
+) -> Result<Processed, EngineError> {
+    let n = t.failures.saturating_add(1);
+    let terminal = n
+        >= if not_found {
+            GONE_AFTER_404
+        } else {
+            DEAD_AFTER_FAILURES
+        };
+    let status = match (terminal, not_found) {
+        (false, _) => CrawlStatus::Ok,
+        (true, true) => CrawlStatus::Gone,
+        (true, false) => CrawlStatus::Dead,
+    };
+    let retry = now.saturating_add(url_failure_backoff(n));
+    if let Some(doc_id) = t.doc_id {
+        blocking(&ctx.deps.store, move |s| {
+            s.record_failure(doc_id, status, n, retry)
+        })
+        .await?;
+    }
+    out.report.error(&t.url, reason);
+    out.next = if terminal {
+        Next::Complete
+    } else {
+        Next::Defer(retry)
+    };
+    Ok(out)
+}
+
+enum Stored {
+    Duplicate,
+    Written { changed: bool },
+}
+
+/// 3.5/3.6: parse in the worker, apply page signals, then store.
+async fn index(
+    ctx: &Ctx,
+    t: &Target,
+    page: RawPage,
+    mut out: Processed,
+    now: i64,
+) -> Result<Processed, EngineError> {
+    let url = canonicalize(page.final_url.as_str()).unwrap_or_else(|_| page.final_url.clone());
+    if !is_crawlable(&url) || blocked(&ctx.prefs, &url) {
+        out.skip();
+        return Ok(out);
+    }
+    let job = match page.body {
+        Body::Html(html) => Job::ExtractHtml {
+            html,
+            base: url.clone(),
+        },
+        Body::Pdf(bytes) => Job::ExtractPdf {
+            bytes,
+            base: url.clone(),
+        },
+        Body::Text(text) => {
+            let extracted = Extracted {
+                title: url.to_string(),
+                markdown: text.clone(),
+                text,
+            };
+            return store(
+                ctx,
+                t,
+                url,
+                extracted,
+                ContentKind::Text,
+                page.validators,
+                out,
+                now,
+            )
+            .await;
+        }
+        Body::Xml(_) => {
+            out.skip();
+            return Ok(out);
+        }
+    };
+    let (extracted, kind) = match ctx.deps.workers.run(job).await {
+        Ok(JobOutput::Html { extracted, signals }) => {
+            let canonical = signals
+                .canonical
+                .clone()
+                .filter(|c| *c != url && host_key(c) == host_key(&url));
+            if let Some(c) = canonical {
+                out.next = Next::Canonical(c);
+                out.skip();
+                return Ok(out);
+            }
+            let noindex = signals.noindex;
+            // noindex pages are not stored, but their links are followed unless nofollow.
+            out.signals = Some((url.clone(), signals));
+            if noindex {
+                out.skip();
+                return Ok(out);
+            }
+            (extracted, ContentKind::Html)
+        }
+        Ok(JobOutput::Pdf { extracted }) => (extracted, ContentKind::Pdf),
+        Err(error) => return fail(ctx, t, out, &error.to_string(), false, now).await,
+    };
+    store(ctx, t, url, extracted, kind, page.validators, out, now).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn store(
+    ctx: &Ctx,
+    t: &Target,
+    url: Url,
+    extracted: Extracted,
+    kind: ContentKind,
+    validators: Validators,
+    mut out: Processed,
+    now: i64,
+) -> Result<Processed, EngineError> {
+    if extracted.text.trim().is_empty() {
+        out.skip();
+        return Ok(out);
+    }
+    let doc = NewDocument {
+        passages: chunk(&extracted.text),
+        url,
+        title: extracted.title,
+        markdown: extracted.markdown,
+        text: extracted.text,
+        fetched_at: now,
+        source: t.source,
+    };
+    let meta = FetchMeta {
+        etag: validators.etag,
+        last_modified: validators.last_modified,
+        content_kind: kind,
+        refresh_interval_secs: INITIAL_PAGE_INTERVAL,
+        next_refresh_at: now.saturating_add(INITIAL_PAGE_INTERVAL),
+    };
+    let snapshots = ctx.deps.config.snapshots.clone();
+    let stored = blocking(&ctx.deps.store, move |s| {
+        if let Some((_, other)) = s.doc_id_by_hash(&content_hash(&doc.text))?
+            && other != doc.url
+        {
+            return Ok(Stored::Duplicate);
+        }
+        let prev = s.doc_by_url(&doc.url)?;
+        let (prev_interval, pinned) = prev.map_or((INITIAL_PAGE_INTERVAL, false), |d| {
+            (d.refresh_interval_secs, d.pinned)
+        });
+        let outcome = s.upsert_tracked(&doc, &meta)?;
+        let (interval, changed) = match &outcome.change {
+            Change::New => (INITIAL_PAGE_INTERVAL, false),
+            Change::Changed {
+                prev_hash,
+                prev_markdown,
+                prev_fetched_at,
+            } => {
+                record_snapshot(
+                    s,
+                    outcome.doc_id,
+                    prev_markdown,
+                    prev_hash,
+                    *prev_fetched_at,
+                    &snapshots,
+                    now,
+                )?;
+                let next = next_page_interval(prev_interval, RefreshOutcome::Changed, pinned);
+                (next, true)
+            }
+            Change::Unchanged => (
+                next_page_interval(prev_interval, RefreshOutcome::Unchanged, pinned),
+                false,
+            ),
+        };
+        s.set_refresh(outcome.doc_id, interval, now.saturating_add(interval))?;
+        Ok(Stored::Written { changed })
+    })
+    .await?;
+    match stored {
+        Stored::Duplicate => out.report.skipped += 1,
+        Stored::Written { changed } => {
+            out.report.indexed += 1;
+            out.report.changed += u32::from(changed);
+        }
+    }
+    Ok(out)
+}
+
+/// Step 5: the storage budget, skipped when the run wrote nothing, the database fits and
+/// snapshots were already pruned today.
+async fn enforce(ctx: &Ctx, report: &CrawlReport) -> Result<Option<EvictionReport>, EngineError> {
+    let config = &ctx.deps.config;
+    let now = ctx.deps.clock.now();
+    let today = utc_day(now);
+    let prune_path = config.data_dir.join(PRUNE_FILE);
+    let prune_due = fs::read_to_string(&prune_path).map_or(true, |day| day.trim() != today);
+    let wrote = report.indexed > 0;
+    let budget = config.storage_budget_bytes;
+    let policy = EvictPolicy {
+        topics: ctx.prefs.topics.clone(),
+        personalize: config.ranking.personalize,
+        snapshots: config.snapshots.clone(),
+        retention: config.retention.clone(),
+        prune_snapshots: prune_due,
+    };
+    let eviction = blocking(&ctx.deps.store, move |s| {
+        if !wrote && !prune_due && db_bytes(s.conn())? <= budget {
+            return Ok(None);
+        }
+        s.enforce_budget_with(budget, &policy, now).map(Some)
+    })
+    .await?;
+    if prune_due && eviction.is_some() {
+        fs::write(&prune_path, &today)?;
+    }
+    Ok(eviction)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_strips_control_chars_and_caps() {
+        let s = sanitize(&format!("a\u{1b}[31mb\n\u{7}{}", "x".repeat(500)));
+        assert!(s.starts_with("a[31mb"));
+        assert!(!s.chars().any(char::is_control));
+        assert_eq!(s.chars().count(), MAX_ERROR_CHARS);
+    }
+
+    #[test]
+    fn scope_matches_urls_and_paths() {
+        let scope = CrawlScope {
+            seed: Url::parse("https://d.example/a/1.0/").unwrap(),
+            prefix: "https://d.example/a/1.0/".into(),
+            exclude: vec!["/a/1.0/src/".into()],
+            max_pages: 1,
+            max_depth: 1,
+        };
+        let u = |s: &str| Url::parse(s).unwrap();
+        assert!(in_scope(&scope, &u("https://d.example/a/1.0/x")));
+        assert!(!in_scope(&scope, &u("https://d.example/a/1.0/src/y")));
+        assert!(!in_scope(&scope, &u("https://d.example/b/")));
+        assert!(!in_scope(&scope, &u("https://other.example/a/1.0/x")));
+    }
+
+    #[test]
+    fn worker_isolation_follows_config() {
+        let mut config = Config::default();
+        assert!(matches!(
+            worker_isolation(&config, PathBuf::from("furrowly")),
+            Isolation::Process { memory_mb: 512, .. }
+        ));
+        config.resources.isolate_workers = false;
+        assert!(matches!(
+            worker_isolation(&config, PathBuf::from("furrowly")),
+            Isolation::InProcess
+        ));
+    }
+}

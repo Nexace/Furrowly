@@ -74,6 +74,8 @@ pub struct Lease {
     pub pinned: bool,
     pub refresh_interval_secs: Option<i64>,
     pub fail_count: u32,
+    /// Times this row was deferred or taken over after an expired lease.
+    pub attempts: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -125,6 +127,7 @@ fn lease_row(row: &Row<'_>) -> rusqlite::Result<Lease> {
         pinned: row.get(8)?,
         refresh_interval_secs: row.get(9)?,
         fail_count: row.get(10)?,
+        attempts: row.get(11)?,
     })
 }
 
@@ -303,8 +306,9 @@ impl Store {
         let leases = {
             let mut stmt = tx.prepare(
                 "SELECT f.url, f.host, f.priority, f.source, f.depth, d.id, d.etag, d.last_modified,
-                        COALESCE(d.pinned, 0), d.refresh_interval_secs, COALESCE(d.fail_count, 0)
-                 FROM (SELECT url, host, priority, source, depth, added_at,
+                        COALESCE(d.pinned, 0), d.refresh_interval_secs, COALESCE(d.fail_count, 0),
+                        f.attempts
+                 FROM (SELECT url, host, priority, source, depth, added_at, attempts,
                               ROW_NUMBER() OVER (PARTITION BY host
                                                  ORDER BY priority DESC, added_at, url) AS rn
                        FROM frontier

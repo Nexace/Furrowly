@@ -4,6 +4,7 @@ pub mod budget;
 pub mod chunk;
 pub mod cjk;
 pub mod config;
+pub mod crawler;
 pub mod engine;
 pub mod evict;
 pub mod extract;

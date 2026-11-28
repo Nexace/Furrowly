@@ -240,7 +240,7 @@ impl Store {
     }
 
     /// `(backoff_until seconds, next_allowed_ms)` of a host row; zeros when it has none.
-    fn host_state(&self, host: &str) -> Result<(i64, i64), StoreError> {
+    pub(crate) fn host_state(&self, host: &str) -> Result<(i64, i64), StoreError> {
         Ok(self
             .conn()
             .query_row(
@@ -365,7 +365,7 @@ async fn charge(ctx: &PollCtx<'_>, report: &mut PollReport, bytes: u64) -> Resul
 }
 
 /// Runs `f` on the blocking pool with the store locked.
-async fn blocking<T, F>(store: &Arc<Mutex<Store>>, f: F) -> Result<T, EngineError>
+pub(crate) async fn blocking<T, F>(store: &Arc<Mutex<Store>>, f: F) -> Result<T, EngineError>
 where
     T: Send + 'static,
     F: FnOnce(&mut Store) -> Result<T, StoreError> + Send + 'static,

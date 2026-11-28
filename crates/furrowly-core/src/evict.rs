@@ -18,6 +18,8 @@ pub struct EvictPolicy {
     pub personalize: bool,
     pub snapshots: SnapshotConfig,
     pub retention: RetentionConfig,
+    /// Run the snapshot retention pass; the crawler turns it off after the day's first run.
+    pub prune_snapshots: bool,
 }
 
 impl Default for EvictPolicy {
@@ -27,6 +29,7 @@ impl Default for EvictPolicy {
             personalize: true,
             snapshots: SnapshotConfig::default(),
             retention: RetentionConfig::default(),
+            prune_snapshots: true,
         }
     }
 }
@@ -82,7 +85,11 @@ impl Store {
             expired += 1;
         }
         evicted += expired;
-        let mut snapshots_evicted = prune_snapshots(self, &policy.snapshots, now)?;
+        let mut snapshots_evicted = if policy.prune_snapshots {
+            prune_snapshots(self, &policy.snapshots, now)?
+        } else {
+            0
+        };
 
         while db_bytes(self.conn())? > budget {
             let n = self.conn().execute(
