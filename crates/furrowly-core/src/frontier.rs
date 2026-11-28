@@ -6,6 +6,7 @@
 
 use rusqlite::{OptionalExtension, Row, TransactionBehavior, params};
 use serde::Serialize;
+use std::collections::HashMap;
 
 use crate::prefs::Prefs;
 use crate::schedule::{LEASE_SECS, priority};
@@ -127,8 +128,34 @@ fn lease_row(row: &Row<'_>) -> rusqlite::Result<Lease> {
     })
 }
 
-fn normalize_domain(domain: &str) -> String {
-    domain.trim().trim_end_matches('.').to_ascii_lowercase()
+/// Why an approved domain was rejected.
+#[derive(Debug, thiserror::Error)]
+pub enum DomainError {
+    #[error("not a domain: {0:?}")]
+    Invalid(String),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+/// Reduces a domain or a pasted URL to a lowercase host (no scheme, credentials, port, path or
+/// trailing dot).
+fn parse_domain(input: &str) -> Result<String, DomainError> {
+    let invalid = || DomainError::Invalid(input.to_owned());
+    let text = input.trim();
+    let text = if text.contains("://") {
+        text.to_owned()
+    } else {
+        format!("http://{text}")
+    };
+    let url = Url::parse(&text).map_err(|_| invalid())?;
+    if !matches!(url.scheme(), "http" | "https") || has_credentials(&url) {
+        return Err(invalid());
+    }
+    let host = url.host_str().ok_or_else(invalid)?.trim_end_matches('.');
+    if host.is_empty() {
+        return Err(invalid());
+    }
+    Ok(host.to_owned())
 }
 
 impl Store {
@@ -173,7 +200,8 @@ impl Store {
         let updated = tx.execute(
             "UPDATE frontier SET
                source = CASE WHEN ?2 > priority THEN ?3 ELSE source END,
-               priority = max(priority, ?2), not_before = min(not_before, ?4),
+               priority = max(priority, ?2),
+               not_before = CASE WHEN attempts > 0 THEN not_before ELSE min(not_before, ?4) END,
                depth = min(depth, ?5), title_hint = COALESCE(title_hint, ?6)
              WHERE url = ?1",
             params![
@@ -210,16 +238,59 @@ impl Store {
         Ok(EnqueueResult::Added)
     }
 
-    /// Queues documents whose refresh is due (not dead) at `REFRESH` priority; returns new rows.
-    pub fn enqueue_due_refreshes(&mut self, now: i64, limit: usize) -> Result<usize, StoreError> {
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        Ok(self.conn().execute(
-            "INSERT OR IGNORE INTO frontier (url, host, priority, source, depth, not_before, added_at)
-             SELECT url, host, ?3, source, 0, ?1, ?1 FROM documents
-             WHERE next_refresh_at <= ?1 AND crawl_status != 'dead' AND host IS NOT NULL
-             ORDER BY next_refresh_at LIMIT ?2",
-            params![now, limit, priority::REFRESH],
-        )?)
+    /// Queues up to `limit` documents whose refresh is due (not dead) at `REFRESH` priority,
+    /// oldest first, within the frontier `caps` (a full host is skipped, a full queue stops the
+    /// run). Returns the number of new rows.
+    pub fn enqueue_due_refreshes(
+        &mut self,
+        now: i64,
+        limit: usize,
+        caps: &FrontierCaps,
+    ) -> Result<usize, StoreError> {
+        let tx = self
+            .conn_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut total = count(tx.query_row("SELECT count(*) FROM frontier", [], |r| r.get(0))?);
+        let mut per_host: HashMap<String, u64> = HashMap::new();
+        let mut added = 0;
+        {
+            let mut stmt = tx.prepare(
+                "SELECT d.url, d.host, d.source FROM documents d
+                 WHERE d.next_refresh_at <= ?1 AND d.crawl_status != 'dead' AND d.host IS NOT NULL
+                   AND NOT EXISTS (SELECT 1 FROM frontier f WHERE f.url = d.url)
+                 ORDER BY d.next_refresh_at",
+            )?;
+            let mut rows = stmt.query([now])?;
+            while let Some(row) = rows.next()? {
+                if added >= limit || total >= caps.max_total {
+                    break;
+                }
+                let (url, host, source): (String, String, DocSource) =
+                    (row.get(0)?, row.get(1)?, row.get(2)?);
+                let on_host = match per_host.get(&host) {
+                    Some(n) => *n,
+                    None => count(tx.query_row(
+                        "SELECT count(*) FROM frontier WHERE host = ?1",
+                        [&host],
+                        |r| r.get(0),
+                    )?),
+                };
+                if on_host >= caps.max_per_host {
+                    per_host.insert(host, on_host);
+                    continue;
+                }
+                tx.execute(
+                    "INSERT INTO frontier (url, host, priority, source, depth, not_before, added_at)
+                     VALUES (?1, ?2, ?3, ?4, 0, ?5, ?5)",
+                    params![url, host, priority::REFRESH, source, now],
+                )?;
+                per_host.insert(host, on_host + 1);
+                total += 1;
+                added += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(added)
     }
 
     /// Leases up to `max` rows, at most one per host, that are due and whose host is allowed.
@@ -236,7 +307,11 @@ impl Store {
                  FROM (SELECT url, host, priority, source, depth, added_at,
                               ROW_NUMBER() OVER (PARTITION BY host
                                                  ORDER BY priority DESC, added_at, url) AS rn
-                       FROM frontier WHERE not_before <= ?1 AND leased_until <= ?1) f
+                       FROM frontier
+                       WHERE not_before <= ?1 AND leased_until <= ?1
+                         -- one request in flight per host: skip hosts with a live lease
+                         AND NOT EXISTS (SELECT 1 FROM frontier x
+                                         WHERE x.host = frontier.host AND x.leased_until > ?1)) f
                  LEFT JOIN hosts h ON h.host = f.host
                  LEFT JOIN documents d ON d.url = f.url
                  WHERE f.rn = 1 AND COALESCE(h.next_allowed_ms, 0) <= ?2
@@ -248,7 +323,9 @@ impl Store {
         };
         for lease in &leases {
             tx.execute(
-                "UPDATE frontier SET leased_until = ?2 WHERE url = ?1",
+                // Taking over an expired lease (leased_until > 0) counts as an attempt.
+                "UPDATE frontier SET attempts = attempts + (leased_until > 0), leased_until = ?2
+                 WHERE url = ?1",
                 params![lease.url.as_str(), now + LEASE_SECS],
             )?;
             tx.execute(
@@ -322,20 +399,26 @@ impl Store {
     }
 
     /// Adds or updates an approved crawl domain (the original `added_at` is kept).
-    pub fn approve_domain(&mut self, d: &ApprovedDomain, now: i64) -> Result<(), StoreError> {
-        self.conn().execute(
-            "INSERT INTO domains (domain, max_pages, max_depth, added_at) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(domain) DO UPDATE SET max_pages = ?2, max_depth = ?3",
-            params![normalize_domain(&d.domain), d.max_pages, d.max_depth, now],
-        )?;
+    pub fn approve_domain(&mut self, d: &ApprovedDomain, now: i64) -> Result<(), DomainError> {
+        let domain = parse_domain(&d.domain)?;
+        self.conn()
+            .execute(
+                "INSERT INTO domains (domain, max_pages, max_depth, added_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(domain) DO UPDATE SET max_pages = ?2, max_depth = ?3",
+                params![domain, d.max_pages, d.max_depth, now],
+            )
+            .map_err(StoreError::from)?;
         Ok(())
     }
 
     pub fn remove_domain(&mut self, domain: &str) -> Result<bool, StoreError> {
-        let removed = self.conn().execute(
-            "DELETE FROM domains WHERE domain = ?1",
-            [normalize_domain(domain)],
-        )?;
+        let Ok(domain) = parse_domain(domain) else {
+            return Ok(false);
+        };
+        let removed = self
+            .conn()
+            .execute("DELETE FROM domains WHERE domain = ?1", [domain])?;
         Ok(removed > 0)
     }
 
@@ -401,12 +484,17 @@ impl Store {
         })
     }
 
-    /// Earliest moment (ms) any row could be leased: the latest of its `not_before`, its host's
-    /// `next_allowed_ms` and `backoff_until`, and its lease expiry. A value in the past means
+    /// Earliest moment (ms) any row could be leased if nothing is completed meanwhile: the latest
+    /// of its `not_before`, its host's `next_allowed_ms` and `backoff_until`, and the latest
+    /// `leased_until` on its host (a host runs one request at a time, so a live lease holds back
+    /// the host's other rows until it expires). `complete`/`defer` free a host sooner, so a
+    /// crawler should also re-check after each finished request. A value in the past means
     /// leasable now; `None` when the frontier is empty.
     pub fn next_due_ms(&self) -> Result<Option<i64>, StoreError> {
         Ok(self.conn().query_row(
-            "SELECT min(max(f.not_before * 1000, f.leased_until * 1000,
+            "SELECT min(max(f.not_before * 1000,
+                            COALESCE((SELECT max(x.leased_until) FROM frontier x
+                                      WHERE x.host = f.host), 0) * 1000,
                             COALESCE(h.next_allowed_ms, 0), COALESCE(h.backoff_until, 0) * 1000))
              FROM frontier f LEFT JOIN hosts h ON h.host = f.host",
             [],
@@ -613,6 +701,7 @@ mod tests {
         add(&mut store, "https://a.com/2", 20, 1);
         let first = store.lease_due(10_000, 5).unwrap();
         assert_eq!(first[0].url.as_str(), "https://a.com/1");
+        store.complete(&first[0].url).unwrap();
         // Host delay (2 s) not elapsed.
         assert!(store.lease_due(11_999, 5).unwrap().is_empty());
         let second = store.lease_due(12_000, 5).unwrap();
@@ -667,8 +756,9 @@ mod tests {
                 [],
             )
             .unwrap();
-        assert_eq!(store.enqueue_due_refreshes(500, 10).unwrap(), 1);
-        assert_eq!(store.enqueue_due_refreshes(500, 10).unwrap(), 0);
+        let caps = FrontierCaps::default();
+        assert_eq!(store.enqueue_due_refreshes(500, 10, &caps).unwrap(), 1);
+        assert_eq!(store.enqueue_due_refreshes(500, 10, &caps).unwrap(), 0);
         let leases = store.lease_due(500_000, 5).unwrap();
         assert_eq!(leases.len(), 1);
         let lease = &leases[0];
@@ -740,11 +830,14 @@ mod tests {
         assert!(store.has_pending(0).unwrap());
         assert!(store.next_due_ms().unwrap().unwrap() <= 0);
         let lease = store.lease_due(10_000, 5).unwrap().remove(0);
-        // /1 is in flight until 610 s; /2 waits for the 2 s host delay.
-        assert_eq!(store.next_due_ms().unwrap(), Some(12_000));
+        // /1 is in flight until 610 s and a host runs one request at a time, so /2 is due no
+        // earlier than that expiry (a `complete` would free the host sooner).
+        assert_eq!(store.next_due_ms().unwrap(), Some(610_000));
         store.host_done("a.com", 10_000, false, Some(300)).unwrap();
-        assert_eq!(store.next_due_ms().unwrap(), Some(300_000));
+        assert_eq!(store.next_due_ms().unwrap(), Some(610_000));
+        // Completing /1 releases the host: /2 waits only for the back-off (300 s).
         store.complete(&lease.url).unwrap();
+        assert_eq!(store.next_due_ms().unwrap(), Some(300_000));
         store
             .conn()
             .execute("DELETE FROM frontier WHERE url = 'https://a.com/2'", [])
@@ -786,11 +879,163 @@ mod tests {
         add_doc(&mut store, "https://other.com/c", 1_000_000);
         add(&mut store, "https://example.com/queued", 20, 0);
         add(&mut store, "https://example.com/a", priority::EXPLICIT, 0);
+        add_doc(&mut store, "https://notexample.com/z", 1_000_000);
         assert_eq!(store.domain_page_count("example.com").unwrap(), 3);
+        assert_eq!(store.domain_page_count("notexample.com").unwrap(), 1);
         assert_eq!(store.domain_page_count("other.com").unwrap(), 1);
 
         assert!(store.remove_domain("EXAMPLE.com").unwrap());
         assert!(!store.remove_domain("example.com").unwrap());
+    }
+
+    #[test]
+    fn live_lease_blocks_its_host_only() {
+        let (_d, mut store) = open_store();
+        add(&mut store, "https://a.com/1", 50, 0);
+        add(&mut store, "https://a.com/2", 40, 0);
+        let first = store.lease_due(10_000, 5).unwrap();
+        assert_eq!(first[0].url.as_str(), "https://a.com/1");
+        add(&mut store, "https://b.com/1", 10, 0);
+        // a.com's delay has long elapsed but /1 is still in flight.
+        let later = store.lease_due(100_000, 5).unwrap();
+        let urls: Vec<_> = later.iter().map(|l| l.url.as_str()).collect();
+        assert_eq!(urls, ["https://b.com/1"]);
+        // Once the lease expires the host is free again.
+        let urls: Vec<_> = store.lease_due(611_000, 5).unwrap();
+        assert!(urls.iter().any(|l| l.host == "a.com"));
+    }
+
+    #[test]
+    fn host_done_then_next_row_leasable_after_delay() {
+        let (_d, mut store) = open_store();
+        add(&mut store, "https://a.com/1", 50, 0);
+        add(&mut store, "https://a.com/2", 40, 0);
+        let lease = store.lease_due(10_000, 5).unwrap().remove(0);
+        store.complete(&lease.url).unwrap();
+        store.host_done("a.com", 10_500, true, None).unwrap();
+        assert!(store.lease_due(12_499, 5).unwrap().is_empty());
+        let next = store.lease_due(12_500, 5).unwrap();
+        assert_eq!(next[0].url.as_str(), "https://a.com/2");
+    }
+
+    #[test]
+    fn reenqueue_does_not_clear_defer_delay() {
+        let (_d, mut store) = open_store();
+        add(&mut store, "https://a.com/1", 20, 0);
+        let lease = store.lease_due(1_000_000, 5).unwrap().remove(0);
+        store.defer(&lease.url, 5_000).unwrap();
+        // Re-discovery raises priority but must not pull not_before forward.
+        assert_eq!(
+            add(&mut store, "https://a.com/1", 60, 2_000),
+            EnqueueResult::Updated
+        );
+        assert!(store.lease_due(3_000_000, 5).unwrap().is_empty());
+        let leases = store.lease_due(5_000_000, 5).unwrap();
+        assert_eq!(leases[0].priority, 60);
+    }
+
+    #[test]
+    fn expired_lease_takeover_counts_attempt() {
+        let (_d, mut store) = open_store();
+        add(&mut store, "https://a.com/1", 20, 0);
+        store.set_host_delay("a.com", 0).unwrap();
+        store.lease_due(1_000_000, 5).unwrap();
+        assert_eq!(store.frontier_list(1_000, 5).unwrap()[0].attempts, 0);
+        assert_eq!(store.lease_due(1_601_000, 5).unwrap().len(), 1);
+        assert_eq!(store.frontier_list(1_602, 5).unwrap()[0].attempts, 1);
+    }
+
+    #[test]
+    fn refreshes_respect_caps() {
+        let (_d, mut store) = open_store();
+        for url in [
+            "https://a.com/1",
+            "https://a.com/2",
+            "https://a.com/3",
+            "https://b.com/1",
+        ] {
+            add_doc(&mut store, url, 100);
+        }
+        let caps = FrontierCaps {
+            max_total: 3,
+            max_per_host: 2,
+        };
+        // a.com stops at 2; b.com fits; the total of 3 is then reached.
+        assert_eq!(store.enqueue_due_refreshes(500, 10, &caps).unwrap(), 3);
+        assert_eq!(store.frontier_stats(500).unwrap().queued, 3);
+        let caps = FrontierCaps {
+            max_total: 100,
+            max_per_host: 100,
+        };
+        assert_eq!(store.enqueue_due_refreshes(500, 10, &caps).unwrap(), 1);
+    }
+
+    #[test]
+    fn approve_domain_normalizes_and_rejects_garbage() {
+        let (_d, mut store) = open_store();
+        let d = |domain: &str| ApprovedDomain {
+            domain: domain.to_owned(),
+            max_pages: 5,
+            max_depth: 1,
+        };
+        for input in [
+            "https://Docs.Example.com:8443/a/b?q=1",
+            "docs.example.com./x",
+            " DOCS.example.com ",
+        ] {
+            store.approve_domain(&d(input), 0).unwrap();
+        }
+        let all = store.approved_domains().unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].domain, "docs.example.com");
+        for bad in [
+            "",
+            "   ",
+            "a b",
+            "ftp://example.com",
+            "https://u:p@example.com/",
+            "http://",
+        ] {
+            assert!(
+                matches!(
+                    store.approve_domain(&d(bad), 0),
+                    Err(DomainError::Invalid(_))
+                ),
+                "{bad:?}"
+            );
+        }
+        assert!(store.remove_domain("https://docs.example.com/").unwrap());
+    }
+
+    #[test]
+    fn concurrent_connections_lease_disjoint_sets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db");
+        let mut a = Store::open(&path).unwrap();
+        let b = Store::open(&path).unwrap();
+        for i in 0..8 {
+            add(&mut a, &format!("https://h{i}.com/x"), 20, 0);
+        }
+        let lease = |mut s: Store| {
+            std::thread::spawn(move || {
+                let mut got = Vec::new();
+                for _ in 0..4 {
+                    got.extend(s.lease_due(10_000, 2).unwrap().into_iter().map(|l| l.url));
+                }
+                got
+            })
+        };
+        let (ta, tb) = (lease(a), lease(b));
+        let (got_a, got_b) = (ta.join().unwrap(), tb.join().unwrap());
+        let mut all: Vec<_> = got_a.iter().chain(&got_b).collect();
+        all.sort();
+        let total = all.len();
+        all.dedup();
+        assert_eq!(
+            (total, all.len()),
+            (8, 8),
+            "a row was leased twice or missed"
+        );
     }
 
     #[test]
