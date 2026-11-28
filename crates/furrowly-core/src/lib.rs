@@ -1,6 +1,7 @@
 //! Core library for Furrowly.
 
 pub mod chunk;
+pub mod cjk;
 pub mod config;
 pub mod engine;
 pub mod extract;
