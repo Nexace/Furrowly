@@ -7,8 +7,8 @@ Measured on the final Phase 1 code (after the whole-branch fix wave). Rerun `scr
 | Machine | Apple M5, 16 GB RAM |
 | OS | macOS 27.2.1 |
 | Rust | rustc 1.99.0 |
-| Build | `cargo build --release` (`lto = true`, `codegen-units = 1`, `opt-level = "s"`, `strip = true`, `panic = "abort"`) |
-| Index for query benchmark | 1,000 generated documents, 400–1,500 words each, fixed-seed 5,000-word vocabulary, 20 fixed queries |
+| Build | `cargo build --release` (`lto = true`, `codegen-units = 1`, `opt-level = "s"`, `strip = true`; unwinding panics) |
+| Index for query benchmark | 1,000 generated documents, 400–1,500 words each, fixed-seed 5,000-word vocabulary, 22 fixed queries |
 
 ## Results
 
