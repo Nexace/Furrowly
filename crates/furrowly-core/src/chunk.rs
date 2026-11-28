@@ -1,0 +1,191 @@
+//! Passage chunking for retrieval.
+
+/// Preferred passage length in words.
+pub const TARGET_WORDS: usize = 150;
+/// Hard cap on passage length in words.
+pub const MAX_WORDS: usize = 300;
+
+/// Split `text` into non-overlapping passages of at most [`MAX_WORDS`] words,
+/// preferring paragraph boundaries up to [`TARGET_WORDS`], then sentence
+/// boundaries, then a hard split. Every word is kept, in order.
+pub fn chunk(text: &str) -> Vec<String> {
+    let mut passages = Vec::new();
+    let mut current = String::new();
+    let mut current_words = 0;
+
+    for paragraph in paragraphs(text) {
+        for piece in split_long_paragraph(&paragraph) {
+            let words = piece.split_whitespace().count();
+            if current_words > 0 && current_words + words > TARGET_WORDS {
+                passages.push(std::mem::take(&mut current));
+                current_words = 0;
+            }
+            if !current.is_empty() {
+                current.push(' ');
+            }
+            current.push_str(&piece);
+            current_words += words;
+        }
+    }
+    if !current.is_empty() {
+        passages.push(current);
+    }
+    passages
+}
+
+/// Paragraphs are runs of non-blank lines; a blank (or whitespace-only) line
+/// ends a paragraph. Line breaks inside a paragraph become single spaces.
+fn paragraphs(text: &str) -> Vec<String> {
+    let mut paragraphs = Vec::new();
+    let mut lines: Vec<&str> = Vec::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            push_paragraph(&mut paragraphs, &mut lines);
+        } else {
+            lines.push(line.trim());
+        }
+    }
+    push_paragraph(&mut paragraphs, &mut lines);
+    paragraphs
+}
+
+fn push_paragraph(paragraphs: &mut Vec<String>, lines: &mut Vec<&str>) {
+    if !lines.is_empty() {
+        paragraphs.push(lines.join(" "));
+        lines.clear();
+    }
+}
+
+fn split_long_paragraph(paragraph: &str) -> Vec<String> {
+    let tokens: Vec<&str> = paragraph.split_whitespace().collect();
+    if tokens.len() <= MAX_WORDS {
+        return vec![paragraph.to_owned()];
+    }
+
+    let mut sentences: Vec<Vec<&str>> = Vec::new();
+    let mut sentence: Vec<&str> = Vec::new();
+    for token in tokens {
+        sentence.push(token);
+        if ends_sentence(token) {
+            sentences.push(std::mem::take(&mut sentence));
+        }
+    }
+    if !sentence.is_empty() {
+        sentences.push(sentence);
+    }
+
+    let mut pieces = Vec::new();
+    let mut piece: Vec<&str> = Vec::new();
+    for sentence in sentences {
+        if sentence.len() > MAX_WORDS {
+            push_piece(&mut pieces, &mut piece);
+            pieces.extend(sentence.chunks(MAX_WORDS).map(|part| part.join(" ")));
+            continue;
+        }
+        if !piece.is_empty() && piece.len() + sentence.len() > TARGET_WORDS {
+            push_piece(&mut pieces, &mut piece);
+        }
+        piece.extend(sentence);
+    }
+    push_piece(&mut pieces, &mut piece);
+    pieces
+}
+
+fn push_piece(pieces: &mut Vec<String>, piece: &mut Vec<&str>) {
+    if !piece.is_empty() {
+        pieces.push(std::mem::take(piece).join(" "));
+    }
+}
+
+fn ends_sentence(token: &str) -> bool {
+    let trimmed = token.trim_end_matches(|c: char| "\"'”’)]".contains(c));
+    matches!(trimmed.chars().next_back(), Some('.' | '?' | '!'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn numbered_words(count: usize, start: usize) -> String {
+        (start..start + count)
+            .map(|i| format!("w{i}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn word_count(text: &str) -> usize {
+        text.split_whitespace().count()
+    }
+
+    #[test]
+    fn short_text_is_one_passage() {
+        assert_eq!(chunk("one two three"), ["one two three"]);
+    }
+
+    #[test]
+    fn empty_text_is_no_passages() {
+        assert!(chunk("").is_empty());
+        assert!(chunk("  \n\n ").is_empty());
+    }
+
+    #[test]
+    fn keeps_paragraphs_together_up_to_target() {
+        let text = (0..3)
+            .map(|i| numbered_words(40, i * 40))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let chunks = chunk(&text);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(word_count(&chunks[0]), 120);
+    }
+
+    #[test]
+    fn splits_long_paragraph_at_sentence_boundary() {
+        let terminators = ['.', '?', '!'];
+        let text = (0..70)
+            .map(|s| format!("{}{}", numbered_words(10, s * 10), terminators[s % 3]))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let chunks = chunk(&text);
+        assert!(chunks.len() > 1);
+        for passage in &chunks {
+            assert!(word_count(passage) <= MAX_WORDS);
+            assert!(
+                matches!(passage.chars().next_back(), Some('.' | '?' | '!')),
+                "passage does not end at a sentence boundary: {passage}"
+            );
+        }
+        assert_eq!(chunks.iter().map(|p| word_count(p)).sum::<usize>(), 700);
+    }
+
+    #[test]
+    fn no_passage_exceeds_max_words() {
+        let text = numbered_words(2000, 0);
+        let chunks = chunk(&text);
+        assert!(chunks.len() > 1);
+        assert!(chunks.iter().all(|p| word_count(p) <= MAX_WORDS));
+        assert_eq!(chunks.iter().map(|p| word_count(p)).sum::<usize>(), 2000);
+    }
+
+    #[test]
+    fn preserves_all_words_in_order() {
+        let text = [
+            numbered_words(40, 0),
+            numbered_words(40, 40),
+            numbered_words(40, 80),
+            numbered_words(700, 120),
+            numbered_words(2000, 820),
+        ]
+        .join("\n\n");
+
+        let chunks = chunk(&text);
+        let expected: Vec<&str> = text.split_whitespace().collect();
+        let actual: Vec<&str> = chunks
+            .iter()
+            .flat_map(|passage| passage.split_whitespace())
+            .collect();
+        assert_eq!(actual, expected);
+        assert!(chunks.len() > 1);
+        assert!(chunks.iter().all(|p| word_count(p) <= MAX_WORDS));
+    }
+}
