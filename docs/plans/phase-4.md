@@ -2,6 +2,8 @@
 
 > **Assumes Phases 1–3 are merged; re-check interfaces against the code before executing.** Phase 2 and 3 interfaces used here are listed under "Interfaces from Phases 2–3" with their owning task in `docs/plans/phase-2.md` / `phase-3.md`.
 
+> **Phase 6 runs before this phase** (`docs/plans/phase-6.md`): it owns `crates/furrowly-http` (router, Host/Origin/token guard, port `api.port` = 47615, token `api_token` in `credentials.toml` instead of `<data_dir>/http.token`), so Task 9's loopback endpoint mounts Phase 6's `furrowly_http::router` instead of building its own, and this phase's migration step number shifts by the one step Phase 6 adds.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Everyday human search on the Furrowly core: a signed SwiftUI app on macOS, a Tauri app on Windows and Linux, a loopback search page that can be the browser's default search engine, launcher integrations and an optional browser extension, all talking to one on-demand core over a versioned local API.
