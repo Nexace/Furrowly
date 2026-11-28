@@ -160,8 +160,9 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<PackManifest, PackError> {
     if version != u64::from(FORMAT_VERSION) {
         return Err(malformed(format!("unknown format_version {version}")));
     }
+    // Re-parse the bytes (not `value`) so duplicate keys are rejected instead of collapsed.
     let m: PackManifest =
-        serde_json::from_value(value).map_err(|e| malformed(format!("manifest: {e}")))?;
+        serde_json::from_slice(bytes).map_err(|e| malformed(format!("manifest: {e}")))?;
     validate_manifest(&m)?;
     Ok(m)
 }
