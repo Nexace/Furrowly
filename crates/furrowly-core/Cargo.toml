@@ -23,6 +23,11 @@ toml = "0.9"
 url = { version = "2", features = ["serde"] }
 
 [dev-dependencies]
+criterion = "0.5"
 insta = "1.49.0"
 tempfile = "3"
 wiremock = "0.6"
+
+[[bench]]
+name = "local_search"
+harness = false
