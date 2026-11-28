@@ -17,6 +17,7 @@ pub mod provider;
 pub mod robots;
 pub mod schedule;
 mod schema;
+pub mod secrets;
 pub mod snapshots;
 pub mod store;
 pub mod urlnorm;
