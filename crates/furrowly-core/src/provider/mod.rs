@@ -70,9 +70,19 @@ impl Provider {
         client: reqwest::Client,
         ddg_min_interval: Duration,
     ) -> Provider {
+        Self::from_config_with_ddg_base(cfg, client, ddg_min_interval, DUCKDUCKGO_BASE)
+    }
+
+    /// Like [`Provider::from_config`] with a different DuckDuckGo base URL (tests).
+    pub fn from_config_with_ddg_base(
+        cfg: &ProviderConfig,
+        client: reqwest::Client,
+        ddg_min_interval: Duration,
+        ddg_base: &str,
+    ) -> Provider {
         match cfg {
             ProviderConfig::DuckDuckGo => {
-                Provider::DuckDuckGo(DuckDuckGo::new(client, DUCKDUCKGO_BASE, ddg_min_interval))
+                Provider::DuckDuckGo(DuckDuckGo::new(client, ddg_base, ddg_min_interval))
             }
             ProviderConfig::Searxng { base_url } => {
                 Provider::Searxng(Searxng::new(searxng::trusted_client(), base_url.clone()))

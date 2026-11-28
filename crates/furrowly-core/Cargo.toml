@@ -16,6 +16,7 @@ rusqlite = { version = "0.40.2", features = ["bundled"] }
 scraper = "0.29"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+texting_robots = "0.2.2"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
 toml = "0.9"

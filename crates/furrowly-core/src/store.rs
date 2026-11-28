@@ -64,6 +64,7 @@ pub struct NewDocument {
 }
 
 /// Counts and disk use for the index.
+#[derive(Debug, serde::Serialize)]
 pub struct IndexStatus {
     pub documents: u64,
     pub passages: u64,

@@ -16,7 +16,7 @@ pub struct LocalHit {
 }
 
 /// A matching passage, largest score first.
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize)]
 pub struct PassageHit {
     pub url: Url,
     pub title: String,
