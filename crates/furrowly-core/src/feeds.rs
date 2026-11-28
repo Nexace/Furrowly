@@ -83,18 +83,29 @@ pub fn parse_sitemap(bytes: &[u8]) -> Result<Sitemap, FeedError> {
     let (mut urls, mut children) = (Vec::new(), Vec::new());
     let (mut field, mut text) = (Field::None, String::new());
     let (mut loc, mut lastmod): (Option<Url>, Option<i64>) = (None, None);
+    // `loc`/`lastmod` count only as direct children of `url`/`sitemap`: `image:loc` and
+    // `video:thumbnail_loc`-style extension elements nest deeper and must not override them.
+    let (mut depth, mut entry_depth) = (0usize, usize::MAX);
     loop {
         match reader
             .read_event_into(&mut buf)
             .map_err(|e| FeedError::Parse(e.to_string()))?
         {
-            Event::Start(e) => match e.local_name().as_ref() {
-                "urlset" => seen_root = true,
-                "sitemapindex" => (seen_root, is_index) = (true, true),
-                "loc" => (field, text) = (Field::Loc, String::new()),
-                "lastmod" => (field, text) = (Field::Lastmod, String::new()),
-                _ => {}
-            },
+            Event::Start(e) => {
+                depth += 1;
+                match e.local_name().as_ref() {
+                    "urlset" => seen_root = true,
+                    "sitemapindex" => (seen_root, is_index) = (true, true),
+                    "url" | "sitemap" => entry_depth = depth,
+                    "loc" if depth == entry_depth.saturating_add(1) => {
+                        (field, text) = (Field::Loc, String::new());
+                    }
+                    "lastmod" if depth == entry_depth.saturating_add(1) => {
+                        (field, text) = (Field::Lastmod, String::new());
+                    }
+                    _ => {}
+                }
+            }
             Event::Text(t) if field != Field::None => text.push_str(&t.xml10_content()),
             Event::CData(t) if field != Field::None => text.push_str(&t.xml10_content()),
             // Only char refs and the five predefined entities; DTD-declared entities are ignored.
@@ -107,30 +118,34 @@ pub fn parse_sitemap(bytes: &[u8]) -> Result<Sitemap, FeedError> {
                     text.push_str(s);
                 }
             }
-            Event::End(e) => match e.local_name().as_ref() {
-                "loc" => {
-                    loc = http_url(text.trim(), None);
-                    field = Field::None;
-                }
-                "lastmod" => {
-                    lastmod = parse_lastmod(text.trim());
-                    field = Field::None;
-                }
-                "url" | "sitemap" => {
-                    let (l, m) = (loc.take(), lastmod.take());
-                    if let Some(url) = l {
-                        if is_index {
-                            children.push(url);
-                        } else {
-                            urls.push(SitemapUrl { url, lastmod: m });
+            Event::End(e) => {
+                depth = depth.saturating_sub(1);
+                match e.local_name().as_ref() {
+                    "loc" if field == Field::Loc => {
+                        loc = http_url(text.trim(), None);
+                        field = Field::None;
+                    }
+                    "lastmod" if field == Field::Lastmod => {
+                        lastmod = parse_lastmod(text.trim());
+                        field = Field::None;
+                    }
+                    "url" | "sitemap" => {
+                        entry_depth = usize::MAX;
+                        let (l, m) = (loc.take(), lastmod.take());
+                        if let Some(url) = l {
+                            if is_index {
+                                children.push(url);
+                            } else {
+                                urls.push(SitemapUrl { url, lastmod: m });
+                            }
+                        }
+                        if urls.len() >= MAX_SITEMAP_URLS || children.len() >= MAX_SITEMAP_URLS {
+                            break;
                         }
                     }
-                    if urls.len() >= MAX_SITEMAP_URLS || children.len() >= MAX_SITEMAP_URLS {
-                        break;
-                    }
+                    _ => {}
                 }
-                _ => {}
-            },
+            }
             Event::Eof => break,
             _ => {}
         }
@@ -340,6 +355,17 @@ mod tests {
             panic!()
         };
         assert_eq!(u.len(), MAX_SITEMAP_URLS);
+    }
+
+    #[test]
+    fn image_loc_does_not_override_page_loc() {
+        let xml = br#"<urlset xmlns:image="http://www.google.com/schemas/sitemap-image/1.1"><url><loc>https://a.com/page</loc><image:image><image:loc>https://a.com/pic.jpg</image:loc></image:image><lastmod>2025-03-01</lastmod></url></urlset>"#;
+        let Sitemap::UrlSet(urls) = parse_sitemap(xml).unwrap() else {
+            panic!("expected urlset");
+        };
+        assert_eq!(urls.len(), 1);
+        assert_eq!(urls[0].url.as_str(), "https://a.com/page");
+        assert_eq!(urls[0].lastmod, Some(1_740_787_200));
     }
 
     #[test]
