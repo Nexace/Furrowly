@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use furrowly_core::engine::{Changes, Engine, EngineError, IndexOutcome, Mode};
 use furrowly_core::local::est_tokens;
+use furrowly_core::pack::PackError;
 use furrowly_core::urlnorm::Url;
 use furrowly_core::urlpolicy::has_credentials;
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -440,6 +441,10 @@ fn public_message(error: &EngineError) -> String {
         | EngineError::Docs(_)
         | EngineError::HistoryDisabled => error.to_string(),
         EngineError::Worker(_) => "the page content could not be processed".to_owned(),
+        // The I/O, store and exists variants carry local paths and OS messages.
+        EngineError::Pack(PackError::Io(_) | PackError::Exists(_)) => "internal error".to_owned(),
+        EngineError::Pack(PackError::Store(_)) => "index storage error".to_owned(),
+        EngineError::Pack(_) => error.to_string(),
         EngineError::Store(_) | EngineError::Poisoned => "index storage error".to_owned(),
         EngineError::Config(_)
         | EngineError::Io(_)
@@ -768,6 +773,14 @@ mod tests {
             std::io::Error::other("/Users/me/secret/path"),
         ));
         assert_eq!(public_message(&store), "index storage error");
+        let pack_io = EngineError::Pack(PackError::Io("/Users/me/out.fpack.tmp".into()));
+        assert_eq!(public_message(&pack_io), "internal error");
+        let exists = EngineError::Pack(PackError::Exists("/Users/me/out.fpack".into()));
+        assert_eq!(public_message(&exists), "internal error");
+        assert_eq!(
+            public_message(&EngineError::Pack(PackError::NotAPack)),
+            "pack error: not a Furrowly pack"
+        );
         let long = EngineError::Unsupported("a\nb".repeat(500));
         let message = public_message(&long);
         assert!(message.chars().count() <= 300 && !message.contains('\n'));

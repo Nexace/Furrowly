@@ -25,6 +25,7 @@ use crate::imports::raindrop_api::fetch_raindrop;
 use crate::imports::{ImportError, ImportItem, ImportKind};
 use crate::local::{self, PassageHit};
 use crate::merge::{Origin, SearchResult, rrf_merge};
+use crate::pack::PackError;
 use crate::poller::FeedKind;
 use crate::prefs::{Prefs, RuleAction, Topic, apply_ranking};
 use crate::provider::{Provider, ProviderChain, ProviderError};
@@ -85,6 +86,8 @@ pub enum EngineError {
     Domain(#[from] DomainError),
     #[error("docs error: {0}")]
     Docs(#[from] DocsError),
+    #[error("pack error: {0}")]
+    Pack(#[from] PackError),
     #[error("browser history import is disabled (set imports.allow_history = true)")]
     HistoryDisabled,
     #[error("unsupported: {0}")]
