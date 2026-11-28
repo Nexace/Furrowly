@@ -137,6 +137,15 @@ pub enum FetchOutcome {
     },
 }
 
+/// A binary body from [`Fetcher::fetch_bytes`]; `content_type` is lowercased, without
+/// parameters, and empty when the header is missing.
+#[derive(Debug, Clone)]
+pub struct BytesResponse {
+    pub final_url: Url,
+    pub content_type: String,
+    pub body: Vec<u8>,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum FetchError {
     #[error("blocked: {0}")]
@@ -300,18 +309,64 @@ impl Fetcher {
         self.fetch_inner(url, opts, true).await
     }
 
-    async fn fetch_inner(
+    /// Any body, verbatim (no content-type filter, no charset decoding), through the same
+    /// guarded client and redirect policy as [`Fetcher::fetch`]; at most `max_bytes`
+    /// (decoded) bytes, else `TooLarge`.
+    pub async fn fetch_bytes(
         &self,
         url: &Url,
-        opts: &FetchOptions,
-        allow_pdf: bool,
-    ) -> Result<FetchOutcome, FetchError> {
+        max_bytes: usize,
+    ) -> Result<BytesResponse, FetchError> {
+        let url = self.guarded_url(url)?;
+        let mut resp = self.client.get(url).send().await.map_err(map_err)?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(FetchError::Http(status.as_u16()));
+        }
+        let final_url = resp.url().clone();
+        let content_type = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map_or_else(String::new, |h| parse_content_type(h).0);
+        if resp.content_length().is_some_and(|n| n > max_bytes as u64) {
+            return Err(FetchError::TooLarge { bytes_read: 0 });
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(map_err)? {
+            let total = body.len() + chunk.len();
+            if total > max_bytes {
+                return Err(FetchError::TooLarge {
+                    bytes_read: total as u64,
+                });
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(BytesResponse {
+            final_url,
+            content_type,
+            body,
+        })
+    }
+
+    /// `url` without embedded credentials, after the initial-URL SSRF check.
+    fn guarded_url(&self, url: &Url) -> Result<Url, FetchError> {
         let mut url = url.clone();
         // Never send credentials embedded in a URL (reqwest would turn them into Basic auth).
         // Both setters only fail for hostless URLs, which check_target rejects.
         let _ = url.set_username("");
         let _ = url.set_password(None);
         check_target(&url, self.limits.allow_private).map_err(|b| FetchError::Blocked(b.0))?;
+        Ok(url)
+    }
+
+    async fn fetch_inner(
+        &self,
+        url: &Url,
+        opts: &FetchOptions,
+        allow_pdf: bool,
+    ) -> Result<FetchOutcome, FetchError> {
+        let url = self.guarded_url(url)?;
 
         let request_origin = url.origin();
         let mut req = self.client.get(url).header(

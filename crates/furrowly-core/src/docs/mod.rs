@@ -5,6 +5,7 @@ pub mod crates_index;
 use std::fmt;
 use std::str::FromStr;
 
+use crate::archive::ArchiveError;
 use crate::fetch::FetchError;
 
 /// Package registry an ecosystem names.
@@ -85,6 +86,8 @@ pub enum DocsError {
     Parse(String),
     #[error(transparent)]
     Fetch(#[from] FetchError),
+    #[error(transparent)]
+    Archive(#[from] ArchiveError),
 }
 
 /// Registry endpoints, overridable for tests.

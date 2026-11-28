@@ -846,3 +846,112 @@ async fn retry_after_is_clamped_to_a_day() {
         "{err:?}"
     );
 }
+
+#[tokio::test]
+async fn fetch_bytes_returns_binary() {
+    let body: Vec<u8> = vec![0x28, 0xB5, 0x2F, 0xFD, 0x00, 0xFF, 0x80, 0x0A];
+    let server =
+        serve(ResponseTemplate::new(200).set_body_raw(body.clone(), "application/zstd")).await;
+    let resp = test_fetcher()
+        .fetch_bytes(&url(&server, "/a.json.zst"), 1024)
+        .await
+        .expect("fetch_bytes");
+    assert_eq!(resp.body, body);
+    assert_eq!(resp.content_type, "application/zstd");
+    assert_eq!(resp.final_url, url(&server, "/a.json.zst"));
+}
+
+#[tokio::test]
+async fn fetch_bytes_respects_cap() {
+    let server = serve(
+        ResponseTemplate::new(200).set_body_raw(vec![1u8; 2 * 1024 * 1024], "application/gzip"),
+    )
+    .await;
+    let err = test_fetcher()
+        .fetch_bytes(&url(&server, "/"), 1024 * 1024)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, FetchError::TooLarge { .. }), "{err:?}");
+}
+
+#[tokio::test]
+async fn fetch_bytes_respects_cap_without_content_length() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
+                      Transfer-Encoding: chunked\r\n\r\n",
+                )
+                .await;
+            let chunk = vec![b'a'; 64 * 1024];
+            for _ in 0..40 {
+                let _ = sock
+                    .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
+                    .await;
+                let _ = sock.write_all(&chunk).await;
+                let _ = sock.write_all(b"\r\n").await;
+            }
+            let _ = sock.write_all(b"0\r\n\r\n").await;
+        }
+    });
+    let target = Url::parse(&format!("http://{addr}/")).expect("url");
+    let err = test_fetcher()
+        .fetch_bytes(&target, 1024 * 1024)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, FetchError::TooLarge { .. }), "{err:?}");
+}
+
+#[tokio::test]
+async fn fetch_bytes_404_is_http_error() {
+    let server = serve(ResponseTemplate::new(404)).await;
+    let err = test_fetcher()
+        .fetch_bytes(&url(&server, "/missing"), 1024)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, FetchError::Http(404)), "{err:?}");
+}
+
+#[tokio::test]
+async fn fetch_bytes_keeps_ssrf_guard() {
+    let server = serve(ResponseTemplate::new(200).set_body_raw("ok", "application/zstd")).await;
+    let port = server.address().port();
+    let fetcher = Fetcher::new(FetchLimits::default()).expect("fetcher");
+    for target in [
+        format!("http://127.0.0.1:{port}/"),
+        format!("http://localhost:{port}/"),
+    ] {
+        let target = Url::parse(&target).expect("url");
+        let err = fetcher.fetch_bytes(&target, 1024).await.unwrap_err();
+        assert!(matches!(err, FetchError::Blocked(_)), "{target}: {err:?}");
+    }
+    assert!(
+        server
+            .received_requests()
+            .await
+            .expect("recorded")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn fetch_bytes_refuses_redirect_to_non_http_scheme() {
+    let server =
+        serve(ResponseTemplate::new(302).insert_header("Location", "file:///etc/passwd")).await;
+    let err = test_fetcher()
+        .fetch_bytes(&url(&server, "/"), 1024)
+        .await
+        .unwrap_err();
+    // Same outcome as `fetch`: the file: Location is never followed.
+    assert!(
+        matches!(err, FetchError::Blocked(_) | FetchError::Http(302)),
+        "{err:?}"
+    );
+    assert_eq!(server.received_requests().await.expect("recorded").len(), 1);
+}
