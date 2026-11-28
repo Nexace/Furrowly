@@ -218,8 +218,16 @@ pub struct IndexStatus {
 }
 
 /// Result of enforcing the storage budget.
+#[derive(Debug, Clone, Serialize)]
 pub struct EvictionReport {
+    /// Documents deleted (retention expiry included).
     pub evicted: u64,
+    /// Snapshot rows deleted (retention pruning included).
+    pub snapshots_evicted: u64,
+    /// Documents removed by the retention knobs.
+    pub expired: u64,
+    /// Bytes of pinned markdown; set only when still over budget.
+    pub pinned_bytes: u64,
     pub db_bytes: u64,
     pub over_budget: bool,
     /// Whether FTS compaction ran (only after evicting something).
@@ -559,48 +567,9 @@ impl Store {
         })
     }
 
+    /// Phase 1 entry point: value-based eviction with the default policy.
     pub fn enforce_budget(&mut self, budget: u64) -> Result<EvictionReport, StoreError> {
-        let mut evicted = 0_u64;
-        let mut compacted = false;
-        loop {
-            if db_bytes(self.conn())? <= budget {
-                break;
-            }
-            let ids = oldest_ids(self.conn(), 50)?;
-            if ids.is_empty() {
-                break;
-            }
-            let tx = self
-                .conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let mut under_budget = false;
-            for id in ids {
-                delete_document(&tx, id)?;
-                evicted += 1;
-                if db_bytes(&tx)? <= budget {
-                    under_budget = true;
-                    break;
-                }
-            }
-            tx.commit()?;
-            if under_budget {
-                break;
-            }
-            compact_fts(self.conn())?;
-            compacted = true;
-        }
-        // Compaction is slow and runs under the caller's lock: only after evicting.
-        if evicted > 0 {
-            compact_fts(self.conn())?;
-            compacted = true;
-        }
-        let db_bytes = db_bytes(self.conn())?;
-        Ok(EvictionReport {
-            evicted,
-            db_bytes,
-            over_budget: db_bytes > budget,
-            compacted,
-        })
+        self.enforce_budget_with(budget, &crate::evict::EvictPolicy::default(), now())
     }
 
     pub(crate) fn conn(&self) -> &Connection {
@@ -613,7 +582,7 @@ impl Store {
     }
 }
 
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| {
@@ -622,7 +591,7 @@ fn now() -> i64 {
 }
 
 /// Used pages: allocated pages minus the freelist.
-fn db_bytes(conn: &Connection) -> Result<u64, StoreError> {
+pub(crate) fn db_bytes(conn: &Connection) -> Result<u64, StoreError> {
     let page_count: i64 = conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
     let freelist: i64 = conn.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
     let page_size: i64 = conn.query_row("PRAGMA page_size", [], |row| row.get(0))?;
@@ -630,20 +599,12 @@ fn db_bytes(conn: &Connection) -> Result<u64, StoreError> {
 }
 
 /// Contentless FTS5 keeps deleted rows allocated until its segments are merged.
-fn compact_fts(conn: &Connection) -> Result<(), StoreError> {
+pub(crate) fn compact_fts(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(
         "INSERT INTO passages_fts(passages_fts) VALUES('optimize');
          PRAGMA incremental_vacuum;",
     )?;
     Ok(())
-}
-
-fn oldest_ids(conn: &Connection, limit: i64) -> Result<Vec<i64>, StoreError> {
-    let mut stmt = conn.prepare("SELECT id FROM documents ORDER BY last_accessed, id LIMIT ?1")?;
-    let ids = stmt
-        .query_map([limit], |row| row.get(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(ids)
 }
 
 fn passage_rows(conn: &Connection, doc_id: i64) -> Result<Vec<(i64, String)>, StoreError> {
