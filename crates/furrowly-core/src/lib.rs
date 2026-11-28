@@ -13,3 +13,4 @@ pub mod robots;
 mod schema;
 pub mod store;
 pub mod urlnorm;
+pub mod urlpolicy;
