@@ -65,6 +65,17 @@ impl DuckDuckGo {
                 .ok()
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok())
                 .unwrap_or_default();
+            // Bound untrusted values: a corrupt file or a clock jump must not lock us out forever.
+            let max_secs = MAX_BACKOFF.as_secs();
+            state.backoff_secs = state.backoff_secs.min(max_secs);
+            let now = now_ms();
+            if state
+                .blocked_until_ms
+                .is_some_and(|until| until.saturating_sub(now) > max_secs * 1000)
+            {
+                state.blocked_until_ms = None;
+                self.save(state);
+            }
         }
     }
 
@@ -234,7 +245,7 @@ fn next_backoff(current: Duration) -> Duration {
     if current.is_zero() {
         BASE_BACKOFF
     } else {
-        (current * 2).min(MAX_BACKOFF)
+        current.saturating_mul(2).min(MAX_BACKOFF)
     }
 }
 
@@ -462,6 +473,47 @@ mod tests {
         assert!(!results.is_empty());
         // The next write repaired the file.
         assert!(serde_json::from_slice::<State>(&std::fs::read(&file).unwrap()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn far_future_block_is_repaired() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(RESULTS, "text/html"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("ddg_state.json");
+        std::fs::write(&file, br#"{"blocked_until_ms": 4102444800000}"#).unwrap();
+
+        ddg_at(&server, &file, Duration::ZERO)
+            .search("rust", 10)
+            .await
+            .unwrap();
+        let saved: State = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(saved.blocked_until_ms, None);
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn huge_backoff_does_not_panic() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(403))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("ddg_state.json");
+        std::fs::write(&file, format!(r#"{{"backoff_secs": {}}}"#, u64::MAX)).unwrap();
+
+        let result = ddg_at(&server, &file, Duration::ZERO)
+            .search("rust", 10)
+            .await;
+        assert!(matches!(result, Err(ProviderError::Blocked)));
+        let saved: State = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert!(saved.backoff_secs <= MAX_BACKOFF.as_secs());
     }
 
     #[tokio::test]
