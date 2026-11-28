@@ -4,7 +4,9 @@
 //! The generators are pure text builders compiled on every OS so snapshots are
 //! portable; only `install`, `uninstall` and `status` run OS commands.
 
-#![allow(dead_code)] // wired into commands by Task 31
+// The systemd and Task Scheduler generators compile on every OS (portable snapshots) but only
+// the running OS's install path calls them.
+#![allow(dead_code)]
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
