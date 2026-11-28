@@ -2,16 +2,76 @@
 
 pub mod chromium;
 pub mod firefox;
+pub mod github;
 pub mod netscape;
 pub mod pocket;
 pub mod profiles;
 pub mod raindrop;
+pub mod raindrop_api;
 pub mod safari;
 
 use std::path::{Path, PathBuf};
 
 /// Hard cap on items parsed from any single import file.
 pub(crate) const MAX_IMPORT_ITEMS: usize = 200_000;
+
+/// Per-page response body cap for API importers.
+const MAX_PAGE_BYTES: usize = 5 * 1024 * 1024;
+
+/// Sends `req` and returns the capped body of a 2xx response. Errors are redacted:
+/// no URL, header or token text ever reaches them.
+pub(crate) async fn send_capped(req: reqwest::RequestBuilder) -> Result<Vec<u8>, ImportError> {
+    let mut resp = req
+        .send()
+        .await
+        .map_err(|_| ImportError::Io("request failed".to_owned()))?;
+    let status = resp.status().as_u16();
+    let exhausted = resp
+        .headers()
+        .get("x-ratelimit-remaining")
+        .is_some_and(|v| v.as_bytes() == b"0");
+    match status {
+        429 => return Err(ImportError::Http(429)),
+        403 if exhausted => return Err(ImportError::Http(429)),
+        401 | 403 => return Err(ImportError::NotConfigured("token rejected".to_owned())),
+        s if !(200..300).contains(&s) => return Err(ImportError::Http(s)),
+        _ => {}
+    }
+    if resp
+        .content_length()
+        .is_some_and(|n| n > MAX_PAGE_BYTES as u64)
+    {
+        return Err(ImportError::Parse("response too large".to_owned()));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|_| ImportError::Io("response read failed".to_owned()))?
+    {
+        if body.len() + chunk.len() > MAX_PAGE_BYTES {
+            return Err(ImportError::Parse("response too large".to_owned()));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// `base` + `path` with query pairs; the token is never part of the URL.
+pub(crate) fn api_url(
+    base: &url::Url,
+    path: &str,
+    query: &[(&str, String)],
+) -> Result<url::Url, ImportError> {
+    let mut u = url::Url::parse(&format!("{}{path}", base.as_str().trim_end_matches('/')))
+        .map_err(|_| ImportError::Parse("bad base url".to_owned()))?;
+    u.query_pairs_mut().extend_pairs(query);
+    Ok(u)
+}
+
+pub(crate) fn parse_page<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, ImportError> {
+    serde_json::from_slice(body).map_err(|_| ImportError::Parse("invalid response".to_owned()))
+}
 
 /// One imported link. URLs stay as strings; canonicalization is downstream.
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
