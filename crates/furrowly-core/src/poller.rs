@@ -3,6 +3,7 @@
 //! charged to the ledger, even when the allowance is unlimited.
 
 use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -600,7 +601,8 @@ async fn ingest_body(
         Ok(ingest.write(&mut guard, parsed))
     })
     .await
-    .map_err(|error| EngineError::Join(error.to_string()))?
+    // A failed blocking task fails this feed only; it must not abort the run.
+    .unwrap_or(Ok(Err(Failure::Parse)))
 }
 
 async fn defer(
@@ -726,16 +728,22 @@ struct Ingest {
 }
 
 impl Ingest {
-    /// Pure parsing: runs without the store lock.
+    /// Pure parsing: runs without the store lock. A parser panic on a hostile body fails this
+    /// feed (back-off applies) instead of aborting the crawl run.
     fn parse(&self, bytes: &[u8]) -> Result<Parsed, Failure> {
-        match self.kind {
-            FeedKind::Rss => parse_feed(bytes, &self.base)
-                .map(Parsed::Feed)
-                .map_err(|_| Failure::Parse),
-            FeedKind::Sitemap => parse_sitemap(bytes)
-                .map(Parsed::Sitemap)
-                .map_err(|_| Failure::Parse),
-        }
+        std::panic::catch_unwind(AssertUnwindSafe(|| {
+            #[cfg(test)]
+            assert!(!bytes.starts_with(b"<!--panic-->"), "test parser panic");
+            match self.kind {
+                FeedKind::Rss => parse_feed(bytes, &self.base)
+                    .map(Parsed::Feed)
+                    .map_err(|_| Failure::Parse),
+                FeedKind::Sitemap => parse_sitemap(bytes)
+                    .map(Parsed::Sitemap)
+                    .map_err(|_| Failure::Parse),
+            }
+        }))
+        .unwrap_or(Err(Failure::Parse))
     }
 
     fn write(&self, store: &mut Store, parsed: Parsed) -> Result<Tally, Failure> {
@@ -940,5 +948,76 @@ mod tests {
         assert!(same_site(&base, &sub, Some(&domain)));
         assert!(!same_site(&base, &other, Some(&domain)));
         assert!(!same_site(&base, &port, Some(&domain)));
+    }
+
+    #[tokio::test]
+    async fn parser_panic_fails_that_feed_and_the_run_continues() {
+        use crate::fetch::{FetchLimits, Fetcher};
+        use crate::schedule::ManualClock;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const NOW: i64 = 1_700_000_000;
+        let rss = |link: &str| {
+            format!(
+                "<?xml version=\"1.0\"?><rss version=\"2.0\"><channel><title>f</title>\
+                 <link>http://x.test/</link><description>d</description><item><title>t</title>\
+                 <link>{link}</link></item></channel></rss>"
+            )
+        };
+        let server = MockServer::start().await;
+        for (p, body) in [
+            ("/a.xml", format!("<!--panic-->{}", rss("http://x.test/1"))),
+            ("/b.xml", rss("http://x.test/2")),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(p))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(body, "application/xml"))
+                .mount(&server)
+                .await;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("db.sqlite")).unwrap();
+        let prefs = store.load_prefs(false).unwrap();
+        let store = Arc::new(Mutex::new(store));
+        let urls: Vec<Url> = ["/a.xml", "/b.xml"]
+            .iter()
+            .map(|p| Url::parse(&format!("{}{p}", server.uri())).unwrap())
+            .collect();
+        for url in &urls {
+            store
+                .lock()
+                .unwrap()
+                .add_feed(url, FeedKind::Rss, NOW)
+                .unwrap();
+        }
+        let fetcher = Fetcher::new(FetchLimits {
+            allow_private: true,
+            timeout: Duration::from_secs(5),
+            ..FetchLimits::default()
+        })
+        .unwrap();
+        let robots = RobotsCache::new();
+        let clock = ManualClock::new(NOW);
+        let ctx = PollCtx {
+            store: &store,
+            fetcher: &fetcher,
+            robots: &robots,
+            prefs: &prefs,
+            caps: FrontierCaps::default(),
+            clock: &clock,
+            allowance: Allowance::Unlimited,
+            host_delay_ms: 0,
+        };
+        let report = poll_due_feeds(&ctx, 10).await.unwrap();
+        assert_eq!((report.polled, report.failed, report.enqueued), (2, 1, 1));
+        let fail_counts: Vec<u32> = {
+            let guard = store.lock().unwrap();
+            let due = guard.due_feeds(NOW + 365 * DAY, 10).unwrap();
+            urls.iter()
+                .map(|u| due.iter().find(|f| &f.url == u).unwrap().fail_count)
+                .collect()
+        };
+        assert_eq!(fail_counts, [1, 0]);
     }
 }

@@ -9,7 +9,9 @@
 #![allow(dead_code)]
 
 use std::borrow::Cow;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::path::PathBuf;
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};

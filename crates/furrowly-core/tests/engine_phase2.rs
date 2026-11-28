@@ -422,6 +422,40 @@ async fn index_domain_seeds_sitemap() {
 }
 
 #[tokio::test]
+async fn index_domain_ignores_robots_sitemaps_on_other_hosts() {
+    let env = Env::new().await;
+    let site = MockServer::start().await;
+    // `localhost` is a different host than the approved `127.0.0.1` (ports do not count).
+    let other = format!("http://localhost:{}/evil.xml", site.address().port());
+    Mock::given(method("GET"))
+        .and(path("/robots.txt"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!(
+                "User-agent: *\nAllow: /\nSitemap: {other}\nSitemap: {}/map.xml\n",
+                site.uri()
+            ),
+            "text/plain",
+        ))
+        .mount(&site)
+        .await;
+    let seed = env
+        .engine
+        .index_domain(&site.uri(), None, None)
+        .await
+        .unwrap();
+    // The same-host robots sitemap and the default /sitemap.xml only.
+    assert_eq!(seed.sitemaps, 2);
+    assert_eq!(
+        env.count("SELECT count(*) FROM feeds WHERE url LIKE '%localhost%'"),
+        0
+    );
+    assert_eq!(
+        env.count("SELECT count(*) FROM feeds WHERE url LIKE '%/map.xml'"),
+        1
+    );
+}
+
+#[tokio::test]
 async fn pin_then_inspect() {
     let env = Env::new().await;
     let (_site, url) = site("/p", &page("Pinned page", "Content about axolotls.")).await;
@@ -660,6 +694,16 @@ async fn forget_url_and_history() {
             .unwrap()
             .results
             .is_empty()
+    );
+    // Compaction after the deletes leaves the index searchable.
+    assert_eq!(
+        env.engine
+            .search("lemurs", Mode::Local, 5)
+            .await
+            .unwrap()
+            .results
+            .len(),
+        1
     );
     assert_eq!(
         env.engine

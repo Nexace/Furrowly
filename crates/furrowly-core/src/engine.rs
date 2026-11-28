@@ -35,7 +35,7 @@ use crate::snapshots::{
 };
 use crate::store::{
     Change, ContentKind, DocRecord, DocSource, FetchMeta, IndexStatus, NewDocument, Store,
-    StoreError,
+    StoreError, compact_fts,
 };
 use crate::urlnorm::{Url, UrlError, canonicalize, host_key};
 use crate::urlpolicy::{
@@ -738,14 +738,20 @@ impl Engine {
             self.config.ranking.personalize,
         );
         let to_approve = approved.clone();
+        let approved_domain = approved.domain.clone();
         self.with_store(move |store| Ok(store.approve_domain(&to_approve, now)))
             .await??;
         self.with_store(move |store| {
             let prefs = store.load_prefs(personalize)?;
             let mut urls: Vec<Url> = Vec::new();
             for url in sitemaps {
+                // A robots.txt `Sitemap:` may point anywhere; only the approved domain's own
+                // hosts may be registered.
                 let usable = canonicalize(url.as_str()).ok().filter(|u| {
-                    is_crawlable(u) && !u.host_str().is_some_and(|h| prefs.is_blocked(h))
+                    is_crawlable(u)
+                        && u.host_str().is_some_and(|h| {
+                            host_in_domain(h, &approved_domain) && !prefs.is_blocked(h)
+                        })
                 });
                 if let Some(url) = usable
                     && !urls.contains(&url)
@@ -784,6 +790,7 @@ impl Engine {
             power: Arc::clone(&self.power),
             clock: Arc::clone(&self.clock),
             config: Arc::clone(&self.config),
+            allow_in_process_pdf: self.allow_in_process_pdf,
         })
         .run(mode)
         .await
@@ -890,6 +897,10 @@ impl Engine {
                     Ok(removed)
                 })
                 .await?;
+        }
+        if removed > 0 {
+            // Deleted text must not linger in FTS segments or free pages.
+            self.with_store(|store| compact_fts(store.conn())).await?;
         }
         Ok(removed)
     }

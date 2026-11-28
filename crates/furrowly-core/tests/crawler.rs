@@ -88,6 +88,7 @@ struct Harness {
     clock: Arc<ManualClock>,
     config: Config,
     power: PowerState,
+    allow_in_process_pdf: bool,
 }
 
 impl Harness {
@@ -114,6 +115,7 @@ impl Harness {
             clock: Arc::new(ManualClock::new(NOW)),
             config,
             power: PowerState::default(),
+            allow_in_process_pdf: false,
         }
     }
 
@@ -126,6 +128,7 @@ impl Harness {
             power: Arc::new(FixedPower(self.power)),
             clock,
             config: Arc::new(self.config.clone()),
+            allow_in_process_pdf: self.allow_in_process_pdf,
         }
     }
 
@@ -336,7 +339,8 @@ async fn changed_page_creates_snapshot() {
 
 #[tokio::test]
 async fn pdf_url_indexed_via_worker() {
-    let h = Harness::new();
+    let mut h = Harness::new();
+    h.allow_in_process_pdf = true;
     let site = MockServer::start().await;
     serve(
         &site,
@@ -357,7 +361,8 @@ async fn pdf_url_indexed_via_worker() {
 
 #[tokio::test]
 async fn malformed_pdf_marks_failed_and_continues() {
-    let h = Harness::new();
+    let mut h = Harness::new();
+    h.allow_in_process_pdf = true;
     let site = MockServer::start().await;
     serve(
         &site,
@@ -982,8 +987,8 @@ async fn prune_day_write_failure_does_not_fail_run() {
 
 #[tokio::test]
 async fn pdf_refused_without_isolation() {
-    let mut h = Harness::new();
-    h.config.resources.isolate_workers = false;
+    // Default config (isolate_workers = true) but an in-process pool: refusal follows the pool.
+    let h = Harness::new();
     let site = MockServer::start().await;
     serve(
         &site,

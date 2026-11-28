@@ -22,6 +22,10 @@ fn cmd_with(dir: &TempDir, config: &Path) -> Command {
         .env("USERPROFILE", dir.path().join("home"))
         .env_remove("FURROWLY_RAINDROP_TOKEN")
         .env_remove("FURROWLY_GITHUB_TOKEN")
+        // Browser profile discovery reads these before falling back to HOME.
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("APPDATA")
+        .env_remove("LOCALAPPDATA")
         .arg("--config")
         .arg(config);
     command

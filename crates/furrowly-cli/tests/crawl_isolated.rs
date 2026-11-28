@@ -124,6 +124,7 @@ async fn hostile_pdf_crashes_only_the_worker() {
         power: Arc::new(FixedPower::default()),
         clock: Arc::new(ManualClock::new(NOW)),
         config: Arc::new(config),
+        allow_in_process_pdf: false,
     };
     let report = Crawler::new(deps)
         .run(RunMode::Foreground {

@@ -164,6 +164,8 @@ pub struct CrawlDeps {
     pub power: Arc<dyn PowerProbe>,
     pub clock: Arc<dyn Clock>,
     pub config: Arc<Config>,
+    /// Parse PDFs in this process when the pool is not isolated (tests only).
+    pub allow_in_process_pdf: bool,
 }
 
 /// Worker isolation for the crawl path: a `program __worker` child when
@@ -1057,7 +1059,7 @@ async fn index(
             base: url.clone(),
         },
         // A hostile PDF can overflow the parser's stack: never parse one in this process.
-        Body::Pdf(_) if !ctx.deps.config.resources.isolate_workers => {
+        Body::Pdf(_) if !ctx.deps.workers.is_isolated() && !ctx.deps.allow_in_process_pdf => {
             out.skip();
             out.report
                 .note(&format!("{url}: PDF requires isolated worker"));
