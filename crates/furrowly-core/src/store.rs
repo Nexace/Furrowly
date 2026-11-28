@@ -5,10 +5,11 @@ use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
-use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::Serialize;
 
 use crate::cjk::segment_for_index;
+use crate::docs::{Ecosystem, PackageRef};
 use crate::schema;
 use crate::urlnorm::{Url, content_hash, host_key};
 
@@ -86,6 +87,7 @@ str_enum! {
         Sitemap => "sitemap",
         Link => "link",
         SearchResult => "search_result",
+        Pack => "pack",
     }
 }
 
@@ -112,6 +114,8 @@ impl DocSource {
             Self::Sitemap => 3,
             Self::Link => 2,
             Self::SearchResult => 1,
+            // A pack never overrides a local copy.
+            Self::Pack => 0,
         }
     }
 }
@@ -257,18 +261,26 @@ impl Store {
     /// Phase 1 entry point: stores a document with the default weekly refresh. Re-storing an
     /// existing document counts as an access (an agent asked for it again).
     pub fn upsert(&mut self, doc: &NewDocument) -> Result<i64, StoreError> {
-        let meta = FetchMeta {
-            etag: None,
-            last_modified: None,
-            content_kind: ContentKind::Html,
-            refresh_interval_secs: WEEK_SECS,
-            next_refresh_at: doc.fetched_at + WEEK_SECS,
-        };
-        let outcome = self.upsert_tracked(doc, &meta)?;
-        if outcome.change != Change::New {
-            self.touch(outcome.doc_id)?;
-        }
-        Ok(outcome.doc_id)
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let id = upsert_default(&tx, doc)?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Stores many documents in one transaction with the same per-document semantics as
+    /// `upsert`. A URL repeated in the batch is stored once; the last occurrence wins.
+    pub fn upsert_batch(&mut self, docs: &[NewDocument]) -> Result<Vec<i64>, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ids = docs
+            .iter()
+            .map(|doc| upsert_default(&tx, doc))
+            .collect::<Result<Vec<_>, _>>()?;
+        tx.commit()?;
+        Ok(ids)
     }
 
     /// Inserts or refreshes a document and reports whether its content changed. Sets
@@ -278,121 +290,12 @@ impl Store {
         doc: &NewDocument,
         meta: &FetchMeta,
     ) -> Result<UpsertOutcome, StoreError> {
-        let hash = content_hash(&doc.text);
-        let host = host_key(&doc.url);
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let existing = tx
-            .query_row(
-                "SELECT id, content_hash, title, source, fetched_at FROM documents WHERE url = ?1",
-                [doc.url.as_str()],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, DocSource>(3)?,
-                        row.get::<_, i64>(4)?,
-                    ))
-                },
-            )
-            .optional()?;
-
-        let (id, change) = match existing {
-            None => {
-                tx.execute(
-                    "INSERT INTO documents
-                     (url, title, markdown, content_hash, source, fetched_at, last_accessed, host,
-                      etag, last_modified, content_kind, refresh_interval_secs, next_refresh_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-                    params![
-                        doc.url.as_str(),
-                        doc.title,
-                        doc.markdown,
-                        hash,
-                        doc.source,
-                        doc.fetched_at,
-                        now(),
-                        host,
-                        meta.etag,
-                        meta.last_modified,
-                        meta.content_kind,
-                        meta.refresh_interval_secs,
-                        meta.next_refresh_at,
-                    ],
-                )?;
-                let id = tx.last_insert_rowid();
-                insert_passages(&tx, id, &doc.title, &doc.passages)?;
-                (id, Change::New)
-            }
-            Some((id, stored_hash, old_title, old_source, prev_fetched_at)) => {
-                let changed = stored_hash != hash;
-                let change = if changed {
-                    let prev_markdown = tx.query_row(
-                        "SELECT markdown FROM documents WHERE id = ?1",
-                        [id],
-                        |row| row.get::<_, String>(0),
-                    )?;
-                    Change::Changed {
-                        prev_hash: stored_hash,
-                        prev_markdown,
-                        prev_fetched_at,
-                    }
-                } else {
-                    Change::Unchanged
-                };
-                // Passages only change with the text; a rename re-indexes the same passages.
-                let old_passages = if changed || old_title != doc.title {
-                    passage_rows(&tx, id)?
-                } else {
-                    Vec::new()
-                };
-                if changed {
-                    delete_fts_rows(&tx, &old_passages, &old_title)?;
-                    tx.execute("DELETE FROM passages WHERE doc_id = ?1", [id])?;
-                }
-                let source = if doc.source.rank() > old_source.rank() {
-                    doc.source
-                } else {
-                    old_source
-                };
-                tx.execute(
-                    "UPDATE documents
-                     SET title = ?1, markdown = ?2, content_hash = ?3, source = ?4, fetched_at = ?5,
-                         host = ?6, etag = ?7, last_modified = ?8, content_kind = ?9,
-                         crawl_status = 'ok', fail_count = 0, refresh_interval_secs = ?10,
-                         next_refresh_at = ?11, changed_at = COALESCE(?12, changed_at)
-                     WHERE id = ?13",
-                    params![
-                        doc.title,
-                        doc.markdown,
-                        hash,
-                        source,
-                        doc.fetched_at,
-                        host,
-                        meta.etag,
-                        meta.last_modified,
-                        meta.content_kind,
-                        meta.refresh_interval_secs,
-                        meta.next_refresh_at,
-                        changed.then_some(doc.fetched_at),
-                        id,
-                    ],
-                )?;
-                if changed {
-                    insert_passages(&tx, id, &doc.title, &doc.passages)?;
-                } else if old_title != doc.title {
-                    delete_fts_rows(&tx, &old_passages, &old_title)?;
-                    for (rowid, text) in &old_passages {
-                        insert_fts_row(&tx, *rowid, &doc.title, text)?;
-                    }
-                }
-                (id, change)
-            }
-        };
+        let outcome = upsert_in_tx(&tx, doc, meta)?;
         tx.commit()?;
-        Ok(UpsertOutcome { doc_id: id, change })
+        Ok(outcome)
     }
 
     /// A conditional fetch returned 304: keep the content, restamp the schedule.
@@ -524,12 +427,7 @@ impl Store {
     }
 
     pub fn touch(&self, doc_id: i64) -> Result<(), StoreError> {
-        self.update_one(
-            doc_id,
-            "UPDATE documents SET last_accessed = ?1, access_count = access_count + 1
-             WHERE id = ?2",
-            params![now(), doc_id],
-        )
+        self.update_one(doc_id, TOUCH_SQL, params![now(), doc_id])
     }
 
     /// Refreshes `last_accessed` and bumps `access_count` for many documents in one statement
@@ -606,6 +504,414 @@ pub(crate) fn compact_fts(conn: &Connection) -> Result<(), StoreError> {
     )?;
     Ok(())
 }
+
+/// A documentation package with at least one stored document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageRow {
+    pub id: i64,
+    pub package: PackageRef,
+    pub source: String,
+    pub source_url: String,
+    pub indexed_at: i64,
+    pub documents: u64,
+}
+
+/// An imported or exported pack's bookkeeping row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackRecord {
+    pub name: String,
+    pub pack_version: String,
+    pub pack_id: String,
+    pub title: String,
+    pub author: Option<String>,
+    pub license: Option<String>,
+    pub created_at: i64,
+    pub documents: u64,
+}
+
+/// Which documents `export_page` returns: the union of the listed packages and URL prefixes,
+/// or everything when `all` is set. An empty filter matches nothing.
+#[derive(Debug, Clone, Default)]
+pub struct ExportFilter {
+    pub package_ids: Vec<i64>,
+    pub url_prefixes: Vec<String>,
+    pub all: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExportDoc {
+    pub id: i64,
+    pub url: Url,
+    pub title: String,
+    pub markdown: String,
+    /// The document's passages joined by a blank line, in ordinal order.
+    pub text: String,
+    pub fetched_at: i64,
+    /// The lowest-id package the document is linked to.
+    pub package: Option<PackageRow>,
+}
+
+/// Inner join: a package whose documents were all evicted has no row.
+const PACKAGE_SELECT: &str = "SELECT p.id, p.ecosystem, p.name, p.version, p.source, p.source_url,
+        p.indexed_at, COUNT(pd.doc_id)
+    FROM packages p JOIN package_docs pd ON pd.package_id = p.id";
+
+fn package_row_from(row: &Row<'_>) -> rusqlite::Result<PackageRow> {
+    let ecosystem: String = row.get(1)?;
+    let ecosystem = ecosystem
+        .parse::<Ecosystem>()
+        .map_err(|e| FromSqlError::Other(Box::new(e)))?;
+    Ok(PackageRow {
+        id: row.get(0)?,
+        package: PackageRef {
+            ecosystem,
+            name: row.get(2)?,
+            version: row.get(3)?,
+        },
+        source: row.get(4)?,
+        source_url: row.get(5)?,
+        indexed_at: row.get(6)?,
+        documents: row.get::<_, i64>(7)? as u64,
+    })
+}
+
+impl Store {
+    /// The stored source of a document, or `None` when the URL is not stored.
+    pub fn source_of(&self, url: &Url) -> Result<Option<DocSource>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT source FROM documents WHERE url = ?1",
+                [url.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Registers a package version (or refreshes its source and `indexed_at`), returning its id.
+    pub fn upsert_package(
+        &mut self,
+        pkg: &PackageRef,
+        source: &str,
+        source_url: &str,
+    ) -> Result<i64, StoreError> {
+        Ok(self.conn.query_row(
+            "INSERT INTO packages (ecosystem, name, version, source, source_url, indexed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (ecosystem, name, version) DO UPDATE
+             SET source = excluded.source, source_url = excluded.source_url,
+                 indexed_at = excluded.indexed_at
+             RETURNING id",
+            params![
+                pkg.ecosystem.to_string(),
+                pkg.name,
+                pkg.version,
+                source,
+                source_url,
+                now()
+            ],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn link_docs(&mut self, package_id: i64, doc_ids: &[i64]) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR IGNORE INTO package_docs (package_id, doc_id) VALUES (?1, ?2)",
+            )?;
+            for id in doc_ids {
+                stmt.execute(params![package_id, id])?;
+            }
+        }
+        Ok(tx.commit()?)
+    }
+
+    /// Links every stored document whose URL starts with `url_prefix`; returns how many were
+    /// newly linked. A literal prefix match: `_` and `%` are ordinary characters.
+    pub fn link_docs_by_prefix(
+        &mut self,
+        package_id: i64,
+        url_prefix: &str,
+    ) -> Result<u64, StoreError> {
+        Ok(self.conn.execute(
+            "INSERT OR IGNORE INTO package_docs (package_id, doc_id)
+             SELECT ?1, id FROM documents WHERE substr(url, 1, length(?2)) = ?2",
+            params![package_id, url_prefix],
+        )? as u64)
+    }
+
+    /// `None` when the package is unknown or all its documents were evicted.
+    pub fn package_row(&self, pkg: &PackageRef) -> Result<Option<PackageRow>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!(
+                    "{PACKAGE_SELECT} WHERE p.ecosystem = ?1 AND p.name = ?2 AND p.version = ?3
+                     GROUP BY p.id"
+                ),
+                params![pkg.ecosystem.to_string(), pkg.name, pkg.version],
+                package_row_from,
+            )
+            .optional()?)
+    }
+
+    /// Versions of one package that still have documents, newest semver first; versions that
+    /// are not valid semver come last.
+    pub fn packages_named(
+        &self,
+        eco: Ecosystem,
+        name: &str,
+    ) -> Result<Vec<PackageRow>, StoreError> {
+        let mut stmt = self.conn.prepare(&format!(
+            "{PACKAGE_SELECT} WHERE p.ecosystem = ?1 AND p.name = ?2 GROUP BY p.id"
+        ))?;
+        let mut rows = stmt
+            .query_map(params![eco.to_string(), name], package_row_from)?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.sort_by_cached_key(|r| {
+            let parsed = semver::Version::parse(&r.package.version).ok();
+            (parsed.is_none(), std::cmp::Reverse(parsed), r.id)
+        });
+        Ok(rows)
+    }
+
+    pub fn record_pack(&mut self, rec: &PackRecord) -> Result<i64, StoreError> {
+        self.conn.execute(
+            "INSERT INTO packs (name, pack_version, pack_id, title, author, license, created_at,
+                                imported_at, documents)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                rec.name,
+                rec.pack_version,
+                rec.pack_id,
+                rec.title,
+                rec.author,
+                rec.license,
+                rec.created_at,
+                now(),
+                rec.documents as i64
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// One keyset page of documents matching `filter`, ordered by id, ids greater than `after_id`.
+    pub fn export_page(
+        &self,
+        filter: &ExportFilter,
+        after_id: i64,
+        limit: usize,
+    ) -> Result<Vec<ExportDoc>, StoreError> {
+        use rusqlite::types::Value;
+        let mut args = vec![Value::from(after_id)];
+        let mut any = Vec::new();
+        if filter.all {
+            any.push("1".to_owned());
+        }
+        if !filter.package_ids.is_empty() {
+            let marks = vec!["?"; filter.package_ids.len()].join(",");
+            any.push(format!(
+                "EXISTS (SELECT 1 FROM package_docs pd WHERE pd.doc_id = d.id
+                         AND pd.package_id IN ({marks}))"
+            ));
+            args.extend(filter.package_ids.iter().map(|&id| Value::from(id)));
+        }
+        for prefix in &filter.url_prefixes {
+            any.push("substr(d.url, 1, length(?)) = ?".to_owned());
+            args.extend([Value::from(prefix.clone()), Value::from(prefix.clone())]);
+        }
+        if any.is_empty() {
+            return Ok(Vec::new());
+        }
+        args.push(Value::from(limit as i64));
+        let sql = format!(
+            "SELECT d.id, d.url, d.title, d.markdown, d.fetched_at FROM documents d
+             WHERE d.id > ? AND ({}) ORDER BY d.id LIMIT ?",
+            any.join(" OR ")
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(args), |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.into_iter()
+            .map(|(id, url, title, markdown, fetched_at)| {
+                let text = passage_rows(&self.conn, id)?
+                    .into_iter()
+                    .map(|(_, t)| t)
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                let package = self
+                    .conn
+                    .query_row(
+                        &format!(
+                            "{PACKAGE_SELECT} WHERE p.id =
+                             (SELECT MIN(package_id) FROM package_docs WHERE doc_id = ?1)
+                             GROUP BY p.id"
+                        ),
+                        [id],
+                        package_row_from,
+                    )
+                    .optional()?;
+                Ok(ExportDoc {
+                    id,
+                    url: Url::parse(&url)?,
+                    title,
+                    markdown,
+                    text,
+                    fetched_at,
+                    package,
+                })
+            })
+            .collect()
+    }
+}
+
+/// The write path shared by every upsert: one document inside the caller's transaction.
+fn upsert_in_tx(
+    tx: &Transaction,
+    doc: &NewDocument,
+    meta: &FetchMeta,
+) -> Result<UpsertOutcome, StoreError> {
+    let hash = content_hash(&doc.text);
+    let host = host_key(&doc.url);
+    let existing = tx
+        .query_row(
+            "SELECT id, content_hash, title, source, fetched_at FROM documents WHERE url = ?1",
+            [doc.url.as_str()],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, DocSource>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            },
+        )
+        .optional()?;
+
+    let (id, change) = match existing {
+        None => {
+            tx.execute(
+                "INSERT INTO documents
+                     (url, title, markdown, content_hash, source, fetched_at, last_accessed, host,
+                      etag, last_modified, content_kind, refresh_interval_secs, next_refresh_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![
+                    doc.url.as_str(),
+                    doc.title,
+                    doc.markdown,
+                    hash,
+                    doc.source,
+                    doc.fetched_at,
+                    now(),
+                    host,
+                    meta.etag,
+                    meta.last_modified,
+                    meta.content_kind,
+                    meta.refresh_interval_secs,
+                    meta.next_refresh_at,
+                ],
+            )?;
+            let id = tx.last_insert_rowid();
+            insert_passages(tx, id, &doc.title, &doc.passages)?;
+            (id, Change::New)
+        }
+        Some((id, stored_hash, old_title, old_source, prev_fetched_at)) => {
+            let changed = stored_hash != hash;
+            let change = if changed {
+                let prev_markdown = tx.query_row(
+                    "SELECT markdown FROM documents WHERE id = ?1",
+                    [id],
+                    |row| row.get::<_, String>(0),
+                )?;
+                Change::Changed {
+                    prev_hash: stored_hash,
+                    prev_markdown,
+                    prev_fetched_at,
+                }
+            } else {
+                Change::Unchanged
+            };
+            // Passages only change with the text; a rename re-indexes the same passages.
+            let old_passages = if changed || old_title != doc.title {
+                passage_rows(tx, id)?
+            } else {
+                Vec::new()
+            };
+            if changed {
+                delete_fts_rows(tx, &old_passages, &old_title)?;
+                tx.execute("DELETE FROM passages WHERE doc_id = ?1", [id])?;
+            }
+            let source = if doc.source.rank() > old_source.rank() {
+                doc.source
+            } else {
+                old_source
+            };
+            tx.execute(
+                "UPDATE documents
+                     SET title = ?1, markdown = ?2, content_hash = ?3, source = ?4, fetched_at = ?5,
+                         host = ?6, etag = ?7, last_modified = ?8, content_kind = ?9,
+                         crawl_status = 'ok', fail_count = 0, refresh_interval_secs = ?10,
+                         next_refresh_at = ?11, changed_at = COALESCE(?12, changed_at)
+                     WHERE id = ?13",
+                params![
+                    doc.title,
+                    doc.markdown,
+                    hash,
+                    source,
+                    doc.fetched_at,
+                    host,
+                    meta.etag,
+                    meta.last_modified,
+                    meta.content_kind,
+                    meta.refresh_interval_secs,
+                    meta.next_refresh_at,
+                    changed.then_some(doc.fetched_at),
+                    id,
+                ],
+            )?;
+            if changed {
+                insert_passages(tx, id, &doc.title, &doc.passages)?;
+            } else if old_title != doc.title {
+                delete_fts_rows(tx, &old_passages, &old_title)?;
+                for (rowid, text) in &old_passages {
+                    insert_fts_row(tx, *rowid, &doc.title, text)?;
+                }
+            }
+            (id, change)
+        }
+    };
+    Ok(UpsertOutcome { doc_id: id, change })
+}
+
+/// `upsert` semantics inside a transaction: weekly refresh, and a re-store counts as an access.
+fn upsert_default(tx: &Transaction, doc: &NewDocument) -> Result<i64, StoreError> {
+    let meta = FetchMeta {
+        etag: None,
+        last_modified: None,
+        content_kind: ContentKind::Html,
+        refresh_interval_secs: WEEK_SECS,
+        next_refresh_at: doc.fetched_at + WEEK_SECS,
+    };
+    let outcome = upsert_in_tx(tx, doc, &meta)?;
+    if outcome.change != Change::New {
+        tx.execute(TOUCH_SQL, params![now(), outcome.doc_id])?;
+    }
+    Ok(outcome.doc_id)
+}
+
+const TOUCH_SQL: &str =
+    "UPDATE documents SET last_accessed = ?1, access_count = access_count + 1 WHERE id = ?2";
 
 fn passage_rows(conn: &Connection, doc_id: i64) -> Result<Vec<(i64, String)>, StoreError> {
     let mut stmt =
@@ -913,7 +1219,7 @@ mod tests {
     #[test]
     fn enforce_budget_evicts_least_recently_accessed() {
         let (_dir, mut store) = open_store();
-        let body = "lorem ipsum dolor sit amet consectetur adipiscing elit ".repeat(10);
+        let body = "lorem ipsum dolor sit amet consectetur adipiscing elit ".repeat(40);
         let mut ids = Vec::new();
         for i in 0_i64..50 {
             let mut new = doc(&format!("https://example.com/{i}"), &body, i);
@@ -1122,7 +1428,7 @@ mod tests {
         let path = dir.path().join("store.db");
         drop(Store::open(&path).unwrap());
         let store = Store::open(&path).unwrap();
-        assert_eq!(user_version(&store), 3);
+        assert_eq!(user_version(&store), 4);
     }
 
     #[test]
@@ -1153,7 +1459,7 @@ mod tests {
 
         let store = Store::open(&path).unwrap();
 
-        assert_eq!(user_version(&store), 3);
+        assert_eq!(user_version(&store), 4);
         let hits = crate::local::search_docs(&store, "タワー", 10).unwrap();
         assert_eq!(hits.len(), 1);
     }
@@ -1411,6 +1717,7 @@ mod tests {
             DocSource::Sitemap,
             DocSource::Link,
             DocSource::SearchResult,
+            DocSource::Pack,
         ] {
             assert_eq!(source.as_str().parse::<DocSource>().unwrap(), source);
         }
@@ -1418,5 +1725,242 @@ mod tests {
         assert!("bogus".parse::<DocSource>().is_err());
         assert_eq!("pdf".parse::<ContentKind>().unwrap(), ContentKind::Pdf);
         assert_eq!("dead".parse::<CrawlStatus>().unwrap(), CrawlStatus::Dead);
+    }
+
+    fn pkg(name: &str, version: &str) -> crate::docs::PackageRef {
+        crate::docs::PackageRef {
+            ecosystem: crate::docs::Ecosystem::Crates,
+            name: name.to_owned(),
+            version: version.to_owned(),
+        }
+    }
+
+    fn doc_count(store: &Store) -> i64 {
+        store
+            .conn()
+            .query_row("SELECT COUNT(*) FROM documents", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn doc_n(i: usize) -> NewDocument {
+        doc(
+            &format!("https://docs.rs/c/1.0.0/p{i}"),
+            &format!("body {i}"),
+            1,
+        )
+    }
+
+    #[test]
+    fn migration_keeps_existing_documents() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db");
+        let mut store = Store::open(&path).unwrap();
+        store.upsert(&doc("https://a.test/", "alpha", 1)).unwrap();
+        store
+            .conn()
+            .execute_batch(
+                "DROP TABLE package_docs; DROP TABLE packages; DROP TABLE packs;
+                 PRAGMA user_version = 3;",
+            )
+            .unwrap();
+        drop(store);
+
+        let store = Store::open(&path).unwrap();
+
+        assert_eq!(user_version(&store), 4);
+        let docs: i64 = store
+            .conn()
+            .query_row("SELECT COUNT(*) FROM documents", [], |r| r.get(0))
+            .unwrap();
+        let tables: i64 = store
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('packages','package_docs','packs')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!((docs, tables), (1, 3));
+    }
+
+    #[test]
+    fn upsert_batch_inserts_all() {
+        let (_dir, mut store) = open_store();
+        let docs: Vec<_> = (0..500).map(doc_n).collect();
+        let ids = store.upsert_batch(&docs).unwrap();
+        assert_eq!(ids.len(), 500);
+        assert_eq!(doc_count(&store), 500);
+    }
+
+    #[test]
+    fn upsert_batch_dedupes_canonical_url() {
+        let (_dir, mut store) = open_store();
+        let ids = store
+            .upsert_batch(&[
+                doc("https://a.test/x", "first", 1),
+                doc("https://a.test/x", "second", 2),
+            ])
+            .unwrap();
+        assert_eq!(ids[0], ids[1]);
+        assert_eq!(doc_count(&store), 1);
+        let rec = store.doc_by_url(&url("https://a.test/x")).unwrap().unwrap();
+        assert_eq!(rec.fetched_at, 2);
+    }
+
+    #[test]
+    fn source_of_reports_pack_and_none() {
+        let (_dir, mut store) = open_store();
+        let mut d = doc("https://a.test/p", "packed", 1);
+        d.source = DocSource::Pack;
+        store.upsert(&d).unwrap();
+        assert_eq!(
+            store.source_of(&url("https://a.test/p")).unwrap(),
+            Some(DocSource::Pack)
+        );
+        assert_eq!(store.source_of(&url("https://a.test/none")).unwrap(), None);
+        // A pack never overrides a local copy's source.
+        store.upsert(&doc("https://a.test/p", "packed", 2)).unwrap();
+        assert_eq!(
+            store.source_of(&url("https://a.test/p")).unwrap(),
+            Some(DocSource::AgentFetch)
+        );
+        d.source = DocSource::Pack;
+        store.upsert(&d).unwrap();
+        assert_eq!(
+            store.source_of(&url("https://a.test/p")).unwrap(),
+            Some(DocSource::AgentFetch)
+        );
+    }
+
+    #[test]
+    fn upsert_package_is_idempotent() {
+        let (_dir, mut store) = open_store();
+        let a = store
+            .upsert_package(&pkg("serde", "1.0.0"), "docs.rs", "u1")
+            .unwrap();
+        let b = store
+            .upsert_package(&pkg("serde", "1.0.0"), "pack", "u2")
+            .unwrap();
+        assert_eq!(a, b);
+        let (source, source_url): (String, String) = store
+            .conn()
+            .query_row("SELECT source, source_url FROM packages", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((source.as_str(), source_url.as_str()), ("pack", "u2"));
+    }
+
+    #[test]
+    fn link_docs_by_prefix_treats_underscore_literally() {
+        let (_dir, mut store) = open_store();
+        store
+            .upsert(&doc("https://docs.rs/a_b/1.0.0/x", "one", 1))
+            .unwrap();
+        store
+            .upsert(&doc("https://docs.rs/axb/1.0.0/x", "two", 1))
+            .unwrap();
+        let id = store
+            .upsert_package(&pkg("a_b", "1.0.0"), "docs.rs", "u")
+            .unwrap();
+        let n = store
+            .link_docs_by_prefix(id, "https://docs.rs/a_b/1.0.0/")
+            .unwrap();
+        assert_eq!(n, 1);
+        let row = store.package_row(&pkg("a_b", "1.0.0")).unwrap().unwrap();
+        assert_eq!(row.documents, 1);
+    }
+
+    #[test]
+    fn packages_named_excludes_empty_packages() {
+        let (_dir, mut store) = open_store();
+        let ids = store
+            .upsert_batch(&(0..3).map(doc_n).collect::<Vec<_>>())
+            .unwrap();
+        let p = pkg("c", "1.0.0");
+        let pid = store.upsert_package(&p, "docs.rs", "u").unwrap();
+        store.link_docs(pid, &ids).unwrap();
+        store.link_docs(pid, &ids).unwrap();
+        assert_eq!(store.package_row(&p).unwrap().unwrap().documents, 3);
+
+        store.enforce_budget(1).unwrap();
+
+        assert!(store.package_row(&p).unwrap().is_none());
+        assert!(
+            store
+                .packages_named(crate::docs::Ecosystem::Crates, "c")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn packages_named_sorted_semver_desc() {
+        let (_dir, mut store) = open_store();
+        for (i, v) in ["1.0.9", "junk", "1.0.10", "0.9.0"].into_iter().enumerate() {
+            let d = doc_n(i);
+            let id = store.upsert(&d).unwrap();
+            let pid = store.upsert_package(&pkg("c", v), "docs.rs", "u").unwrap();
+            store.link_docs(pid, &[id]).unwrap();
+        }
+        let versions: Vec<_> = store
+            .packages_named(crate::docs::Ecosystem::Crates, "c")
+            .unwrap()
+            .into_iter()
+            .map(|r| r.package.version)
+            .collect();
+        assert_eq!(versions, ["1.0.10", "1.0.9", "0.9.0", "junk"]);
+    }
+
+    #[test]
+    fn export_page_filters_and_joins_passages() {
+        let (_dir, mut store) = open_store();
+        let mut multi = doc("https://docs.rs/c/1.0.0/m", "x", 1);
+        multi.passages = vec!["one".into(), "two".into()];
+        let ids = store
+            .upsert_batch(&[
+                multi,
+                doc("https://docs.rs/c/1.0.0/b", "bee", 1),
+                doc("https://other.test/c", "cee", 1),
+                doc("https://other.test/d", "dee", 1),
+            ])
+            .unwrap();
+        let pid = store
+            .upsert_package(&pkg("c", "1.0.0"), "docs.rs", "u")
+            .unwrap();
+        store.link_docs(pid, &ids[..2]).unwrap();
+
+        let by_pkg = ExportFilter {
+            package_ids: vec![pid],
+            ..Default::default()
+        };
+        let page = store.export_page(&by_pkg, 0, 10).unwrap();
+        assert_eq!(page.len(), 2);
+        assert_eq!(page[0].text, "one\n\ntwo");
+        assert_eq!(page[0].package.as_ref().unwrap().id, pid);
+
+        let by_prefix = ExportFilter {
+            url_prefixes: vec!["https://other.test/".into()],
+            ..Default::default()
+        };
+        let page = store.export_page(&by_prefix, 0, 10).unwrap();
+        assert_eq!(page.len(), 2);
+        assert!(page[0].package.is_none());
+
+        let all = ExportFilter {
+            all: true,
+            ..Default::default()
+        };
+        let mut seen = Vec::new();
+        let mut after = 0;
+        loop {
+            let page = store.export_page(&all, after, 2).unwrap();
+            let Some(last) = page.last() else { break };
+            after = last.id;
+            seen.extend(page.iter().map(|d| d.id));
+        }
+        assert_eq!(seen, ids);
+        let none = ExportFilter::default();
+        assert!(store.export_page(&none, 0, 10).unwrap().is_empty());
     }
 }
