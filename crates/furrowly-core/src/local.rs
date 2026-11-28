@@ -62,7 +62,7 @@ pub fn search_docs_with(
     let mut hits = Vec::new();
     let mut seen = HashSet::new();
     let mut ids = Vec::new();
-    for row in ranked_hits(store, &terms(query))? {
+    for row in ranked_hits(store, &terms(query), None)? {
         if hits.len() >= limit {
             break;
         }
@@ -143,10 +143,50 @@ pub fn search_passages_with(
     blocked: &dyn Fn(&str) -> bool,
     count_access: bool,
 ) -> Result<Vec<PassageHit>, StoreError> {
+    passage_hits(
+        store,
+        query,
+        token_budget,
+        max_passages,
+        blocked,
+        count_access,
+        None,
+    )
+}
+
+/// Like [`search_passages`], but only over the documents linked to `package_id`.
+pub fn search_package_passages(
+    store: &Store,
+    package_id: i64,
+    query: &str,
+    token_budget: usize,
+    max_passages: usize,
+) -> Result<Vec<PassageHit>, StoreError> {
+    passage_hits(
+        store,
+        query,
+        token_budget,
+        max_passages,
+        &|_| false,
+        true,
+        Some(package_id),
+    )
+}
+
+/// Shared passage search: rank order, budget and count caps, and an optional package filter.
+fn passage_hits(
+    store: &Store,
+    query: &str,
+    token_budget: usize,
+    max_passages: usize,
+    blocked: &dyn Fn(&str) -> bool,
+    count_access: bool,
+    package_id: Option<i64>,
+) -> Result<Vec<PassageHit>, StoreError> {
     let mut hits = Vec::new();
     let mut remaining = token_budget;
     let mut touched = HashSet::new();
-    for row in ranked_hits(store, &terms(query))? {
+    for row in ranked_hits(store, &terms(query), package_id)? {
         if hits.len() >= max_passages {
             break;
         }
@@ -195,18 +235,22 @@ fn terms(user: &str) -> Vec<String> {
 }
 
 /// Run the AND query; when it matches nothing, retry any term (OR).
-fn ranked_hits(store: &Store, terms: &[String]) -> Result<Vec<Ranked>, StoreError> {
+fn ranked_hits(
+    store: &Store,
+    terms: &[String],
+    package_id: Option<i64>,
+) -> Result<Vec<Ranked>, StoreError> {
     if terms.is_empty() {
         return Ok(Vec::new());
     }
-    let rows = ranked(store, &terms.join(" "))?;
+    let rows = ranked(store, &terms.join(" "), package_id)?;
     if rows.is_empty() && terms.len() > 1 {
-        return ranked(store, &terms.join(" OR "));
+        return ranked(store, &terms.join(" OR "), package_id);
     }
     Ok(rows)
 }
 
-fn ranked(store: &Store, fts: &str) -> Result<Vec<Ranked>, StoreError> {
+fn ranked(store: &Store, fts: &str, package_id: Option<i64>) -> Result<Vec<Ranked>, StoreError> {
     let mut stmt = store.conn().prepare(
         "SELECT p.doc_id, d.url, d.title, d.fetched_at, p.text,
                 bm25(passages_fts, 5.0, 1.0) AS rank
@@ -214,10 +258,12 @@ fn ranked(store: &Store, fts: &str) -> Result<Vec<Ranked>, StoreError> {
          JOIN passages p ON p.id = passages_fts.rowid
          JOIN documents d ON d.id = p.doc_id
          WHERE passages_fts MATCH ?1
+           AND (?2 IS NULL OR p.doc_id IN
+                (SELECT doc_id FROM package_docs WHERE package_id = ?2))
          ORDER BY rank",
     )?;
     let rows = stmt
-        .query_map([fts], |row| {
+        .query_map(rusqlite::params![fts, package_id], |row| {
             Ok(Ranked {
                 doc_id: row.get(0)?,
                 url: row.get(1)?,
@@ -521,6 +567,153 @@ mod tests {
         assert!(last_accessed(&store, "https://example.com/tokio") > before);
         assert!(last_accessed(&store, "https://example.com/other") > before);
         assert_eq!(last_accessed(&store, "https://example.com/unrelated"), 100);
+    }
+
+    fn doc_id(store: &Store, url: &str) -> i64 {
+        store
+            .conn()
+            .query_row("SELECT id FROM documents WHERE url = ?1", [url], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    }
+
+    /// Registers a package version linked to the documents at `urls`, returning its id.
+    fn linked(store: &mut Store, name: &str, version: &str, urls: &[&str]) -> i64 {
+        let package = crate::docs::PackageRef {
+            ecosystem: crate::docs::Ecosystem::Crates,
+            name: name.to_owned(),
+            version: version.to_owned(),
+        };
+        let id = store
+            .upsert_package(
+                &package,
+                "crates",
+                &format!("https://docs.rs/{name}/{version}"),
+            )
+            .unwrap();
+        let ids = urls
+            .iter()
+            .map(|url| doc_id(store, url))
+            .collect::<Vec<_>>();
+        store.link_docs(id, &ids).unwrap();
+        id
+    }
+
+    #[test]
+    fn only_returns_passages_of_that_package() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        add_doc(
+            &mut store,
+            "https://docs.rs/demo/1.0.0",
+            "Demo 1",
+            &["derive macro docs"],
+            1,
+        );
+        add_doc(
+            &mut store,
+            "https://docs.rs/demo/2.0.0",
+            "Demo 2",
+            &["derive macro docs"],
+            1,
+        );
+        let v1 = linked(&mut store, "demo", "1.0.0", &["https://docs.rs/demo/1.0.0"]);
+        let v2 = linked(&mut store, "demo", "2.0.0", &["https://docs.rs/demo/2.0.0"]);
+
+        for (package, url) in [
+            (v1, "https://docs.rs/demo/1.0.0"),
+            (v2, "https://docs.rs/demo/2.0.0"),
+        ] {
+            let hits = search_package_passages(&store, package, "derive", 10_000, 10).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].url.as_str(), url);
+        }
+    }
+
+    #[test]
+    fn scoped_respects_budget_and_count() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let passages = (0..5)
+            .map(|i| format!("capped {i} {}", "word ".repeat(20)))
+            .collect::<Vec<_>>();
+        add_doc(&mut store, "https://docs.rs/cap/1.0.0", "Cap", &passages, 1);
+        let package = linked(&mut store, "cap", "1.0.0", &["https://docs.rs/cap/1.0.0"]);
+
+        let hits = search_package_passages(&store, package, "capped", 100, 2).unwrap();
+
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().map(|hit| hit.est_tokens).sum::<usize>() <= 100);
+    }
+
+    #[test]
+    fn scoped_fts_query_never_errors() {
+        let mut store = seeded_store();
+        let package = linked(
+            &mut store,
+            "demo",
+            "1.0.0",
+            &["https://example.com/tokio", "https://example.com/other"],
+        );
+        for q in [
+            "\"",
+            "a*",
+            "-b",
+            "AND",
+            "NEAR(",
+            "(x",
+            "c++",
+            "🔥 rust",
+            "東京 タワー",
+            "",
+            "   ",
+        ] {
+            assert!(
+                search_package_passages(&store, package, q, 1_000, 10).is_ok(),
+                "{q:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn scoped_hits_touch_documents() {
+        let mut store = seeded_store();
+        add_doc(
+            &mut store,
+            "https://example.com/outside",
+            "Outside",
+            &["tokio elsewhere"],
+            100,
+        );
+        let package = linked(
+            &mut store,
+            "demo",
+            "1.0.0",
+            &["https://example.com/tokio", "https://example.com/other"],
+        );
+        // Upserts stamp last_accessed with now(); rewind so touch is provable.
+        store
+            .conn()
+            .execute("UPDATE documents SET last_accessed = fetched_at", [])
+            .unwrap();
+
+        let before = last_accessed(&store, "https://example.com/tokio");
+        let hits = search_package_passages(&store, package, "tokio", 10_000, 10).unwrap();
+
+        assert_eq!(hits.len(), 2);
+        assert!(last_accessed(&store, "https://example.com/tokio") > before);
+        assert!(last_accessed(&store, "https://example.com/other") > before);
+        assert_eq!(last_accessed(&store, "https://example.com/outside"), 100);
+    }
+
+    #[test]
+    fn unlinked_documents_never_returned() {
+        let mut store = seeded_store();
+        let package = linked(&mut store, "demo", "1.0.0", &["https://example.com/tokio"]);
+
+        let hits = search_package_passages(&store, package, "tokio", 10_000, 10).unwrap();
+
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].url.as_str(), "https://example.com/tokio");
     }
 
     #[test]
