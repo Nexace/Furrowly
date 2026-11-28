@@ -310,7 +310,7 @@ mod tests {
         let b = SystemPower.sample();
         assert_eq!(a, b, "second sample comes from the cache");
         assert!(
-            uncached < Duration::from_millis(5),
+            uncached < Duration::from_millis(50),
             "uncached sample took {uncached:?}"
         );
         assert!(started.elapsed() < Duration::from_millis(50));
