@@ -77,6 +77,8 @@ pub struct EvictionReport {
     pub evicted: u64,
     pub db_bytes: u64,
     pub over_budget: bool,
+    /// Whether FTS compaction ran (only after evicting something).
+    pub compacted: bool,
 }
 
 /// A document index stored in a local SQLite database.
@@ -218,6 +220,7 @@ impl Store {
 
     pub fn enforce_budget(&mut self, budget: u64) -> Result<EvictionReport, StoreError> {
         let mut evicted = 0_u64;
+        let mut compacted = false;
         loop {
             if db_bytes(self.conn())? <= budget {
                 break;
@@ -243,13 +246,19 @@ impl Store {
                 break;
             }
             compact_fts(self.conn())?;
+            compacted = true;
         }
-        compact_fts(self.conn())?;
+        // Compaction is slow and runs under the caller's lock: only after evicting.
+        if evicted > 0 {
+            compact_fts(self.conn())?;
+            compacted = true;
+        }
         let db_bytes = db_bytes(self.conn())?;
         Ok(EvictionReport {
             evicted,
             db_bytes,
             over_budget: db_bytes > budget,
+            compacted,
         })
     }
 
@@ -561,6 +570,20 @@ mod tests {
     }
 
     #[test]
+    fn enforce_budget_under_budget_does_not_compact() {
+        let (_dir, mut store) = open_store();
+        store
+            .upsert(&doc("https://example.com/a", "body", 1))
+            .unwrap();
+
+        let report = store.enforce_budget(u64::MAX).unwrap();
+
+        assert_eq!(report.evicted, 0);
+        assert!(!report.compacted);
+        assert!(!report.over_budget);
+    }
+
+    #[test]
     fn enforce_budget_evicts_least_recently_accessed() {
         let (_dir, mut store) = open_store();
         let body = "lorem ipsum dolor sit amet consectetur adipiscing elit ".repeat(10);
@@ -584,6 +607,7 @@ mod tests {
         let report = store.enforce_budget(budget).unwrap();
 
         assert!(report.evicted > 0);
+        assert!(report.compacted);
         assert!(!report.over_budget);
         assert!(report.db_bytes <= budget);
         assert_eq!(report.db_bytes, store.status(0).unwrap().db_bytes);

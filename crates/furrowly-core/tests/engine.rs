@@ -166,6 +166,7 @@ async fn search_falls_back_to_local_when_live_blocked() {
     Mock::given(method("GET"))
         .and(path("/html/"))
         .respond_with(ResponseTemplate::new(403))
+        .expect(1)
         .mount(&ddg)
         .await;
     let (engine, _dir) = engine_with(&ddg, |_| {}).await;
@@ -229,4 +230,76 @@ async fn robots_5xx_disallows_indexing() {
 
     let out = engine.fetch_page(&url, true).await.unwrap();
     assert_eq!(out.indexed, IndexOutcome::Skipped("robots.txt".into()));
+}
+
+#[tokio::test]
+async fn robots_429_disallows_indexing() {
+    let (site, url) = site_with("/ownership", ARTICLE).await;
+    Mock::given(method("GET"))
+        .and(path("/robots.txt"))
+        .respond_with(ResponseTemplate::new(429))
+        .mount(&site)
+        .await;
+    let ddg = idle_ddg().await;
+    let (engine, _dir) = engine_with(&ddg, |_| {}).await;
+
+    let out = engine.fetch_page(&url, true).await.unwrap();
+    assert_eq!(out.indexed, IndexOutcome::Skipped("robots.txt".into()));
+}
+
+async fn redirect_site() -> MockServer {
+    let site = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/robots.txt"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(b"User-agent: *\nDisallow: /private".to_vec(), "text/plain"),
+        )
+        .mount(&site)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/public"))
+        .respond_with(ResponseTemplate::new(302).insert_header("location", "/private"))
+        .mount(&site)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/private"))
+        .respond_with(html(ARTICLE))
+        .mount(&site)
+        .await;
+    site
+}
+
+#[tokio::test]
+async fn redirect_into_disallowed_path_is_not_indexed() {
+    let site = redirect_site().await;
+    let url = format!("{}/public", site.uri());
+    let ddg = idle_ddg().await;
+    let (engine, _dir) = engine_with(&ddg, |_| {}).await;
+
+    let out = engine.fetch_page(&url, true).await.unwrap();
+    assert!(out.markdown.contains("borrow checker"));
+    assert_eq!(out.indexed, IndexOutcome::Skipped("robots.txt".into()));
+    assert_eq!(
+        engine.index_url(&url).await.unwrap(),
+        IndexOutcome::Skipped("robots.txt".into())
+    );
+    assert_eq!(engine.status().await.unwrap().documents, 0);
+}
+
+#[tokio::test]
+async fn same_canonical_url_is_stored_once() {
+    let (_site, url) = site_with("/ownership", ARTICLE).await;
+    let ddg = idle_ddg().await;
+    let (engine, _dir) = engine_with(&ddg, |_| {}).await;
+
+    engine
+        .fetch_page(&format!("{url}?utm_source=a"), true)
+        .await
+        .unwrap();
+    engine
+        .fetch_page(&format!("{url}?utm_source=b"), true)
+        .await
+        .unwrap();
+    assert_eq!(engine.status().await.unwrap().documents, 1);
 }

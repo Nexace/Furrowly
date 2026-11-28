@@ -134,9 +134,11 @@ impl Engine {
             Some(self.chain.search(query, limit).await)
         };
         let (local, live) = tokio::join!(local, live);
-        let local = local?;
-
         let mut notices = Vec::new();
+        let local = local.unwrap_or_else(|err| {
+            notices.push(format!("local index: {err}"));
+            Vec::new()
+        });
         let (web, provider) = match live {
             Some(chain) => {
                 notices.extend(
@@ -158,9 +160,13 @@ impl Engine {
     /// Fetches a page for an agent and, when `index` is set, adds it to the index.
     pub async fn fetch_page(&self, url: &str, index: bool) -> Result<FetchOutput, EngineError> {
         let url = canonicalize(url)?;
-        let allowed = index && self.robots.allowed(&self.fetcher, &url).await;
+        let mut allowed = index && self.robots.allowed(&self.fetcher, &url).await;
         let page = self.fetcher.fetch(&url).await?;
         let final_url = canonicalize(page.final_url.as_str())?;
+        // A redirect can land on a path or origin robots.txt forbids.
+        if allowed && final_url != url {
+            allowed = self.robots.allowed(&self.fetcher, &final_url).await;
+        }
         let extracted = extract_blocking(page.body, page.final_url).await?;
         let indexed = if !index {
             IndexOutcome::Disabled
@@ -192,6 +198,9 @@ impl Engine {
         }
         let page = self.fetcher.fetch(&url).await?;
         let final_url = canonicalize(page.final_url.as_str())?;
+        if final_url != url && !self.robots.allowed(&self.fetcher, &final_url).await {
+            return Ok(IndexOutcome::Skipped("robots.txt".into()));
+        }
         let extracted = extract_blocking(page.body, page.final_url).await?;
         self.store_page(&final_url, &extracted, page.fetched_at, DocSource::Explicit)
             .await

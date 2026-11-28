@@ -30,7 +30,7 @@ impl RobotsCache {
         Self::default()
     }
 
-    /// Whether `url` may be indexed. 4xx on robots.txt allows everything; 5xx, a
+    /// Whether `url` may be indexed. 4xx (except 429) on robots.txt allows everything; 429, 5xx, a
     /// network failure or a blocked fetch disallows everything.
     pub async fn allowed(&self, fetcher: &Fetcher, url: &Url) -> bool {
         let origin = url.origin().ascii_serialization();
@@ -69,7 +69,10 @@ async fn load(fetcher: &Fetcher, url: &Url) -> Policy {
             }
             Robot::new(AGENT, &page.body.as_bytes()[..end]).map_or(Policy::AllowAll, Policy::Rules)
         }
-        Err(FetchError::Http(status)) if (400..500).contains(&status) => Policy::AllowAll,
+        // 429 counts as unreachable (RFC 9309), like 5xx.
+        Err(FetchError::Http(status)) if status != 429 && (400..500).contains(&status) => {
+            Policy::AllowAll
+        }
         Err(_) => Policy::DisallowAll,
     }
 }
