@@ -5,6 +5,7 @@ pub mod cjk;
 pub mod config;
 pub mod engine;
 pub mod extract;
+pub mod feeds;
 pub mod fetch;
 pub mod local;
 pub mod merge;
