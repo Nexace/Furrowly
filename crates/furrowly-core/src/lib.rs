@@ -8,6 +8,7 @@ pub mod extract;
 pub mod fetch;
 pub mod local;
 pub mod merge;
+pub mod pdf;
 pub mod provider;
 pub mod robots;
 mod schema;
