@@ -4,8 +4,8 @@
 //! manifest and that file through zstd into `{out}.tmp`, then renames it to `out`.
 
 use std::collections::HashSet;
-use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use crate::docs::PackageRef;
@@ -17,6 +17,7 @@ use super::{
 };
 
 /// Manifest fields the caller supplies; the rest are derived or fixed.
+#[derive(Debug, Clone)]
 pub struct PackMeta {
     pub name: String,
     pub title: String,
@@ -27,6 +28,7 @@ pub struct PackMeta {
     pub created_at: i64,
 }
 
+#[derive(Debug, Clone)]
 pub struct WriteReport {
     pub path: PathBuf,
     pub pack_id: String,
@@ -58,6 +60,8 @@ pub struct PackWriter {
     documents: u64,
     uncompressed_bytes: u64,
     packages: HashSet<PackageRef>,
+    #[cfg(test)]
+    fail_before_rename: bool,
 }
 
 impl PackWriter {
@@ -66,7 +70,7 @@ impl PackWriter {
             return Err(PackError::Exists(out.to_path_buf()));
         }
         let docs_tmp = temp_path(out, ".docs.tmp");
-        let docs = File::create(&docs_tmp).map_err(io_error)?;
+        let docs = create_new(&docs_tmp, true)?;
         Ok(PackWriter {
             out: out.to_path_buf(),
             docs_tmp,
@@ -76,6 +80,8 @@ impl PackWriter {
             documents: 0,
             uncompressed_bytes: 0,
             packages: HashSet::new(),
+            #[cfg(test)]
+            fail_before_rename: false,
         })
     }
 
@@ -106,12 +112,14 @@ impl PackWriter {
             self.uncompressed_bytes + line.len() as u64 + 1,
         )?;
         {
-            let docs = self
-                .docs
-                .as_mut()
-                .ok_or_else(|| PackError::Io("pack writer is closed".into()))?;
-            docs.write_all(&line).map_err(io_error)?;
-            docs.write_all(b"\n").map_err(io_error)?;
+            let docs = self.docs.as_mut().ok_or_else(poisoned)?;
+            let written = docs.write_all(&line).and_then(|()| docs.write_all(b"\n"));
+            if let Err(e) = written {
+                // A partial line would leave the manifest hash out of step with
+                // the file, so refuse every later push and finish.
+                self.docs = None;
+                return Err(io_error(e));
+            }
         }
         self.hasher.update(&line);
         self.hasher.update(b"\n");
@@ -126,12 +134,9 @@ impl PackWriter {
         meta: &PackMeta,
         packages: Vec<PackPackage>,
     ) -> Result<WriteReport, PackError> {
-        let mut docs = self
-            .docs
-            .take()
-            .ok_or_else(|| PackError::Io("pack writer is closed".into()))?;
+        let mut docs = self.docs.take().ok_or_else(poisoned)?;
         docs.flush().map_err(io_error)?;
-        drop(docs);
+        docs.seek(io::SeekFrom::Start(0)).map_err(io_error)?;
 
         // A document package the manifest omits makes the pack fail import.
         for p in &self.packages {
@@ -171,7 +176,7 @@ impl PackWriter {
         // Fail here rather than write a pack that cannot be imported.
         parse_manifest(&manifest_bytes)?;
 
-        let file = File::create(&self.pack_tmp).map_err(io_error)?;
+        let file = create_new(&self.pack_tmp, false)?;
         let mut encoder = zstd::stream::write::Encoder::new(file, ZSTD_LEVEL).map_err(io_error)?;
         {
             let mut tar = tar::Builder::new(&mut encoder);
@@ -182,16 +187,16 @@ impl PackWriter {
                 manifest_bytes.len() as u64,
                 meta.created_at,
             )?;
-            let docs_file = File::open(&self.docs_tmp).map_err(io_error)?;
             append(
                 &mut tar,
                 DOCUMENTS_PATH,
-                docs_file,
+                &mut docs,
                 self.uncompressed_bytes,
                 meta.created_at,
             )?;
             tar.finish().map_err(io_error)?;
         }
+        drop(docs);
         drop(encoder.finish().map_err(io_error)?);
 
         let file_bytes = fs::metadata(&self.pack_tmp).map_err(io_error)?.len();
@@ -199,6 +204,10 @@ impl PackWriter {
             return Err(super::limit(format!(
                 "pack file over {MAX_PACK_FILE_BYTES} bytes"
             )));
+        }
+        #[cfg(test)]
+        if self.fail_before_rename {
+            return Err(PackError::Io("test: forced failure before rename".into()));
         }
         fs::rename(&self.pack_tmp, &self.out).map_err(io_error)?;
         let _ = fs::remove_file(&self.docs_tmp);
@@ -226,6 +235,27 @@ fn temp_path(out: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// Create a brand-new file; `create_new` neither follows a planted symlink nor
+/// truncates another writer's file.
+fn create_new(path: &Path, read: bool) -> Result<File, PackError> {
+    OpenOptions::new()
+        .read(read)
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                PackError::Exists(path.to_path_buf())
+            } else {
+                io_error(e)
+            }
+        })
+}
+
+fn poisoned() -> PackError {
+    PackError::Io("pack writer is closed after a failed write".into())
+}
+
 fn io_error(e: io::Error) -> PackError {
     PackError::Io(e.to_string())
 }
@@ -238,7 +268,7 @@ fn append<W: Write, R: Read>(
     size: u64,
     mtime: i64,
 ) -> Result<(), PackError> {
-    let mut header = tar::Header::new_gnu();
+    let mut header = tar::Header::new_ustar();
     header.set_entry_type(tar::EntryType::Regular);
     header.set_size(size);
     header.set_mode(0o644);
@@ -471,6 +501,58 @@ mod tests {
         ));
         assert!(!out.exists());
         assert!(dir_is_empty(dir.path()));
+    }
+
+    #[test]
+    fn failed_write_poisons_the_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("pack.fpack");
+        let mut w = PackWriter::create(&out).unwrap();
+        // A read-only handle makes the line write fail deterministically.
+        w.docs = Some(File::open(&w.docs_tmp).unwrap());
+        assert!(matches!(w.push(&doc()), Err(PackError::Io(_))));
+        assert!(matches!(w.push(&doc()), Err(PackError::Io(_))), "poisoned");
+        assert!(matches!(
+            w.finish(&meta(), vec![package()]),
+            Err(PackError::Io(_))
+        ));
+        assert!(!out.exists());
+        assert!(dir_is_empty(dir.path()));
+    }
+
+    #[test]
+    fn temp_files_removed_when_finish_fails_after_pack_temp_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("pack.fpack");
+        let mut w = PackWriter::create(&out).unwrap();
+        w.push(&doc()).unwrap();
+        w.fail_before_rename = true;
+        assert!(matches!(
+            w.finish(&meta(), vec![package()]),
+            Err(PackError::Io(_))
+        ));
+        assert!(!out.exists());
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(leftovers.is_empty(), "leftovers: {leftovers:?}");
+    }
+
+    #[test]
+    fn tar_headers_are_ustar() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("pack.fpack");
+        write_pack(&out);
+        let tar = tar_of(&out);
+        let mut archive = tar::Archive::new(tar.as_slice());
+        let mut headers = 0;
+        for entry in archive.entries().unwrap() {
+            let entry = entry.unwrap();
+            assert_eq!(&entry.header().as_bytes()[257..263], b"ustar\0");
+            headers += 1;
+        }
+        assert_eq!(headers, 2, "manifest and documents");
     }
 
     #[test]
