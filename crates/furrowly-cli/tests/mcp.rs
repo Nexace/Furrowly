@@ -115,3 +115,25 @@ async fn errors_are_tool_errors_not_crashes() {
     assert_ne!(result.is_error, Some(true));
     client.cancel().await.unwrap();
 }
+
+#[tokio::test]
+async fn invalid_arguments_are_errors_and_server_survives() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = start(&dir).await;
+    for args in [
+        json!({"query": "rust", "mode": "bogus"}),
+        json!({"query": "rust", "limit": -1}),
+    ] {
+        let mut params = CallToolRequestParams::new("web_search");
+        if let Value::Object(map) = args {
+            params = params.with_arguments(map);
+        }
+        match client.call_tool(params).await {
+            Ok(result) => assert_eq!(result.is_error, Some(true), "{result:?}"),
+            Err(error) => println!("protocol error: {error}"),
+        }
+    }
+    let result = call(&client, "index_status", json!({})).await;
+    assert_ne!(result.is_error, Some(true));
+    client.cancel().await.unwrap();
+}
