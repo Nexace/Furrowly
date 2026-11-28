@@ -198,6 +198,32 @@ async fn search_docs_relative_project_dir_is_a_tool_error() {
 }
 
 #[tokio::test]
+async fn search_docs_network_project_dir_is_a_tool_error() {
+    // An SMB path would send the user's credentials to the host when the lockfile is opened.
+    let dir = tempfile::tempdir().unwrap();
+    let client = start(&dir).await;
+    for project_dir in [r"\\host\share", "//host/share", r"\\?\UNC\host\share"] {
+        let result = call(
+            &client,
+            "search_docs",
+            json!({
+                "ecosystem": "crates",
+                "package": "demo",
+                "query": "runtime",
+                "project_dir": project_dir,
+            }),
+        )
+        .await;
+        assert_eq!(result.is_error, Some(true), "{project_dir}: {result:?}");
+        assert!(
+            texts(&result)[0].contains("network share"),
+            "{project_dir}: {result:?}"
+        );
+    }
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
 async fn index_docs_invalid_name_is_tool_error() {
     let dir = tempfile::tempdir().unwrap();
     let client = start(&dir).await;

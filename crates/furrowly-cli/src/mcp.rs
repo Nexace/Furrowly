@@ -4,7 +4,7 @@
 //! is untrusted: every block derived from a fetched or indexed page starts
 //! with a label saying so.
 
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -311,13 +311,11 @@ impl Server {
     async fn search_docs(&self, Parameters(args): Parameters<SearchDocsArgs>) -> CallToolResult {
         let budget = clamp(args.token_budget, 1500, 6000);
         let max = clamp(args.max_passages, 5, 10);
-        let project = args.project_dir.map(PathBuf::from);
         // The agent supplies this path; only the lockfile below it is ever read.
-        if project.as_ref().is_some_and(|dir| !dir.is_absolute()) {
-            return CallToolResult::error(vec![text(
-                "project_dir must be an absolute path".to_owned(),
-            )]);
+        if let Some(problem) = args.project_dir.as_deref().and_then(project_dir_problem) {
+            return CallToolResult::error(vec![text(problem.to_owned())]);
         }
+        let project = args.project_dir.map(PathBuf::from);
         let spec = PackageSpec {
             ecosystem: args.ecosystem.into(),
             name: args.package,
@@ -621,6 +619,25 @@ fn rfc3339(unix: i64) -> String {
     )
 }
 
+/// Why `dir` cannot be a `project_dir`: it must be a local absolute path. A UNC or device path
+/// (`\\host\share`, `\\?\UNC\...`) would make the OS open the lockfile over SMB and send the
+/// user's credentials to that host. The string check holds on every platform, where the path
+/// parser only sees prefixes on Windows.
+fn project_dir_problem(dir: &str) -> Option<&'static str> {
+    let path = Path::new(dir);
+    let remote = matches!(
+        path.components().next(),
+        Some(Component::Prefix(p)) if !matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+    );
+    if remote || dir.starts_with(r"\\") || dir.starts_with("//") {
+        Some("project_dir must be a local path, not a network share or device path")
+    } else if !path.is_absolute() {
+        Some("project_dir must be an absolute path")
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -631,6 +648,32 @@ mod tests {
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
     const PAGES: usize = 60;
+
+    #[test]
+    fn project_dir_must_be_a_local_absolute_path() {
+        let local = std::env::temp_dir();
+        assert_eq!(project_dir_problem(local.to_str().unwrap()), None);
+        assert_eq!(
+            project_dir_problem("relative/project"),
+            Some("project_dir must be an absolute path")
+        );
+        for remote in [
+            r"\\host\share",
+            "//host/share",
+            r"\\?\UNC\host\share",
+            r"\\.\pipe\x",
+        ] {
+            let problem = project_dir_problem(remote).unwrap();
+            assert!(problem.contains("network share"), "{remote}: {problem}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn project_dir_accepts_drive_paths_only_on_windows() {
+        assert_eq!(project_dir_problem(r"C:\work\app"), None);
+        assert_eq!(project_dir_problem(r"\\?\C:\work\app"), None);
+    }
 
     fn page_html(request: &Request) -> ResponseTemplate {
         let n = request.url.path().trim_start_matches("/page/").to_owned();
