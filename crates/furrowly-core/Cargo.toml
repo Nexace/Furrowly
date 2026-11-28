@@ -53,3 +53,7 @@ wiremock = "0.6"
 [[bench]]
 name = "local_search"
 harness = false
+
+[[bench]]
+name = "docs_pack"
+harness = false
