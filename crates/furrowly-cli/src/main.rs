@@ -1,5 +1,6 @@
 //! Furrowly command-line interface.
 
+mod docs_pack;
 mod imports;
 mod manage;
 mod mcp;
@@ -173,6 +174,16 @@ enum Command {
         /// Print the status as JSON.
         #[arg(long)]
         json: bool,
+    },
+    /// Index and search package documentation.
+    Docs {
+        #[command(subcommand)]
+        action: docs_pack::DocsAction,
+    },
+    /// Export, inspect and import documentation packs.
+    Pack {
+        #[command(subcommand)]
+        action: docs_pack::PackAction,
     },
     /// Serve the MCP interface.
     Mcp,
@@ -374,6 +385,8 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 manage::print_crawl_status(&crawl);
             }
         }
+        Command::Docs { action } => docs_pack::docs(&engine, action).await?,
+        Command::Pack { action } => docs_pack::pack(&engine, action).await?,
         Command::Mcp => mcp::serve(engine).await?,
         Command::Secret { .. } | Command::Service { .. } => {
             anyhow::bail!("dispatched before the engine opens")

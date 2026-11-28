@@ -19,7 +19,8 @@ use encoding_rs::{Encoding, UTF_8};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::CONTENT_TYPE;
 use reqwest::header::{
-    ACCEPT, ETAG, HeaderValue, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED, RETRY_AFTER,
+    ACCEPT, ACCEPT_ENCODING, ETAG, HeaderValue, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED,
+    RETRY_AFTER,
 };
 use reqwest::redirect;
 use url::{Host, Url};
@@ -92,6 +93,9 @@ pub enum Accept {
     Page,
     /// RSS, Atom, JSON Feed, XML sitemaps (plain or gzip).
     Feed,
+    /// A robots.txt: parsed as text whatever type it is served as (RFC 9309), except types that
+    /// cannot hold rules (JSON, PDF, images, archives), which are `UnsupportedType`.
+    Robots,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -135,6 +139,15 @@ pub enum FetchOutcome {
         validators: Validators,
         fetched_at: i64,
     },
+}
+
+/// A binary body from [`Fetcher::fetch_bytes`]; `content_type` is lowercased, without
+/// parameters, and empty when the header is missing.
+#[derive(Debug, Clone)]
+pub struct BytesResponse {
+    pub final_url: Url,
+    pub content_type: String,
+    pub body: Vec<u8>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -208,41 +221,42 @@ impl StdError for Blocked {}
 
 pub struct Fetcher {
     client: reqwest::Client,
+    /// For [`Fetcher::fetch_bytes`]: same guards, but no transport decoding and a longer
+    /// total timeout.
+    bytes_client: reqwest::Client,
     limits: FetchLimits,
 }
 
+/// Total time allowed for a [`Fetcher::fetch_bytes`] download (at least `FetchLimits::timeout`);
+/// 32 MiB in 120 s needs about 2 Mbit/s. `FetchLimits::timeout` bounds each read instead.
+const BYTES_TOTAL_TIMEOUT: Duration = Duration::from_secs(120);
+
 impl Fetcher {
     pub fn new(limits: FetchLimits) -> Result<Fetcher, FetchError> {
-        let max_redirects = limits.max_redirects;
-        let allow_private = limits.allow_private;
-        let policy = redirect::Policy::custom(move |attempt| {
-            if attempt.previous().len() > max_redirects {
-                return attempt.error("too many redirects");
-            }
-            match check_target(attempt.url(), allow_private) {
-                Ok(()) => attempt.follow(),
-                Err(blocked) => attempt.error(blocked),
-            }
-        });
-        // No cookie store (reqwest's `cookies` feature is off) and no proxy: a proxy would
-        // resolve names itself and bypass the guarded resolver.
-        let mut builder = reqwest::Client::builder()
-            .user_agent(USER_AGENT)
-            .gzip(true)
-            .brotli(true)
-            .pool_max_idle_per_host(1)
-            .pool_idle_timeout(Duration::from_secs(30))
-            .timeout(limits.timeout)
-            .redirect(policy)
-            .referer(false) // redirects must not leak the previous URL
-            .no_proxy();
-        if !allow_private {
-            builder = builder.dns_resolver(Arc::new(GuardedResolver));
-        }
-        let client = builder
-            .build()
-            .map_err(|e| FetchError::Network(e.to_string()))?;
-        Ok(Fetcher { client, limits })
+        let build = |builder: reqwest::ClientBuilder| {
+            builder
+                .build()
+                .map_err(|e| FetchError::Network(e.to_string()))
+        };
+        let client = build(
+            guarded_builder(&limits)
+                .gzip(true)
+                .brotli(true)
+                .timeout(limits.timeout),
+        )?;
+        // Bytes are returned as sent, so an integrity hash over the stored file still holds.
+        let bytes_client = build(
+            guarded_builder(&limits)
+                .gzip(false)
+                .brotli(false)
+                .timeout(limits.timeout.max(BYTES_TOTAL_TIMEOUT))
+                .read_timeout(limits.timeout),
+        )?;
+        Ok(Fetcher {
+            client,
+            bytes_client,
+            limits,
+        })
     }
 
     /// The underlying client, for providers calling trusted endpoints.
@@ -300,18 +314,73 @@ impl Fetcher {
         self.fetch_inner(url, opts, true).await
     }
 
-    async fn fetch_inner(
+    /// Any body, verbatim (no content-type filter, no charset decoding, and no gzip/brotli
+    /// transport decoding: `Accept-Encoding: identity` is sent and a `Content-Encoding` the
+    /// server adds anyway is left in place), through the same SSRF guard and redirect policy
+    /// as [`Fetcher::fetch`]; at most `max_bytes` bytes as sent, else `TooLarge`. The whole
+    /// download may take 120 s (or `FetchLimits::timeout` if longer); `FetchLimits::timeout`
+    /// bounds each read.
+    pub async fn fetch_bytes(
         &self,
         url: &Url,
-        opts: &FetchOptions,
-        allow_pdf: bool,
-    ) -> Result<FetchOutcome, FetchError> {
+        max_bytes: usize,
+    ) -> Result<BytesResponse, FetchError> {
+        let url = self.guarded_url(url)?;
+        let mut resp = self
+            .bytes_client
+            .get(url)
+            .header(ACCEPT_ENCODING, "identity")
+            .send()
+            .await
+            .map_err(map_err)?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(FetchError::Http(status.as_u16()));
+        }
+        let final_url = resp.url().clone();
+        let content_type = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map_or_else(String::new, |h| parse_content_type(h).0);
+        if resp.content_length().is_some_and(|n| n > max_bytes as u64) {
+            return Err(FetchError::TooLarge { bytes_read: 0 });
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(map_err)? {
+            let total = body.len() + chunk.len();
+            if total > max_bytes {
+                return Err(FetchError::TooLarge {
+                    bytes_read: total as u64,
+                });
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(BytesResponse {
+            final_url,
+            content_type,
+            body,
+        })
+    }
+
+    /// `url` without embedded credentials, after the initial-URL SSRF check.
+    fn guarded_url(&self, url: &Url) -> Result<Url, FetchError> {
         let mut url = url.clone();
         // Never send credentials embedded in a URL (reqwest would turn them into Basic auth).
         // Both setters only fail for hostless URLs, which check_target rejects.
         let _ = url.set_username("");
         let _ = url.set_password(None);
         check_target(&url, self.limits.allow_private).map_err(|b| FetchError::Blocked(b.0))?;
+        Ok(url)
+    }
+
+    async fn fetch_inner(
+        &self,
+        url: &Url,
+        opts: &FetchOptions,
+        allow_pdf: bool,
+    ) -> Result<FetchOutcome, FetchError> {
+        let url = self.guarded_url(url)?;
 
         let request_origin = url.origin();
         let mut req = self.client.get(url).header(
@@ -321,6 +390,7 @@ impl Fetcher {
                     "text/html, application/xhtml+xml, text/plain, application/pdf"
                 }
                 Accept::Page => "text/html, application/xhtml+xml, text/plain",
+                Accept::Robots => "text/plain, text/html;q=0.5, */*;q=0.1",
                 Accept::Feed => {
                     "application/rss+xml, application/atom+xml, application/feed+json, \
                      application/json, application/xml, text/xml, application/gzip, \
@@ -450,6 +520,35 @@ impl Fetcher {
     }
 }
 
+/// Client settings every fetch path shares: user agent, redirect policy, no cookies or proxy
+/// and the guarded resolver.
+fn guarded_builder(limits: &FetchLimits) -> reqwest::ClientBuilder {
+    let max_redirects = limits.max_redirects;
+    let allow_private = limits.allow_private;
+    let policy = redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() > max_redirects {
+            return attempt.error("too many redirects");
+        }
+        match check_target(attempt.url(), allow_private) {
+            Ok(()) => attempt.follow(),
+            Err(blocked) => attempt.error(blocked),
+        }
+    });
+    // No cookie store (reqwest's `cookies` feature is off) and no proxy: a proxy would
+    // resolve names itself and bypass the guarded resolver.
+    let mut builder = reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .pool_max_idle_per_host(1)
+        .pool_idle_timeout(Duration::from_secs(30))
+        .redirect(policy)
+        .referer(false) // redirects must not leak the previous URL
+        .no_proxy();
+    if !allow_private {
+        builder = builder.dns_resolver(Arc::new(GuardedResolver));
+    }
+    builder
+}
+
 #[derive(Clone, Copy)]
 enum Kind {
     Html,
@@ -466,8 +565,26 @@ fn classify(accept: Accept, allow_pdf: bool, content_type: &str) -> Option<(Kind
         (Accept::Page, "application/pdf") if allow_pdf => Some((Kind::Pdf, false)),
         (Accept::Page, "application/octet-stream") if allow_pdf => Some((Kind::Pdf, true)),
         (Accept::Feed, t) if FEED_TYPES.contains(&t) => Some((Kind::Feed, false)),
+        (Accept::Robots, t) if !cannot_hold_robots_rules(t) => Some((Kind::Text, false)),
         _ => None,
     }
+}
+
+/// Structured or binary types that are never a robots.txt (npm serves a package named
+/// "robots.txt" as JSON). A missing, `application/octet-stream` or unknown type is not listed:
+/// the bytes are read as rules.
+fn cannot_hold_robots_rules(content_type: &str) -> bool {
+    ["image/", "audio/", "video/", "font/"]
+        .iter()
+        .any(|prefix| content_type.starts_with(prefix))
+        || matches!(
+            content_type,
+            "application/json"
+                | "application/pdf"
+                | "application/zip"
+                | "application/gzip"
+                | "application/x-gzip"
+        )
 }
 
 fn header_string(resp: &reqwest::Response, name: reqwest::header::HeaderName) -> Option<String> {
@@ -667,6 +784,28 @@ mod tests {
     use reqwest::dns::{Name, Resolve};
     use std::str::FromStr;
     use url::Url;
+
+    #[test]
+    fn robots_accept_reads_any_type_but_structured_or_binary_ones() {
+        for read in [
+            "",
+            "text/plain",
+            "text/html",
+            "application/octet-stream",
+            "application/x-robots",
+        ] {
+            assert!(classify(Accept::Robots, true, read).is_some(), "{read:?}");
+        }
+        for skip in [
+            "application/json",
+            "application/pdf",
+            "image/png",
+            "video/mp4",
+            "application/zip",
+        ] {
+            assert!(classify(Accept::Robots, true, skip).is_none(), "{skip}");
+        }
+    }
 
     #[test]
     fn sniffs_meta_charset_forms() {

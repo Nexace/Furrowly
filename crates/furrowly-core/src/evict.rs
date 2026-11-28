@@ -39,7 +39,7 @@ fn source_weight(source: DocSource) -> f64 {
         DocSource::Explicit => 3.0,
         DocSource::Bookmark | DocSource::Starred => 2.0,
         DocSource::AgentFetch => 1.5,
-        DocSource::Feed | DocSource::Sitemap | DocSource::History => 1.0,
+        DocSource::Feed | DocSource::Sitemap | DocSource::History | DocSource::Pack => 1.0,
         DocSource::Link | DocSource::SearchResult => 0.5,
     }
 }

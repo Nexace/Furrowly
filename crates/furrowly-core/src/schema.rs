@@ -72,9 +72,24 @@ CREATE TABLE topics (name TEXT PRIMARY KEY, terms TEXT NOT NULL, weight REAL NOT
 CREATE TABLE bandwidth (day TEXT PRIMARY KEY, bytes INTEGER NOT NULL);
 ";
 
+/// Phase 3 tables: documentation packages, their documents and imported packs.
+const V4: &str = "\
+CREATE TABLE packages (id INTEGER PRIMARY KEY, ecosystem TEXT NOT NULL, name TEXT NOT NULL,
+  version TEXT NOT NULL, source TEXT NOT NULL, source_url TEXT NOT NULL,
+  indexed_at INTEGER NOT NULL, UNIQUE (ecosystem, name, version));
+CREATE TABLE package_docs (
+  package_id INTEGER NOT NULL REFERENCES packages(id) ON DELETE CASCADE,
+  doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+  PRIMARY KEY (package_id, doc_id));
+CREATE INDEX package_docs_doc ON package_docs(doc_id);
+CREATE TABLE packs (id INTEGER PRIMARY KEY, name TEXT NOT NULL, pack_version TEXT NOT NULL,
+  pack_id TEXT NOT NULL, title TEXT NOT NULL, author TEXT, license TEXT,
+  created_at INTEGER NOT NULL, imported_at INTEGER NOT NULL, documents INTEGER NOT NULL);
+";
+
 type Step = fn(&Transaction) -> Result<(), StoreError>;
 
-const STEPS: [(i64, Step); 3] = [(1, step_v1), (2, step_v2), (3, step_v3)];
+const STEPS: [(i64, Step); 4] = [(1, step_v1), (2, step_v2), (3, step_v3), (4, step_v4)];
 
 fn step_v1(tx: &Transaction) -> Result<(), StoreError> {
     Ok(tx.execute_batch(V1)?)
@@ -127,6 +142,10 @@ fn step_v3(tx: &Transaction) -> Result<(), StoreError> {
         )?;
     }
     Ok(())
+}
+
+fn step_v4(tx: &Transaction) -> Result<(), StoreError> {
+    Ok(tx.execute_batch(V4)?)
 }
 
 /// Runs every step above `user_version`, each in its own transaction.
