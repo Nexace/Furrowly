@@ -622,14 +622,16 @@ fn rfc3339(unix: i64) -> String {
 /// Why `dir` cannot be a `project_dir`: it must be a local absolute path. A UNC or device path
 /// (`\\host\share`, `\\?\UNC\...`) would make the OS open the lockfile over SMB and send the
 /// user's credentials to that host. The string check holds on every platform, where the path
-/// parser only sees prefixes on Windows.
+/// parser only sees prefixes on Windows; it spares the verbatim drive spelling `\\?\C:\`, which
+/// is what `canonicalize` returns for a local path on Windows.
 fn project_dir_problem(dir: &str) -> Option<&'static str> {
     let path = Path::new(dir);
     let remote = matches!(
         path.components().next(),
         Some(Component::Prefix(p)) if !matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
     );
-    if remote || dir.starts_with(r"\\") || dir.starts_with("//") {
+    let verbatim_drive = matches!(dir.as_bytes(), [b'\\', b'\\', b'?', b'\\', d, b':', b'\\', ..] if d.is_ascii_alphabetic());
+    if remote || (!verbatim_drive && (dir.starts_with(r"\\") || dir.starts_with("//"))) {
         Some("project_dir must be a local path, not a network share or device path")
     } else if !path.is_absolute() {
         Some("project_dir must be an absolute path")
@@ -665,6 +667,15 @@ mod tests {
         ] {
             let problem = project_dir_problem(remote).unwrap();
             assert!(problem.contains("network share"), "{remote}: {problem}");
+        }
+    }
+
+    #[test]
+    fn verbatim_drive_paths_are_local_on_every_platform() {
+        // What canonicalize returns on Windows; elsewhere it is merely not an absolute path.
+        for local in [r"\\?\C:\work\app", r"\\?\d:\x"] {
+            let problem = project_dir_problem(local).unwrap_or_default();
+            assert!(!problem.contains("network share"), "{local}: {problem}");
         }
     }
 

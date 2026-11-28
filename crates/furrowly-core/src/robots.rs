@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use texting_robots::Robot;
 
-use crate::fetch::{Body, FetchError, FetchOptions, FetchOutcome, Fetcher};
+use crate::fetch::{Accept, Body, FetchError, FetchOptions, FetchOutcome, Fetcher};
 use crate::urlnorm::{Url, host_key};
 
 const AGENT: &str = "Furrowly";
@@ -61,8 +61,9 @@ impl RobotsCache {
         Self::default()
     }
 
-    /// Whether `url` may be indexed. 4xx (except 429) or a non-text 2xx on robots.txt allows
-    /// everything; 429, 5xx, a network failure or a blocked fetch disallows everything.
+    /// Whether `url` may be indexed. 4xx (except 429) or a JSON, PDF, image or archive 2xx on
+    /// robots.txt allows everything; 429, 5xx, a network failure or a blocked fetch disallows
+    /// everything. Any other 2xx body is parsed as rules, whatever Content-Type it carries.
     pub async fn allowed(&self, fetcher: &Fetcher, url: &Url) -> bool {
         self.policy(fetcher, url).await.allowed
     }
@@ -161,6 +162,7 @@ async fn load(
         return (Some((Policy::DisallowAll, FAILURE_TTL)), 0);
     };
     let opts = FetchOptions {
+        accept: Accept::Robots,
         max_bytes,
         ..FetchOptions::default()
     };
@@ -177,8 +179,7 @@ async fn load(
                         .map_or(Policy::AllowAll, Policy::Rules);
                     (policy, TTL)
                 }
-                // Same as `UnsupportedType` below: a 2xx that is not text holds no rules.
-                _ => (Policy::AllowAll, TTL),
+                _ => (Policy::DisallowAll, FAILURE_TTL),
             };
             (Some(loaded), bytes_read)
         }
@@ -191,8 +192,8 @@ async fn load(
             };
             let loaded = match cause {
                 FetchError::AllowanceExhausted { .. } => None,
-                // A 2xx that is not text (npm serves a package named "robots.txt" as JSON) holds
-                // no robots rules, so nothing is disallowed.
+                // A 2xx JSON, PDF, image or archive in its place (see `Accept::Robots`) holds no
+                // rules, so nothing is disallowed.
                 FetchError::UnsupportedType(_) => Some((Policy::AllowAll, TTL)),
                 // 429 counts as unreachable (RFC 9309), like 5xx.
                 FetchError::Http(status) if status != 429 && (400..500).contains(&status) => {
@@ -211,6 +212,27 @@ mod tests {
     use crate::fetch::FetchLimits;
     use wiremock::matchers::path;
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// Which of `paths` the robots.txt answering with `response` allows.
+    async fn allowed_paths(response: ResponseTemplate, paths: &[&str]) -> Vec<bool> {
+        let server = MockServer::start().await;
+        Mock::given(path("/robots.txt"))
+            .respond_with(response)
+            .mount(&server)
+            .await;
+        let fetcher = Fetcher::new(FetchLimits {
+            allow_private: true,
+            ..FetchLimits::default()
+        })
+        .unwrap();
+        let cache = RobotsCache::new();
+        let mut allowed = Vec::new();
+        for p in paths {
+            let url = Url::parse(&format!("{}{p}", server.uri())).unwrap();
+            allowed.push(cache.allowed(&fetcher, &url).await);
+        }
+        allowed
+    }
 
     async fn cached_ttl(response: ResponseTemplate) -> (bool, Duration) {
         let server = MockServer::start().await;
@@ -253,18 +275,41 @@ mod tests {
         assert_eq!(ttl, TTL);
     }
 
-    /// registry.npmjs.org/robots.txt is a real npm package served as JSON: a 2xx body that is
-    /// not text holds no parsable rules, which is not a disallow.
     #[tokio::test]
-    async fn non_text_robots_txt_has_no_rules_and_allows() {
+    async fn structured_or_binary_robots_txt_has_no_rules_and_allows() {
+        // registry.npmjs.org/robots.txt is a real npm package served as JSON.
         for (body, content_type) in [
             (r#"{"name":"robots.txt"}"#, "application/json"),
             ("x", "application/pdf"),
+            ("x", "image/png"),
+            ("x", "application/zip"),
         ] {
             let response = ResponseTemplate::new(200).set_body_raw(body, content_type);
             let (allowed, ttl) = cached_ttl(response).await;
             assert!(allowed, "{content_type}");
             assert_eq!(ttl, TTL, "{content_type}");
+        }
+    }
+
+    /// RFC 9309: a downloaded file is parsed as rules whatever type it claims, so a sloppy
+    /// Content-Type must not turn `Disallow:` into allow-everything.
+    #[tokio::test]
+    async fn rules_are_honoured_under_an_unknown_or_missing_content_type() {
+        const RULES: &str = "User-agent: *\nDisallow: /private\n";
+        let cases = [
+            (
+                "octet-stream",
+                ResponseTemplate::new(200).set_body_raw(RULES, "application/octet-stream"),
+            ),
+            (
+                "unknown",
+                ResponseTemplate::new(200).set_body_raw(RULES, "application/x-robots"),
+            ),
+            ("missing", ResponseTemplate::new(200).set_body_bytes(RULES)),
+        ];
+        for (name, response) in cases {
+            let allowed = allowed_paths(response, &["/private/x", "/public"]).await;
+            assert_eq!(allowed, [false, true], "{name}");
         }
     }
 }

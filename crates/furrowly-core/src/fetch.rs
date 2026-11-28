@@ -93,6 +93,9 @@ pub enum Accept {
     Page,
     /// RSS, Atom, JSON Feed, XML sitemaps (plain or gzip).
     Feed,
+    /// A robots.txt: parsed as text whatever type it is served as (RFC 9309), except types that
+    /// cannot hold rules (JSON, PDF, images, archives), which are `UnsupportedType`.
+    Robots,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -387,6 +390,7 @@ impl Fetcher {
                     "text/html, application/xhtml+xml, text/plain, application/pdf"
                 }
                 Accept::Page => "text/html, application/xhtml+xml, text/plain",
+                Accept::Robots => "text/plain, text/html;q=0.5, */*;q=0.1",
                 Accept::Feed => {
                     "application/rss+xml, application/atom+xml, application/feed+json, \
                      application/json, application/xml, text/xml, application/gzip, \
@@ -561,8 +565,26 @@ fn classify(accept: Accept, allow_pdf: bool, content_type: &str) -> Option<(Kind
         (Accept::Page, "application/pdf") if allow_pdf => Some((Kind::Pdf, false)),
         (Accept::Page, "application/octet-stream") if allow_pdf => Some((Kind::Pdf, true)),
         (Accept::Feed, t) if FEED_TYPES.contains(&t) => Some((Kind::Feed, false)),
+        (Accept::Robots, t) if !cannot_hold_robots_rules(t) => Some((Kind::Text, false)),
         _ => None,
     }
+}
+
+/// Structured or binary types that are never a robots.txt (npm serves a package named
+/// "robots.txt" as JSON). A missing, `application/octet-stream` or unknown type is not listed:
+/// the bytes are read as rules.
+fn cannot_hold_robots_rules(content_type: &str) -> bool {
+    ["image/", "audio/", "video/", "font/"]
+        .iter()
+        .any(|prefix| content_type.starts_with(prefix))
+        || matches!(
+            content_type,
+            "application/json"
+                | "application/pdf"
+                | "application/zip"
+                | "application/gzip"
+                | "application/x-gzip"
+        )
 }
 
 fn header_string(resp: &reqwest::Response, name: reqwest::header::HeaderName) -> Option<String> {
@@ -762,6 +784,28 @@ mod tests {
     use reqwest::dns::{Name, Resolve};
     use std::str::FromStr;
     use url::Url;
+
+    #[test]
+    fn robots_accept_reads_any_type_but_structured_or_binary_ones() {
+        for read in [
+            "",
+            "text/plain",
+            "text/html",
+            "application/octet-stream",
+            "application/x-robots",
+        ] {
+            assert!(classify(Accept::Robots, true, read).is_some(), "{read:?}");
+        }
+        for skip in [
+            "application/json",
+            "application/pdf",
+            "image/png",
+            "video/mp4",
+            "application/zip",
+        ] {
+            assert!(classify(Accept::Robots, true, skip).is_none(), "{skip}");
+        }
+    }
 
     #[test]
     fn sniffs_meta_charset_forms() {
