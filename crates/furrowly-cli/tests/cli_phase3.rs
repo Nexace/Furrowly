@@ -216,3 +216,44 @@ fn docs_search_unindexed_prints_notice() {
         stderr(&assert)
     );
 }
+
+#[test]
+fn bad_spec_later_in_docs_index_exits_2_before_any_download() {
+    let dir = tempfile::tempdir().unwrap();
+    // The first spec is valid; with no network the run must still fail on the second one first.
+    let assert = cmd(&dir)
+        .args(["docs", "index", "crates:serde@1.0.210", "crates:"])
+        .assert()
+        .code(2);
+    assert!(
+        stderr(&assert).contains("invalid package spec"),
+        "{}",
+        stderr(&assert)
+    );
+}
+
+#[test]
+fn export_bad_input_exits_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.fpack");
+    for args in [
+        vec!["--name", "BAD NAME", "--title", "T", "--all"],
+        vec![
+            "--name",
+            "ok",
+            "--title",
+            "T",
+            "--pack-version",
+            "nope",
+            "--all",
+        ],
+    ] {
+        cmd(&dir)
+            .args(["pack", "export"])
+            .arg(&out)
+            .args(&args)
+            .assert()
+            .code(2);
+    }
+    assert!(!out.exists());
+}

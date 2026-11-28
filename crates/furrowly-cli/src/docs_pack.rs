@@ -7,6 +7,7 @@ use anyhow::Result;
 use clap::Subcommand;
 use furrowly_core::docs::{DocsError, DocsIndexReport, PackageSpec, parse_spec};
 use furrowly_core::engine::{Engine, EngineError};
+use furrowly_core::pack::PackError;
 use furrowly_core::pack::engine::PackSelection;
 use furrowly_core::pack::write::PackMeta;
 
@@ -144,11 +145,13 @@ pub async fn pack(engine: &Engine, action: PackAction) -> Result<()> {
 }
 
 async fn index(engine: &Engine, raw_specs: &[String]) -> Result<()> {
-    for (position, raw) in raw_specs.iter().enumerate() {
+    // Parse everything first so a typo in the last spec does not follow a run of downloads.
+    let parsed = specs(raw_specs)?;
+    for (position, spec) in parsed.iter().enumerate() {
         if position > 0 {
             tokio::time::sleep(INDEX_INTERVAL).await;
         }
-        let report = engine.index_docs(&spec(raw)?).await.map_err(engine_error)?;
+        let report = engine.index_docs(spec).await.map_err(engine_error)?;
         let DocsIndexReport {
             package,
             documents,
@@ -221,7 +224,7 @@ async fn export(
     let report = engine
         .export_pack(out, meta, selection)
         .await
-        .map_err(engine_error)?;
+        .map_err(export_error)?;
     println!(
         "{}: {} documents, pack id {}",
         report.path.display(),
@@ -255,6 +258,12 @@ async fn import(engine: &Engine, file: &Path) -> Result<()> {
     println!("pack id: {}", info.pack_id);
     println!("estimated {} MB", estimated_mb(info.estimated_db_bytes));
     let report = engine.import_pack(file).await?;
+    if report.pack_id != info.pack_id {
+        eprintln!(
+            "notice: the pack file changed while it was being imported; id {}",
+            report.pack_id
+        );
+    }
     println!(
         "imported {} documents from {}@{} ({} skipped, {} packages)",
         report.imported, report.name, report.pack_version, report.skipped_existing, report.packages
@@ -287,6 +296,18 @@ fn pack_file(path: &Path) -> Result<&Path> {
     }
 }
 
+/// A bad pack name or version, an output file that already exists or cannot be created: the
+/// user's input, so exit 2.
+fn export_error(error: EngineError) -> anyhow::Error {
+    if matches!(
+        &error,
+        EngineError::Pack(PackError::Malformed(_) | PackError::Exists(_) | PackError::Io(_))
+    ) {
+        return UsageError(error.to_string()).into();
+    }
+    engine_error(error)
+}
+
 /// Invalid specs reported by the engine are usage errors too.
 fn engine_error(error: EngineError) -> anyhow::Error {
     if matches!(
@@ -315,4 +336,14 @@ fn clean_block(text: &str) -> String {
 /// Bytes to MB (1,000,000), rounded up like the importer's estimate.
 fn estimated_mb(bytes: u64) -> u64 {
     bytes.div_ceil(1_000_000)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clean_block;
+
+    #[test]
+    fn clean_block_keeps_layout_and_drops_escapes() {
+        assert_eq!(clean_block("a\n\tb\u{1b}[31mc\u{7}"), "a\n\tb [31mc ");
+    }
 }
