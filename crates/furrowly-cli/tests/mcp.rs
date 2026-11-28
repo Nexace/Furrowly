@@ -43,7 +43,7 @@ fn meta(result: &CallToolResult) -> Value {
 }
 
 #[tokio::test]
-async fn lists_six_tools() {
+async fn lists_all_tools() {
     let dir = tempfile::tempdir().unwrap();
     let client = start(&dir).await;
     let mut names: Vec<String> = client
@@ -58,8 +58,10 @@ async fn lists_six_tools() {
         names,
         [
             "fetch_page",
+            "index_inspect",
             "index_status",
             "index_url",
+            "page_changes",
             "search_local_index",
             "search_passages",
             "web_search"
