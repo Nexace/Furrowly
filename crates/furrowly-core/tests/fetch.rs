@@ -470,7 +470,11 @@ async fn sniffs_pdf_magic() {
         .fetch_with(&url(&other, "/dl"), &FetchOptions::default())
         .await
         .unwrap_err();
-    assert!(matches!(&err, FetchError::UnsupportedType(t) if t == "application/octet-stream"));
+    assert!(
+        matches!(&err, FetchError::Interrupted { cause, .. }
+            if matches!(&**cause, FetchError::UnsupportedType(t) if t == "application/octet-stream")),
+        "{err:?}"
+    );
 }
 
 #[tokio::test]
@@ -708,6 +712,137 @@ async fn phase1_fetch_unchanged_for_pdf() {
     let err = test_fetcher().fetch(&url(&server, "/")).await.unwrap_err();
     assert!(
         matches!(&err, FetchError::UnsupportedType(t) if t == "application/pdf"),
+        "{err:?}"
+    );
+}
+
+// ---- Fetcher v2 fix round 1 ----
+
+/// Raw server: sends a 1,000-byte declared body, delivers `sent` bytes, then closes (or stalls).
+fn partial_body_server(sent: usize, stall: bool) -> Url {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let Ok((mut sock, _)) = listener.accept() else {
+            return;
+        };
+        let mut buf = [0u8; 1024];
+        let _ = sock.read(&mut buf);
+        let head = "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: 1000\r\n\r\n";
+        let _ = sock.write_all(head.as_bytes());
+        let _ = sock.write_all(&vec![b'x'; sent]);
+        let _ = sock.flush();
+        if stall {
+            std::thread::sleep(Duration::from_secs(3));
+        }
+    });
+    Url::parse(&format!("http://{addr}/")).expect("url")
+}
+
+#[tokio::test]
+async fn mid_body_failures_report_bytes_read() {
+    let target = partial_body_server(300, false);
+    let err = test_fetcher()
+        .fetch_with(&target, &FetchOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(err.bytes_read(), 300, "{err:?}");
+    assert!(
+        matches!(&err, FetchError::Interrupted { cause, .. } if matches!(**cause, FetchError::Network(_))),
+        "{err:?}"
+    );
+
+    let target = partial_body_server(300, true);
+    let fetcher = Fetcher::new(FetchLimits {
+        allow_private: true,
+        timeout: Duration::from_millis(500),
+        ..FetchLimits::default()
+    })
+    .expect("fetcher");
+    let err = fetcher
+        .fetch_with(&target, &FetchOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(err.bytes_read(), 300, "{err:?}");
+    assert!(
+        matches!(&err, FetchError::Interrupted { cause, .. } if matches!(**cause, FetchError::Timeout)),
+        "{err:?}"
+    );
+
+    // Phase 1 `fetch` keeps the plain error shape.
+    let target = partial_body_server(300, true);
+    let err = fetcher.fetch(&target).await.unwrap_err();
+    assert!(matches!(err, FetchError::Timeout), "{err:?}");
+}
+
+#[tokio::test]
+async fn sniff_rejection_reports_bytes_read() {
+    let server = serve(
+        ResponseTemplate::new(200)
+            .set_body_raw(b"MZ not a pdf".to_vec(), "application/octet-stream"),
+    )
+    .await;
+    let err = test_fetcher()
+        .fetch_with(&url(&server, "/"), &FetchOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(err.bytes_read(), 12, "{err:?}");
+    assert!(
+        matches!(&err, FetchError::Interrupted { cause, .. } if matches!(**cause, FetchError::UnsupportedType(_))),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn cross_origin_304_is_an_http_error() {
+    let target = serve(ResponseTemplate::new(304)).await;
+    let redirector =
+        serve(ResponseTemplate::new(302).insert_header("location", url(&target, "/x").as_str()))
+            .await;
+    let opts = FetchOptions {
+        validators: Validators {
+            etag: Some("\"abc\"".into()),
+            last_modified: None,
+        },
+        ..FetchOptions::default()
+    };
+    let err = test_fetcher()
+        .fetch_with(&url(&redirector, "/"), &opts)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, FetchError::Http(304)), "{err:?}");
+}
+
+#[tokio::test]
+async fn unsendable_validators_do_not_make_a_304_conditional() {
+    let server = serve(ResponseTemplate::new(304)).await;
+    let opts = FetchOptions {
+        validators: Validators {
+            etag: Some("bad\nvalue".into()),
+            last_modified: None,
+        },
+        ..FetchOptions::default()
+    };
+    let err = test_fetcher()
+        .fetch_with(&url(&server, "/"), &opts)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, FetchError::Http(304)), "{err:?}");
+}
+
+#[tokio::test]
+async fn retry_after_is_clamped_to_a_day() {
+    let server = serve(
+        ResponseTemplate::new(429).insert_header("retry-after", u64::MAX.to_string().as_str()),
+    )
+    .await;
+    let err = test_fetcher()
+        .fetch_with(&url(&server, "/"), &FetchOptions::default())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, FetchError::RateLimited { retry_after: Some(d) } if d == Duration::from_secs(24 * 3600)),
         "{err:?}"
     );
 }

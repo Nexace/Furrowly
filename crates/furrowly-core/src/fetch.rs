@@ -147,6 +147,15 @@ pub enum FetchError {
     /// scheduler's job.
     #[error("rate limited")]
     RateLimited { retry_after: Option<Duration> },
+    /// A failure after the response headers arrived and `bytes_read` (> 0) body bytes had
+    /// been downloaded: a mid-body timeout or network error, or a rejected PDF sniff. The
+    /// caller charges those bytes to the daily allowance and treats `cause` as the failure.
+    /// Only `fetch_with` returns it; Phase 1 `fetch` unwraps it back to `cause`.
+    #[error("{cause} after {bytes_read} bytes")]
+    Interrupted {
+        bytes_read: u64,
+        cause: Box<FetchError>,
+    },
     #[error("request timed out")]
     Timeout,
     #[error("unsupported content type: {0}")]
@@ -155,6 +164,28 @@ pub enum FetchError {
     Http(u16),
     #[error("network error: {0}")]
     Network(String),
+}
+
+impl FetchError {
+    /// Body bytes downloaded before this error (0 when none were, or none are known).
+    pub fn bytes_read(&self) -> u64 {
+        match self {
+            FetchError::TooLarge { bytes_read }
+            | FetchError::AllowanceExhausted { bytes_read }
+            | FetchError::Interrupted { bytes_read, .. } => *bytes_read,
+            _ => 0,
+        }
+    }
+
+    fn after_bytes(self, bytes_read: usize) -> FetchError {
+        match bytes_read {
+            0 => self,
+            n => FetchError::Interrupted {
+                bytes_read: n as u64,
+                cause: Box::new(self),
+            },
+        }
+    }
 }
 
 /// Raised inside reqwest (resolver, redirect policy) and found again in the error
@@ -222,10 +253,12 @@ impl Fetcher {
 
     /// HTML, XHTML or plain text. PDFs and feeds are rejected as `UnsupportedType`.
     pub async fn fetch(&self, url: &Url) -> Result<FetchedPage, FetchError> {
-        match self
-            .fetch_inner(url, &FetchOptions::default(), false)
-            .await?
-        {
+        let outcome = match self.fetch_inner(url, &FetchOptions::default(), false).await {
+            Ok(outcome) => outcome,
+            Err(FetchError::Interrupted { cause, .. }) => return Err(*cause),
+            Err(e) => return Err(e),
+        };
+        match outcome {
             FetchOutcome::Fetched(RawPage {
                 final_url,
                 status,
@@ -275,6 +308,7 @@ impl Fetcher {
         let _ = url.set_password(None);
         check_target(&url, self.limits.allow_private).map_err(|b| FetchError::Blocked(b.0))?;
 
+        let request_origin = url.origin();
         let mut req = self.client.get(url).header(
             ACCEPT,
             match opts.accept {
@@ -289,7 +323,7 @@ impl Fetcher {
                 }
             },
         );
-        let conditional = opts.validators.etag.is_some() || opts.validators.last_modified.is_some();
+        let mut conditional = false;
         for (name, value) in [
             (IF_NONE_MATCH, &opts.validators.etag),
             (IF_MODIFIED_SINCE, &opts.validators.last_modified),
@@ -297,6 +331,7 @@ impl Fetcher {
             // A stored validator that is not a legal header value is simply not sent.
             if let Some(v) = value.as_deref().and_then(|v| HeaderValue::from_str(v).ok()) {
                 req = req.header(name, v);
+                conditional = true;
             }
         }
         let mut resp = req.send().await.map_err(map_err)?;
@@ -306,7 +341,11 @@ impl Fetcher {
             etag: header_string(&resp, ETAG),
             last_modified: header_string(&resp, LAST_MODIFIED),
         };
-        if status == reqwest::StatusCode::NOT_MODIFIED && conditional {
+        // A 304 across origins (a redirect to another host) says nothing about this URL.
+        if status == reqwest::StatusCode::NOT_MODIFIED
+            && conditional
+            && final_url.origin() == request_origin
+        {
             return Ok(FetchOutcome::NotModified {
                 final_url,
                 validators: Validators {
@@ -355,7 +394,11 @@ impl Fetcher {
             return Err(too_large(0, n > normal as u64));
         }
         let mut bytes = Vec::new();
-        while let Some(chunk) = resp.chunk().await.map_err(map_err)? {
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| map_err(e).after_bytes(bytes.len()))?
+        {
             let total = bytes.len() + chunk.len();
             if total > cap {
                 return Err(too_large(total as u64, total > normal));
@@ -364,13 +407,13 @@ impl Fetcher {
             // An octet-stream body must prove to be a PDF before we keep downloading it.
             if sniff_pdf && bytes.len() >= PDF_MAGIC.len() {
                 if !bytes.starts_with(PDF_MAGIC) {
-                    return Err(FetchError::UnsupportedType(content_type));
+                    return Err(FetchError::UnsupportedType(content_type).after_bytes(bytes.len()));
                 }
                 sniff_pdf = false;
             }
         }
         if sniff_pdf {
-            return Err(FetchError::UnsupportedType(content_type));
+            return Err(FetchError::UnsupportedType(content_type).after_bytes(bytes.len()));
         }
 
         let bytes_read = bytes.len() as u64;
@@ -427,14 +470,20 @@ fn now_secs() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-/// `Retry-After`: delta-seconds or an HTTP-date (a past date means zero).
+/// Longest `Retry-After` reported; the scheduler applies its own, tighter clamp too.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(24 * 3600);
+
+/// `Retry-After`: delta-seconds or an HTTP-date (a past date means zero), at most a day.
 fn parse_retry_after(value: &str) -> Option<Duration> {
     let value = value.trim();
-    if let Ok(secs) = value.parse::<u64>() {
-        return Some(Duration::from_secs(secs));
-    }
-    let when = httpdate::parse_http_date(value).ok()?;
-    Some(when.duration_since(SystemTime::now()).unwrap_or_default())
+    let wait = match value.parse::<u64>() {
+        Ok(secs) => Duration::from_secs(secs),
+        Err(_) => httpdate::parse_http_date(value)
+            .ok()?
+            .duration_since(SystemTime::now())
+            .unwrap_or_default(),
+    };
+    Some(wait.min(MAX_RETRY_AFTER))
 }
 
 fn map_err(err: reqwest::Error) -> FetchError {
@@ -646,6 +695,14 @@ mod tests {
         let d = parse_retry_after(&soon).unwrap();
         assert!((290..=300).contains(&d.as_secs()), "{d:?}");
         assert_eq!(parse_retry_after("soon"), None);
+        assert_eq!(
+            parse_retry_after(&u64::MAX.to_string()),
+            Some(MAX_RETRY_AFTER)
+        );
+        assert_eq!(
+            parse_retry_after("Fri, 31 Dec 9999 23:59:59 GMT"),
+            Some(MAX_RETRY_AFTER)
+        );
         assert_eq!(parse_retry_after(""), None);
     }
 
