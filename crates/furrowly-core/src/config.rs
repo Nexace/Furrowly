@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use directories::ProjectDirs;
 use serde::Deserialize;
+use url::Url;
 
 const QUALIFIER: &str = "dev";
 const ORGANIZATION: &str = "furrowly";
@@ -61,6 +62,9 @@ pub struct Config {
     pub snapshots: SnapshotConfig,
     pub retention: RetentionConfig,
     pub ranking: RankingConfig,
+    pub api: ApiConfig,
+    pub browser: BrowserConfig,
+    pub llm: LlmConfig,
 }
 
 impl Default for Config {
@@ -76,6 +80,9 @@ impl Default for Config {
             snapshots: SnapshotConfig::default(),
             retention: RetentionConfig::default(),
             ranking: RankingConfig::default(),
+            api: ApiConfig::default(),
+            browser: BrowserConfig::default(),
+            llm: LlmConfig::default(),
         }
     }
 }
@@ -198,6 +205,68 @@ impl Default for RankingConfig {
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ApiConfig {
+    pub port: u16,
+    pub webhook_allow_local: Vec<String>,
+    pub max_running_jobs: usize,
+    pub job_retention_hours: u32,
+}
+
+impl Default for ApiConfig {
+    fn default() -> Self {
+        Self {
+            port: 47615,
+            webhook_allow_local: Vec::new(),
+            max_running_jobs: 2,
+            job_retention_hours: 24,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct BrowserConfig {
+    pub enabled: bool,
+    pub executable: Option<PathBuf>,
+    pub idle_secs: u64,
+    pub render_timeout_secs: u64,
+    pub max_sessions: usize,
+}
+
+impl Default for BrowserConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            executable: None,
+            idle_secs: 60,
+            render_timeout_secs: 30,
+            max_sessions: 4,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct LlmConfig {
+    pub base_url: Option<Url>,
+    pub model: Option<String>,
+    pub timeout_secs: u64,
+    pub max_input_tokens: usize,
+}
+
+impl Default for LlmConfig {
+    fn default() -> Self {
+        Self {
+            base_url: None,
+            model: None,
+            timeout_secs: 60,
+            max_input_tokens: 24_000,
+        }
+    }
+}
+
 impl Config {
     /// Load from `path`, or the platform config path when `None`. A missing
     /// file means defaults; `FURROWLY_DATA_DIR` overrides `data_dir`.
@@ -240,6 +309,48 @@ impl Config {
                 "crawl.background_interval_mins must be 1..=1439, got {}",
                 self.crawl.background_interval_mins
             )));
+        }
+        if self.api.port == 0 {
+            return Err(ConfigError::Invalid("api.port must not be 0".into()));
+        }
+        if !(1..=8).contains(&self.api.max_running_jobs) {
+            return Err(ConfigError::Invalid(format!(
+                "api.max_running_jobs must be 1..=8, got {}",
+                self.api.max_running_jobs
+            )));
+        }
+        for entry in &self.api.webhook_allow_local {
+            let url = Url::parse(entry).map_err(|_| {
+                ConfigError::Invalid(format!(
+                    "api.webhook_allow_local entry {entry:?} is not a URL"
+                ))
+            })?;
+            if !matches!(url.scheme(), "http" | "https")
+                || url.host_str().is_none()
+                || url.path() != "/"
+                || url.query().is_some()
+                || url.fragment().is_some()
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "api.webhook_allow_local entry {entry:?} must be an origin (scheme://host[:port])"
+                )));
+            }
+        }
+        if let Some(base_url) = &self.llm.base_url {
+            let loopback = matches!(
+                base_url.host_str(),
+                Some("localhost" | "127.0.0.1" | "[::1]")
+            );
+            if base_url.scheme() != "https" && !(base_url.scheme() == "http" && loopback) {
+                return Err(ConfigError::Invalid(format!(
+                    "llm.base_url {base_url} must be https, or http on localhost"
+                )));
+            }
+            if self.llm.model.is_none() {
+                return Err(ConfigError::Invalid(
+                    "llm.model must be set when llm.base_url is set".into(),
+                ));
+            }
         }
         Ok(())
     }
@@ -554,5 +665,166 @@ api_key = "t"
             ..Config::default()
         };
         assert_eq!(c.db_path(), PathBuf::from("/data/furrowly.db"));
+    }
+
+    fn llm_config(base_url: &str, model: Option<&str>) -> Config {
+        Config {
+            llm: LlmConfig {
+                base_url: Some(base_url.parse().unwrap()),
+                model: model.map(Into::into),
+                ..LlmConfig::default()
+            },
+            ..Config::default()
+        }
+    }
+
+    fn webhook_allow(entry: &str) -> Config {
+        Config {
+            api: ApiConfig {
+                webhook_allow_local: vec![entry.into()],
+                ..ApiConfig::default()
+            },
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn webhook_allow_local_rejects_non_http_schemes() {
+        assert!(webhook_allow("ftp://localhost:21").validate().is_err());
+        assert!(webhook_allow("http://localhost:5678").validate().is_ok());
+    }
+
+    #[test]
+    fn phase6_defaults() {
+        let c = Config::default();
+        assert_eq!(c.api.port, 47615);
+        assert!(c.api.webhook_allow_local.is_empty());
+        assert_eq!(c.api.max_running_jobs, 2);
+        assert_eq!(c.api.job_retention_hours, 24);
+        assert!(c.browser.enabled);
+        assert!(c.browser.executable.is_none());
+        assert_eq!(c.browser.idle_secs, 60);
+        assert_eq!(c.browser.render_timeout_secs, 30);
+        assert_eq!(c.browser.max_sessions, 4);
+        assert!(c.llm.base_url.is_none());
+        assert_eq!(c.llm.timeout_secs, 60);
+        assert_eq!(c.llm.max_input_tokens, 24_000);
+    }
+
+    #[test]
+    fn phase6_sections_parse_and_defaults_fill() {
+        let (_dir, file) = write_toml(
+            r#"
+[api]
+port = 8080
+
+[browser]
+enabled = false
+executable = "/opt/chrome"
+
+[llm]
+base_url = "http://localhost:11434/v1"
+model = "llama3"
+"#,
+        );
+        let c = Config::load(Some(&file)).unwrap();
+        assert_eq!(c.api.port, 8080);
+        assert_eq!(c.api.max_running_jobs, 2);
+        assert!(!c.browser.enabled);
+        assert_eq!(
+            c.browser.executable.as_deref(),
+            Some(Path::new("/opt/chrome"))
+        );
+        assert_eq!(c.browser.idle_secs, 60);
+        assert_eq!(
+            c.llm.base_url.as_ref().map(Url::as_str),
+            Some("http://localhost:11434/v1")
+        );
+        assert_eq!(c.llm.model.as_deref(), Some("llama3"));
+        assert_eq!(c.llm.timeout_secs, 60);
+    }
+
+    #[test]
+    fn llm_http_only_on_loopback() {
+        for ok in [
+            "http://localhost:11434/v1",
+            "http://127.0.0.1:11434/v1",
+            "http://[::1]:11434/v1",
+            "https://api.example.com/v1",
+        ] {
+            assert!(llm_config(ok, Some("m")).validate().is_ok(), "{ok}");
+        }
+        for bad in ["http://example.com/v1", "http://10.0.0.2:11434/v1"] {
+            assert!(llm_config(bad, Some("m")).validate().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn llm_base_url_needs_model() {
+        assert!(
+            llm_config("https://api.example.com/v1", None)
+                .validate()
+                .is_err()
+        );
+        assert!(
+            llm_config("https://api.example.com/v1", Some("m"))
+                .validate()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn webhook_allow_local_rejects_paths() {
+        assert!(webhook_allow("http://localhost:5678").validate().is_ok());
+        assert!(webhook_allow("http://localhost:5678/").validate().is_ok());
+        assert!(
+            webhook_allow("http://localhost:5678/hook")
+                .validate()
+                .is_err()
+        );
+        assert!(
+            webhook_allow("http://localhost:5678/?a=1")
+                .validate()
+                .is_err()
+        );
+        assert!(
+            webhook_allow("http://localhost:5678/#frag")
+                .validate()
+                .is_err()
+        );
+        assert!(webhook_allow("localhost:5678").validate().is_err());
+    }
+
+    #[test]
+    fn validate_rejects_bad_api_settings() {
+        let zero_port = Config {
+            api: ApiConfig {
+                port: 0,
+                ..ApiConfig::default()
+            },
+            ..Config::default()
+        };
+        assert!(zero_port.validate().is_err());
+
+        for max_running_jobs in [0, 9] {
+            let c = Config {
+                api: ApiConfig {
+                    max_running_jobs,
+                    ..ApiConfig::default()
+                },
+                ..Config::default()
+            };
+            assert!(c.validate().is_err(), "{max_running_jobs}");
+        }
+        for max_running_jobs in [1, 8] {
+            let c = Config {
+                api: ApiConfig {
+                    max_running_jobs,
+                    ..ApiConfig::default()
+                },
+                ..Config::default()
+            };
+            assert!(c.validate().is_ok(), "{max_running_jobs}");
+        }
     }
 }
