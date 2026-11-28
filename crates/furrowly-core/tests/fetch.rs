@@ -955,3 +955,74 @@ async fn fetch_bytes_refuses_redirect_to_non_http_scheme() {
     );
     assert_eq!(server.received_requests().await.expect("recorded").len(), 1);
 }
+
+#[tokio::test]
+async fn fetch_bytes_returns_content_encoded_body_verbatim() {
+    // An integrity hash covers the stored file, so transport decoding must not touch it.
+    use std::io::Write;
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(b"payload").expect("gzip");
+    let gz = enc.finish().expect("gzip");
+    let server = serve(
+        ResponseTemplate::new(200)
+            .insert_header("Content-Encoding", "gzip")
+            .set_body_raw(gz.clone(), "application/gzip"),
+    )
+    .await;
+    let resp = test_fetcher()
+        .fetch_bytes(&url(&server, "/a.tgz"), 1024)
+        .await
+        .expect("fetch_bytes");
+    assert_eq!(resp.body, gz);
+}
+
+/// Serves `Content-Length: 10`, then `chunks` single bytes `gap` apart.
+async fn drip_server(chunks: usize, gap: Duration) -> Url {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/gzip\r\nContent-Length: 10\r\n\r\n")
+                .await;
+            for _ in 0..chunks {
+                let _ = sock.write_all(b"x").await;
+                tokio::time::sleep(gap).await;
+            }
+        }
+    });
+    Url::parse(&format!("http://{addr}/")).expect("url")
+}
+
+fn short_timeout_fetcher() -> Fetcher {
+    Fetcher::new(FetchLimits {
+        allow_private: true,
+        timeout: Duration::from_millis(300),
+        ..FetchLimits::default()
+    })
+    .expect("fetcher")
+}
+
+#[tokio::test]
+async fn fetch_bytes_allows_slow_but_steady_downloads() {
+    // 1 s in total against a 300 ms limit: the limit applies per read, not to the whole body.
+    let target = drip_server(10, Duration::from_millis(100)).await;
+    let resp = short_timeout_fetcher()
+        .fetch_bytes(&target, 1024)
+        .await
+        .expect("fetch_bytes");
+    assert_eq!(resp.body, b"xxxxxxxxxx");
+}
+
+#[tokio::test]
+async fn fetch_bytes_times_out_on_a_stalled_body() {
+    let target = drip_server(1, Duration::from_secs(5)).await;
+    let err = short_timeout_fetcher()
+        .fetch_bytes(&target, 1024)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, FetchError::Timeout), "{err:?}");
+}

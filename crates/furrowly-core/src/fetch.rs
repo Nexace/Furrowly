@@ -19,7 +19,8 @@ use encoding_rs::{Encoding, UTF_8};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::CONTENT_TYPE;
 use reqwest::header::{
-    ACCEPT, ETAG, HeaderValue, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED, RETRY_AFTER,
+    ACCEPT, ACCEPT_ENCODING, ETAG, HeaderValue, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED,
+    RETRY_AFTER,
 };
 use reqwest::redirect;
 use url::{Host, Url};
@@ -217,41 +218,42 @@ impl StdError for Blocked {}
 
 pub struct Fetcher {
     client: reqwest::Client,
+    /// For [`Fetcher::fetch_bytes`]: same guards, but no transport decoding and a longer
+    /// total timeout.
+    bytes_client: reqwest::Client,
     limits: FetchLimits,
 }
 
+/// Total time allowed for a [`Fetcher::fetch_bytes`] download (at least `FetchLimits::timeout`);
+/// 32 MiB in 120 s needs about 2 Mbit/s. `FetchLimits::timeout` bounds each read instead.
+const BYTES_TOTAL_TIMEOUT: Duration = Duration::from_secs(120);
+
 impl Fetcher {
     pub fn new(limits: FetchLimits) -> Result<Fetcher, FetchError> {
-        let max_redirects = limits.max_redirects;
-        let allow_private = limits.allow_private;
-        let policy = redirect::Policy::custom(move |attempt| {
-            if attempt.previous().len() > max_redirects {
-                return attempt.error("too many redirects");
-            }
-            match check_target(attempt.url(), allow_private) {
-                Ok(()) => attempt.follow(),
-                Err(blocked) => attempt.error(blocked),
-            }
-        });
-        // No cookie store (reqwest's `cookies` feature is off) and no proxy: a proxy would
-        // resolve names itself and bypass the guarded resolver.
-        let mut builder = reqwest::Client::builder()
-            .user_agent(USER_AGENT)
-            .gzip(true)
-            .brotli(true)
-            .pool_max_idle_per_host(1)
-            .pool_idle_timeout(Duration::from_secs(30))
-            .timeout(limits.timeout)
-            .redirect(policy)
-            .referer(false) // redirects must not leak the previous URL
-            .no_proxy();
-        if !allow_private {
-            builder = builder.dns_resolver(Arc::new(GuardedResolver));
-        }
-        let client = builder
-            .build()
-            .map_err(|e| FetchError::Network(e.to_string()))?;
-        Ok(Fetcher { client, limits })
+        let build = |builder: reqwest::ClientBuilder| {
+            builder
+                .build()
+                .map_err(|e| FetchError::Network(e.to_string()))
+        };
+        let client = build(
+            guarded_builder(&limits)
+                .gzip(true)
+                .brotli(true)
+                .timeout(limits.timeout),
+        )?;
+        // Bytes are returned as sent, so an integrity hash over the stored file still holds.
+        let bytes_client = build(
+            guarded_builder(&limits)
+                .gzip(false)
+                .brotli(false)
+                .timeout(limits.timeout.max(BYTES_TOTAL_TIMEOUT))
+                .read_timeout(limits.timeout),
+        )?;
+        Ok(Fetcher {
+            client,
+            bytes_client,
+            limits,
+        })
     }
 
     /// The underlying client, for providers calling trusted endpoints.
@@ -309,16 +311,25 @@ impl Fetcher {
         self.fetch_inner(url, opts, true).await
     }
 
-    /// Any body, verbatim (no content-type filter, no charset decoding), through the same
-    /// guarded client and redirect policy as [`Fetcher::fetch`]; at most `max_bytes`
-    /// (decoded) bytes, else `TooLarge`.
+    /// Any body, verbatim (no content-type filter, no charset decoding, and no gzip/brotli
+    /// transport decoding: `Accept-Encoding: identity` is sent and a `Content-Encoding` the
+    /// server adds anyway is left in place), through the same SSRF guard and redirect policy
+    /// as [`Fetcher::fetch`]; at most `max_bytes` bytes as sent, else `TooLarge`. The whole
+    /// download may take 120 s (or `FetchLimits::timeout` if longer); `FetchLimits::timeout`
+    /// bounds each read.
     pub async fn fetch_bytes(
         &self,
         url: &Url,
         max_bytes: usize,
     ) -> Result<BytesResponse, FetchError> {
         let url = self.guarded_url(url)?;
-        let mut resp = self.client.get(url).send().await.map_err(map_err)?;
+        let mut resp = self
+            .bytes_client
+            .get(url)
+            .header(ACCEPT_ENCODING, "identity")
+            .send()
+            .await
+            .map_err(map_err)?;
         let status = resp.status();
         if !status.is_success() {
             return Err(FetchError::Http(status.as_u16()));
@@ -503,6 +514,35 @@ impl Fetcher {
             bytes_read,
         }))
     }
+}
+
+/// Client settings every fetch path shares: user agent, redirect policy, no cookies or proxy
+/// and the guarded resolver.
+fn guarded_builder(limits: &FetchLimits) -> reqwest::ClientBuilder {
+    let max_redirects = limits.max_redirects;
+    let allow_private = limits.allow_private;
+    let policy = redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() > max_redirects {
+            return attempt.error("too many redirects");
+        }
+        match check_target(attempt.url(), allow_private) {
+            Ok(()) => attempt.follow(),
+            Err(blocked) => attempt.error(blocked),
+        }
+    });
+    // No cookie store (reqwest's `cookies` feature is off) and no proxy: a proxy would
+    // resolve names itself and bypass the guarded resolver.
+    let mut builder = reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .pool_max_idle_per_host(1)
+        .pool_idle_timeout(Duration::from_secs(30))
+        .redirect(policy)
+        .referer(false) // redirects must not leak the previous URL
+        .no_proxy();
+    if !allow_private {
+        builder = builder.dns_resolver(Arc::new(GuardedResolver));
+    }
+    builder
 }
 
 #[derive(Clone, Copy)]
