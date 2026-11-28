@@ -64,6 +64,9 @@ enum Command {
     },
     /// Serve the MCP interface.
     Mcp,
+    /// Internal: isolated parse worker speaking the worker protocol on stdio.
+    #[command(name = "__worker", hide = true)]
+    Worker,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -90,9 +93,24 @@ enum Format {
     Json,
 }
 
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    // Before any config, database or runtime: the worker only parses stdin.
+    if matches!(cli.command, Command::Worker) {
+        return match furrowly_core::worker::serve_stdio() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("furrowly worker: {error}");
+                ExitCode::from(1)
+            }
+        };
+    }
+    run_main(cli)
+}
+
 #[tokio::main]
-async fn main() -> ExitCode {
-    match run(Cli::parse()).await {
+async fn run_main(cli: Cli) -> ExitCode {
+    match run(cli).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => match error.downcast_ref::<EngineError>() {
             Some(EngineError::Url(url_error)) => {
@@ -159,6 +177,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             }
         }
         Command::Mcp => mcp::serve(engine).await?,
+        Command::Worker => anyhow::bail!("__worker is dispatched before startup"),
     }
     Ok(())
 }

@@ -25,3 +25,4 @@ pub mod snapshots;
 pub mod store;
 pub mod urlnorm;
 pub mod urlpolicy;
+pub mod worker;
