@@ -13,7 +13,7 @@ const MAX_BACKOFF: Duration = Duration::from_secs(15 * 60);
 
 pub struct DuckDuckGo {
     client: reqwest::Client,
-    base_url: Url,
+    base_url: String,
     min_interval: Duration,
     state: Mutex<State>,
 }
@@ -26,10 +26,14 @@ struct State {
 }
 
 impl DuckDuckGo {
-    pub fn new(client: reqwest::Client, base_url: Url, min_interval: Duration) -> Self {
+    pub fn new(
+        client: reqwest::Client,
+        base_url: impl Into<String>,
+        min_interval: Duration,
+    ) -> Self {
         DuckDuckGo {
             client,
-            base_url,
+            base_url: base_url.into(),
             min_interval,
             state: Mutex::new(State::default()),
         }
@@ -56,7 +60,8 @@ impl DuckDuckGo {
         state.last = Some(Instant::now());
         drop(state);
 
-        let mut url = self.base_url.clone();
+        let mut url = Url::parse(&self.base_url)
+            .map_err(|error| ProviderError::Network(error.to_string()))?;
         url.query_pairs_mut().append_pair("q", query);
         let resp = self
             .client

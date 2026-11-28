@@ -1,6 +1,7 @@
 //! Configuration: defaults, TOML file and environment overrides.
 
 use std::ffi::OsStr;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -14,13 +15,34 @@ const DATA_DIR_ENV: &str = "FURROWLY_DATA_DIR";
 const CONFIG_FILE: &str = "furrowly.toml";
 
 /// A search provider the chain may use, in configured order.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Clone, PartialEq, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ProviderConfig {
     DuckDuckGo,
     Searxng { base_url: String },
     Brave { api_key: String },
     Tavily { api_key: String },
+}
+
+// Manual impl so API keys never reach logs through `Debug`.
+impl fmt::Debug for ProviderConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ProviderConfig::DuckDuckGo => f.write_str("DuckDuckGo"),
+            ProviderConfig::Searxng { base_url } => f
+                .debug_struct("Searxng")
+                .field("base_url", base_url)
+                .finish(),
+            ProviderConfig::Brave { .. } => f
+                .debug_struct("Brave")
+                .field("api_key", &"<redacted>")
+                .finish(),
+            ProviderConfig::Tavily { .. } => f
+                .debug_struct("Tavily")
+                .field("api_key", &"<redacted>")
+                .finish(),
+        }
+    }
 }
 
 /// Runtime configuration. Missing TOML fields keep their defaults.
@@ -203,6 +225,22 @@ api_key = "t"
                 }
             ]
         );
+    }
+
+    #[test]
+    fn debug_redacts_api_keys() {
+        for cfg in [
+            ProviderConfig::Brave {
+                api_key: "sekret".into(),
+            },
+            ProviderConfig::Tavily {
+                api_key: "sekret".into(),
+            },
+        ] {
+            let shown = format!("{cfg:?}");
+            assert!(shown.contains("<redacted>"), "{shown}");
+            assert!(!shown.contains("sekret"), "{shown}");
+        }
     }
 
     #[test]
