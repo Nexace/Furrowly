@@ -2,6 +2,7 @@
 
 pub mod netscape;
 pub mod pocket;
+pub mod profiles;
 pub mod raindrop;
 
 use std::path::{Path, PathBuf};
