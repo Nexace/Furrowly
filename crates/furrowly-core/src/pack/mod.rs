@@ -11,6 +11,8 @@ use url::Url;
 use crate::docs::{Ecosystem, PackageRef};
 use crate::store::StoreError;
 
+pub mod write;
+
 pub const PACK_EXTENSION: &str = "fpack";
 pub const PACK_FORMAT: &str = "furrowly-pack";
 pub const FORMAT_VERSION: u32 = 1;
