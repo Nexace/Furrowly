@@ -8,6 +8,7 @@ pub mod engine;
 pub mod extract;
 pub mod feeds;
 pub mod fetch;
+pub mod frontier;
 pub mod governor;
 pub mod imports;
 pub mod local;
