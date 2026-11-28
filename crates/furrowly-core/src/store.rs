@@ -39,6 +39,8 @@ PRAGMA user_version = 1;
 pub enum StoreError {
     #[error("database error: {0}")]
     Database(#[from] rusqlite::Error),
+    #[error("invalid URL in store: {0}")]
+    Url(#[from] url::ParseError),
     #[error("document {0} not found")]
     NotFound(i64),
 }
@@ -176,7 +178,7 @@ impl Store {
         Ok(id)
     }
 
-    pub fn touch(&mut self, doc_id: i64) -> Result<(), StoreError> {
+    pub fn touch(&self, doc_id: i64) -> Result<(), StoreError> {
         let updated = self.conn.execute(
             "UPDATE documents SET last_accessed = ?1 WHERE id = ?2",
             params![now(), doc_id],
