@@ -305,7 +305,7 @@ async fn rustdoc_json_404_falls_back_to_crawl() {
 #[tokio::test]
 async fn rustdoc_json_too_old_falls_back_to_crawl() {
     let env = Env::new().await;
-    let old = DEMO_JSON.replace("\"format_version\": 61", "\"format_version\": 10");
+    let old = DEMO_JSON.replace("\"format_version\": 54", "\"format_version\": 10");
     assert_ne!(old, DEMO_JSON);
     env.serve_json("0.1.0", &old, Some(1)).await;
     serve_crate_html(&env.server).await;

@@ -60,7 +60,7 @@ peak_rss() {
 # Offline (or a docs.rs failure) must not fail the run; the row says so instead.
 index_rss="n/a"
 if run_timed "$work/index.time" "$work/index.out" "$work/index.err" \
-  "$bin" docs index "crates:tokio@1.40.0"; then
+  "$bin" docs index "crates:tokio@1.47.1"; then
   index_rss=$(peak_rss "$work/index.time")
   echo "docs index: $(tail -n 1 "$work/index.out")" >&2
 else
@@ -121,7 +121,7 @@ cat <<EOT
 
 | Measurement | Target | Value | Result |
 | --- | --- | --- | --- |
-| \`furrowly docs index crates:tokio@1.40.0\`, peak RSS (live, one run) | n/a | $index_value | n/a |
+| \`furrowly docs index crates:tokio@1.47.1\`, peak RSS (live, one run) | n/a | $index_value | n/a |
 | Seed, generated documents (2-6 KB each) | 10000 | ${seeded:-unknown} | $(verdict "${seeded:-unknown}" 10000) |
 | Pack export, documents | 10000 | ${exported:-unknown} | $(verdict "${exported:-unknown}" 10000) |
 | Pack file size, 10,000 documents | n/a | $pack_mb MB ($pack_file_bytes bytes) | n/a |

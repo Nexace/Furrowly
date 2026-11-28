@@ -8,9 +8,10 @@ use std::io::Read;
 use super::{DocDraft, DocsError};
 use url::Url;
 
-/// Oldest rustdoc JSON `format_version` Furrowly understands; older documents
-/// are rejected so the caller can fall back to crawling docs.rs.
-pub const MIN_RUSTDOC_FORMAT: u32 = 61;
+/// Oldest rustdoc JSON format read. docs.rs serves JSON only for builds since 2025-05-23, whose
+/// formats start around 45; format 54 (tokio 1.47.1) and 61 (itoa 1.0.19) were checked by hand.
+/// A format this code cannot read still fails with `Parse` and falls back to the crawl.
+pub const MIN_RUSTDOC_FORMAT: u32 = 45;
 
 /// Per-item markdown cap; longer item docs are truncated at a char boundary.
 pub const MAX_ITEM_MARKDOWN: usize = 256 * 1024;
@@ -477,7 +478,7 @@ mod tests {
         for bad in [
             &b"{}"[..],
             &b"[1,2"[..],
-            &br#"{"format_version": 60, "index": {}, "paths": {}}"#[..],
+            &br#"{"format_version": 44, "index": {}, "paths": {}}"#[..],
         ] {
             let err = rustdoc_documents(bad, &docs_rs(), "demo-crate", &v010()).unwrap_err();
             assert!(matches!(err, DocsError::Parse(_)), "{err:?}");
