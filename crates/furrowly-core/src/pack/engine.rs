@@ -26,6 +26,11 @@ use crate::store::{DocSource, ExportFilter, NewDocument, PackRecord, Store};
 const EXPORT_PAGE: usize = 500;
 /// The manifest's limit on a package's `source`.
 const MAX_SOURCE_CHARS: usize = 120;
+/// Every package an import registers has a source starting with this.
+const PACK_SOURCE_PREFIX: &str = "pack ";
+/// Import writes a batch once its documents hold this many bytes of text, so a few huge
+/// documents cannot pile up in memory (chunking copies each text again).
+const IMPORT_BATCH_BYTES: usize = 64 * 1024 * 1024;
 
 /// What to export: the union of the packages, the URL prefixes and (with `all`) everything.
 /// A package spec without a version selects every indexed version.
@@ -53,7 +58,8 @@ pub struct ImportReport {
     pub pack_version: String,
     /// Documents written (new ones and replaced pack-sourced ones).
     pub imported: u64,
-    /// Documents left alone because the index already holds a copy the user fetched.
+    /// Documents left alone: the index already holds a copy the user fetched, or they belong
+    /// to a package the user indexed themselves.
     pub skipped_existing: u64,
     /// Packages registered or refreshed.
     pub packages: u64,
@@ -216,6 +222,28 @@ struct Tally {
     skipped: u64,
     /// Stored ids of the imported documents, per package.
     ids: HashMap<PackageRef, Vec<i64>>,
+    /// Manifest packages the user already indexed themselves; a pack never touches these.
+    protected: HashSet<PackageRef>,
+}
+
+fn package_key(p: &PackPackage) -> PackageRef {
+    PackageRef {
+        ecosystem: p.ecosystem,
+        name: p.name.clone(),
+        version: p.version.clone(),
+    }
+}
+
+/// The package has documents indexed by something other than a pack (docs.rs, npm, a crawl).
+/// A pack may not rewrite its source or add documents to it.
+fn locally_indexed(store: &Store, key: &PackageRef) -> Result<bool, PackError> {
+    Ok(store
+        .package_row(key)?
+        .is_some_and(|row| !row.source.starts_with(PACK_SOURCE_PREFIX)))
+}
+
+fn batch_full(documents: usize, bytes: usize) -> bool {
+    documents >= IMPORT_BATCH || bytes >= IMPORT_BATCH_BYTES
 }
 
 fn import(
@@ -244,11 +272,23 @@ fn import(
     // passes, only individually validated documents are stored and the final checks fail the
     // import with `Integrity` (accepted: the pack file is the user's own, on their disk).
     let mut tally = Tally::default();
+    {
+        let store = lock(store)?;
+        for p in &manifest.packages {
+            let key = package_key(p);
+            if locally_indexed(&store, &key)? {
+                tally.protected.insert(key);
+            }
+        }
+    }
     let mut batch = Vec::with_capacity(IMPORT_BATCH);
+    let mut batch_bytes = 0;
     read_documents(path, &manifest, now, &mut |doc| {
+        batch_bytes += doc.markdown.len() + doc.text.len();
         batch.push(doc);
-        if batch.len() >= IMPORT_BATCH {
+        if batch_full(batch.len(), batch_bytes) {
             write_batch(store, &mut batch, &mut tally)?;
+            batch_bytes = 0;
         }
         Ok(())
     })?;
@@ -257,17 +297,17 @@ fn import(
     let mut store = lock(store)?;
     let mut packages = 0;
     for p in &manifest.packages {
-        let key = PackageRef {
-            ecosystem: p.ecosystem,
-            name: p.name.clone(),
-            version: p.version.clone(),
-        };
+        let key = package_key(p);
         // A package with nothing imported (every document was the user's own) stays as it is.
         let Some(ids) = tally.ids.get(&key) else {
             continue;
         };
+        // Checked again: the user may have indexed the package while the pack was being read.
+        if locally_indexed(&store, &key)? {
+            continue;
+        }
         let source = format!(
-            "pack {}@{}: {}",
+            "{PACK_SOURCE_PREFIX}{}@{}: {}",
             manifest.name, manifest.pack_version, p.source
         );
         let id = store.upsert_package(&key, &source, "")?;
@@ -307,21 +347,28 @@ fn write_batch(
         return Ok(());
     }
     // Chunking is the slow part, so it happens before the lock is taken.
-    let prepared: Vec<(NewDocument, Option<PackageRef>)> = batch
-        .drain(..)
-        .map(|doc| {
-            let new = NewDocument {
-                passages: chunk(&doc.text),
-                url: doc.url,
-                title: doc.title,
-                markdown: doc.markdown,
-                text: doc.text,
-                fetched_at: doc.fetched_at,
-                source: DocSource::Pack,
-            };
-            (new, doc.package)
-        })
-        .collect();
+    let mut prepared: Vec<(NewDocument, Option<PackageRef>)> = Vec::with_capacity(batch.len());
+    for doc in batch.drain(..) {
+        // The user's own package: none of the pack's documents for it are stored.
+        if doc
+            .package
+            .as_ref()
+            .is_some_and(|p| tally.protected.contains(p))
+        {
+            tally.skipped += 1;
+            continue;
+        }
+        let new = NewDocument {
+            passages: chunk(&doc.text),
+            url: doc.url,
+            title: doc.title,
+            markdown: doc.markdown,
+            text: doc.text,
+            fetched_at: doc.fetched_at,
+            source: DocSource::Pack,
+        };
+        prepared.push((new, doc.package));
+    }
     let mut store = lock(store)?;
     let (mut docs, mut packages) = (Vec::new(), Vec::new());
     for (doc, package) in prepared {
@@ -341,4 +388,18 @@ fn write_batch(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batches_flush_on_count_or_bytes() {
+        assert!(!batch_full(0, 0));
+        assert!(!batch_full(IMPORT_BATCH - 1, IMPORT_BATCH_BYTES - 1));
+        assert!(batch_full(IMPORT_BATCH, 0));
+        assert!(batch_full(1, IMPORT_BATCH_BYTES));
+        assert!(batch_full(1, usize::MAX));
+    }
 }

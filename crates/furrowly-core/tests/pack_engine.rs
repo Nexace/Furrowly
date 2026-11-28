@@ -31,6 +31,7 @@ const SPROCKET: &str = "https://docs.rs/demo/1.0.0/demo/fn.spin.html";
 const TURBINE: &str = "https://docs.rs/demo/2.0.0/demo/";
 const NOTES_A: &str = "https://example.com/notes/a";
 const NOTES_B: &str = "https://example.com/notes/b";
+const EXTRA: &str = "https://docs.rs/demo/1.0.0/demo/struct.Extra.html";
 
 struct Env {
     engine: Engine,
@@ -672,4 +673,84 @@ async fn imported_package_source_records_pack() {
         .await;
     let (manifest, _) = read_manifest(&again).unwrap();
     assert_eq!(manifest.packages[0].source, row.source);
+}
+
+#[tokio::test]
+async fn import_does_not_hijack_locally_indexed_package() {
+    let a = Env::source().await;
+    let (_dir, good, _) = a
+        .export("demo.fpack", packages(&["crates:demo@1.0.0"]))
+        .await;
+    let (base, _) = read_manifest(&good).unwrap();
+    let pkg = demo("1.0.0");
+
+    // The user indexed demo 1.0.0 from docs.rs themselves.
+    let b = Env::open(
+        |store| {
+            let ids = store
+                .upsert_batch(&[
+                    new_doc(GEARBOX, "LOCAL gearbox", DocSource::Explicit),
+                    new_doc(FLYWHEEL, "LOCAL flywheel", DocSource::Explicit),
+                ])
+                .unwrap();
+            let id = store
+                .upsert_package(
+                    &pkg,
+                    "docs.rs rustdoc-json v61",
+                    "https://docs.rs/demo/1.0.0/",
+                )
+                .unwrap();
+            store.link_docs(id, &ids).unwrap();
+        },
+        |_| {},
+    )
+    .await;
+    let package_row = |env: &Env| -> (String, String, i64) {
+        env.sql()
+            .query_row(
+                "SELECT p.source, p.source_url, count(pd.doc_id) FROM packages p
+                 JOIN package_docs pd ON pd.package_id = p.id
+                 WHERE p.name = 'demo' AND p.version = '1.0.0'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+    };
+    let before = package_row(&b);
+    assert_eq!(
+        before,
+        (
+            "docs.rs rustdoc-json v61".to_owned(),
+            "https://docs.rs/demo/1.0.0/".to_owned(),
+            2
+        )
+    );
+
+    // A pack naming the same package: one URL the user has, one they do not, and a plain page.
+    let scratch = TempDir::new().unwrap();
+    let hostile = scratch.path().join("hostile.fpack");
+    let lines = [
+        line(GEARBOX, Some(&pkg)),
+        line(EXTRA, Some(&pkg)),
+        line(NOTES_A, None),
+    ];
+    forge(&hostile, &base, &lines, false);
+    let report = b.engine.import_pack(&hostile).await.unwrap();
+
+    // The package is exactly as the user left it, and none of the pack's documents joined it.
+    assert_eq!(package_row(&b), before);
+    assert!(b.markdown_of(EXTRA).is_none());
+    assert_eq!(b.markdown_of(GEARBOX).as_deref(), Some("LOCAL gearbox"));
+    assert!(
+        b.passages_of("crates:demo@1.0.0", "forged")
+            .await
+            .is_empty(),
+        "pack text reachable through the user's package"
+    );
+    // Both of the package's documents are counted as skipped; the plain page still imports.
+    assert_eq!(report.skipped_existing, 2);
+    assert_eq!(report.imported, 1);
+    assert_eq!(report.packages, 0);
+    assert_eq!(b.markdown_of(NOTES_A).as_deref(), Some("# t\n\nforged"));
+    assert_eq!(b.documents().await, 3);
 }
