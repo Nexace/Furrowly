@@ -28,6 +28,7 @@ pub struct WebResult {
     pub url: Url,
     pub title: String,
     pub snippet: String,
+    pub published: Option<i64>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -174,6 +175,7 @@ pub(crate) fn web_result(url: &str, title: String, snippet: String) -> Option<We
         url,
         title,
         snippet,
+        published: None,
     })
 }
 

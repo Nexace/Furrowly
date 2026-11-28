@@ -124,6 +124,7 @@ mod tests {
             url: Url::parse(url).unwrap(),
             title: title.to_owned(),
             snippet: format!("{title} live snippet"),
+            published: None,
         }
     }
 

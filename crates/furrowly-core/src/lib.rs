@@ -12,6 +12,7 @@ pub mod evict;
 pub mod extract;
 pub mod feeds;
 pub mod fetch;
+pub mod filters;
 pub mod frontier;
 pub mod governor;
 pub mod imports;

@@ -207,6 +207,7 @@ pub fn parse_results(html: &str) -> Result<Vec<WebResult>, ProviderError> {
             url,
             title: anchor.text().collect::<String>().trim().to_owned(),
             snippet,
+            published: None,
         });
     }
     Ok(results)
