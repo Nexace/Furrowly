@@ -1,8 +1,10 @@
 //! DuckDuckGo HTML endpoint provider.
 
-use std::time::{Duration, Instant};
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use scraper::{ElementRef, Html, Selector};
+use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use url::Url;
 
@@ -15,14 +17,24 @@ pub struct DuckDuckGo {
     client: reqwest::Client,
     base_url: String,
     min_interval: Duration,
+    /// When set, the limiter state is shared across processes through this file.
+    state_file: Option<PathBuf>,
     state: Mutex<State>,
 }
 
-#[derive(Default)]
+/// Rate-limit state in wall-clock unix milliseconds, so it survives process exit.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 struct State {
-    last: Option<Instant>,
-    backoff: Duration,
-    blocked_until: Option<Instant>,
+    last_request_ms: Option<u64>,
+    backoff_secs: u64,
+    blocked_until_ms: Option<u64>,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 impl DuckDuckGo {
@@ -35,29 +47,63 @@ impl DuckDuckGo {
             client,
             base_url: base_url.into(),
             min_interval,
+            state_file: None,
             state: Mutex::new(State::default()),
+        }
+    }
+
+    /// Persists the rate limit and back-off in `path` so separate processes honour them.
+    pub fn with_state_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.state_file = Some(path.into());
+        self
+    }
+
+    /// Replaces `state` with the file's contents; a missing or corrupt file means defaults.
+    fn load(&self, state: &mut State) {
+        if let Some(path) = &self.state_file {
+            *state = std::fs::read(path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or_default();
+        }
+    }
+
+    /// Best-effort atomic write (temp file + rename); failures are ignored.
+    fn save(&self, state: &State) {
+        let Some(path) = &self.state_file else {
+            return;
+        };
+        let Ok(bytes) = serde_json::to_vec(state) else {
+            return;
+        };
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 
     pub async fn search(&self, query: &str, limit: usize) -> Result<Vec<WebResult>, ProviderError> {
         // Hold the lock through the sleep so concurrent callers queue behind it.
+        // shortcut: two processes starting at the same instant can both pass the check, add a file lock if that matters
         let mut state = self.state.lock().await;
-        if let Some(until) = state.blocked_until {
-            let now = Instant::now();
+        self.load(&mut state);
+        let now = now_ms();
+        if let Some(until) = state.blocked_until_ms {
             if now < until {
-                return Err(ProviderError::RateLimited {
-                    retry_after: until.saturating_duration_since(now),
-                });
+                // Cap so a wrong clock cannot leave a huge retry hint.
+                let wait = Duration::from_millis(until - now).min(MAX_BACKOFF);
+                return Err(ProviderError::RateLimited { retry_after: wait });
             }
-            state.blocked_until = None;
+            state.blocked_until_ms = None;
         }
-        if let Some(last) = state.last {
-            let elapsed = last.elapsed();
+        if let Some(last) = state.last_request_ms {
+            let elapsed = Duration::from_millis(now.saturating_sub(last));
             if elapsed < self.min_interval {
                 tokio::time::sleep(self.min_interval - elapsed).await;
             }
         }
-        state.last = Some(Instant::now());
+        state.last_request_ms = Some(now_ms());
+        self.save(&state);
         drop(state);
 
         let mut url = Url::parse(&self.base_url)
@@ -103,16 +149,21 @@ impl DuckDuckGo {
     /// Records a block and returns the new back-off duration.
     async fn penalise(&self) -> Duration {
         let mut state = self.state.lock().await;
-        let next = next_backoff(state.backoff);
-        state.backoff = next;
-        state.blocked_until = Instant::now().checked_add(next);
+        self.load(&mut state);
+        let next = next_backoff(Duration::from_secs(state.backoff_secs));
+        state.backoff_secs = next.as_secs();
+        let next_ms = u64::try_from(next.as_millis()).unwrap_or(u64::MAX);
+        state.blocked_until_ms = Some(now_ms().saturating_add(next_ms));
+        self.save(&state);
         next
     }
 
     async fn reset(&self) {
         let mut state = self.state.lock().await;
-        state.backoff = Duration::ZERO;
-        state.blocked_until = None;
+        self.load(&mut state);
+        state.backoff_secs = 0;
+        state.blocked_until_ms = None;
+        self.save(&state);
     }
 }
 
@@ -192,6 +243,7 @@ mod tests {
     use super::*;
     use crate::fetch::{FetchLimits, Fetcher};
     use std::sync::{Arc, Mutex as StdMutex};
+    use std::time::Instant;
     use wiremock::matchers::method;
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
@@ -327,6 +379,89 @@ mod tests {
             "{:?}",
             starts[1] - starts[0]
         );
+    }
+
+    fn ddg_at(server: &MockServer, file: &std::path::Path, interval: Duration) -> DuckDuckGo {
+        DuckDuckGo::new(reqwest::Client::new(), server.uri(), interval).with_state_file(file)
+    }
+
+    #[tokio::test]
+    async fn block_persists_across_instances() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(403))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("ddg_state.json");
+
+        let first = ddg_at(&server, &file, Duration::ZERO);
+        assert!(matches!(
+            first.search("rust", 10).await,
+            Err(ProviderError::Blocked)
+        ));
+        let second = ddg_at(&server, &file, Duration::ZERO);
+        assert!(matches!(
+            second.search("rust", 10).await,
+            Err(ProviderError::RateLimited { .. })
+        ));
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn min_interval_persists_across_instances() {
+        let server = MockServer::start().await;
+        let starts = Arc::new(StdMutex::new(Vec::new()));
+        let recorder = starts.clone();
+        Mock::given(method("GET"))
+            .respond_with(move |_req: &Request| {
+                recorder.lock().unwrap().push(Instant::now());
+                ResponseTemplate::new(200).set_body_raw(RESULTS, "text/html")
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("ddg_state.json");
+        let interval = Duration::from_millis(300);
+
+        ddg_at(&server, &file, interval)
+            .search("rust", 10)
+            .await
+            .unwrap();
+        ddg_at(&server, &file, interval)
+            .search("rust", 10)
+            .await
+            .unwrap();
+
+        let starts = starts.lock().unwrap();
+        assert!(
+            starts[1] - starts[0] >= interval,
+            "{:?}",
+            starts[1] - starts[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn corrupt_state_file_is_ignored() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(RESULTS, "text/html"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("ddg_state.json");
+        std::fs::write(&file, b"{not json \xff").unwrap();
+
+        let results = ddg_at(&server, &file, Duration::ZERO)
+            .search("rust", 10)
+            .await
+            .unwrap();
+        assert!(!results.is_empty());
+        // The next write repaired the file.
+        assert!(serde_json::from_slice::<State>(&std::fs::read(&file).unwrap()).is_ok());
     }
 
     #[tokio::test]

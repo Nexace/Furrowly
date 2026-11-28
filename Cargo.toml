@@ -12,4 +12,5 @@ lto = true
 codegen-units = 1
 opt-level = "s"
 strip = true
-panic = "abort"
+# No panic = "abort": an unwinding panic in html5ever/htmd inside spawn_blocking surfaces as
+# EngineError::Join instead of killing the long-lived MCP server.

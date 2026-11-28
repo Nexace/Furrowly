@@ -88,11 +88,16 @@ impl Engine {
             .map(|cfg| {
                 let client = fetcher.client().clone();
                 let interval = config.ddg_min_interval();
+                let state_file = Some(config.data_dir.join("ddg_state.json"));
                 match &provider_base_override {
-                    Some(base) => {
-                        Provider::from_config_with_ddg_base(cfg, client, interval, base.as_str())
-                    }
-                    None => Provider::from_config(cfg, client, interval),
+                    Some(base) => Provider::from_config_with_ddg_base(
+                        cfg,
+                        client,
+                        interval,
+                        base.as_str(),
+                        state_file,
+                    ),
+                    None => Provider::from_config(cfg, client, interval, state_file),
                 }
             })
             .collect();
@@ -173,13 +178,15 @@ impl Engine {
         } else if !allowed {
             IndexOutcome::Skipped("robots.txt".into())
         } else {
+            // The page downloaded fine; a store failure must not lose it.
             self.store_page(
                 &final_url,
                 &extracted,
                 page.fetched_at,
                 DocSource::AgentFetch,
             )
-            .await?
+            .await
+            .unwrap_or_else(|err| IndexOutcome::Skipped(format!("index error: {err}")))
         };
         Ok(FetchOutput {
             url: final_url,
@@ -283,5 +290,47 @@ fn display_name(provider: &str) -> &str {
         "brave" => "Brave",
         "tavily" => "Tavily",
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn store_failure_still_returns_the_fetched_page() {
+        let site = MockServer::start().await;
+        let body = "<html><head><title>T</title></head><body><article><p>Some readable text \
+                    about ownership and borrowing that is long enough to extract.</p></article>\
+                    </body></html>";
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/html"))
+            .mount(&site)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            data_dir: dir.path().to_path_buf(),
+            ..Config::default()
+        };
+        let limits = FetchLimits {
+            allow_private: true,
+            ..FetchLimits::default()
+        };
+        let engine = Engine::open_with(config, limits, None).await.unwrap();
+        engine
+            .store
+            .lock()
+            .unwrap()
+            .conn()
+            .execute_batch("DROP TABLE passages")
+            .unwrap();
+
+        let out = engine.fetch_page(&site.uri(), true).await.unwrap();
+        assert!(
+            matches!(out.indexed, IndexOutcome::Skipped(ref m) if m.starts_with("index error"))
+        );
+        assert!(out.markdown.contains("ownership"));
     }
 }

@@ -87,8 +87,9 @@ impl Config {
         self.data_dir.join("furrowly.db")
     }
 
+    /// Never below 2 s, so a config of 0 cannot disable the DuckDuckGo rate limit.
     pub fn ddg_min_interval(&self) -> Duration {
-        Duration::from_secs(self.ddg_min_interval_secs)
+        Duration::from_secs(self.ddg_min_interval_secs.max(2))
     }
 }
 
@@ -151,6 +152,17 @@ mod tests {
         assert_eq!(c.storage_budget_bytes, 500_000_000);
         assert_eq!(c.providers, vec![ProviderConfig::DuckDuckGo]);
         assert_eq!(c.ddg_min_interval(), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn ddg_min_interval_is_clamped_to_two_seconds() {
+        for (secs, want) in [(0, 2), (1, 2), (2, 2), (9, 9)] {
+            let c = Config {
+                ddg_min_interval_secs: secs,
+                ..Config::default()
+            };
+            assert_eq!(c.ddg_min_interval(), Duration::from_secs(want));
+        }
     }
 
     #[test]

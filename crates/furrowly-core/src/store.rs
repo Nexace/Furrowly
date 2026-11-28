@@ -10,6 +10,7 @@ use crate::urlnorm::{Url, content_hash};
 const SCHEMA: &str = "\
 PRAGMA auto_vacuum = INCREMENTAL;
 PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;
 PRAGMA cache_size = -8000;
 CREATE TABLE IF NOT EXISTS documents (
@@ -195,6 +196,20 @@ impl Store {
         )?;
         if updated == 0 {
             return Err(StoreError::NotFound(doc_id));
+        }
+        Ok(())
+    }
+
+    /// Refreshes `last_accessed` for many documents in one statement per 500 ids. Unknown ids
+    /// are ignored.
+    pub fn touch_many(&self, ids: &[i64]) -> Result<(), StoreError> {
+        let stamp = now();
+        for chunk in ids.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql =
+                format!("UPDATE documents SET last_accessed = ?1 WHERE id IN ({placeholders})");
+            let args = std::iter::once(stamp).chain(chunk.iter().copied());
+            self.conn.execute(&sql, rusqlite::params_from_iter(args))?;
         }
         Ok(())
     }
@@ -398,6 +413,35 @@ mod tests {
             fetched_at,
             source: DocSource::AgentFetch,
         }
+    }
+
+    #[test]
+    fn touch_many_is_best_effort_and_updates() {
+        let (_dir, mut store) = open_store();
+        let id = store
+            .upsert(&doc("https://a.test/", "alpha beta", 100))
+            .unwrap();
+        store
+            .conn()
+            .execute("UPDATE documents SET last_accessed = 0", [])
+            .unwrap();
+
+        store.touch_many(&[]).unwrap();
+        store.touch_many(&[id + 999]).unwrap();
+        let ids: Vec<i64> = (0..1200)
+            .map(|n| if n == 700 { id } else { id + 1000 + n })
+            .collect();
+        store.touch_many(&ids).unwrap();
+
+        let accessed: i64 = store
+            .conn()
+            .query_row(
+                "SELECT last_accessed FROM documents WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(accessed > 0);
     }
 
     fn query_ids(store: &Store, sql: &str, doc_id: i64) -> Vec<i64> {

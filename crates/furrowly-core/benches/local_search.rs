@@ -1,7 +1,7 @@
 //! Criterion benchmarks for local BM25 search over a synthetic index.
 //!
 //! The corpus is generated from a fixed-seed LCG, so every run measures the
-//! same 1,000 documents and the same 20 queries.
+//! same 1,000 documents and the same 22 queries (20 random plus the 2 most frequent words).
 
 use std::hint::black_box;
 use std::path::Path;
@@ -62,9 +62,11 @@ fn vocabulary(rng: &mut Lcg) -> Vec<String> {
         .collect()
 }
 
-/// Fill a temp SQLite store with 1,000 documents of 400–1,500 words each.
-fn seeded_store(dir: &Path, rng: &mut Lcg, vocabulary: &[String]) -> Store {
+/// Fill a temp SQLite store with 1,000 documents of 400–1,500 words each. Also returns the 2
+/// most frequent vocabulary words, which match the most documents and passages.
+fn seeded_store(dir: &Path, rng: &mut Lcg, vocabulary: &[String]) -> (Store, Vec<String>) {
     let mut store = Store::open(&dir.join("bench.sqlite3")).expect("open bench store");
+    let mut counts = vec![0usize; vocabulary.len()];
     for index in 0..DOCUMENTS {
         let words = MIN_WORDS + rng.below(MAX_WORDS - MIN_WORDS + 1);
         let mut text = String::with_capacity(words * 8);
@@ -72,7 +74,9 @@ fn seeded_store(dir: &Path, rng: &mut Lcg, vocabulary: &[String]) -> Store {
             if word > 0 {
                 text.push(' ');
             }
-            text.push_str(&vocabulary[rng.below(vocabulary.len())]);
+            let pick = rng.below(vocabulary.len());
+            counts[pick] += 1;
+            text.push_str(&vocabulary[pick]);
         }
         let doc = NewDocument {
             url: Url::parse(&format!("https://bench.test/{index}")).expect("bench URL"),
@@ -85,7 +89,10 @@ fn seeded_store(dir: &Path, rng: &mut Lcg, vocabulary: &[String]) -> Store {
         };
         store.upsert(&doc).expect("seed bench store");
     }
-    store
+    let mut order: Vec<usize> = (0..vocabulary.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(counts[i]));
+    let common = order[..2].iter().map(|&i| vocabulary[i].clone()).collect();
+    (store, common)
 }
 
 /// 20 fixed single-word queries drawn from the same vocabulary.
@@ -99,8 +106,10 @@ fn bench_local_search(c: &mut Criterion) {
     let dir = tempfile::tempdir().expect("bench temp dir");
     let mut rng = Lcg::new(SEED);
     let vocabulary = vocabulary(&mut rng);
-    let store = seeded_store(dir.path(), &mut rng, &vocabulary);
-    let queries = queries(&mut rng, &vocabulary);
+    let (store, common) = seeded_store(dir.path(), &mut rng, &vocabulary);
+    let mut queries = queries(&mut rng, &vocabulary);
+    // `ranked()` has no LIMIT, so common terms exercise the worst case.
+    queries.extend(common);
 
     let mut docs = c.benchmark_group("search_docs");
     docs.warm_up_time(Duration::from_secs(1));

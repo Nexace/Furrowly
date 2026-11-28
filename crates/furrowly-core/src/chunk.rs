@@ -4,6 +4,9 @@
 pub const TARGET_WORDS: usize = 150;
 /// Hard cap on passage length in words.
 pub const MAX_WORDS: usize = 300;
+/// Hard cap on any single whitespace-delimited token, in characters. Text without spaces (CJK)
+/// is split into pieces of at most this many characters.
+pub const MAX_CHARS: usize = 1_200;
 
 /// Split `text` into non-overlapping passages of at most [`MAX_WORDS`] words,
 /// preferring paragraph boundaries up to [`TARGET_WORDS`], then sentence
@@ -14,8 +17,12 @@ pub fn chunk(text: &str) -> Vec<String> {
     let mut current_words = 0;
 
     for paragraph in paragraphs(text) {
-        for piece in split_long_paragraph(&paragraph) {
-            let words = piece.split_whitespace().count();
+        for (piece, fragment) in paragraph_pieces(&paragraph) {
+            let words = if fragment {
+                TARGET_WORDS
+            } else {
+                piece.split_whitespace().count()
+            };
             if current_words > 0 && current_words + words > TARGET_WORDS {
                 passages.push(std::mem::take(&mut current));
                 current_words = 0;
@@ -47,6 +54,44 @@ fn paragraphs(text: &str) -> Vec<String> {
     }
     push_paragraph(&mut paragraphs, &mut lines);
     paragraphs
+}
+
+/// Pieces of one paragraph, each flagged when it is a fragment of a token longer than
+/// [`MAX_CHARS`] characters. Fragments are cut on char boundaries and get a passage to themselves.
+fn paragraph_pieces(paragraph: &str) -> Vec<(String, bool)> {
+    let mut pieces = Vec::new();
+    let mut run: Vec<&str> = Vec::new();
+    let flush = |run: &mut Vec<&str>, pieces: &mut Vec<(String, bool)>| {
+        if !run.is_empty() {
+            let text = run.join(" ");
+            pieces.extend(split_long_paragraph(&text).into_iter().map(|p| (p, false)));
+            run.clear();
+        }
+    };
+    if paragraph
+        .split_whitespace()
+        .all(|t| t.chars().count() <= MAX_CHARS)
+    {
+        return split_long_paragraph(paragraph)
+            .into_iter()
+            .map(|p| (p, false))
+            .collect();
+    }
+    for token in paragraph.split_whitespace() {
+        if token.chars().count() <= MAX_CHARS {
+            run.push(token);
+            continue;
+        }
+        flush(&mut run, &mut pieces);
+        let chars: Vec<char> = token.chars().collect();
+        pieces.extend(
+            chars
+                .chunks(MAX_CHARS)
+                .map(|part| (part.iter().collect::<String>(), true)),
+        );
+    }
+    flush(&mut run, &mut pieces);
+    pieces
 }
 
 fn push_paragraph(paragraphs: &mut Vec<String>, lines: &mut Vec<&str>) {
@@ -165,6 +210,23 @@ mod tests {
         assert!(chunks.len() > 1);
         assert!(chunks.iter().all(|p| word_count(p) <= MAX_WORDS));
         assert_eq!(chunks.iter().map(|p| word_count(p)).sum::<usize>(), 2000);
+    }
+
+    #[test]
+    fn unspaced_text_is_capped_by_characters() {
+        let text = "漢".repeat(10_000);
+        let chunks = chunk(&text);
+        assert!(chunks.len() > 1);
+        assert!(chunks.iter().all(|p| p.chars().count() <= MAX_CHARS));
+        assert_eq!(chunks.concat(), text);
+    }
+
+    #[test]
+    fn mixed_emoji_text_is_safe() {
+        let text = "a😀é漢".repeat(3_000);
+        let chunks = chunk(&text);
+        assert!(chunks.iter().all(|p| p.chars().count() <= MAX_CHARS));
+        assert_eq!(chunks.concat(), text);
     }
 
     #[test]

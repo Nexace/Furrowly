@@ -48,6 +48,7 @@ pub fn est_tokens(text: &str) -> usize {
 pub fn search_docs(store: &Store, query: &str, limit: usize) -> Result<Vec<LocalHit>, StoreError> {
     let mut hits = Vec::new();
     let mut seen = HashSet::new();
+    let mut ids = Vec::new();
     for row in ranked_hits(store, &terms(query))? {
         if hits.len() >= limit {
             break;
@@ -55,7 +56,7 @@ pub fn search_docs(store: &Store, query: &str, limit: usize) -> Result<Vec<Local
         if !seen.insert(row.doc_id) {
             continue;
         }
-        store.touch(row.doc_id)?;
+        ids.push(row.doc_id);
         hits.push(LocalHit {
             url: Url::parse(&row.url)?,
             title: row.title,
@@ -64,6 +65,8 @@ pub fn search_docs(store: &Store, query: &str, limit: usize) -> Result<Vec<Local
             score: row.score,
         });
     }
+    // Best-effort: a failed recency update must not fail the search.
+    let _ = store.touch_many(&ids);
     Ok(hits)
 }
 
@@ -97,9 +100,8 @@ pub fn search_passages(
             est_tokens: tokens,
         });
     }
-    for doc_id in touched {
-        store.touch(doc_id)?;
-    }
+    // Best-effort: a failed recency update must not fail the search.
+    let _ = store.touch_many(&touched.into_iter().collect::<Vec<_>>());
     Ok(hits)
 }
 

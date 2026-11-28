@@ -5,6 +5,7 @@ pub mod duckduckgo;
 pub mod searxng;
 pub mod tavily;
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use reqwest::header::{HeaderMap, RETRY_AFTER};
@@ -69,8 +70,15 @@ impl Provider {
         cfg: &ProviderConfig,
         client: reqwest::Client,
         ddg_min_interval: Duration,
+        ddg_state_file: Option<PathBuf>,
     ) -> Provider {
-        Self::from_config_with_ddg_base(cfg, client, ddg_min_interval, DUCKDUCKGO_BASE)
+        Self::from_config_with_ddg_base(
+            cfg,
+            client,
+            ddg_min_interval,
+            DUCKDUCKGO_BASE,
+            ddg_state_file,
+        )
     }
 
     /// Like [`Provider::from_config`] with a different DuckDuckGo base URL (tests).
@@ -79,10 +87,15 @@ impl Provider {
         client: reqwest::Client,
         ddg_min_interval: Duration,
         ddg_base: &str,
+        ddg_state_file: Option<PathBuf>,
     ) -> Provider {
         match cfg {
             ProviderConfig::DuckDuckGo => {
-                Provider::DuckDuckGo(DuckDuckGo::new(client, ddg_base, ddg_min_interval))
+                let ddg = DuckDuckGo::new(client, ddg_base, ddg_min_interval);
+                Provider::DuckDuckGo(match ddg_state_file {
+                    Some(path) => ddg.with_state_file(path),
+                    None => ddg,
+                })
             }
             ProviderConfig::Searxng { base_url } => {
                 Provider::Searxng(Searxng::new(searxng::trusted_client(), base_url.clone()))
@@ -324,7 +337,8 @@ mod tests {
             ),
         ];
         for (cfg, name) in cases {
-            let provider = Provider::from_config(&cfg, reqwest::Client::new(), Duration::ZERO);
+            let provider =
+                Provider::from_config(&cfg, reqwest::Client::new(), Duration::ZERO, None);
             assert_eq!(provider.name(), name);
         }
     }
@@ -343,6 +357,7 @@ mod tests {
             },
             reqwest::Client::new(),
             Duration::ZERO,
+            None,
         );
         let results = provider.search("rust", 5).await.unwrap();
         assert_eq!(results.len(), 1);
