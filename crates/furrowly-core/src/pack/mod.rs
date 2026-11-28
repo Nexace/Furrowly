@@ -11,6 +11,7 @@ use url::Url;
 use crate::docs::{Ecosystem, PackageRef};
 use crate::store::StoreError;
 
+pub mod read;
 pub mod write;
 
 pub const PACK_EXTENSION: &str = "fpack";
