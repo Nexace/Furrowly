@@ -1,0 +1,13 @@
+//! Core library for Furrowly.
+
+pub mod chunk;
+pub mod config;
+pub mod engine;
+pub mod extract;
+pub mod fetch;
+pub mod local;
+pub mod merge;
+pub mod provider;
+pub mod robots;
+pub mod store;
+pub mod urlnorm;

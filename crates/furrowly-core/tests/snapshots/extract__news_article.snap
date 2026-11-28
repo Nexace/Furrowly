@@ -1,0 +1,17 @@
+---
+source: crates/furrowly-core/tests/extract.rs
+expression: "extract(fixture! (\"news-article\"), & base()).markdown"
+---
+The city council voted 7 to 2 on Tuesday evening to approve a long-debated riverside park that will transform twelve acres of former industrial land into green space for residents. The vote followed nearly three hours of public comment, with most speakers voicing support for the project.
+
+The park, which will stretch along the east bank of the river, will include a walking trail, a community garden, a small amphitheater and a playground designed with input from local schools. Construction is expected to begin in the spring and take roughly eighteen months to complete.
+
+"This is the kind of investment that pays back for generations," said council member Priya Raman, who sponsored the measure. "People have been asking for access to the waterfront for decades, and now they will finally get it."
+
+Opponents raised concerns about the cost, which is estimated at 14 million dollars, and about the possible effect on traffic in the surrounding neighborhood. The council agreed to commission a traffic study before the final design is approved.
+
+## What happens next
+
+City staff will present a detailed design to the council in January. A second round of public meetings will be held in the neighborhoods closest to the site, and residents can submit written feedback through the city website until the end of the year.
+
+Funding will come from a mix of state grants, a municipal bond and private donations. Several local businesses have already pledged support for the community garden and the amphitheater.

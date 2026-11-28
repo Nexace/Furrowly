@@ -1,0 +1,392 @@
+//! Local BM25 search over the document store.
+
+use std::collections::HashSet;
+
+use crate::store::{Store, StoreError};
+use crate::urlnorm::Url;
+
+/// A matching document, one hit per document.
+#[derive(Debug)]
+pub struct LocalHit {
+    pub url: Url,
+    pub title: String,
+    pub snippet: String,
+    pub fetched_at: i64,
+    pub score: f64,
+}
+
+/// A matching passage, largest score first.
+#[derive(Debug, serde::Serialize)]
+pub struct PassageHit {
+    pub url: Url,
+    pub title: String,
+    pub text: String,
+    pub fetched_at: i64,
+    pub est_tokens: usize,
+}
+
+/// Build an FTS5 query from user text: every token with a letter or digit
+/// becomes a quoted phrase, joined by implicit AND. `None` when nothing
+/// searchable remains.
+pub fn fts_query(user: &str) -> Option<String> {
+    let terms = terms(user);
+    if terms.is_empty() {
+        None
+    } else {
+        Some(terms.join(" "))
+    }
+}
+
+/// Rough token count for a passage.
+pub fn est_tokens(text: &str) -> usize {
+    text.chars().count().div_ceil(4)
+}
+
+/// Search documents by BM25 (title weighted 5x), best match first. Each
+/// returned document gets a snippet from its best-matching passage and its
+/// `last_accessed` refreshed.
+pub fn search_docs(store: &Store, query: &str, limit: usize) -> Result<Vec<LocalHit>, StoreError> {
+    let mut hits = Vec::new();
+    let mut seen = HashSet::new();
+    let mut ids = Vec::new();
+    for row in ranked_hits(store, &terms(query))? {
+        if hits.len() >= limit {
+            break;
+        }
+        if !seen.insert(row.doc_id) {
+            continue;
+        }
+        ids.push(row.doc_id);
+        hits.push(LocalHit {
+            url: Url::parse(&row.url)?,
+            title: row.title,
+            snippet: snippet(&row.text),
+            fetched_at: row.fetched_at,
+            score: row.score,
+        });
+    }
+    // Best-effort: a failed recency update must not fail the search.
+    let _ = store.touch_many(&ids);
+    Ok(hits)
+}
+
+/// Search passages by BM25 (title weighted 5x), taking hits in rank order
+/// while the token budget and passage count allow. Skipped candidates do not
+/// stop the scan: a later, smaller passage can still fit.
+pub fn search_passages(
+    store: &Store,
+    query: &str,
+    token_budget: usize,
+    max_passages: usize,
+) -> Result<Vec<PassageHit>, StoreError> {
+    let mut hits = Vec::new();
+    let mut remaining = token_budget;
+    let mut touched = HashSet::new();
+    for row in ranked_hits(store, &terms(query))? {
+        if hits.len() >= max_passages {
+            break;
+        }
+        let tokens = est_tokens(&row.text);
+        if tokens > remaining {
+            continue;
+        }
+        remaining -= tokens;
+        touched.insert(row.doc_id);
+        hits.push(PassageHit {
+            url: Url::parse(&row.url)?,
+            title: row.title,
+            text: row.text,
+            fetched_at: row.fetched_at,
+            est_tokens: tokens,
+        });
+    }
+    // Best-effort: a failed recency update must not fail the search.
+    let _ = store.touch_many(&touched.into_iter().collect::<Vec<_>>());
+    Ok(hits)
+}
+
+struct Ranked {
+    doc_id: i64,
+    url: String,
+    title: String,
+    fetched_at: i64,
+    text: String,
+    score: f64,
+}
+
+/// Quoted phrases for every token that has a letter or digit, with inner `"`
+/// doubled so FTS5 cannot read user text as syntax.
+fn terms(user: &str) -> Vec<String> {
+    user.split_whitespace()
+        .filter(|token| token.chars().any(char::is_alphanumeric))
+        .map(|token| format!("\"{}\"", token.replace('"', "\"\"")))
+        .collect()
+}
+
+/// Run the AND query; when it matches nothing, retry any term (OR).
+fn ranked_hits(store: &Store, terms: &[String]) -> Result<Vec<Ranked>, StoreError> {
+    if terms.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = ranked(store, &terms.join(" "))?;
+    if rows.is_empty() && terms.len() > 1 {
+        return ranked(store, &terms.join(" OR "));
+    }
+    Ok(rows)
+}
+
+fn ranked(store: &Store, fts: &str) -> Result<Vec<Ranked>, StoreError> {
+    let mut stmt = store.conn().prepare(
+        "SELECT p.doc_id, d.url, d.title, d.fetched_at, p.text,
+                bm25(passages_fts, 5.0, 1.0) AS rank
+         FROM passages_fts
+         JOIN passages p ON p.id = passages_fts.rowid
+         JOIN documents d ON d.id = p.doc_id
+         WHERE passages_fts MATCH ?1
+         ORDER BY rank",
+    )?;
+    let rows = stmt
+        .query_map([fts], |row| {
+            Ok(Ranked {
+                doc_id: row.get(0)?,
+                url: row.get(1)?,
+                title: row.get(2)?,
+                fetched_at: row.get(3)?,
+                text: row.get(4)?,
+                // bm25 is more negative for better matches.
+                score: -row.get::<_, f64>(5)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// The snippet is the best passage's text, capped at 300 characters.
+fn snippet(text: &str) -> String {
+    text.chars().take(300).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::path::Path;
+
+    use crate::store::{DocSource, NewDocument};
+
+    fn add_doc<S: AsRef<str>>(
+        store: &mut Store,
+        url: &str,
+        title: &str,
+        passages: &[S],
+        fetched_at: i64,
+    ) {
+        let text = passages
+            .iter()
+            .map(|passage| passage.as_ref())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let doc = NewDocument {
+            url: Url::parse(url).unwrap(),
+            title: title.to_owned(),
+            markdown: text.clone(),
+            text,
+            passages: passages
+                .iter()
+                .map(|passage| passage.as_ref().to_owned())
+                .collect(),
+            fetched_at,
+            source: DocSource::AgentFetch,
+        };
+        store.upsert(&doc).unwrap();
+    }
+
+    fn seeded_store() -> Store {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        add_doc(
+            &mut store,
+            "https://example.com/tokio",
+            "Tokio runtime",
+            &["Async runtime for Rust."],
+            100,
+        );
+        add_doc(
+            &mut store,
+            "https://example.com/other",
+            "Other notes",
+            &["We used tokio once here."],
+            100,
+        );
+        store
+    }
+
+    fn last_accessed(store: &Store, url: &str) -> i64 {
+        store
+            .conn()
+            .query_row(
+                "SELECT last_accessed FROM documents WHERE url = ?1",
+                [url],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn fts_query_never_errors() {
+        for q in [
+            "\"",
+            "a*",
+            "-b",
+            "AND",
+            "NEAR(",
+            "(x",
+            "c++",
+            "🔥 rust",
+            "東京 タワー",
+            "",
+            "   ",
+        ] {
+            let store = seeded_store();
+            assert!(search_docs(&store, q, 10).is_ok(), "{q:?}");
+        }
+    }
+
+    #[test]
+    fn fts_query_quotes_terms_and_drops_symbol_only_tokens() {
+        assert_eq!(
+            fts_query("tokio runtime"),
+            Some("\"tokio\" \"runtime\"".to_owned())
+        );
+        assert_eq!(fts_query("a\"b 🔥"), Some("\"a\"\"b\"".to_owned()));
+        assert_eq!(fts_query("\"  ---  🔥"), None);
+    }
+
+    #[test]
+    fn est_tokens_rounds_up() {
+        assert_eq!(est_tokens(""), 0);
+        assert_eq!(est_tokens("abcd"), 1);
+        assert_eq!(est_tokens("abcde"), 2);
+        assert_eq!(est_tokens("東"), 1);
+    }
+
+    #[test]
+    fn ranks_title_and_body_matches() {
+        let store = seeded_store();
+        let hits = search_docs(&store, "tokio", 10).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].url.as_str(), "https://example.com/tokio");
+        assert!(hits[0].score >= hits[1].score);
+    }
+
+    #[test]
+    fn falls_back_to_or_when_and_matches_nothing() {
+        let store = seeded_store();
+        let hits = search_docs(&store, "tokio nonexistentterm", 10).unwrap();
+        assert_eq!(hits.len(), 2);
+    }
+
+    #[test]
+    fn one_hit_per_document() {
+        let mut store = seeded_store();
+        let filler = "lorem ipsum dolor sit amet ".repeat(8);
+        let mut passages = vec!["the needle only".to_owned()];
+        for i in 0..4 {
+            passages.push(format!("needle {filler} variant {i}"));
+        }
+        add_doc(
+            &mut store,
+            "https://example.com/many",
+            "Many passages",
+            &passages,
+            100,
+        );
+
+        let hits = search_docs(&store, "needle", 10).unwrap();
+
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].url.as_str(), "https://example.com/many");
+        assert!(hits[0].snippet.chars().count() <= 300);
+        assert_eq!(hits[0].snippet, "the needle only");
+    }
+
+    #[test]
+    fn passages_respect_token_budget() {
+        let mut store = seeded_store();
+        let passages = (0..6)
+            .map(|i| format!("budget {i} {}", "word ".repeat(20)))
+            .collect::<Vec<_>>();
+        add_doc(
+            &mut store,
+            "https://example.com/budget",
+            "Budget",
+            &passages,
+            100,
+        );
+
+        let hits = search_passages(&store, "budget", 100, 20).unwrap();
+
+        assert!(!hits.is_empty());
+        assert!(hits.iter().map(|hit| hit.est_tokens).sum::<usize>() <= 100);
+        assert!(
+            hits.iter()
+                .all(|hit| hit.est_tokens == est_tokens(&hit.text))
+        );
+    }
+
+    #[test]
+    fn passages_skip_what_does_not_fit() {
+        let mut store = seeded_store();
+        let mut big = "budget ".repeat(30);
+        big.push_str(&"filler ".repeat(20));
+        add_doc(
+            &mut store,
+            "https://example.com/big",
+            "Big",
+            &[big, "budget tiny".to_owned()],
+            100,
+        );
+
+        let hits = search_passages(&store, "budget", 10, 20).unwrap();
+
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].text, "budget tiny");
+    }
+
+    #[test]
+    fn passages_respect_max_count() {
+        let mut store = seeded_store();
+        let passages = (0..5)
+            .map(|i| format!("cap number {i}"))
+            .collect::<Vec<_>>();
+        add_doc(&mut store, "https://example.com/cap", "Cap", &passages, 100);
+
+        let hits = search_passages(&store, "cap", 100_000, 2).unwrap();
+
+        assert_eq!(hits.len(), 2);
+    }
+
+    #[test]
+    fn hits_touch_documents() {
+        let mut store = seeded_store();
+        add_doc(
+            &mut store,
+            "https://example.com/unrelated",
+            "Unrelated",
+            &["nothing to see"],
+            100,
+        );
+        // Upserts stamp last_accessed with now(); rewind so touch is provable.
+        store
+            .conn()
+            .execute("UPDATE documents SET last_accessed = fetched_at", [])
+            .unwrap();
+
+        let before = last_accessed(&store, "https://example.com/tokio");
+        let hits = search_docs(&store, "tokio", 10).unwrap();
+
+        assert_eq!(hits.len(), 2);
+        assert!(last_accessed(&store, "https://example.com/tokio") > before);
+        assert!(last_accessed(&store, "https://example.com/other") > before);
+        assert_eq!(last_accessed(&store, "https://example.com/unrelated"), 100);
+    }
+}

@@ -1,0 +1,33 @@
+[package]
+name = "furrowly-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+blake3 = "1"
+directories = "6"
+dom_query = "0.30.0"
+dom_smoothie = "0.20.0"
+encoding_rs = "0.8"
+htmd = "0.6.1"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2"] }
+rusqlite = { version = "0.40.2", features = ["bundled"] }
+scraper = "0.29"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+texting_robots = "0.2.2"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
+toml = "0.9"
+url = { version = "2", features = ["serde"] }
+
+[dev-dependencies]
+criterion = "0.5"
+insta = "1.49.0"
+tempfile = "3"
+wiremock = "0.6"
+
+[[bench]]
+name = "local_search"
+harness = false

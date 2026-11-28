@@ -23,7 +23,7 @@
 - Errors: library code returns typed errors (`thiserror`); no `unwrap`/`expect` outside tests; no panics on any network input.
 - After every task: `cargo fmt --all`, `cargo clippy --all-targets -- -D warnings`, `cargo test --workspace`, then `graphify update .`.
 - Out of scope for Phase 1: zstd compression of stored documents (revisit if benchmarks show storage pressure), the native app, crawling beyond pages explicitly fetched or indexed.
-- OpenCode tasks: the coordinator runs `opencode run -m "opencode-go/deepseek-v4.1-flash#max" "<the task text>"` from the repo root, reviews the diff, runs the checks above, and makes the commit itself. OpenCode never commits.
+- OpenCode tasks: the coordinator runs `opencode run -m "opencode-go/deepseek-v4.1-flash#max" "<preamble + task text>"` from the repo root, reviews the diff, and makes the commit itself. OpenCode never commits. See "Token Budget and Review Policy" for how to keep Claude usage low.
 
 ## Review Focus
 
@@ -67,35 +67,52 @@ docs/benchmarks/phase-1.md         published results
 
 ## Execution Order
 
-| Wave | Tasks (run in parallel within a wave) |
-| --- | --- |
-| 1 | 1 |
-| 2 | 2, 3, 4, 5, 7 |
-| 3 | 6, 9 |
-| 4 | 8, 10, 11 |
-| 5 | 12 |
-| 6 | 13, 14 |
-| 7 | 15 |
+Tasks run one at a time in a single checkout (parallel waves collide on `lib.rs`, `Cargo.toml` and `Cargo.lock`). The one exception: a reviewer may run while the next implementer works, because reviewers read a diff file only.
+
+Order: 1, 2, 3, 7, 5, 4, 6, 8, 9, 10, 11, 12, 13, 14, 15.
+
+## Token Budget and Review Policy
+
+Where Claude usage goes: an OpenCode task costs Claude only the dispatch prompt and the tail of its output. A subagent review costs 90k tokens or more per task, which is more than writing a small module. So OpenCode saves usage only if the review step stays cheap. Rules:
+
+1. **OpenCode does the writing and the mechanical checking.** Every OpenCode prompt starts with the shared preamble below, so each dispatch is short, and ends with `scripts/check.sh`. The coordinator reads only that script's verdict line and `git diff --stat`, never the full test log.
+2. **Review by tier, not by default.**
+   - **Tier S (security, untrusted input, concurrency): Tasks 4, 12, 14.** Claude implements; one Opus review.
+   - **Tier M (stateful or parsing logic): Tasks 5, 6.** One Sonnet review. Task 5 is done; the first review caught a stack-overflow bug, so this tier earns its cost.
+   - **Tier E (everything else): Tasks 1, 2, 3, 7, 8, 9, 10, 11, 13, 15.** No review subagent. The coordinator reads the diff once and relies on the task's named tests. Tasks 1, 2, 3 and 7 are already accepted this way or with a clean review.
+3. **Exclude bulk from the review package:** `Cargo.lock`, `tests/fixtures/**`, `**/snapshots/**`. The reviewer reads code and tests only; the coordinator spot-checks snapshots once.
+4. **Fixes go back to OpenCode, not to a Claude implementer,** for every OpenCode task: the coordinator pastes the finding and the failing test. After 2 failed rounds, escalate that task to a Sonnet implementer.
+5. **No implementer report files and no per-task ledger prose** for OpenCode tasks. The ledger gets one line per task: commit range and review tier.
+6. **One whole-branch review at the end,** Opus, as before. It also triages every deferred minor.
+7. **Move more writing to OpenCode.** Tasks 6, 8 and 9 are OpenCode tasks now; the plan's tests are the contract. Hold back only Tier S.
+
+### OpenCode preamble (prepend to every OpenCode task)
+
+```text
+Work only in this repository. Rust 2024 workspace; crate paths are in the task. Follow TDD: write the failing tests from the task first, then implement. No unwrap/expect outside tests; typed errors with thiserror; no panics on network input. Add only the dependencies the task needs, plus `pub mod` lines in lib.rs. Do not commit. Do not run graphify. Finish with `scripts/check.sh` and report only its last 15 lines.
+```
+
+`scripts/check.sh` (add in Task 1's follow-up commit): runs `cargo fmt --all`, `cargo clippy --all-targets -- -D warnings`, `cargo test --workspace`, prints at most the first 40 lines of any failure, and ends with one line: `CHECK OK` or `CHECK FAILED: <step>`.
 
 ## Workers
 
-| Task | Worker | Reviewer |
+| Task | Implementer | Review |
 | --- | --- | --- |
-| 1 Workspace + CI | OpenCode `#max` | Haiku |
-| 2 Config | OpenCode `#max` | Haiku |
-| 3 URL canonicalization | OpenCode `#max` | Sonnet |
+| 1 Workspace + CI | OpenCode `#max` | Coordinator |
+| 2 Config | OpenCode `#max` | Coordinator |
+| 3 URL canonicalization | OpenCode `#max` | Coordinator (one Sonnet pass already done) |
 | 4 Safe fetcher (SSRF) | Opus | Opus |
-| 5 Extraction | Sonnet | Sonnet |
-| 6 Store | Sonnet | Opus |
-| 7 Chunker | OpenCode `#max` | Haiku |
-| 8 Local search | Sonnet | Sonnet |
-| 9 DuckDuckGo provider | Sonnet | Sonnet |
-| 10 Optional providers + chain | OpenCode `#max` | Sonnet |
-| 11 RRF merge | OpenCode `#max` | Haiku |
+| 5 Extraction | Sonnet | Sonnet, then scoped re-review |
+| 6 Store | OpenCode `#max` | Sonnet |
+| 7 Chunker | OpenCode `#max` | Coordinator (one Sonnet pass already done) |
+| 8 Local search | OpenCode `#max` | Coordinator |
+| 9 DuckDuckGo provider | OpenCode `#max` (coordinator saves the fixtures first) | Coordinator |
+| 10 Optional providers + chain | OpenCode `#max` | Coordinator |
+| 11 RRF merge | OpenCode `#max` | Coordinator |
 | 12 Engine + robots | Sonnet | Opus |
-| 13 CLI | OpenCode `#max` | Haiku |
+| 13 CLI | OpenCode `#max` | Coordinator |
 | 14 MCP server | Sonnet | Opus |
-| 15 Benchmarks | OpenCode `#max` (scripts), coordinator runs them | Sonnet |
+| 15 Benchmarks | OpenCode `#max` (scripts), coordinator runs them | Coordinator |
 
 ---
 

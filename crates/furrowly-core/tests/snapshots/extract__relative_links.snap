@@ -1,0 +1,11 @@
+---
+source: crates/furrowly-core/tests/extract.rs
+expression: "extract(fixture! (\"relative-links\"), & base()).markdown"
+---
+Widget is a small tool for building things quickly, and this page walks through the first steps for new users. Once you finish here, continue with [the next page](https://example.com/docs/next) to learn about configuration and deployment.
+
+You can also read the [overview](https://example.com/docs/overview) for background, browse the [changelog](https://example.com/changelog) to see what changed recently, or visit [an external guide](https://other.example.org/guide) that covers advanced topics in more depth.
+
+Here is a diagram of the architecture: ![Architecture diagram](https://example.com/docs/img/arch.png) It shows how the pieces fit together, from the command line down to the storage layer, and why each piece is separate.
+
+Questions are welcome in the [community forum](https://forum.example.com/widget), where maintainers and users answer them every day. Please search before posting a new thread so duplicates are avoided.
