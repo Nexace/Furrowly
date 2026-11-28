@@ -124,7 +124,7 @@ pub fn read_chromium_history(path: &Path, since: i64) -> Result<Vec<ImportItem>,
     Ok(items)
 }
 
-fn map_sqlite(e: rusqlite::Error) -> ImportError {
+pub(crate) fn map_sqlite(e: rusqlite::Error) -> ImportError {
     match e.sqlite_error_code() {
         Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => {
             ImportError::Locked(e.to_string())

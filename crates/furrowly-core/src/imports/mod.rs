@@ -1,6 +1,7 @@
 //! Importers for browser bookmarks, Pocket and Raindrop exports.
 
 pub mod chromium;
+pub mod firefox;
 pub mod netscape;
 pub mod pocket;
 pub mod profiles;
