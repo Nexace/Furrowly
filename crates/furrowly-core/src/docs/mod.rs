@@ -1,6 +1,7 @@
 //! Documentation packages: spec parsing, names and resolved references.
 
 pub mod crates_index;
+pub mod lockfile;
 
 use std::fmt;
 use std::str::FromStr;
