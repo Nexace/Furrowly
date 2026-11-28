@@ -46,6 +46,19 @@ pub fn est_tokens(text: &str) -> usize {
 /// returned document gets a snippet from its best-matching passage and its
 /// `last_accessed` refreshed.
 pub fn search_docs(store: &Store, query: &str, limit: usize) -> Result<Vec<LocalHit>, StoreError> {
+    search_docs_with(store, query, limit, &|_| false, true)
+}
+
+/// Like [`search_docs`], but hosts for which `blocked` is true are skipped before they count
+/// toward `limit` and are never touched. `count_access` false refreshes `last_accessed` only
+/// (the `ranking.personalize = false` privacy setting).
+pub fn search_docs_with(
+    store: &Store,
+    query: &str,
+    limit: usize,
+    blocked: &dyn Fn(&str) -> bool,
+    count_access: bool,
+) -> Result<Vec<LocalHit>, StoreError> {
     let mut hits = Vec::new();
     let mut seen = HashSet::new();
     let mut ids = Vec::new();
@@ -53,21 +66,60 @@ pub fn search_docs(store: &Store, query: &str, limit: usize) -> Result<Vec<Local
         if hits.len() >= limit {
             break;
         }
-        if !seen.insert(row.doc_id) {
+        let url = Url::parse(&row.url)?;
+        if url.host_str().is_some_and(blocked) || !seen.insert(row.doc_id) {
             continue;
         }
         ids.push(row.doc_id);
         hits.push(LocalHit {
-            url: Url::parse(&row.url)?,
+            url,
             title: row.title,
             snippet: snippet(&row.text),
             fetched_at: row.fetched_at,
             score: row.score,
         });
     }
-    // Best-effort: a failed recency update must not fail the search.
-    let _ = store.touch_many(&ids);
+    touch(store, &ids, count_access);
     Ok(hits)
+}
+
+/// Best-effort: a failed recency update must not fail the search.
+fn touch(store: &Store, ids: &[i64], count_access: bool) {
+    if count_access {
+        let _ = store.touch_many(ids);
+        return;
+    }
+    for chunk in ids.chunks(500) {
+        let marks = vec!["?"; chunk.len()].join(",");
+        let args = std::iter::once(crate::store::now()).chain(chunk.iter().copied());
+        let _ = store.conn().execute(
+            &format!("UPDATE documents SET last_accessed = ?1 WHERE id IN ({marks})"),
+            rusqlite::params_from_iter(args),
+        );
+    }
+}
+
+/// Distinct documents matching `query` (same AND-then-OR fallback as the search).
+pub fn count_matches(store: &Store, query: &str) -> Result<u64, StoreError> {
+    let terms = terms(query);
+    if terms.is_empty() {
+        return Ok(0);
+    }
+    let count = |fts: &str| -> Result<u64, StoreError> {
+        let n: i64 = store.conn().query_row(
+            "SELECT count(DISTINCT p.doc_id) FROM passages_fts
+             JOIN passages p ON p.id = passages_fts.rowid
+             WHERE passages_fts MATCH ?1",
+            [fts],
+            |row| row.get(0),
+        )?;
+        Ok(u64::try_from(n).unwrap_or(0))
+    };
+    let all = count(&terms.join(" "))?;
+    if all == 0 && terms.len() > 1 {
+        return count(&terms.join(" OR "));
+    }
+    Ok(all)
 }
 
 /// Search passages by BM25 (title weighted 5x), taking hits in rank order
@@ -79,12 +131,28 @@ pub fn search_passages(
     token_budget: usize,
     max_passages: usize,
 ) -> Result<Vec<PassageHit>, StoreError> {
+    search_passages_with(store, query, token_budget, max_passages, &|_| false, true)
+}
+
+/// Like [`search_passages`], skipping hosts for which `blocked` is true; see [`search_docs_with`].
+pub fn search_passages_with(
+    store: &Store,
+    query: &str,
+    token_budget: usize,
+    max_passages: usize,
+    blocked: &dyn Fn(&str) -> bool,
+    count_access: bool,
+) -> Result<Vec<PassageHit>, StoreError> {
     let mut hits = Vec::new();
     let mut remaining = token_budget;
     let mut touched = HashSet::new();
     for row in ranked_hits(store, &terms(query))? {
         if hits.len() >= max_passages {
             break;
+        }
+        let url = Url::parse(&row.url)?;
+        if url.host_str().is_some_and(blocked) {
+            continue;
         }
         let tokens = est_tokens(&row.text);
         if tokens > remaining {
@@ -93,15 +161,18 @@ pub fn search_passages(
         remaining -= tokens;
         touched.insert(row.doc_id);
         hits.push(PassageHit {
-            url: Url::parse(&row.url)?,
+            url,
             title: row.title,
             text: row.text,
             fetched_at: row.fetched_at,
             est_tokens: tokens,
         });
     }
-    // Best-effort: a failed recency update must not fail the search.
-    let _ = store.touch_many(&touched.into_iter().collect::<Vec<_>>());
+    touch(
+        store,
+        &touched.into_iter().collect::<Vec<_>>(),
+        count_access,
+    );
     Ok(hits)
 }
 
@@ -450,5 +521,16 @@ mod tests {
         assert!(last_accessed(&store, "https://example.com/tokio") > before);
         assert!(last_accessed(&store, "https://example.com/other") > before);
         assert_eq!(last_accessed(&store, "https://example.com/unrelated"), 100);
+    }
+
+    #[test]
+    fn count_matches_counts_distinct_documents_with_or_fallback() {
+        let store = seeded_store();
+        assert_eq!(count_matches(&store, "tokio").unwrap(), 2);
+        assert_eq!(count_matches(&store, "runtime").unwrap(), 1);
+        // AND finds nothing, so the OR fallback counts both documents.
+        assert_eq!(count_matches(&store, "runtime notes").unwrap(), 2);
+        assert_eq!(count_matches(&store, "zzz").unwrap(), 0);
+        assert_eq!(count_matches(&store, "  ").unwrap(), 0);
     }
 }

@@ -4,7 +4,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 
 use crate::budget::utc_day;
@@ -23,10 +23,10 @@ use crate::imports::github::fetch_github_stars;
 use crate::imports::raindrop_api::fetch_raindrop;
 use crate::imports::{ImportError, ImportItem, ImportKind};
 use crate::local::{self, PassageHit};
-use crate::merge::{SearchResult, rrf_merge};
+use crate::merge::{Origin, SearchResult, rrf_merge};
 use crate::poller::FeedKind;
-use crate::prefs::{Prefs, RuleAction, Topic};
-use crate::provider::{Provider, ProviderChain};
+use crate::prefs::{Prefs, RuleAction, Topic, apply_ranking};
+use crate::provider::{Provider, ProviderChain, ProviderError};
 use crate::robots::RobotsCache;
 use crate::schedule::{Clock, SystemClock, priority};
 use crate::secrets::{SecretsError, load_secrets, secrets_path};
@@ -102,7 +102,27 @@ pub enum Mode {
 pub struct SearchResponse {
     pub results: Vec<SearchResult>,
     pub notices: Vec<String>,
+    /// Live search ran and every provider failed with a network error.
+    pub offline: bool,
+    pub coverage: Coverage,
 }
+
+/// How much of the index backs a search. Ages and `stale_results` describe the local results
+/// returned; `local_matches` counts every matching document, blocked hosts included.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
+pub struct Coverage {
+    pub local_matches: u64,
+    pub index_documents: u64,
+    pub newest_fetched_at: Option<i64>,
+    pub oldest_fetched_at: Option<i64>,
+    /// Local results whose `next_refresh_at` has passed.
+    pub stale_results: u32,
+}
+
+/// Exact text of the notice added when live search failed only on the network.
+pub const OFFLINE_NOTICE: &str = "Offline: showing cached results only.";
+/// Live results enqueued by `crawl.discover_from_search`.
+const DISCOVER_TOP: usize = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum IndexOutcome {
@@ -337,25 +357,40 @@ impl Engine {
         self
     }
 
+    /// Searches the local index and/or the live providers, drops blocked hosts, and ranks the
+    /// merged list with the user's preferences. Candidates are fetched at `limit * 2` so
+    /// blocking and diversity do not shrink the page below `limit`.
     pub async fn search(
         &self,
         query: &str,
         mode: Mode,
         limit: usize,
     ) -> Result<SearchResponse, EngineError> {
+        let now = self.clock.now();
+        let wide = limit.saturating_mul(2);
+        let personalize = self.config.ranking.personalize;
+        let prefs = Arc::new(self.prefs().await?);
         let local = async {
             if mode == Mode::Live {
                 return Ok(Vec::new());
             }
-            let query = query.to_owned();
-            self.with_store(move |store| local::search_docs(store, &query, limit))
-                .await
+            let (query, prefs) = (query.to_owned(), Arc::clone(&prefs));
+            self.with_store(move |store| {
+                local::search_docs_with(
+                    store,
+                    &query,
+                    wide,
+                    &|host| prefs.is_blocked(host),
+                    personalize,
+                )
+            })
+            .await
         };
         let live = async {
             if mode == Mode::Local {
                 return None;
             }
-            Some(self.chain.search(query, limit).await)
+            Some(self.chain.search(query, wide).await)
         };
         let (local, live) = tokio::join!(local, live);
         let mut notices = Vec::new();
@@ -363,6 +398,7 @@ impl Engine {
             notices.push(format!("local index: {err}"));
             Vec::new()
         });
+        let mut offline = false;
         let (web, provider) = match live {
             Some(chain) => {
                 notices.extend(
@@ -371,14 +407,119 @@ impl Engine {
                         .iter()
                         .map(|(name, err)| format!("{}: {err}", display_name(name))),
                 );
+                offline = chain.provider.is_none()
+                    && !chain.errors.is_empty()
+                    && chain
+                        .errors
+                        .iter()
+                        .all(|(_, err)| matches!(err, ProviderError::Network(_)));
+                if offline {
+                    notices.push(OFFLINE_NOTICE.to_owned());
+                }
                 (chain.results, chain.provider)
             }
             None => (Vec::new(), None),
         };
+        if self.config.crawl.discover_from_search
+            && mode != Mode::Local
+            && let Err(err) = self.discover(&web, &prefs, now).await
+        {
+            notices.push(format!("discovery: {err}"));
+        }
+        let merged = rrf_merge(&local, &web, provider, wide);
+        let results = apply_ranking(merged, &prefs, now, limit);
+        let coverage = self
+            .coverage(query, &results, now)
+            .await
+            .unwrap_or_else(|err| {
+                notices.push(format!("coverage: {err}"));
+                Coverage::default()
+            });
         Ok(SearchResponse {
-            results: rrf_merge(&local, &web, provider, limit),
+            results,
             notices,
+            offline,
+            coverage,
         })
+    }
+
+    /// Queues the top live results for the crawler (never fetched here). The frontier applies
+    /// `is_crawlable`, block rules and caps.
+    async fn discover(
+        &self,
+        web: &[crate::provider::WebResult],
+        prefs: &Arc<Prefs>,
+        now: i64,
+    ) -> Result<(), EngineError> {
+        let urls: Vec<Url> = web
+            .iter()
+            .take(DISCOVER_TOP)
+            .map(|r| r.url.clone())
+            .collect();
+        let (prefs, caps) = (Arc::clone(prefs), self.frontier_caps());
+        self.with_store(move |store| {
+            for url in urls {
+                let candidate = Candidate {
+                    url,
+                    priority: priority::SEARCH,
+                    source: DocSource::SearchResult,
+                    depth: 0,
+                    not_before: now,
+                    title_hint: None,
+                };
+                store.enqueue(&candidate, &prefs, &caps, now)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn coverage(
+        &self,
+        query: &str,
+        results: &[SearchResult],
+        now: i64,
+    ) -> Result<Coverage, EngineError> {
+        let query = query.to_owned();
+        let local_urls: Vec<String> = results
+            .iter()
+            .filter(|r| !matches!(r.origin, Origin::Live { .. }))
+            .map(|r| r.url.as_str().to_owned())
+            .collect();
+        self.with_store(move |store| {
+            let local_matches = local::count_matches(store, &query)?;
+            let documents: i64 =
+                store
+                    .conn()
+                    .query_row("SELECT count(*) FROM documents", [], |row| row.get(0))?;
+            let mut coverage = Coverage {
+                local_matches,
+                index_documents: u64::try_from(documents).unwrap_or(0),
+                ..Coverage::default()
+            };
+            let mut stmt = store
+                .conn()
+                .prepare("SELECT fetched_at, next_refresh_at FROM documents WHERE url = ?1")?;
+            for url in &local_urls {
+                let row = stmt
+                    .query_row([url], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+                    })
+                    .optional()?;
+                let Some((fetched, refresh)) = row else {
+                    continue;
+                };
+                coverage.newest_fetched_at = coverage.newest_fetched_at.max(Some(fetched));
+                coverage.oldest_fetched_at = Some(
+                    coverage
+                        .oldest_fetched_at
+                        .map_or(fetched, |o| o.min(fetched)),
+                );
+                coverage.stale_results += u32::from(refresh < now);
+            }
+            Ok(coverage)
+        })
+        .await
     }
 
     /// Fetches a page for an agent and, when `index` is set, adds it to the index. Indexing a
@@ -473,8 +614,17 @@ impl Engine {
         max_passages: usize,
     ) -> Result<Vec<PassageHit>, EngineError> {
         let query = query.to_owned();
+        let prefs = self.prefs().await?;
+        let personalize = self.config.ranking.personalize;
         self.with_store(move |store| {
-            local::search_passages(store, &query, token_budget, max_passages)
+            local::search_passages_with(
+                store,
+                &query,
+                token_budget,
+                max_passages,
+                &|host| prefs.is_blocked(host),
+                personalize,
+            )
         })
         .await
     }
