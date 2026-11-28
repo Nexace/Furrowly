@@ -333,7 +333,8 @@ impl Store {
                 [&lease.host],
             )?;
             tx.execute(
-                "UPDATE hosts SET next_allowed_ms = ?2 + delay_ms WHERE host = ?1",
+                "UPDATE hosts SET next_allowed_ms = CASE WHEN delay_ms > 9223372036854775807 - ?2
+                   THEN 9223372036854775807 ELSE ?2 + delay_ms END WHERE host = ?1",
                 params![lease.host, now_ms],
             )?;
         }
@@ -373,7 +374,8 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute("INSERT OR IGNORE INTO hosts (host) VALUES (?1)", [host])?;
         tx.execute(
-            "UPDATE hosts SET next_allowed_ms = ?2 + delay_ms,
+            "UPDATE hosts SET next_allowed_ms = CASE WHEN delay_ms > 9223372036854775807 - ?2
+                 THEN 9223372036854775807 ELSE ?2 + delay_ms END,
                consecutive_failures = CASE WHEN ?3 THEN 0 ELSE consecutive_failures + 1 END,
                backoff_until = COALESCE(?4, CASE WHEN ?3 THEN 0 ELSE backoff_until END)
              WHERE host = ?1",

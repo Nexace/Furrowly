@@ -2,9 +2,11 @@
 //! table. Every network byte (robots.txt included) goes through the daily allowance and is
 //! charged to the ledger, even when the allowance is unlimited.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use rusqlite::params;
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 use crate::budget::{fetch_allowance, utc_day};
 use crate::engine::EngineError;
@@ -16,8 +18,8 @@ use crate::frontier::{ApprovedDomain, Candidate, EnqueueResult, FrontierCaps};
 use crate::prefs::Prefs;
 use crate::robots::{RobotsCache, RobotsPolicy};
 use crate::schedule::{
-    Clock, DAY, INITIAL_FEED_INTERVAL, SITEMAP_INTERVAL, host_backoff, next_feed_interval,
-    priority, url_failure_backoff,
+    Clock, DAY, INITIAL_FEED_INTERVAL, SITEMAP_INTERVAL, host_backoff, host_delay,
+    next_feed_interval, priority, url_failure_backoff,
 };
 use crate::store::{DocSource, Store, StoreError};
 use crate::urlnorm::{Url, canonicalize, host_key};
@@ -25,6 +27,19 @@ use crate::urlpolicy::{host_in_domain, is_crawlable};
 
 /// Longest `title_hint` taken from an untrusted feed, in characters.
 pub const MAX_TITLE_HINT: usize = 200;
+/// Feeds one host may have registered by sitemap indexes and robots.txt.
+pub const MAX_FEEDS_PER_HOST: usize = 1_000;
+/// Feeds in total that sitemap indexes and robots.txt may register.
+pub const MAX_FEEDS_TOTAL: usize = 10_000;
+/// A politeness wait up to this long is slept out; a longer one defers the feed.
+const MAX_WAIT_MS: i64 = 5_000;
+/// Feed retry after a transient robots.txt failure is at most this far out.
+const ROBOTS_RETRY_SECS: i64 = 3_600;
+/// `interval_secs` of a sitemap registered by a sitemap index. One second over
+/// [`SITEMAP_INTERVAL`] is how a row remembers it is a child, so a child that is itself an index
+/// registers nothing (index depth is capped at one level, with no schema change). Polls always
+/// reschedule at `SITEMAP_INTERVAL`; the stored value is only that marker.
+const CHILD_SITEMAP_INTERVAL: i64 = SITEMAP_INTERVAL + 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FeedKind {
@@ -154,14 +169,111 @@ impl Store {
         Ok(())
     }
 
-    /// Makes a stored document due for refresh now (a feed or sitemap says it changed).
+    /// Makes a stored document due for refresh now (a feed or sitemap says it changed). Documents
+    /// whose last fetch failed or that are gone/dead keep their own back-off schedule.
     fn mark_refresh_due(&mut self, url: &Url, now: i64) -> Result<(), StoreError> {
         self.conn().execute(
-            "UPDATE documents SET next_refresh_at = ?2 WHERE url = ?1 AND next_refresh_at > ?2",
+            "UPDATE documents SET next_refresh_at = ?2
+             WHERE url = ?1 AND next_refresh_at > ?2 AND crawl_status = 'ok' AND fail_count = 0",
             params![url.as_str(), now],
         )?;
         Ok(())
     }
+
+    /// Registers sitemap feeds found by a sitemap index (`child`) or robots.txt, in one
+    /// transaction, within [`MAX_FEEDS_PER_HOST`] and [`MAX_FEEDS_TOTAL`]. Known feeds are not
+    /// counted as skipped.
+    pub fn register_sitemaps(
+        &mut self,
+        urls: &[Url],
+        child: bool,
+        now: i64,
+    ) -> Result<Registration, StoreError> {
+        let interval = if child {
+            CHILD_SITEMAP_INTERVAL
+        } else {
+            SITEMAP_INTERVAL
+        };
+        let tx = self
+            .conn_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut per_host: HashMap<String, usize> = HashMap::new();
+        let mut total = 0;
+        {
+            let mut stmt = tx.prepare("SELECT url FROM feeds")?;
+            for existing in stmt.query_map([], |row| row.get::<_, String>(0))? {
+                total += 1;
+                if let Ok(existing) = Url::parse(&existing?) {
+                    *per_host.entry(host_key(&existing)).or_default() += 1;
+                }
+            }
+        }
+        let mut out = Registration::default();
+        for url in urls {
+            let known = tx
+                .query_row("SELECT 1 FROM feeds WHERE url = ?1", [url.as_str()], |_| {
+                    Ok(())
+                })
+                .optional()?
+                .is_some();
+            if known {
+                continue;
+            }
+            let host = per_host.entry(host_key(url)).or_default();
+            if total >= MAX_FEEDS_TOTAL {
+                out.total_full += 1;
+            } else if *host >= MAX_FEEDS_PER_HOST {
+                out.host_full += 1;
+            } else {
+                tx.execute(
+                    "INSERT INTO feeds (url, kind, interval_secs, next_poll_at)
+                     VALUES (?1, 'sitemap', ?2, ?3)",
+                    params![url.as_str(), interval, now],
+                )?;
+                *host += 1;
+                total += 1;
+                out.added += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// `(backoff_until seconds, next_allowed_ms)` of a host row; zeros when it has none.
+    fn host_state(&self, host: &str) -> Result<(i64, i64), StoreError> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT backoff_until, next_allowed_ms FROM hosts WHERE host = ?1",
+                [host],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or((0, 0)))
+    }
+
+    /// Politeness only: the host's next request waits its `delay_ms` after `finished_ms`. Leaves
+    /// failure counts and any back-off alone.
+    fn host_touch(&mut self, host: &str, finished_ms: i64) -> Result<(), StoreError> {
+        self.conn()
+            .execute("INSERT OR IGNORE INTO hosts (host) VALUES (?1)", [host])?;
+        self.conn().execute(
+            "UPDATE hosts SET next_allowed_ms = CASE WHEN delay_ms > 9223372036854775807 - ?2
+               THEN 9223372036854775807 ELSE ?2 + delay_ms END WHERE host = ?1",
+            params![host, finished_ms],
+        )?;
+        Ok(())
+    }
+}
+
+/// What [`Store::register_sitemaps`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Registration {
+    pub added: u32,
+    /// Refused because the host already has [`MAX_FEEDS_PER_HOST`] feeds.
+    pub host_full: u32,
+    /// Refused because [`MAX_FEEDS_TOTAL`] feeds exist.
+    pub total_full: u32,
 }
 
 /// How many bytes feed polling may download today.
@@ -181,6 +293,8 @@ pub struct PollCtx<'a> {
     pub caps: FrontierCaps,
     pub clock: &'a dyn Clock,
     pub allowance: Allowance,
+    /// The configured per-host delay in ms; robots.txt can only raise it.
+    pub host_delay_ms: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -201,6 +315,12 @@ pub struct PollReport {
     pub ignored_off_host: u32,
     /// Feeds registered from sitemap indexes and robots.txt.
     pub feeds_added: u32,
+    /// Sitemaps not registered because the host already has [`MAX_FEEDS_PER_HOST`] feeds.
+    pub feeds_skipped_host_cap: u32,
+    /// Sitemaps not registered because [`MAX_FEEDS_TOTAL`] feeds exist.
+    pub feeds_skipped_total_cap: u32,
+    /// Sitemap indexes found inside a child sitemap, whose children are not followed.
+    pub nested_index_ignored: u32,
 }
 
 /// Polls up to `max_feeds` due feeds.
@@ -264,6 +384,36 @@ fn next_day(now: i64) -> i64 {
     (now.div_euclid(DAY) + 1) * DAY
 }
 
+enum Gate {
+    Go,
+    /// Try again at this Unix second.
+    Wait(i64),
+}
+
+/// Host back-off and politeness: defers while the host is backed off or far from its next
+/// allowed request, sleeps out a short wait on the injected clock.
+async fn gate(ctx: &PollCtx<'_>, host: &str) -> Result<Gate, EngineError> {
+    let key = host.to_owned();
+    let (backoff_until, next_allowed_ms) =
+        blocking(ctx.store, move |store| store.host_state(&key)).await?;
+    let now_ms = ctx.clock.now_ms();
+    if backoff_until > now_ms.div_euclid(1000) {
+        return Ok(Gate::Wait(backoff_until));
+    }
+    let wait = next_allowed_ms.saturating_sub(now_ms);
+    if wait > MAX_WAIT_MS {
+        return Ok(Gate::Wait(
+            next_allowed_ms.saturating_add(999).div_euclid(1000),
+        ));
+    }
+    if wait > 0 {
+        ctx.clock
+            .sleep(Duration::from_millis(wait.unsigned_abs()))
+            .await;
+    }
+    Ok(Gate::Go)
+}
+
 async fn poll_one(
     ctx: &PollCtx<'_>,
     feed: &FeedRow,
@@ -271,6 +421,14 @@ async fn poll_one(
 ) -> Result<(), EngineError> {
     let url = feed.url.clone();
     let host = host_key(&url);
+
+    // The row may predate a block rule or an unsafe-URL fix; never fetch it then.
+    if !is_crawlable(&url) || url.host_str().is_some_and(|h| ctx.prefs.is_blocked(h)) {
+        return fail(ctx, report, feed, ctx.clock.now(), None).await;
+    }
+    if let Gate::Wait(until) = gate(ctx, &host).await? {
+        return defer(ctx, report, feed, until).await;
+    }
 
     // robots.txt first, through the allowance like every other fetch.
     let Cap::Open(max_bytes) = cap(ctx).await? else {
@@ -284,12 +442,25 @@ async fn poll_one(
     let Some(policy) = robots.policy else {
         return defer(ctx, report, feed, next_day(ctx.clock.now())).await;
     };
+    apply_robots(ctx, report, &host, &policy).await?;
+    if robots.network {
+        let (host, ms) = (host.clone(), ctx.clock.now_ms());
+        blocking(ctx.store, move |store| store.host_touch(&host, ms)).await?;
+    }
     if !policy.allowed {
         report.robots_blocked += 1;
-        let (url, next) = (url, ctx.clock.now() + feed.interval_secs);
+        // A robots.txt that could not be read is probably a blip: look again within the hour.
+        let wait = if policy.unreachable {
+            feed.interval_secs.min(ROBOTS_RETRY_SECS)
+        } else {
+            feed.interval_secs
+        };
+        let next = ctx.clock.now().saturating_add(wait);
         return blocking(ctx.store, move |store| store.defer_feed(&url, next)).await;
     }
-    apply_robots(ctx, report, &host, &policy).await?;
+    if let Gate::Wait(until) = gate(ctx, &host).await? {
+        return defer(ctx, report, feed, until).await;
+    }
 
     let Cap::Open(max_bytes) = cap(ctx).await? else {
         return defer(ctx, report, feed, next_day(ctx.clock.now())).await;
@@ -306,76 +477,129 @@ async fn poll_one(
     let result = ctx.fetcher.fetch_with(&url, &opts).await;
     let now = ctx.clock.now();
     let finished_ms = ctx.clock.now_ms();
+    let is_child = feed.kind == FeedKind::Sitemap && feed.interval_secs > SITEMAP_INTERVAL;
+    // What the row stores, and when the next poll is due. Sitemaps always poll daily; a child's
+    // stored value keeps its marker.
+    let (stored_interval, interval) = match feed.kind {
+        FeedKind::Rss => (feed.interval_secs, feed.interval_secs),
+        FeedKind::Sitemap if is_child => (CHILD_SITEMAP_INTERVAL, SITEMAP_INTERVAL),
+        FeedKind::Sitemap => (SITEMAP_INTERVAL, SITEMAP_INTERVAL),
+    };
+    let touch = {
+        let (host, store) = (host.clone(), ctx.store);
+        move || blocking(store, move |s| s.host_touch(&host, finished_ms))
+    };
 
     match result {
         Ok(FetchOutcome::NotModified { validators, .. }) => {
             report.not_modified += 1;
-            let interval = next_feed_interval(feed.interval_secs, 0);
+            let (stored, next) = match feed.kind {
+                FeedKind::Rss => {
+                    let next = next_feed_interval(feed.interval_secs, 0);
+                    (next, next)
+                }
+                FeedKind::Sitemap => (stored_interval, interval),
+            };
             let kept = Validators {
                 etag: validators.etag.or_else(|| feed.etag.clone()),
                 last_modified: validators
                     .last_modified
                     .or_else(|| feed.last_modified.clone()),
             };
+            touch().await?;
             blocking(ctx.store, move |store| {
-                store.host_done(&host, finished_ms, true, None)?;
-                store.update_feed(&url, &kept, interval, now + interval, true)
+                store.update_feed(&url, &kept, stored, now.saturating_add(next), true)
             })
             .await
         }
         Ok(FetchOutcome::Fetched(page)) => {
             charge(ctx, report, page.bytes_read).await?;
+            touch().await?;
             let Body::Xml(bytes) = page.body else {
-                return fail(ctx, report, feed, now, finished_ms, true, None).await;
+                return fail(ctx, report, feed, now, None).await;
             };
             let ingest = Ingest {
                 base: page.final_url,
+                site: url.clone(),
                 kind: feed.kind,
+                child: is_child,
                 prefs: ctx.prefs.clone(),
                 caps: ctx.caps,
                 now,
             };
-            let parsed = blocking(ctx.store, move |store| Ok(ingest.run(store, &bytes))).await?;
-            match parsed {
+            match ingest_body(ctx.store, ingest, bytes).await? {
                 Ok(tally) => {
-                    let interval = match feed.kind {
+                    let (stored, next) = match feed.kind {
                         FeedKind::Rss => {
-                            next_feed_interval(feed.interval_secs, tally.enqueued as usize)
+                            let next =
+                                next_feed_interval(feed.interval_secs, tally.enqueued as usize);
+                            (next, next)
                         }
-                        FeedKind::Sitemap => SITEMAP_INTERVAL,
+                        FeedKind::Sitemap => (stored_interval, interval),
                     };
                     report.enqueued += tally.enqueued;
                     report.ignored_off_host += tally.ignored_off_host;
-                    report.feeds_added += tally.feeds_added;
+                    report.feeds_added += tally.registration.added;
+                    report.feeds_skipped_host_cap += tally.registration.host_full;
+                    report.feeds_skipped_total_cap += tally.registration.total_full;
+                    report.nested_index_ignored += tally.nested_index_ignored;
                     let validators = page.validators;
                     blocking(ctx.store, move |store| {
-                        store.host_done(&host, finished_ms, true, None)?;
-                        store.update_feed(&url, &validators, interval, now + interval, true)
+                        store.update_feed(&url, &validators, stored, now.saturating_add(next), true)
                     })
                     .await
                 }
                 Err(Failure::Store(error)) => Err(error.into()),
-                Err(Failure::Parse) => fail(ctx, report, feed, now, finished_ms, true, None).await,
+                Err(Failure::Parse) => fail(ctx, report, feed, now, None).await,
             }
+        }
+        // With no Content-Length the type's own cap is larger than FEED_MAX_BYTES, so a clip at
+        // the full per-fetch cap is an oversize feed, not a spent allowance: count a failure
+        // instead of deferring it to every tomorrow.
+        Err(FetchError::AllowanceExhausted { bytes_read })
+            if max_bytes.is_some_and(|n| n >= FEED_MAX_BYTES) =>
+        {
+            charge(ctx, report, bytes_read).await?;
+            touch().await?;
+            fail(ctx, report, feed, now, None).await
         }
         Err(FetchError::AllowanceExhausted { bytes_read }) => {
             charge(ctx, report, bytes_read).await?;
+            touch().await?;
             defer(ctx, report, feed, next_day(now)).await
         }
         Err(error) => {
             charge(ctx, report, error.bytes_read()).await?;
-            let (host_ok, retry_after) = match &error {
-                FetchError::RateLimited { retry_after } => (false, Some(*retry_after)),
-                FetchError::Interrupted { .. }
-                | FetchError::Timeout
-                | FetchError::Network(_)
-                | FetchError::Blocked(_) => (false, None),
-                FetchError::Http(status) => (*status < 500, None),
-                _ => (true, None),
+            let limited = match &error {
+                FetchError::RateLimited { retry_after } => Some(*retry_after),
+                _ => None,
             };
-            fail(ctx, report, feed, now, finished_ms, host_ok, retry_after).await
+            if limited.is_none() {
+                touch().await?;
+            }
+            fail(ctx, report, feed, now, limited.map(|r| (r, finished_ms))).await
         }
     }
+}
+
+/// Parses outside the store lock, then takes it once to write.
+async fn ingest_body(
+    store: &Arc<Mutex<Store>>,
+    ingest: Ingest,
+    bytes: Vec<u8>,
+) -> Result<Result<Tally, Failure>, EngineError> {
+    let store = Arc::clone(store);
+    tokio::task::spawn_blocking(move || {
+        let parsed = match ingest.parse(&bytes) {
+            Ok(parsed) => parsed,
+            Err(failure) => return Ok(Err(failure)),
+        };
+        drop(bytes);
+        let mut guard = store.lock().map_err(|_| EngineError::Poisoned)?;
+        Ok(ingest.write(&mut guard, parsed))
+    })
+    .await
+    .map_err(|error| EngineError::Join(error.to_string()))?
 }
 
 async fn defer(
@@ -389,30 +613,30 @@ async fn defer(
     blocking(ctx.store, move |store| store.defer_feed(&url, next_poll_at)).await
 }
 
-/// Counts a feed failure and backs the feed off (and the host, on a 429/503).
-/// `retry_after`: `Some(header)` for a rate-limited response.
+/// Counts a feed failure and backs the feed off. `rate_limited` is `(Retry-After, finished_ms)`
+/// for a 429/503, which also backs the host off; no other failure touches the host's back-off.
 async fn fail(
     ctx: &PollCtx<'_>,
     report: &mut PollReport,
     feed: &FeedRow,
     now: i64,
-    finished_ms: i64,
-    host_ok: bool,
-    retry_after: Option<Option<std::time::Duration>>,
+    rate_limited: Option<(Option<Duration>, i64)>,
 ) -> Result<(), EngineError> {
     report.failed += 1;
     let consecutive = feed.fail_count + 1;
     let mut delay = url_failure_backoff(consecutive);
-    let mut host_backoff_until = None;
-    if let Some(retry_after) = retry_after {
-        let host_delay =
+    let mut host_back_off = None;
+    if let Some((retry_after, finished_ms)) = rate_limited {
+        let wait =
             i64::try_from(host_backoff(consecutive, retry_after).as_secs()).unwrap_or(i64::MAX);
-        delay = delay.max(host_delay);
-        host_backoff_until = Some(now.saturating_add(host_delay));
+        delay = delay.max(wait);
+        host_back_off = Some((finished_ms, now.saturating_add(wait)));
     }
     let (url, host) = (feed.url.clone(), host_key(&feed.url));
     blocking(ctx.store, move |store| {
-        store.host_done(&host, finished_ms, host_ok, host_backoff_until)?;
+        if let Some((finished_ms, until)) = host_back_off {
+            store.host_done(&host, finished_ms, false, Some(until))?;
+        }
         store.update_feed(
             &url,
             &Validators::default(),
@@ -424,36 +648,39 @@ async fn fail(
     .await
 }
 
-/// Writes robots' crawl delay to the host row and registers its sitemaps for approved hosts.
+/// Sets the host's delay (the configured one, raised by robots' capped Crawl-delay; with none,
+/// back to the configured one) and registers robots.txt sitemaps for approved hosts.
 async fn apply_robots(
     ctx: &PollCtx<'_>,
     report: &mut PollReport,
     host: &str,
     policy: &RobotsPolicy,
 ) -> Result<(), EngineError> {
-    let delay_ms = policy
-        .crawl_delay
-        .map(|delay| u64::try_from(delay.as_millis()).unwrap_or(u64::MAX));
-    let (host, sitemaps, now) = (host.to_owned(), policy.sitemaps.clone(), ctx.clock.now());
-    let added = blocking(ctx.store, move |store| {
-        if let Some(delay_ms) = delay_ms {
-            store.set_host_delay(&host, delay_ms)?;
-        }
-        let mut added = 0;
+    let delay = host_delay(ctx.host_delay_ms, policy.crawl_delay);
+    let delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+    let host = host.to_owned();
+    let (now, prefs) = (ctx.clock.now(), ctx.prefs.clone());
+    let sitemaps: Vec<Url> = policy
+        .sitemaps
+        .iter()
+        .filter(|s| is_crawlable(s) && !s.host_str().is_some_and(|h| prefs.is_blocked(h)))
+        .cloned()
+        .collect();
+    let registration = blocking(ctx.store, move |store| {
+        store.set_host_delay(&host, delay_ms)?;
+        let mut approved = Vec::new();
         for sitemap in sitemaps {
-            let approved = sitemap
-                .host_str()
-                .map(|host| store.approved_domain_for(host))
-                .transpose()?
-                .flatten();
-            if approved.is_some() && store.add_feed(&sitemap, FeedKind::Sitemap, now)? {
-                added += 1;
+            let host = sitemap.host_str().unwrap_or_default();
+            if store.approved_domain_for(host)?.is_some() {
+                approved.push(sitemap);
             }
         }
-        Ok(added)
+        store.register_sitemaps(&approved, false, now)
     })
     .await?;
-    report.feeds_added += added;
+    report.feeds_added += registration.added;
+    report.feeds_skipped_host_cap += registration.host_full;
+    report.feeds_skipped_total_cap += registration.total_full;
     Ok(())
 }
 
@@ -461,7 +688,8 @@ async fn apply_robots(
 struct Tally {
     enqueued: u32,
     ignored_off_host: u32,
-    feeds_added: u32,
+    registration: Registration,
+    nested_index_ignored: u32,
 }
 
 enum Failure {
@@ -475,28 +703,45 @@ impl From<StoreError> for Failure {
     }
 }
 
+/// A parsed feed or sitemap body.
+enum Parsed {
+    Feed(Vec<FeedEntry>),
+    Sitemap(Sitemap),
+}
+
 /// Everything needed to turn a fetched feed or sitemap body into frontier rows.
 struct Ingest {
+    /// The fetched URL after redirects: resolves relative links.
     base: Url,
+    /// The registered feed URL: same-site and approved-domain decisions use its host, so a
+    /// redirect to another host cannot widen what the feed may enqueue.
+    site: Url,
     kind: FeedKind,
+    /// A sitemap registered by an index, which must not register further children.
+    child: bool,
     prefs: Prefs,
     caps: FrontierCaps,
     now: i64,
 }
 
 impl Ingest {
-    /// Parses first (no lock held), then writes.
-    fn run(&self, store: &mut Store, bytes: &[u8]) -> Result<Tally, Failure> {
+    /// Pure parsing: runs without the store lock.
+    fn parse(&self, bytes: &[u8]) -> Result<Parsed, Failure> {
         match self.kind {
-            FeedKind::Rss => {
-                let entries = parse_feed(bytes, &self.base).map_err(|_| Failure::Parse)?;
-                Ok(self.feed_entries(store, entries)?)
-            }
-            FeedKind::Sitemap => {
-                let sitemap = parse_sitemap(bytes).map_err(|_| Failure::Parse)?;
-                Ok(self.sitemap(store, sitemap)?)
-            }
+            FeedKind::Rss => parse_feed(bytes, &self.base)
+                .map(Parsed::Feed)
+                .map_err(|_| Failure::Parse),
+            FeedKind::Sitemap => parse_sitemap(bytes)
+                .map(Parsed::Sitemap)
+                .map_err(|_| Failure::Parse),
         }
+    }
+
+    fn write(&self, store: &mut Store, parsed: Parsed) -> Result<Tally, Failure> {
+        Ok(match parsed {
+            Parsed::Feed(entries) => self.feed_entries(store, entries)?,
+            Parsed::Sitemap(sitemap) => self.sitemap(store, sitemap)?,
+        })
     }
 
     fn feed_entries(
@@ -506,7 +751,11 @@ impl Ingest {
     ) -> Result<Tally, StoreError> {
         let mut tally = Tally::default();
         for entry in entries {
-            let ts = entry.updated.or(entry.published);
+            // A date in the future cannot be compared to a fetch time; ignore it.
+            let ts = entry
+                .updated
+                .or(entry.published)
+                .filter(|ts| *ts <= self.now);
             let Ok(url) = canonicalize(entry.url.as_str()) else {
                 continue;
             };
@@ -533,25 +782,30 @@ impl Ingest {
 
     fn sitemap(&self, store: &mut Store, sitemap: Sitemap) -> Result<Tally, StoreError> {
         let mut tally = Tally::default();
-        let approved = match self.base.host_str() {
+        let approved = match self.site.host_str() {
             Some(host) => store.approved_domain_for(host)?,
             None => None,
         };
         match sitemap {
             Sitemap::Index(children) => {
+                if self.child {
+                    tally.nested_index_ignored += 1;
+                    return Ok(tally);
+                }
+                let mut wanted = Vec::new();
                 for child in children {
                     let Ok(child) = canonicalize(child.as_str()) else {
                         continue;
                     };
-                    if !same_site(&self.base, &child, approved.as_ref()) {
+                    if !same_site(&self.site, &child, approved.as_ref()) {
                         tally.ignored_off_host += 1;
                     } else if is_crawlable(&child)
                         && !child.host_str().is_some_and(|h| self.prefs.is_blocked(h))
-                        && store.add_feed(&child, FeedKind::Sitemap, self.now)?
                     {
-                        tally.feeds_added += 1;
+                        wanted.push(child);
                     }
                 }
+                tally.registration = store.register_sitemaps(&wanted, true, self.now)?;
             }
             Sitemap::UrlSet(entries) => {
                 // Sitemaps of unapproved hosts enqueue nothing.
@@ -563,14 +817,17 @@ impl Ingest {
                     let Ok(url) = canonicalize(entry.url.as_str()) else {
                         continue;
                     };
-                    if !same_site(&self.base, &url, Some(&domain)) {
+                    if !same_site(&self.site, &url, Some(&domain)) {
                         tally.ignored_off_host += 1;
                         continue;
                     }
                     let known = store.doc_by_url(&url)?;
                     let fresh = match &known {
                         None => true,
-                        Some(doc) => entry.lastmod.is_some_and(|m| m > doc.fetched_at),
+                        Some(doc) => entry
+                            .lastmod
+                            .filter(|m| *m <= self.now)
+                            .is_some_and(|m| m > doc.fetched_at),
                     };
                     if !fresh || (known.is_none() && pages >= u64::from(domain.max_pages)) {
                         continue;

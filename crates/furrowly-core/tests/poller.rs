@@ -12,7 +12,7 @@ use furrowly_core::poller::{Allowance, FeedKind, PollCtx, PollReport, poll_due_f
 use furrowly_core::prefs::{Prefs, RuleAction};
 use furrowly_core::robots::RobotsCache;
 use furrowly_core::schedule::{
-    DAY, INITIAL_FEED_INTERVAL, ManualClock, SITEMAP_INTERVAL, url_failure_backoff,
+    Clock, DAY, INITIAL_FEED_INTERVAL, ManualClock, SITEMAP_INTERVAL, url_failure_backoff,
 };
 use furrowly_core::store::{DocSource, NewDocument, Store};
 use tempfile::TempDir;
@@ -20,7 +20,8 @@ use url::Url;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-const NOW: i64 = 1_700_000_000;
+// 2023-11-16 22:13:20 UTC.
+const NOW: i64 = 1_700_000_000 + 2 * 86_400;
 
 struct Harness {
     dir: TempDir,
@@ -30,6 +31,7 @@ struct Harness {
     prefs: Prefs,
     clock: ManualClock,
     caps: FrontierCaps,
+    host_delay_ms: u64,
 }
 
 impl Harness {
@@ -50,6 +52,7 @@ impl Harness {
             prefs,
             clock: ManualClock::new(NOW),
             caps: FrontierCaps::default(),
+            host_delay_ms: 0,
         }
     }
 
@@ -70,6 +73,7 @@ impl Harness {
             caps: self.caps,
             clock: &self.clock,
             allowance,
+            host_delay_ms: self.host_delay_ms,
         };
         poll_due_feeds(&ctx, 50).await
     }
@@ -179,10 +183,10 @@ fn urlset(entries: &[(&str, Option<&str>)]) -> String {
     )
 }
 
-// 2023-11-14 22:13:20 UTC is NOW; these are a day before and a day after.
+// Feed dates: three days and one day before NOW.
 const OLD: &str = "Mon, 13 Nov 2023 22:13:20 GMT";
 const NEW: &str = "Wed, 15 Nov 2023 22:13:20 GMT";
-const OLD_TS: i64 = NOW - 86_400;
+const OLD_TS: i64 = NOW - 2 * 86_400;
 
 #[tokio::test]
 async fn robots_policy_returns_delay_and_sitemaps() {
@@ -793,4 +797,401 @@ async fn poisoned_store_is_an_engine_error() {
     .join();
     let err = h.try_poll(Allowance::Unlimited).await.unwrap_err();
     assert!(matches!(err, EngineError::Poisoned), "{err:?}");
+}
+
+// ---- fix round 1 ----
+
+fn db(h: &Harness) -> rusqlite::Connection {
+    rusqlite::Connection::open(h.dir.path().join("db.sqlite")).unwrap()
+}
+
+fn host_row(h: &Harness, feed: &Url) -> (i64, i64, i64) {
+    db(h)
+        .query_row(
+            "SELECT delay_ms, backoff_until, next_allowed_ms FROM hosts WHERE host = ?1",
+            [furrowly_core::urlnorm::host_key(feed)],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+}
+
+#[tokio::test]
+async fn sitemap_304_keeps_the_sitemap_interval() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/sitemap.xml"))
+        .and(wiremock::matchers::header("if-none-match", "\"s1\""))
+        .respond_with(ResponseTemplate::new(304).insert_header("etag", "\"s1\""))
+        .mount(&server)
+        .await;
+    serve(
+        &server,
+        "/sitemap.xml",
+        xml(urlset(&[])).insert_header("etag", "\"s1\""),
+    )
+    .await;
+    let h = Harness::new();
+    let feed = u(&server, "/sitemap.xml");
+    h.add_feed(&feed, FeedKind::Sitemap);
+    h.poll(Allowance::Unlimited).await;
+    h.clock.advance(SITEMAP_INTERVAL);
+    let report = h.poll(Allowance::Unlimited).await;
+    assert_eq!(report.not_modified, 1);
+    let (interval, next, ..) = h.feed_row(&feed);
+    assert_eq!(
+        (interval, next),
+        (SITEMAP_INTERVAL, NOW + 2 * SITEMAP_INTERVAL)
+    );
+}
+
+fn index_of(children: &[&str]) -> String {
+    let children: String = children
+        .iter()
+        .map(|c| format!("<sitemap><loc>{c}</loc></sitemap>"))
+        .collect();
+    format!(
+        "<?xml version=\"1.0\"?><sitemapindex xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">{children}</sitemapindex>"
+    )
+}
+
+#[tokio::test]
+async fn children_of_a_child_index_are_not_registered() {
+    let server = MockServer::start().await;
+    serve(
+        &server,
+        "/top.xml",
+        xml(index_of(&[u(&server, "/mid.xml").as_str()])),
+    )
+    .await;
+    serve(
+        &server,
+        "/mid.xml",
+        xml(index_of(&[u(&server, "/leaf.xml").as_str()])),
+    )
+    .await;
+    let h = Harness::new();
+    h.add_feed(&u(&server, "/top.xml"), FeedKind::Sitemap);
+    let first = h.poll(Allowance::Unlimited).await;
+    assert_eq!(first.feeds_added, 1);
+    let second = h.poll(Allowance::Unlimited).await; // top again is not due; mid is
+    assert_eq!(
+        (second.feeds_added, second.nested_index_ignored),
+        (0, 1),
+        "{second:?}"
+    );
+    assert_eq!(h.feed_count(), 2);
+}
+
+#[test]
+fn feed_registration_is_capped_per_host_and_in_total() {
+    let dir = TempDir::new().unwrap();
+    let mut store = Store::open(&dir.path().join("db.sqlite")).unwrap();
+    let urls: Vec<Url> = (0..1_005)
+        .map(|n| Url::parse(&format!("https://one.test/s{n}.xml")).unwrap())
+        .collect();
+    let first = store.register_sitemaps(&urls, false, NOW).unwrap();
+    assert_eq!(
+        (first.added, first.host_full, first.total_full),
+        (1_000, 5, 0)
+    );
+    let again = store.register_sitemaps(&urls[..10], false, NOW).unwrap();
+    assert_eq!((again.added, again.host_full), (0, 0)); // already known: not a skip
+    // 9 more hosts of 1,000 reach 10,000 in total; further hosts are refused.
+    for host in 0..9 {
+        let urls: Vec<Url> = (0..1_000)
+            .map(|n| Url::parse(&format!("https://h{host}.test/s{n}.xml")).unwrap())
+            .collect();
+        assert_eq!(
+            store.register_sitemaps(&urls, false, NOW).unwrap().added,
+            1_000
+        );
+    }
+    let extra = [Url::parse("https://late.test/s.xml").unwrap()];
+    let last = store.register_sitemaps(&extra, true, NOW).unwrap();
+    assert_eq!((last.added, last.total_full), (0, 1));
+}
+
+#[tokio::test]
+async fn unsuitable_robots_sitemaps_are_not_registered() {
+    let server = MockServer::start().await;
+    let robots = format!(
+        "User-agent: *\nSitemap: {}\nSitemap: {}\n",
+        u(&server, "/good.xml"),
+        u(&server, "/archive.zip"),
+    );
+    serve(
+        &server,
+        "/robots.txt",
+        ResponseTemplate::new(200).set_body_raw(robots, "text/plain"),
+    )
+    .await;
+    serve(&server, "/feed", xml(rss(&[]))).await;
+    let h = Harness::new();
+    h.approve("127.0.0.1", 10);
+    h.add_feed(&u(&server, "/feed"), FeedKind::Rss);
+    let report = h.poll(Allowance::Unlimited).await;
+    assert_eq!(report.feeds_added, 1);
+    assert_eq!(h.feed_count(), 2);
+}
+
+#[tokio::test]
+async fn blocked_or_uncrawlable_feed_url_is_not_fetched() {
+    let server = MockServer::start().await;
+    let hits = Mock::given(method("GET"))
+        .respond_with(xml(rss(&[])))
+        .expect(0)
+        .mount_as_scoped(&server)
+        .await;
+    let mut h = Harness::new();
+    let feed = u(&server, "/feed");
+    h.add_feed(&feed, FeedKind::Rss);
+    h.add_feed(&Url::parse("https://intranet/feed").unwrap(), FeedKind::Rss);
+    h.prefs = h.store(|s| {
+        s.set_rule("127.0.0.1", RuleAction::Block).unwrap();
+        s.load_prefs(false).unwrap()
+    });
+    let report = h.poll(Allowance::Unlimited).await;
+    assert_eq!((report.polled, report.failed), (0, 2), "{report:?}");
+    assert_eq!(h.feed_row(&feed).2, 1);
+    drop(hits);
+}
+
+async fn delay_after(body: &'static str, prior_ms: Option<u64>) -> i64 {
+    let server = MockServer::start().await;
+    serve(
+        &server,
+        "/robots.txt",
+        ResponseTemplate::new(200).set_body_raw(body, "text/plain"),
+    )
+    .await;
+    serve(&server, "/feed", xml(rss(&[]))).await;
+    let mut h = Harness::new();
+    h.host_delay_ms = 2_000;
+    let feed = u(&server, "/feed");
+    h.add_feed(&feed, FeedKind::Rss);
+    if let Some(ms) = prior_ms {
+        let host = furrowly_core::urlnorm::host_key(&feed);
+        h.store(|s| s.set_host_delay(&host, ms).unwrap());
+    }
+    h.poll(Allowance::Unlimited).await;
+    host_row(&h, &feed).0
+}
+
+#[tokio::test]
+async fn crawl_delay_is_capped_never_lowers_config_and_resets() {
+    assert_eq!(
+        delay_after("User-agent: *\nCrawl-delay: 1e18\n", None).await,
+        600_000
+    );
+    assert_eq!(
+        delay_after("User-agent: *\nCrawl-delay: 0\n", None).await,
+        2_000
+    );
+    assert_eq!(
+        delay_after("User-agent: *\nCrawl-delay: -5\n", None).await,
+        2_000
+    );
+    assert_eq!(
+        delay_after("User-agent: *\nCrawl-delay: 30\n", None).await,
+        30_000
+    );
+    // A delay robots.txt no longer asks for falls back to the configured one.
+    assert_eq!(
+        delay_after("User-agent: *\nAllow: /\n", Some(30_000)).await,
+        2_000
+    );
+}
+
+#[test]
+fn host_done_saturates_next_allowed() {
+    let dir = TempDir::new().unwrap();
+    let mut store = Store::open(&dir.path().join("db.sqlite")).unwrap();
+    store.set_host_delay("h.test", i64::MAX as u64).unwrap();
+    store.host_done("h.test", 5_000, true, None).unwrap();
+    let conn = rusqlite::Connection::open(dir.path().join("db.sqlite")).unwrap();
+    let (kind, next): (String, i64) = conn
+        .query_row(
+            "SELECT typeof(next_allowed_ms), next_allowed_ms FROM hosts",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((kind.as_str(), next), ("integer", i64::MAX));
+}
+
+#[tokio::test]
+async fn oversize_chunked_feed_under_a_daily_allowance_is_a_failure_not_a_deferral() {
+    let (server, _) = streaming_server(0, 11 * 1024 * 1024);
+    let h = Harness::new();
+    let feed = server.join("/feed").unwrap();
+    h.add_feed(&feed, FeedKind::Rss);
+    let report = h.poll(Allowance::Daily(1 << 40)).await;
+    assert_eq!((report.failed, report.deferred), (1, 0), "{report:?}");
+    assert_eq!(h.ledger(), report.bytes);
+    assert_eq!(h.feed_row(&feed).2, 1);
+}
+
+#[tokio::test]
+async fn host_backoff_defers_the_feed_without_a_request() {
+    let server = MockServer::start().await;
+    let hits = Mock::given(method("GET"))
+        .respond_with(xml(rss(&[])))
+        .expect(0)
+        .mount_as_scoped(&server)
+        .await;
+    let h = Harness::new();
+    let feed = u(&server, "/feed");
+    h.add_feed(&feed, FeedKind::Rss);
+    let host = furrowly_core::urlnorm::host_key(&feed);
+    h.store(|s| {
+        s.host_done(&host, NOW * 1000, false, Some(NOW + 3_600))
+            .unwrap()
+    });
+    let report = h.poll(Allowance::Unlimited).await;
+    assert_eq!((report.deferred, report.polled, report.failed), (1, 0, 0));
+    assert_eq!(h.feed_row(&feed).1, NOW + 3_600);
+    drop(hits);
+}
+
+#[tokio::test]
+async fn far_politeness_wait_defers_and_a_short_one_sleeps() {
+    let server = MockServer::start().await;
+    serve(&server, "/feed", xml(rss(&[]))).await;
+    let h = Harness::new();
+    let feed = u(&server, "/feed");
+    h.add_feed(&feed, FeedKind::Rss);
+    let host = furrowly_core::urlnorm::host_key(&feed);
+    h.store(|s| s.set_host_delay(&host, 0).unwrap());
+    db(&h)
+        .execute(
+            "UPDATE hosts SET next_allowed_ms = ?1 WHERE host = ?2",
+            rusqlite::params![NOW * 1000 + 60_000, host],
+        )
+        .unwrap();
+    let report = h.poll(Allowance::Unlimited).await;
+    assert_eq!((report.deferred, report.polled), (1, 0));
+    assert_eq!(h.feed_row(&feed).1, NOW + 60);
+
+    // A 3 s wait is slept out on the injected clock, and the poll goes ahead.
+    db(&h)
+        .execute(
+            "UPDATE hosts SET next_allowed_ms = ?1 WHERE host = ?2",
+            rusqlite::params![NOW * 1000 + 3_000, host],
+        )
+        .unwrap();
+    let report = h.poll(Allowance::Unlimited).await;
+    assert_eq!((report.deferred, report.polled), (0, 0)); // feed row not due until NOW + 60
+    h.clock.set(NOW + 60);
+    db(&h)
+        .execute(
+            "UPDATE hosts SET next_allowed_ms = ?1 WHERE host = ?2",
+            rusqlite::params![(NOW + 60) * 1000 + 3_000, host],
+        )
+        .unwrap();
+    let report = h.poll(Allowance::Unlimited).await;
+    assert_eq!(report.polled, 1);
+    assert!(h.clock.now() >= NOW + 63);
+}
+
+#[tokio::test]
+async fn a_poll_does_not_clear_a_host_backoff_it_did_not_set() {
+    let server = MockServer::start().await;
+    serve(&server, "/feed", xml(rss(&[]))).await;
+    let h = Harness::new();
+    let feed = u(&server, "/feed");
+    h.add_feed(&feed, FeedKind::Rss);
+    let host = furrowly_core::urlnorm::host_key(&feed);
+    h.store(|s| s.host_done(&host, 0, false, Some(NOW - 5)).unwrap());
+    h.poll(Allowance::Unlimited).await;
+    assert_eq!(host_row(&h, &feed).1, NOW - 5);
+}
+
+#[tokio::test]
+async fn future_dated_entries_are_ignored_and_failed_docs_keep_their_schedule() {
+    let server = MockServer::start().await;
+    let (future, failing, dead, fine) = (
+        u(&server, "/future"),
+        u(&server, "/failing"),
+        u(&server, "/dead"),
+        u(&server, "/fine"),
+    );
+    serve(
+        &server,
+        "/feed",
+        xml(rss(&[
+            (future.as_str(), "f", "Fri, 01 Jan 2100 00:00:00 GMT"),
+            (failing.as_str(), "x", NEW),
+            (dead.as_str(), "d", NEW),
+            (fine.as_str(), "ok", NEW),
+        ])),
+    )
+    .await;
+    let h = Harness::new();
+    h.add_feed(&u(&server, "/feed"), FeedKind::Rss);
+    for url in [&future, &failing, &dead, &fine] {
+        h.doc(url.as_str(), OLD_TS);
+    }
+    db(&h)
+        .execute(
+            "UPDATE documents SET fail_count = 2 WHERE url = ?1",
+            [failing.as_str()],
+        )
+        .unwrap();
+    db(&h)
+        .execute(
+            "UPDATE documents SET crawl_status = 'dead' WHERE url = ?1",
+            [dead.as_str()],
+        )
+        .unwrap();
+    let report = h.poll(Allowance::Unlimited).await;
+    assert_eq!(report.enqueued, 1, "{report:?}");
+    let urls: Vec<_> = h.queued().into_iter().map(|q| q.0).collect();
+    assert_eq!(urls, [fine.to_string()]);
+    let refresh_at = |url: &Url| -> i64 {
+        db(&h)
+            .query_row(
+                "SELECT next_refresh_at FROM documents WHERE url = ?1",
+                [url.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(refresh_at(&failing), OLD_TS + 7 * DAY);
+    assert_eq!(refresh_at(&dead), OLD_TS + 7 * DAY);
+    assert_eq!(refresh_at(&future), OLD_TS + 7 * DAY);
+}
+
+#[tokio::test]
+async fn same_site_uses_the_registered_feed_url_not_the_redirect_target() {
+    let origin = MockServer::start().await;
+    let mirror = MockServer::start().await;
+    let page = u(&origin, "/page").to_string();
+    serve(&mirror, "/real.xml", xml(urlset(&[(&page, None)]))).await;
+    serve(
+        &origin,
+        "/sitemap.xml",
+        ResponseTemplate::new(302).insert_header("location", u(&mirror, "/real.xml").as_str()),
+    )
+    .await;
+    let h = Harness::new();
+    h.approve("127.0.0.1", 10);
+    h.add_feed(&u(&origin, "/sitemap.xml"), FeedKind::Sitemap);
+    let report = h.poll(Allowance::Unlimited).await;
+    assert_eq!(
+        (report.enqueued, report.ignored_off_host),
+        (1, 0),
+        "{report:?}"
+    );
+}
+
+#[tokio::test]
+async fn unreachable_robots_retries_the_feed_within_an_hour() {
+    let server = MockServer::start().await;
+    serve(&server, "/robots.txt", ResponseTemplate::new(500)).await;
+    let h = Harness::new();
+    let feed = u(&server, "/feed");
+    h.add_feed(&feed, FeedKind::Rss);
+    let report = h.poll(Allowance::Unlimited).await;
+    assert_eq!((report.robots_blocked, report.failed), (1, 0));
+    assert_eq!(h.feed_row(&feed).1, NOW + 3_600);
 }

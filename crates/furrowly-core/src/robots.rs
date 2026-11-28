@@ -14,6 +14,9 @@ const TTL: Duration = Duration::from_secs(24 * 60 * 60);
 /// Failure-derived verdicts are retried soon, so a blip does not block a site for a day.
 const FAILURE_TTL: Duration = Duration::from_secs(5 * 60);
 const MAX_BYTES: usize = 512 * 1024;
+/// Longest `Crawl-delay` we honour. Deliberately below "as given": a hostile or typo'd value
+/// (`1e18`) must not park a host for years. Negative, NaN and unparseable values count as none.
+pub const MAX_CRAWL_DELAY: Duration = Duration::from_secs(600);
 
 enum Policy {
     AllowAll,
@@ -28,10 +31,13 @@ type Entry = (Instant, Duration, Arc<Policy>);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RobotsPolicy {
     pub allowed: bool,
-    /// `Crawl-delay` as given by the site.
+    /// `Crawl-delay` from the site, capped at [`MAX_CRAWL_DELAY`].
     pub crawl_delay: Option<Duration>,
     /// `Sitemap:` lines, kept only when they sit on the robots.txt host.
     pub sitemaps: Vec<Url>,
+    /// The verdict comes from a robots.txt failure (5xx, 429, network error, unusable body), so it
+    /// is likely transient and worth retrying soon.
+    pub unreachable: bool,
 }
 
 /// A metered robots lookup: the policy (`None` when the daily allowance deferred the fetch, so
@@ -40,6 +46,8 @@ pub struct RobotsPolicy {
 pub struct RobotsFetch {
     pub policy: Option<RobotsPolicy>,
     pub bytes_read: u64,
+    /// robots.txt was requested from the network (not served from the cache).
+    pub network: bool,
 }
 
 /// Caches each origin's robots.txt verdict for 24 hours (5 minutes when it came from a failure).
@@ -82,6 +90,7 @@ impl RobotsCache {
                 .filter(|(at, ttl, _)| at.elapsed() < *ttl)
                 .map(|(_, _, policy)| Arc::clone(policy))
         });
+        let network = cached.is_none();
         let (policy, bytes_read) = match cached {
             Some(policy) => (Some(policy), 0),
             None => {
@@ -99,6 +108,7 @@ impl RobotsCache {
         RobotsFetch {
             policy: policy.map(|policy| verdict(&policy, url)),
             bytes_read,
+            network,
         }
     }
 }
@@ -109,11 +119,14 @@ fn verdict(policy: &Policy, url: &Url) -> RobotsPolicy {
             allowed: true,
             crawl_delay: None,
             sitemaps: Vec::new(),
+            unreachable: false,
         },
+        // Only failures produce DisallowAll.
         Policy::DisallowAll => RobotsPolicy {
             allowed: false,
             crawl_delay: None,
             sitemaps: Vec::new(),
+            unreachable: true,
         },
         Policy::Rules(robot) => {
             let host = host_key(url);
@@ -121,7 +134,8 @@ fn verdict(policy: &Policy, url: &Url) -> RobotsPolicy {
                 allowed: robot.allowed(url.as_str()),
                 crawl_delay: robot
                     .delay
-                    .and_then(|secs| Duration::try_from_secs_f32(secs).ok()),
+                    .and_then(|secs| Duration::try_from_secs_f32(secs).ok())
+                    .map(|delay| delay.min(MAX_CRAWL_DELAY)),
                 sitemaps: robot
                     .sitemaps
                     .iter()
@@ -130,6 +144,7 @@ fn verdict(policy: &Policy, url: &Url) -> RobotsPolicy {
                         matches!(sitemap.scheme(), "http" | "https") && host_key(sitemap) == host
                     })
                     .collect(),
+                unreachable: false,
             }
         }
     }
