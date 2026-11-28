@@ -1,0 +1,5 @@
+---
+source: crates/furrowly-core/tests/extract.rs
+expression: "extract(fixture! (\"spa-shell\"), & base()).markdown"
+---
+

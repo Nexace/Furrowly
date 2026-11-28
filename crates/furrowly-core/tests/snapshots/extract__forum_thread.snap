@@ -1,0 +1,21 @@
+---
+source: crates/furrowly-core/tests/extract.rs
+expression: "extract(fixture! (\"forum-thread\"), & base()).markdown"
+---
+newbie\_rs Feb 1
+
+I have been working through the book for two weeks and ownership finally makes sense, but lifetimes still feel like magic. Every time I think I understand, the compiler tells me something is borrowed for too short a time. What resources or exercises helped you the most?
+
+ferris\_fan Feb 1
+
+Write a struct that holds a reference and try to return it from a function. Reading the compiler errors slowly is the best teacher. Lifetimes are just names for how long a borrow is valid, and the compiler is checking your claims.
+
+old\_hand Feb 2
+
+Seconding that. Also try implementing a tiny tokenizer that returns slices of the input string. It forces you to think about why the output cannot outlive the input.
+
+> Lifetimes describe relationships, not durations.
+
+newbie\_rs Feb 2
+
+Thanks both, the tokenizer idea is great. I will report back with how it goes.

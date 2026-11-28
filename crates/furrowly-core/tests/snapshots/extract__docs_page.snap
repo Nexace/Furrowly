@@ -1,0 +1,39 @@
+---
+source: crates/furrowly-core/tests/extract.rs
+expression: "extract(fixture! (\"docs-page\"), & base()).markdown"
+---
+Widget reads its settings from a file named `widget.toml` in the project root. Every setting has a default, so the file is optional. This page describes each option and shows how to override it from the command line.
+
+## Basic example
+
+The following file enables caching and sets a custom port. Lines starting with a hash are comments and are ignored by the parser.
+
+```
+# widget.toml
+[server]
+port = 8080
+cache = true
+
+[logging]
+level = "info"
+```
+
+## Options
+
+The table below lists every supported option together with its type and default value. Options can also be set with environment variables prefixed by `WIDGET_`.
+
+| Option          | Type    | Default | Description                     |
+| --------------- | ------- | ------- | ------------------------------- |
+| `server.port`   | integer | 3000    | TCP port to listen on           |
+| `server.cache`  | boolean | false   | Enable the response cache       |
+| `logging.level` | string  | "warn"  | One of error, warn, info, debug |
+
+## Command line overrides
+
+Pass `--set key=value` to override any option for a single run, as shown here.
+
+```
+widget serve --set server.port=9090 --set logging.level=debug
+```
+
+Unknown keys cause the command to exit with an error so that typos are caught early.

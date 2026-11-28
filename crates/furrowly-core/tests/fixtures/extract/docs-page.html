@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Configuration guide - Widget Docs</title>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" aria-label="Documentation">
+  <ul>
+    <li><a href="/docs/intro">Introduction</a></li>
+    <li><a href="/docs/install">Installation</a></li>
+    <li><a href="/docs/config">Configuration</a></li>
+    <li><a href="/docs/api">API reference</a></li>
+  </ul>
+</nav>
+<main class="content">
+  <h1>Configuration guide</h1>
+  <p>Widget reads its settings from a file named <code>widget.toml</code> in the project root. Every setting has a default, so the file is optional. This page describes each option and shows how to override it from the command line.</p>
+  <h2>Basic example</h2>
+  <p>The following file enables caching and sets a custom port. Lines starting with a hash are comments and are ignored by the parser.</p>
+  <pre><code class="language-toml"># widget.toml
+[server]
+port = 8080
+cache = true
+
+[logging]
+level = "info"
+</code></pre>
+  <h2>Options</h2>
+  <p>The table below lists every supported option together with its type and default value. Options can also be set with environment variables prefixed by <code>WIDGET_</code>.</p>
+  <table>
+    <thead><tr><th>Option</th><th>Type</th><th>Default</th><th>Description</th></tr></thead>
+    <tbody>
+      <tr><td><code>server.port</code></td><td>integer</td><td>3000</td><td>TCP port to listen on</td></tr>
+      <tr><td><code>server.cache</code></td><td>boolean</td><td>false</td><td>Enable the response cache</td></tr>
+      <tr><td><code>logging.level</code></td><td>string</td><td>"warn"</td><td>One of error, warn, info, debug</td></tr>
+    </tbody>
+  </table>
+  <h2>Command line overrides</h2>
+  <p>Pass <code>--set key=value</code> to override any option for a single run, as shown here.</p>
+  <pre><code class="language-bash">widget serve --set server.port=9090 --set logging.level=debug
+</code></pre>
+  <p>Unknown keys cause the command to exit with an error so that typos are caught early.</p>
+</main>
+</div>
+<footer>Widget Docs, version 2.4</footer>
+</body>
+</html>

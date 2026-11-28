@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Best way to learn Rust lifetimes? - Dev Forum</title>
+</head>
+<body>
+<nav class="topbar"><a href="/">Forum</a> <a href="/latest">Latest</a> <a href="/categories">Categories</a> <a href="/login">Log in</a></nav>
+<main class="thread">
+  <h1>Best way to learn Rust lifetimes?</h1>
+  <div class="post original" id="post-1">
+    <div class="post-meta"><span class="user">newbie_rs</span> <time datetime="2026-02-01">Feb 1</time></div>
+    <div class="post-body">
+      <p>I have been working through the book for two weeks and ownership finally makes sense, but lifetimes still feel like magic. Every time I think I understand, the compiler tells me something is borrowed for too short a time. What resources or exercises helped you the most?</p>
+    </div>
+  </div>
+  <div class="post reply" id="post-2">
+    <div class="post-meta"><span class="user">ferris_fan</span> <time datetime="2026-02-01">Feb 1</time></div>
+    <div class="post-body">
+      <p>Write a struct that holds a reference and try to return it from a function. Reading the compiler errors slowly is the best teacher. Lifetimes are just names for how long a borrow is valid, and the compiler is checking your claims.</p>
+    </div>
+  </div>
+  <div class="post reply" id="post-3">
+    <div class="post-meta"><span class="user">old_hand</span> <time datetime="2026-02-02">Feb 2</time></div>
+    <div class="post-body">
+      <p>Seconding that. Also try implementing a tiny tokenizer that returns slices of the input string. It forces you to think about why the output cannot outlive the input.</p>
+      <blockquote>Lifetimes describe relationships, not durations.</blockquote>
+    </div>
+  </div>
+  <div class="post reply" id="post-4">
+    <div class="post-meta"><span class="user">newbie_rs</span> <time datetime="2026-02-02">Feb 2</time></div>
+    <div class="post-body"><p>Thanks both, the tokenizer idea is great. I will report back with how it goes.</p></div>
+  </div>
+</main>
+<footer class="forum-footer"><a href="/rules">Forum rules</a> <a href="/contact">Contact</a></footer>
+</body>
+</html>

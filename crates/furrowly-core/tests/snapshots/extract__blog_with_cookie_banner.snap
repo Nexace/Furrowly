@@ -1,0 +1,15 @@
+---
+source: crates/furrowly-core/tests/extract.rs
+expression: "extract(fixture! (\"blog-with-cookie-banner\"), & base()).markdown"
+---
+Posted on March 3 by Mira
+
+There is a particular kind of quiet in a kitchen before anyone else is awake. The oven is still cold, the window is fogged, and the only sound is the faint ticking of the clock above the stove. I have come to treasure that hour more than almost any other part of the week.
+
+Last Saturday I tried a new sourdough schedule: mix the dough in the evening, let it rest overnight in the fridge, and bake straight from cold in the morning. The crumb came out open and glossy, with a crust that crackled for a full minute after leaving the oven.
+
+The trick, I think, is patience. A long, cold rise develops flavor that no shortcut can match, and it moves the hard work to a time when it does not compete with breakfast. If you try it, let me know how your loaf turns out.
+
+## My notes
+
+Use a hot Dutch oven, score the loaf decisively, and resist the urge to slice it before it has cooled for at least forty minutes. The bread is still cooking on the inside while it rests.
