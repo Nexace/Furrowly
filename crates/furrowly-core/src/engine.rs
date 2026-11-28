@@ -11,6 +11,7 @@ use crate::budget::utc_day;
 use crate::chunk::chunk;
 use crate::config::{Config, ConfigError};
 use crate::crawler::{CrawlDeps, CrawlReport, Crawler, RunMode, worker_isolation};
+use crate::docs::{DocsEndpoints, DocsError};
 use crate::evict::EvictPolicy;
 use crate::extract::Extracted;
 use crate::fetch::{Body, FetchError, FetchLimits, FetchOptions, FetchOutcome, Fetcher, RawPage};
@@ -82,6 +83,8 @@ pub enum EngineError {
     Import(#[from] ImportError),
     #[error("domain error: {0}")]
     Domain(#[from] DomainError),
+    #[error("docs error: {0}")]
+    Docs(#[from] DocsError),
     #[error("browser history import is disabled (set imports.allow_history = true)")]
     HistoryDisabled,
     #[error("unsupported: {0}")]
@@ -248,18 +251,19 @@ pub struct CrawlSummary {
 }
 
 pub struct Engine {
-    config: Arc<Config>,
-    fetcher: Arc<Fetcher>,
-    robots: Arc<RobotsCache>,
-    store: Arc<Mutex<Store>>,
+    pub(crate) config: Arc<Config>,
+    pub(crate) fetcher: Arc<Fetcher>,
+    pub(crate) robots: Arc<RobotsCache>,
+    pub(crate) store: Arc<Mutex<Store>>,
     chain: ProviderChain,
     workers: Arc<WorkerPool>,
     power: Arc<dyn PowerProbe>,
-    clock: Arc<dyn Clock>,
+    pub(crate) clock: Arc<dyn Clock>,
     allow_in_process_pdf: bool,
     /// The fetcher may reach private addresses (tests), so imports keep them too.
-    allow_private: bool,
+    pub(crate) allow_private: bool,
     secrets_file: PathBuf,
+    pub(crate) docs_endpoints: DocsEndpoints,
 }
 
 impl Engine {
@@ -348,7 +352,14 @@ impl Engine {
             allow_in_process_pdf,
             allow_private,
             secrets_file: secrets_path(&crate::config::config_dir()),
+            docs_endpoints: DocsEndpoints::default(),
         })
+    }
+
+    /// Points docs indexing at other docs.rs, sparse-index and npm registry hosts (tests).
+    pub fn with_docs_endpoints(mut self, endpoints: DocsEndpoints) -> Self {
+        self.docs_endpoints = endpoints;
+        self
     }
 
     /// Reads API tokens from `path` instead of the default credentials file (tests).
@@ -1242,7 +1253,7 @@ impl Engine {
     }
 
     /// Runs `f` on a blocking thread with the store locked.
-    async fn with_store<T, F>(&self, f: F) -> Result<T, EngineError>
+    pub(crate) async fn with_store<T, F>(&self, f: F) -> Result<T, EngineError>
     where
         T: Send + 'static,
         F: FnOnce(&mut Store) -> Result<T, StoreError> + Send + 'static,

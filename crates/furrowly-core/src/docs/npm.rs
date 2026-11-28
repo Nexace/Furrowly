@@ -67,13 +67,19 @@ struct Dist {
 
 /// Parse the trimmed registry response for one version.
 pub fn parse_version_doc(json: &[u8]) -> Result<NpmVersion, DocsError> {
+    parse_version_doc_with(json, false)
+}
+
+/// Like [`parse_version_doc`]; `allow_http` also accepts an `http` tarball URL (tests that
+/// serve a registry from a local server).
+pub fn parse_version_doc_with(json: &[u8], allow_http: bool) -> Result<NpmVersion, DocsError> {
     let doc: VersionDoc =
         serde_json::from_slice(json).map_err(|e| DocsError::Parse(e.to_string()))?;
     let version = semver::Version::parse(&doc.version)
         .map_err(|e| DocsError::Parse(format!("{}: {e}", doc.version)))?;
     let tarball =
         Url::parse(&doc.dist.tarball).map_err(|e| DocsError::Parse(format!("tarball URL: {e}")))?;
-    if tarball.scheme() != "https" {
+    if tarball.scheme() != "https" && !(allow_http && tarball.scheme() == "http") {
         return Err(DocsError::Parse(format!(
             "tarball URL is not https: {tarball}"
         )));
@@ -308,6 +314,10 @@ mod tests {
         let json = FIXTURE.replace(TARBALL, "http://registry.npmjs.org/left-pad/-/x.tgz");
         let err = parse_version_doc(json.as_bytes()).unwrap_err();
         assert!(matches!(err, DocsError::Parse(_)), "{err:?}");
+        // Only a local test registry may opt in to http; any other scheme stays refused.
+        assert!(parse_version_doc_with(json.as_bytes(), true).is_ok());
+        let ftp = FIXTURE.replace(TARBALL, "ftp://registry.npmjs.org/left-pad/-/x.tgz");
+        assert!(parse_version_doc_with(ftp.as_bytes(), true).is_err());
 
         for bad in [
             &b"not json"[..],

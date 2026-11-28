@@ -1,12 +1,15 @@
 //! Documentation packages: spec parsing, names and resolved references.
 
 pub mod crates_index;
+pub mod ingest;
 pub mod lockfile;
 pub mod npm;
 pub mod rustdoc;
 
 use std::fmt;
 use std::str::FromStr;
+
+pub use ingest::{DocsIndexReport, DocsSearchResponse};
 
 use crate::archive::ArchiveError;
 use crate::fetch::FetchError;

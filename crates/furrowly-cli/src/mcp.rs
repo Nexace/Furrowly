@@ -437,6 +437,7 @@ fn public_message(error: &EngineError) -> String {
         | EngineError::Refused(_)
         | EngineError::Unsupported(_)
         | EngineError::Domain(_)
+        | EngineError::Docs(_)
         | EngineError::HistoryDisabled => error.to_string(),
         EngineError::Worker(_) => "the page content could not be processed".to_owned(),
         EngineError::Store(_) | EngineError::Poisoned => "index storage error".to_owned(),
