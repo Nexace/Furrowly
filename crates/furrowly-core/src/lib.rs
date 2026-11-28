@@ -15,6 +15,7 @@ pub mod imports;
 pub mod local;
 pub mod merge;
 pub mod pdf;
+pub mod power;
 pub mod prefs;
 pub mod provider;
 pub mod robots;
