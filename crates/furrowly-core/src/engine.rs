@@ -36,8 +36,8 @@ use crate::snapshots::{
     ChangedDoc, PageDiff, SnapshotInfo, changed_since, diff_since, list_snapshots, record_snapshot,
 };
 use crate::store::{
-    Change, ContentKind, DocRecord, DocSource, EvictionReport, FetchMeta, IndexStatus,
-    NewDocument, Store, StoreError, compact_fts,
+    Change, ContentKind, DocRecord, DocSource, EvictionReport, FetchMeta, IndexStatus, NewDocument,
+    Store, StoreError, compact_fts,
 };
 use crate::urlnorm::{Url, UrlError, canonicalize, host_key};
 use crate::urlpolicy::{

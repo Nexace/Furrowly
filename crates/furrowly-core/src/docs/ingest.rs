@@ -76,7 +76,11 @@ pub struct DocsSearchResponse {
 /// How a package's documents are tied to its row.
 enum Link {
     Ids(Vec<i64>),
-    UrlPrefix(String),
+    /// Documents under `prefix` except those under `exclude` (what the crawl itself skips).
+    UrlPrefix {
+        prefix: String,
+        exclude: String,
+    },
 }
 
 impl Engine {
@@ -256,10 +260,11 @@ impl Engine {
         let crate_dir = name.replace('-', "_");
         let seed = url_below(base, &[name, &version, &crate_dir, ""]);
         let prefix = url_below(base, &[name, &version, ""]);
+        let src = url_below(base, &[name, &version, "src", ""]).to_string();
         let scope = CrawlScope {
             seed: seed.clone(),
             prefix: prefix.to_string(),
-            exclude: vec![url_below(base, &[name, &version, "src", ""]).to_string()],
+            exclude: vec![src.clone()],
             max_pages: CRAWL_MAX_PAGES,
             max_depth: CRAWL_MAX_DEPTH,
         };
@@ -281,7 +286,10 @@ impl Engine {
             pkg,
             CRAWL_SOURCE.to_owned(),
             seed.as_str(),
-            Link::UrlPrefix(prefix.to_string()),
+            Link::UrlPrefix {
+                prefix: prefix.to_string(),
+                exclude: src,
+            },
         )
         .await
     }
@@ -406,8 +414,8 @@ impl Engine {
                 let id = store.upsert_package(&key, &recorded, &source_url)?;
                 match &link {
                     Link::Ids(ids) => store.link_docs(id, ids)?,
-                    Link::UrlPrefix(prefix) => {
-                        store.link_docs_by_prefix(id, prefix)?;
+                    Link::UrlPrefix { prefix, exclude } => {
+                        store.link_docs_by_prefix(id, prefix, exclude)?;
                     }
                 }
                 let over_budget = enforce_configured(store, budget, policy, now)?.over_budget;

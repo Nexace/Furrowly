@@ -304,6 +304,48 @@ async fn rustdoc_json_404_falls_back_to_crawl() {
 }
 
 #[tokio::test]
+async fn crawl_fallback_does_not_link_pack_documents_or_crawl_excluded_pages() {
+    let env = Env::new().await;
+    env.serve_status("/crate/demo-crate/0.1.0/json", 404).await;
+    serve_crate_html(&env.server).await;
+    // Under the package's URL prefix already: a pack's forged page and a source page.
+    let base = env.server.uri();
+    let seed = |url: String, source| NewDocument {
+        url: Url::parse(&url).unwrap(),
+        title: "Seeded".into(),
+        markdown: "Seeded page.".into(),
+        text: "Seeded page.".into(),
+        passages: vec!["Seeded page.".into()],
+        fetched_at: NOW,
+        source,
+    };
+    let config = Config {
+        data_dir: env.dir.path().to_path_buf(),
+        ..Config::default()
+    };
+    Store::open(&config.db_path())
+        .unwrap()
+        .upsert_batch(&[
+            seed(
+                format!("{base}/demo-crate/0.1.0/demo_crate/fn.evil.html"),
+                DocSource::Pack,
+            ),
+            seed(
+                format!("{base}/demo-crate/0.1.0/src/demo_crate/other.rs.html"),
+                DocSource::AgentFetch,
+            ),
+        ])
+        .unwrap();
+    let report = env
+        .engine
+        .index_docs(&spec_of("crates:demo-crate@0.1.0"))
+        .await
+        .unwrap();
+    assert_eq!(report.source, "docs.rs html crawl");
+    assert_eq!(report.documents, 3, "{report:?}");
+}
+
+#[tokio::test]
 async fn rustdoc_json_too_old_falls_back_to_crawl() {
     let env = Env::new().await;
     let old = DEMO_JSON.replace("\"format_version\": 54", "\"format_version\": 10");
@@ -746,6 +788,9 @@ async fn live_docs_smoke() {
     ] {
         let report = engine.index_docs(&spec_of(spec)).await.unwrap();
         assert!(report.documents > 0, "{spec}: {report:?}");
-        println!("{spec}: {} documents from {}", report.documents, report.source);
+        println!(
+            "{spec}: {} documents from {}",
+            report.documents, report.source
+        );
     }
 }

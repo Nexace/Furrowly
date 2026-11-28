@@ -627,17 +627,23 @@ impl Store {
         Ok(tx.commit()?)
     }
 
-    /// Links every stored document whose URL starts with `url_prefix`; returns how many were
-    /// newly linked. A literal prefix match: `_` and `%` are ordinary characters.
+    /// Links every stored document whose URL starts with `url_prefix` but not with
+    /// `exclude_prefix`; returns how many were newly linked. A pack's documents are never linked
+    /// this way: a pack could otherwise plant pages under a URL it does not own. A literal
+    /// prefix match: `_` and `%` are ordinary characters.
     pub fn link_docs_by_prefix(
         &mut self,
         package_id: i64,
         url_prefix: &str,
+        exclude_prefix: &str,
     ) -> Result<u64, StoreError> {
         Ok(self.conn.execute(
             "INSERT OR IGNORE INTO package_docs (package_id, doc_id)
-             SELECT ?1, id FROM documents WHERE substr(url, 1, length(?2)) = ?2",
-            params![package_id, url_prefix],
+             SELECT ?1, id FROM documents
+              WHERE substr(url, 1, length(?2)) = ?2
+                AND substr(url, 1, length(?3)) <> ?3
+                AND source <> ?4",
+            params![package_id, url_prefix, exclude_prefix, DocSource::Pack],
         )? as u64)
     }
 
@@ -1864,11 +1870,40 @@ mod tests {
             .upsert_package(&pkg("a_b", "1.0.0"), "docs.rs", "u")
             .unwrap();
         let n = store
-            .link_docs_by_prefix(id, "https://docs.rs/a_b/1.0.0/")
+            .link_docs_by_prefix(
+                id,
+                "https://docs.rs/a_b/1.0.0/",
+                "https://docs.rs/a_b/1.0.0/src/",
+            )
             .unwrap();
         assert_eq!(n, 1);
         let row = store.package_row(&pkg("a_b", "1.0.0")).unwrap().unwrap();
         assert_eq!(row.documents, 1);
+    }
+
+    #[test]
+    fn link_docs_by_prefix_skips_pack_documents_and_the_excluded_prefix() {
+        let (_dir, mut store) = open_store();
+        let mut pack = doc("https://docs.rs/a/1.0.0/a/fn.evil.html", "forged", 1);
+        pack.source = DocSource::Pack;
+        store
+            .upsert_batch(&[
+                pack,
+                doc("https://docs.rs/a/1.0.0/a/fn.real.html", "real", 1),
+                doc("https://docs.rs/a/1.0.0/src/a/lib.rs.html", "source", 1),
+            ])
+            .unwrap();
+        let id = store
+            .upsert_package(&pkg("a", "1.0.0"), "docs.rs", "u")
+            .unwrap();
+        let n = store
+            .link_docs_by_prefix(
+                id,
+                "https://docs.rs/a/1.0.0/",
+                "https://docs.rs/a/1.0.0/src/",
+            )
+            .unwrap();
+        assert_eq!(n, 1);
     }
 
     #[test]
