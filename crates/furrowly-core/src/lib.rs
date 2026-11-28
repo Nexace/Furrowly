@@ -5,5 +5,6 @@ pub mod config;
 pub mod extract;
 pub mod fetch;
 pub mod local;
+pub mod provider;
 pub mod store;
 pub mod urlnorm;
