@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use texting_robots::Robot;
 
-use crate::fetch::{FetchError, Fetcher};
-use crate::urlnorm::Url;
+use crate::fetch::{Body, FetchError, FetchOptions, FetchOutcome, Fetcher};
+use crate::urlnorm::{Url, host_key};
 
 const AGENT: &str = "Furrowly";
 const TTL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -24,6 +24,24 @@ enum Policy {
 /// When the verdict was cached, how long it stays valid, and the verdict.
 type Entry = (Instant, Duration, Arc<Policy>);
 
+/// What robots.txt says about one URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RobotsPolicy {
+    pub allowed: bool,
+    /// `Crawl-delay` as given by the site.
+    pub crawl_delay: Option<Duration>,
+    /// `Sitemap:` lines, kept only when they sit on the robots.txt host.
+    pub sitemaps: Vec<Url>,
+}
+
+/// A metered robots lookup: the policy (`None` when the daily allowance deferred the fetch, so
+/// nothing was decided or cached) and the body bytes downloaded for it (0 on a cache hit).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RobotsFetch {
+    pub policy: Option<RobotsPolicy>,
+    pub bytes_read: u64,
+}
+
 /// Caches each origin's robots.txt verdict for 24 hours (5 minutes when it came from a failure).
 #[derive(Default)]
 pub struct RobotsCache {
@@ -38,51 +56,133 @@ impl RobotsCache {
     /// Whether `url` may be indexed. 4xx (except 429) on robots.txt allows everything; 429, 5xx, a
     /// network failure or a blocked fetch disallows everything.
     pub async fn allowed(&self, fetcher: &Fetcher, url: &Url) -> bool {
+        self.policy(fetcher, url).await.allowed
+    }
+
+    /// Same cache and failure rules as [`allowed`](Self::allowed), plus crawl delay and sitemaps.
+    pub async fn policy(&self, fetcher: &Fetcher, url: &Url) -> RobotsPolicy {
+        self.policy_metered(fetcher, url, None)
+            .await
+            .policy
+            .unwrap_or_else(|| verdict(&Policy::DisallowAll, url))
+    }
+
+    /// Like [`policy`](Self::policy), but the robots.txt fetch reads at most `max_bytes` (the
+    /// daily allowance) and reports the bytes it read. Hitting the cap defers: no policy, no
+    /// caching.
+    pub async fn policy_metered(
+        &self,
+        fetcher: &Fetcher,
+        url: &Url,
+        max_bytes: Option<usize>,
+    ) -> RobotsFetch {
         let origin = url.origin().ascii_serialization();
         let cached = self.entries.lock().ok().and_then(|map| {
             map.get(&origin)
                 .filter(|(at, ttl, _)| at.elapsed() < *ttl)
                 .map(|(_, _, policy)| Arc::clone(policy))
         });
-        let policy = match cached {
-            Some(policy) => policy,
+        let (policy, bytes_read) = match cached {
+            Some(policy) => (Some(policy), 0),
             None => {
-                let (policy, ttl) = load(fetcher, url).await;
-                let policy = Arc::new(policy);
-                if let Ok(mut map) = self.entries.lock() {
-                    map.insert(origin, (Instant::now(), ttl, Arc::clone(&policy)));
-                }
-                policy
+                let (loaded, bytes_read) = load(fetcher, url, max_bytes).await;
+                let policy = loaded.map(|(policy, ttl)| {
+                    let policy = Arc::new(policy);
+                    if let Ok(mut map) = self.entries.lock() {
+                        map.insert(origin, (Instant::now(), ttl, Arc::clone(&policy)));
+                    }
+                    policy
+                });
+                (policy, bytes_read)
             }
         };
-        match &*policy {
-            Policy::AllowAll => true,
-            Policy::DisallowAll => false,
-            Policy::Rules(robot) => robot.allowed(url.as_str()),
+        RobotsFetch {
+            policy: policy.map(|policy| verdict(&policy, url)),
+            bytes_read,
         }
     }
 }
 
-/// The policy and how long to cache it.
-async fn load(fetcher: &Fetcher, url: &Url) -> (Policy, Duration) {
-    let Ok(robots_url) = url.join("/robots.txt") else {
-        return (Policy::DisallowAll, FAILURE_TTL);
-    };
-    match fetcher.fetch(&robots_url).await {
-        Ok(page) => {
-            let mut end = page.body.len().min(MAX_BYTES);
-            while !page.body.is_char_boundary(end) {
-                end -= 1;
+fn verdict(policy: &Policy, url: &Url) -> RobotsPolicy {
+    match policy {
+        Policy::AllowAll => RobotsPolicy {
+            allowed: true,
+            crawl_delay: None,
+            sitemaps: Vec::new(),
+        },
+        Policy::DisallowAll => RobotsPolicy {
+            allowed: false,
+            crawl_delay: None,
+            sitemaps: Vec::new(),
+        },
+        Policy::Rules(robot) => {
+            let host = host_key(url);
+            RobotsPolicy {
+                allowed: robot.allowed(url.as_str()),
+                crawl_delay: robot
+                    .delay
+                    .and_then(|secs| Duration::try_from_secs_f32(secs).ok()),
+                sitemaps: robot
+                    .sitemaps
+                    .iter()
+                    .filter_map(|text| Url::parse(text).ok())
+                    .filter(|sitemap| {
+                        matches!(sitemap.scheme(), "http" | "https") && host_key(sitemap) == host
+                    })
+                    .collect(),
             }
-            let policy = Robot::new(AGENT, &page.body.as_bytes()[..end])
-                .map_or(Policy::AllowAll, Policy::Rules);
-            (policy, TTL)
         }
-        // 429 counts as unreachable (RFC 9309), like 5xx.
-        Err(FetchError::Http(status)) if status != 429 && (400..500).contains(&status) => {
-            (Policy::AllowAll, TTL)
+    }
+}
+
+/// The policy and how long to cache it (`None` when the allowance deferred the fetch), plus the
+/// body bytes downloaded.
+async fn load(
+    fetcher: &Fetcher,
+    url: &Url,
+    max_bytes: Option<usize>,
+) -> (Option<(Policy, Duration)>, u64) {
+    let Ok(robots_url) = url.join("/robots.txt") else {
+        return (Some((Policy::DisallowAll, FAILURE_TTL)), 0);
+    };
+    let opts = FetchOptions {
+        max_bytes,
+        ..FetchOptions::default()
+    };
+    match fetcher.fetch_with(&robots_url, &opts).await {
+        Ok(FetchOutcome::Fetched(page)) => {
+            let bytes_read = page.bytes_read;
+            let loaded = match page.body {
+                Body::Text(body) | Body::Html(body) => {
+                    let mut end = body.len().min(MAX_BYTES);
+                    while !body.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    let policy = Robot::new(AGENT, &body.as_bytes()[..end])
+                        .map_or(Policy::AllowAll, Policy::Rules);
+                    (policy, TTL)
+                }
+                _ => (Policy::DisallowAll, FAILURE_TTL),
+            };
+            (Some(loaded), bytes_read)
         }
-        Err(_) => (Policy::DisallowAll, FAILURE_TTL),
+        Ok(FetchOutcome::NotModified { .. }) => (Some((Policy::DisallowAll, FAILURE_TTL)), 0),
+        Err(error) => {
+            let bytes_read = error.bytes_read();
+            let cause = match error {
+                FetchError::Interrupted { cause, .. } => *cause,
+                other => other,
+            };
+            let loaded = match cause {
+                FetchError::AllowanceExhausted { .. } => None,
+                // 429 counts as unreachable (RFC 9309), like 5xx.
+                FetchError::Http(status) if status != 429 && (400..500).contains(&status) => {
+                    Some((Policy::AllowAll, TTL))
+                }
+                _ => Some((Policy::DisallowAll, FAILURE_TTL)),
+            };
+            (loaded, bytes_read)
+        }
     }
 }
 
