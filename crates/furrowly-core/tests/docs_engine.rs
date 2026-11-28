@@ -258,6 +258,27 @@ async fn index_crate_from_rustdoc_json() {
 }
 
 #[tokio::test]
+async fn crate_names_are_case_insensitive() {
+    // docs.rs and the sparse index only know the lowercase name.
+    let env = Env::new().await;
+    env.serve_json("0.1.0", DEMO_JSON, Some(1)).await;
+    let mixed = PackageSpec {
+        ecosystem: furrowly_core::docs::Ecosystem::Crates,
+        name: "Demo-Crate".into(),
+        version: Some("0.1.0".into()),
+    };
+    let report = env.engine.index_docs(&mixed).await.unwrap();
+    assert_eq!(report.package.to_string(), "crates:demo-crate@0.1.0");
+    let found = env
+        .engine
+        .search_docs(&mixed, "mutual exclusion", None, 4_000, 10)
+        .await
+        .unwrap();
+    assert!(!found.passages.is_empty());
+    env.server.verify().await;
+}
+
+#[tokio::test]
 async fn latest_resolves_from_sparse_index() {
     let env = Env::new().await;
     // Newest is yanked or a prerelease, so 0.2.0 wins.
@@ -279,6 +300,26 @@ async fn latest_resolves_from_sparse_index() {
     // The sparse index and the json: nothing else is requested.
     assert_eq!(env.direct_requests().await, 2);
     env.server.verify().await;
+}
+
+#[tokio::test]
+async fn latest_reads_a_sparse_index_larger_than_the_metadata_cap() {
+    // web-sys's real index file is 4.5 MB and growing; 6 MiB is past the 5 MiB metadata cap.
+    let env = Env::new().await;
+    let padding = "x".repeat(6 * 1024 * 1024);
+    let lines = format!(
+        "{}\n{}",
+        format_args!(r#"{{"name":"demo-crate","vers":"0.1.0","yanked":false,"pad":"{padding}"}}"#),
+        r#"{"name":"demo-crate","vers":"0.2.0","yanked":false}"#,
+    );
+    env.serve_text("/de/mo/demo-crate", &lines).await;
+    env.serve_json("0.2.0", DEMO_JSON, Some(1)).await;
+    let report = env
+        .engine
+        .index_docs(&spec_of("crates:demo-crate"))
+        .await
+        .unwrap();
+    assert_eq!(report.package.version, "0.2.0");
 }
 
 #[tokio::test]

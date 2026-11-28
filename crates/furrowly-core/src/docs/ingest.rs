@@ -28,8 +28,10 @@ use crate::local::{PassageHit, search_package_passages};
 use crate::store::{DocSource, NewDocument, PackageRow};
 
 const MIB: usize = 1024 * 1024;
-/// A sparse-index file or an npm version document, as sent.
+/// An npm version document, as sent.
 const METADATA_MAX: usize = 5 * MIB;
+/// A crate's sparse-index file, as sent: one line per release, so web-sys is 4.5 MB and growing.
+const SPARSE_INDEX_MAX: usize = 16 * MIB;
 /// A rustdoc JSON or an npm tarball, as sent.
 const DOWNLOAD_MAX: usize = 32 * MIB;
 /// Decoded rustdoc JSON.
@@ -89,6 +91,7 @@ impl Engine {
     /// exact `x.y.z`. A version that is already indexed is reported without any download.
     pub async fn index_docs(&self, spec: &PackageSpec) -> Result<DocsIndexReport, EngineError> {
         validate_package_name(spec.ecosystem, &spec.name)?;
+        let spec = &spec.canonical();
         let wanted = match spec.version.as_deref() {
             None | Some("latest") => None,
             Some(v) => Some(Version::parse(v).map_err(|e| {
@@ -116,6 +119,7 @@ impl Engine {
         max_passages: usize,
     ) -> Result<DocsSearchResponse, EngineError> {
         validate_package_name(spec.ecosystem, &spec.name)?;
+        let spec = &spec.canonical();
         let (eco, name) = (spec.ecosystem, spec.name.clone());
         let rows = self
             .with_store(move |s| s.packages_named(eco, &name))
@@ -213,7 +217,7 @@ impl Engine {
 
     async fn latest_crate_version(&self, name: &str) -> Result<Version, EngineError> {
         let url = sparse_index_url(&self.docs_endpoints.crates_index, name);
-        let resp = match self.fetch_allowed(&url, METADATA_MAX).await {
+        let resp = match self.fetch_allowed(&url, SPARSE_INDEX_MAX).await {
             Err(EngineError::Fetch(FetchError::Http(404))) => {
                 return Err(DocsError::VersionNotFound(format!(
                     "crates:{name} is not in the index"

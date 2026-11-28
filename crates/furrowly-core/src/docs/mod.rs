@@ -67,6 +67,22 @@ pub struct PackageSpec {
     pub version: Option<String>,
 }
 
+impl PackageSpec {
+    /// The spec under the registry's own spelling. crates.io names are case-insensitive, but the
+    /// sparse index and docs.rs URLs only know the lowercase one. npm names are validated
+    /// lowercase already.
+    pub fn canonical(&self) -> PackageSpec {
+        let name = match self.ecosystem {
+            Ecosystem::Crates => self.name.to_ascii_lowercase(),
+            Ecosystem::Npm => self.name.clone(),
+        };
+        PackageSpec {
+            name,
+            ..self.clone()
+        }
+    }
+}
+
 /// A fetched document destined for storage; `markdown` is the stored text.
 #[derive(Debug, Clone)]
 pub struct DocDraft {
@@ -133,7 +149,8 @@ pub fn parse_spec(s: &str) -> Result<PackageSpec, DocsError> {
         ecosystem,
         name: name.to_owned(),
         version: version.map(str::to_owned),
-    })
+    }
+    .canonical())
 }
 
 /// Check a package name against its ecosystem's naming rules.
@@ -193,6 +210,17 @@ fn validate_version(version: &str) -> Result<(), DocsError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crate_names_are_case_folded_and_npm_names_are_not_touched() {
+        assert_eq!(
+            parse_spec("crates:Serde_JSON@1.0.140").unwrap(),
+            parse_spec("crates:serde_json@1.0.140").unwrap()
+        );
+        assert_eq!(parse_spec("crates:Serde_JSON").unwrap().name, "serde_json");
+        // npm names must already be lowercase.
+        assert!(parse_spec("npm:Left-Pad").is_err());
+    }
 
     #[test]
     fn parses_specs() {
