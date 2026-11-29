@@ -27,6 +27,10 @@ pub enum StoreError {
     Io(#[from] std::io::Error),
     #[error("document {0} not found")]
     NotFound(i64),
+    #[error("invalid JSON in store: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("invalid value in store: {0}")]
+    Parse(#[from] ParseEnumError),
 }
 
 /// A stored enum value that is not one of the known strings.
@@ -74,6 +78,8 @@ macro_rules! str_enum {
         }
     };
 }
+
+pub(crate) use str_enum;
 
 str_enum! {
     /// Where a document came from.

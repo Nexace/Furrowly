@@ -1,0 +1,806 @@
+//! Store operations for background jobs.
+
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use serde_json::Value;
+
+use super::{ItemCounts, ItemResult, ItemStatus, JobItem, JobPage, JobRow, JobStatus, NewJob};
+use crate::store::{Store, StoreError};
+use crate::urlnorm::{Url, canonicalize};
+
+/// How long a queued job may wait before it fails as `expired`.
+const STALE_QUEUED_SECS: i64 = 7 * 86_400;
+
+/// Job columns plus per-status item counts, selected by every job reader.
+const JOB_FIELDS: &str = "\
+j.id, j.kind, j.status, j.request, j.webhook, j.max_items, j.error, j.webhook_seq, \
+j.result_bytes, j.created_at, j.updated_at, j.finished_at, j.expires_at, \
+(SELECT COUNT(*) FROM job_items i WHERE i.job_id = j.id AND i.status = 'pending'), \
+(SELECT COUNT(*) FROM job_items i WHERE i.job_id = j.id AND i.status = 'running'), \
+(SELECT COUNT(*) FROM job_items i WHERE i.job_id = j.id AND i.status = 'done'), \
+(SELECT COUNT(*) FROM job_items i WHERE i.job_id = j.id AND i.status = 'failed'), \
+(SELECT COUNT(*) FROM job_items i WHERE i.job_id = j.id AND i.status = 'skipped')";
+
+fn to_limit(n: usize) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+fn is_terminal(status: JobStatus) -> bool {
+    matches!(
+        status,
+        JobStatus::Completed | JobStatus::Failed | JobStatus::Cancelled
+    )
+}
+
+struct RawJob {
+    id: String,
+    kind: String,
+    status: String,
+    request: String,
+    webhook: Option<String>,
+    max_items: i64,
+    error: Option<String>,
+    webhook_seq: i64,
+    result_bytes: i64,
+    created_at: i64,
+    updated_at: i64,
+    finished_at: Option<i64>,
+    expires_at: Option<i64>,
+    counts: [i64; 5],
+}
+
+fn raw_job(row: &Row<'_>) -> rusqlite::Result<RawJob> {
+    Ok(RawJob {
+        id: row.get(0)?,
+        kind: row.get(1)?,
+        status: row.get(2)?,
+        request: row.get(3)?,
+        webhook: row.get(4)?,
+        max_items: row.get(5)?,
+        error: row.get(6)?,
+        webhook_seq: row.get(7)?,
+        result_bytes: row.get(8)?,
+        created_at: row.get(9)?,
+        updated_at: row.get(10)?,
+        finished_at: row.get(11)?,
+        expires_at: row.get(12)?,
+        counts: [
+            row.get(13)?,
+            row.get(14)?,
+            row.get(15)?,
+            row.get(16)?,
+            row.get(17)?,
+        ],
+    })
+}
+
+impl RawJob {
+    fn decode(self) -> Result<JobRow, StoreError> {
+        let count = |value: i64| u32::try_from(value).unwrap_or(0);
+        Ok(JobRow {
+            id: self.id,
+            kind: self.kind.parse()?,
+            status: self.status.parse()?,
+            request: serde_json::from_str(&self.request)?,
+            webhook: self
+                .webhook
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?,
+            max_items: u32::try_from(self.max_items).unwrap_or(0),
+            error: self.error,
+            webhook_seq: self.webhook_seq,
+            result_bytes: u64::try_from(self.result_bytes).unwrap_or(0),
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            finished_at: self.finished_at,
+            expires_at: self.expires_at,
+            counts: ItemCounts {
+                pending: count(self.counts[0]),
+                running: count(self.counts[1]),
+                done: count(self.counts[2]),
+                failed: count(self.counts[3]),
+                skipped: count(self.counts[4]),
+            },
+        })
+    }
+}
+
+struct RawItem {
+    seq: i64,
+    url: String,
+    status: String,
+    result: Option<String>,
+    error: Option<String>,
+    bytes: i64,
+}
+
+fn raw_item(row: &Row<'_>) -> rusqlite::Result<RawItem> {
+    Ok(RawItem {
+        seq: row.get(0)?,
+        url: row.get(1)?,
+        status: row.get(2)?,
+        result: row.get(3)?,
+        error: row.get(4)?,
+        bytes: row.get(5)?,
+    })
+}
+
+impl RawItem {
+    fn decode(self) -> Result<ItemResult, StoreError> {
+        Ok(ItemResult {
+            seq: self.seq,
+            url: Url::parse(&self.url)?,
+            status: self.status.parse()?,
+            result: self
+                .result
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?,
+            error: self.error,
+        })
+    }
+}
+
+fn read_jobs(
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> Result<Vec<JobRow>, StoreError> {
+    let mut stmt = conn.prepare(sql)?;
+    let raw = stmt
+        .query_map(params, raw_job)?
+        .collect::<Result<Vec<_>, _>>()?;
+    raw.into_iter().map(RawJob::decode).collect()
+}
+
+impl Store {
+    /// Creates a queued job and returns its UUID v4 id.
+    pub fn create_job(&mut self, j: &NewJob, now: i64) -> Result<String, StoreError> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let request = serde_json::to_string(&j.request)?;
+        let webhook = j.webhook.as_ref().map(serde_json::to_string).transpose()?;
+        self.conn().execute(
+            "INSERT INTO jobs (id, kind, status, request, webhook, max_items, created_at, updated_at)
+             VALUES (?1, ?2, 'queued', ?3, ?4, ?5, ?6, ?6)",
+            params![&id, j.kind.as_str(), request, webhook, i64::from(j.max_items), now],
+        )?;
+        Ok(id)
+    }
+
+    /// Appends canonicalized URLs, skipping invalid ones and duplicates. Stops at the job's
+    /// `max_items`, counted over every row the job already has, and returns the number added.
+    pub fn add_job_items(&mut self, id: &str, items: &[(Url, u8)]) -> Result<u32, StoreError> {
+        let tx = self
+            .conn_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let max_items: Option<i64> = tx
+            .query_row("SELECT max_items FROM jobs WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        let Some(max_items) = max_items else {
+            return Ok(0);
+        };
+        let mut count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM job_items WHERE job_id = ?1",
+            [id],
+            |row| row.get(0),
+        )?;
+        let mut seq: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(seq), -1) FROM job_items WHERE job_id = ?1",
+            [id],
+            |row| row.get(0),
+        )?;
+        seq += 1;
+        let mut added = 0u32;
+        for (url, depth) in items {
+            if count >= max_items {
+                break;
+            }
+            let Ok(url) = canonicalize(url.as_str()) else {
+                continue;
+            };
+            let inserted = tx.execute(
+                "INSERT OR IGNORE INTO job_items (job_id, seq, url, depth, status)
+                 VALUES (?1, ?2, ?3, ?4, 'pending')",
+                params![id, seq, url.as_str(), i64::from(*depth)],
+            )?;
+            if inserted > 0 {
+                added += 1;
+                count += 1;
+                seq += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(added)
+    }
+
+    /// Leases up to `max` pending items as running, in `seq` order.
+    pub fn next_job_items(&mut self, id: &str, max: usize) -> Result<Vec<JobItem>, StoreError> {
+        let tx = self
+            .conn_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let rows = {
+            let mut stmt = tx.prepare(
+                "SELECT seq, url, depth FROM job_items
+                 WHERE job_id = ?1 AND status = 'pending' ORDER BY seq LIMIT ?2",
+            )?;
+            stmt.query_map(params![id, to_limit(max)], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        let Some(last) = rows.last().map(|row| row.0) else {
+            return Ok(Vec::new());
+        };
+        tx.execute(
+            "UPDATE job_items SET status = 'running'
+             WHERE job_id = ?1 AND status = 'pending' AND seq <= ?2",
+            params![id, last],
+        )?;
+        let items = rows
+            .into_iter()
+            .map(|(seq, url, depth)| {
+                Ok(JobItem {
+                    seq,
+                    url: Url::parse(&url)?,
+                    depth: u8::try_from(depth).unwrap_or(0),
+                })
+            })
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        tx.commit()?;
+        Ok(items)
+    }
+
+    /// Marks one item finished and adds its stored result size to the job total.
+    pub fn finish_item(
+        &mut self,
+        id: &str,
+        seq: i64,
+        status: ItemStatus,
+        result: Option<&Value>,
+        error: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let result = result.map(serde_json::to_string).transpose()?;
+        let bytes = result.as_ref().map_or(0, |text| text.len() as i64);
+        let tx = self
+            .conn_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE job_items SET status = ?3, result = ?4, error = ?5, bytes = ?6
+             WHERE job_id = ?1 AND seq = ?2",
+            params![id, seq, status.as_str(), result, error, bytes],
+        )?;
+        if changed > 0 {
+            tx.execute(
+                "UPDATE jobs SET result_bytes = result_bytes + ?2, updated_at = unixepoch()
+                 WHERE id = ?1",
+                params![id, bytes],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Returns one job, or `None` when it is unknown.
+    pub fn job(&self, id: &str) -> Result<Option<JobRow>, StoreError> {
+        let sql = format!("SELECT {JOB_FIELDS} FROM jobs j WHERE j.id = ?1");
+        Ok(read_jobs(self.conn(), &sql, [id])?.pop())
+    }
+
+    /// Returns jobs newest first.
+    pub fn jobs(&self, limit: usize) -> Result<Vec<JobRow>, StoreError> {
+        let sql = format!(
+            "SELECT {JOB_FIELDS} FROM jobs j ORDER BY j.created_at DESC, j.rowid DESC LIMIT ?1"
+        );
+        read_jobs(self.conn(), &sql, [to_limit(limit)])
+    }
+
+    /// Returns done items in `seq` order, capped by count and serialized result bytes. A single
+    /// result larger than `max_bytes` is still returned, so a page is never empty while results
+    /// remain.
+    pub fn job_results(
+        &self,
+        id: &str,
+        skip: u64,
+        max_items: usize,
+        max_bytes: usize,
+    ) -> Result<JobPage, StoreError> {
+        let sql = "SELECT seq, url, status, result, error, bytes FROM job_items
+                   WHERE job_id = ?1 AND status = 'done' ORDER BY seq LIMIT ?2 OFFSET ?3";
+        let mut stmt = self.conn().prepare(sql)?;
+        let rows = stmt
+            .query_map(
+                params![
+                    id,
+                    to_limit(max_items.max(1).saturating_add(1)),
+                    i64::try_from(skip).unwrap_or(i64::MAX)
+                ],
+                raw_item,
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        let budget = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+        let mut items = Vec::new();
+        let mut used = 0u64;
+        let mut more = false;
+        for row in rows {
+            let size = u64::try_from(row.bytes).unwrap_or(u64::MAX);
+            if !items.is_empty() && (items.len() >= max_items || used.saturating_add(size) > budget)
+            {
+                more = true;
+                break;
+            }
+            used = used.saturating_add(size);
+            items.push(row.decode()?);
+        }
+        let next_skip = more.then(|| skip.saturating_add(items.len() as u64));
+        Ok(JobPage { items, next_skip })
+    }
+
+    /// Returns failed and skipped items in `seq` order.
+    pub fn job_errors(&self, id: &str) -> Result<Vec<ItemResult>, StoreError> {
+        let mut stmt = self.conn().prepare(
+            "SELECT seq, url, status, result, error, bytes FROM job_items
+             WHERE job_id = ?1 AND status IN ('failed', 'skipped') ORDER BY seq",
+        )?;
+        let rows = stmt
+            .query_map([id], raw_item)?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.into_iter().map(RawItem::decode).collect()
+    }
+
+    /// Sets a job's status. Terminal states stamp `finished_at` and the retention deadline.
+    pub fn set_job_status(
+        &mut self,
+        id: &str,
+        s: JobStatus,
+        error: Option<&str>,
+        now: i64,
+        retention_secs: i64,
+    ) -> Result<(), StoreError> {
+        let terminal = is_terminal(s);
+        self.conn().execute(
+            "UPDATE jobs SET status = ?2, error = ?3, finished_at = ?4, expires_at = ?5,
+             updated_at = ?6 WHERE id = ?1",
+            params![
+                id,
+                s.as_str(),
+                error,
+                terminal.then_some(now),
+                terminal.then(|| now + retention_secs),
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Cancels a queued or running job, skipping its pending items. Returns false for an unknown
+    /// or already finished job.
+    pub fn cancel_job(
+        &mut self,
+        id: &str,
+        now: i64,
+        retention_secs: i64,
+    ) -> Result<bool, StoreError> {
+        let tx = self
+            .conn_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let status: Option<String> = tx
+            .query_row("SELECT status FROM jobs WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        let Some(status) = status else {
+            return Ok(false);
+        };
+        if is_terminal(status.parse()?) {
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE job_items SET status = 'skipped'
+             WHERE job_id = ?1 AND status = 'pending'",
+            [id],
+        )?;
+        tx.execute(
+            "UPDATE jobs SET status = 'cancelled', finished_at = ?2, expires_at = ?3,
+             updated_at = ?2 WHERE id = ?1",
+            params![id, now, now + retention_secs],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Returns queued or running jobs, oldest first.
+    pub fn runnable_jobs(&self, limit: usize) -> Result<Vec<JobRow>, StoreError> {
+        let sql = format!(
+            "SELECT {JOB_FIELDS} FROM jobs j WHERE j.status IN ('queued', 'running')
+             ORDER BY j.created_at, j.rowid LIMIT ?1"
+        );
+        read_jobs(self.conn(), &sql, [to_limit(limit)])
+    }
+
+    /// Requeues running items and jobs after a restart, returning the number of jobs recovered.
+    pub fn recover_jobs(&mut self) -> Result<u32, StoreError> {
+        let tx = self
+            .conn_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE job_items SET status = 'pending' WHERE status = 'running'",
+            [],
+        )?;
+        let jobs = tx.execute(
+            "UPDATE jobs SET status = 'queued' WHERE status = 'running'",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(u32::try_from(jobs).unwrap_or(u32::MAX))
+    }
+
+    /// Deletes terminal jobs past their retention deadline and fails queued jobs stale for seven
+    /// days. Returns the number of jobs affected.
+    pub fn expire_jobs(&mut self, now: i64) -> Result<u32, StoreError> {
+        let tx = self
+            .conn_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let deleted = tx.execute(
+            "DELETE FROM jobs WHERE status IN ('completed', 'failed', 'cancelled')
+             AND expires_at IS NOT NULL AND expires_at <= ?1",
+            [now],
+        )?;
+        let failed = tx.execute(
+            "UPDATE jobs SET status = 'failed', error = 'expired', finished_at = ?1,
+             updated_at = ?1 WHERE status = 'queued' AND created_at <= ?2",
+            params![now, now - STALE_QUEUED_SECS],
+        )?;
+        tx.commit()?;
+        Ok(u32::try_from(deleted + failed).unwrap_or(u32::MAX))
+    }
+
+    /// Number of queued and running jobs.
+    pub fn active_job_count(&self) -> Result<u32, StoreError> {
+        let count: i64 = self.conn().query_row(
+            "SELECT COUNT(*) FROM jobs WHERE status IN ('queued', 'running')",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(u32::try_from(count).unwrap_or(u32::MAX))
+    }
+
+    /// Records the last delivered webhook sequence number.
+    pub fn set_webhook_seq(&mut self, id: &str, seq: i64) -> Result<(), StoreError> {
+        self.conn().execute(
+            "UPDATE jobs SET webhook_seq = ?2 WHERE id = ?1",
+            params![id, seq],
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use crate::jobs::{ItemStatus, JobKind, JobStatus, NewJob};
+    use crate::store::{Store, StoreError};
+    use crate::urlnorm::Url;
+
+    const NOW: i64 = 1_700_000_000;
+
+    fn open() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("db.sqlite")).unwrap();
+        (dir, store)
+    }
+
+    fn create(store: &mut Store, max_items: u32) -> String {
+        store
+            .create_job(
+                &NewJob {
+                    kind: JobKind::Crawl,
+                    request: json!({ "url": "https://a.test/" }),
+                    webhook: Some(json!({ "url": "https://hook.test/" })),
+                    max_items,
+                },
+                NOW,
+            )
+            .unwrap()
+    }
+
+    fn add(store: &mut Store, id: &str, urls: &[&str]) -> u32 {
+        let items: Vec<(Url, u8)> = urls
+            .iter()
+            .map(|url| (Url::parse(url).unwrap(), 0))
+            .collect();
+        store.add_job_items(id, &items).unwrap()
+    }
+
+    #[test]
+    fn add_items_dedupes_and_caps() {
+        let (_dir, mut store) = open();
+        let id = create(&mut store, 10);
+        assert_eq!(
+            add(
+                &mut store,
+                &id,
+                &[
+                    "https://a.test/p?utm_source=one",
+                    "https://a.test/p?utm_medium=two",
+                ],
+            ),
+            1
+        );
+
+        let id = create(&mut store, 3);
+        assert_eq!(
+            add(
+                &mut store,
+                &id,
+                &[
+                    "https://a.test/1",
+                    "https://a.test/2",
+                    "https://a.test/3",
+                    "https://a.test/4",
+                    "https://a.test/5",
+                ],
+            ),
+            3
+        );
+        assert_eq!(store.job(&id).unwrap().unwrap().counts.pending, 3);
+        // The cap counts every existing row, so a later call adds nothing.
+        assert_eq!(add(&mut store, &id, &["https://a.test/6"]), 0);
+    }
+
+    #[test]
+    fn add_items_to_unknown_job_is_safe() {
+        let (_dir, mut store) = open();
+        let url = Url::parse("https://a.test/").unwrap();
+        assert_eq!(store.add_job_items("missing", &[(url, 0)]).unwrap(), 0);
+        assert_eq!(store.active_job_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn next_items_leases_in_order() {
+        let (_dir, mut store) = open();
+        let id = create(&mut store, 10);
+        assert_eq!(
+            add(
+                &mut store,
+                &id,
+                &["https://a.test/1", "https://a.test/2", "https://a.test/3"],
+            ),
+            3
+        );
+
+        let first = store.next_job_items(&id, 2).unwrap();
+        assert_eq!(
+            first.iter().map(|item| item.seq).collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+        assert_eq!(first[0].url.as_str(), "https://a.test/1");
+        assert_eq!(first[0].depth, 0);
+
+        let second = store.next_job_items(&id, 5).unwrap();
+        assert_eq!(
+            second.iter().map(|item| item.seq).collect::<Vec<_>>(),
+            vec![2]
+        );
+        assert!(store.next_job_items(&id, 5).unwrap().is_empty());
+
+        let row = store.job(&id).unwrap().unwrap();
+        assert_eq!((row.counts.running, row.counts.pending), (3, 0));
+    }
+
+    #[test]
+    fn recover_requeues_running_items() {
+        let (_dir, mut store) = open();
+        let id = create(&mut store, 10);
+        add(
+            &mut store,
+            &id,
+            &["https://a.test/1", "https://a.test/2", "https://a.test/3"],
+        );
+        let leased = store.next_job_items(&id, 3).unwrap();
+        store
+            .finish_item(
+                &id,
+                leased[2].seq,
+                ItemStatus::Done,
+                Some(&json!({ "ok": true })),
+                None,
+            )
+            .unwrap();
+        store
+            .set_job_status(&id, JobStatus::Running, None, NOW, 60)
+            .unwrap();
+
+        assert_eq!(store.recover_jobs().unwrap(), 1);
+
+        let row = store.job(&id).unwrap().unwrap();
+        assert_eq!(row.status, JobStatus::Queued);
+        assert_eq!(row.max_items, 10);
+        assert_eq!(row.webhook, Some(json!({ "url": "https://hook.test/" })));
+        assert_eq!((row.counts.pending, row.counts.running), (2, 0));
+        assert_eq!(row.counts.done, 1);
+        let page = store.job_results(&id, 0, 10, 1 << 20).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].result, Some(json!({ "ok": true })));
+    }
+
+    #[test]
+    fn results_paging_by_count_and_bytes() {
+        let (_dir, mut store) = open();
+        let id = create(&mut store, 250);
+        let urls: Vec<String> = (0..250).map(|i| format!("https://a.test/{i}")).collect();
+        let items: Vec<(Url, u8)> = urls
+            .iter()
+            .map(|url| (Url::parse(url).unwrap(), 0))
+            .collect();
+        assert_eq!(store.add_job_items(&id, &items).unwrap(), 250);
+        for item in store.next_job_items(&id, 250).unwrap() {
+            store
+                .finish_item(
+                    &id,
+                    item.seq,
+                    ItemStatus::Done,
+                    Some(&json!({ "n": item.seq })),
+                    None,
+                )
+                .unwrap();
+        }
+
+        let page = store.job_results(&id, 0, 100, 10 << 20).unwrap();
+        assert_eq!(page.items.len(), 100);
+        assert_eq!(page.items[0].seq, 0);
+        assert_eq!(page.next_skip, Some(100));
+        let page = store.job_results(&id, 100, 100, 10 << 20).unwrap();
+        assert_eq!(page.items.len(), 100);
+        assert_eq!(page.next_skip, Some(200));
+        let page = store.job_results(&id, 200, 100, 10 << 20).unwrap();
+        assert_eq!(page.items.len(), 50);
+        assert_eq!(page.next_skip, None);
+
+        // Each result serializes to 7 bytes, so a 20-byte budget fits two items.
+        let page = store.job_results(&id, 0, 100, 20).unwrap();
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.next_skip, Some(2));
+
+        // An item larger than the budget is still returned alone.
+        let id = create(&mut store, 10);
+        let items = vec![
+            (Url::parse("https://b.test/1").unwrap(), 0),
+            (Url::parse("https://b.test/2").unwrap(), 0),
+        ];
+        store.add_job_items(&id, &items).unwrap();
+        let leased = store.next_job_items(&id, 10).unwrap();
+        store
+            .finish_item(
+                &id,
+                leased[0].seq,
+                ItemStatus::Done,
+                Some(&json!({ "text": "x".repeat(1000) })),
+                None,
+            )
+            .unwrap();
+        store
+            .finish_item(
+                &id,
+                leased[1].seq,
+                ItemStatus::Done,
+                Some(&json!({ "n": 1 })),
+                None,
+            )
+            .unwrap();
+        let page = store.job_results(&id, 0, 100, 10).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].seq, 0);
+        assert_eq!(page.next_skip, Some(1));
+
+        // A zero item budget still surfaces one item while results remain.
+        let page = store.job_results(&id, 0, 0, 10 << 20).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.next_skip, Some(1));
+    }
+
+    #[test]
+    fn cancel_skips_pending_only() {
+        let (_dir, mut store) = open();
+        let id = create(&mut store, 10);
+        add(
+            &mut store,
+            &id,
+            &["https://a.test/1", "https://a.test/2", "https://a.test/3"],
+        );
+        store.next_job_items(&id, 2).unwrap();
+
+        assert!(store.cancel_job(&id, NOW, 60).unwrap());
+        let row = store.job(&id).unwrap().unwrap();
+        assert_eq!(row.status, JobStatus::Cancelled);
+        assert_eq!(row.finished_at, Some(NOW));
+        assert_eq!(row.expires_at, Some(NOW + 60));
+        assert_eq!((row.counts.running, row.counts.skipped), (2, 1));
+
+        assert!(!store.cancel_job(&id, NOW, 60).unwrap());
+        assert!(!store.cancel_job("missing", NOW, 60).unwrap());
+    }
+
+    #[test]
+    fn expire_deletes_finished_and_fails_stale_queued() {
+        let (_dir, mut store) = open();
+        let finished = create(&mut store, 1);
+        store
+            .set_job_status(&finished, JobStatus::Completed, None, NOW, 60)
+            .unwrap();
+        let stale = store
+            .create_job(
+                &NewJob {
+                    kind: JobKind::Extract,
+                    request: json!({}),
+                    webhook: None,
+                    max_items: 1,
+                },
+                NOW - 8 * 86_400,
+            )
+            .unwrap();
+        let fresh = create(&mut store, 1);
+
+        let later = NOW + 60;
+        assert_eq!(store.expire_jobs(later).unwrap(), 2);
+        assert!(store.job(&finished).unwrap().is_none());
+        let row = store.job(&stale).unwrap().unwrap();
+        assert_eq!(row.status, JobStatus::Failed);
+        assert_eq!(row.error.as_deref(), Some("expired"));
+        assert_eq!(row.finished_at, Some(later));
+        assert_eq!(
+            store.job(&fresh).unwrap().unwrap().status,
+            JobStatus::Queued
+        );
+    }
+
+    #[test]
+    fn result_bytes_accumulate() {
+        let (_dir, mut store) = open();
+        let id = create(&mut store, 10);
+        add(
+            &mut store,
+            &id,
+            &["https://a.test/1", "https://a.test/2", "https://a.test/3"],
+        );
+        let leased = store.next_job_items(&id, 3).unwrap();
+        let one = json!({ "a": 1 });
+        store
+            .finish_item(&id, leased[0].seq, ItemStatus::Done, Some(&one), None)
+            .unwrap();
+        store
+            .finish_item(&id, leased[1].seq, ItemStatus::Failed, None, Some("boom"))
+            .unwrap();
+        let two = json!({ "text": "héllo" });
+        store
+            .finish_item(&id, leased[2].seq, ItemStatus::Done, Some(&two), None)
+            .unwrap();
+
+        let expected =
+            serde_json::to_string(&one).unwrap().len() + serde_json::to_string(&two).unwrap().len();
+        let row = store.job(&id).unwrap().unwrap();
+        assert_eq!(row.result_bytes, expected as u64);
+        assert_eq!(row.counts.failed, 1);
+        let errors = store.job_errors(&id).unwrap();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].status, ItemStatus::Failed);
+        assert_eq!(errors[0].error.as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn corrupt_request_json_returns_error_not_panic() {
+        let (_dir, mut store) = open();
+        let id = create(&mut store, 1);
+        store
+            .conn()
+            .execute("UPDATE jobs SET request = 'not json' WHERE id = ?1", [&id])
+            .unwrap();
+        assert!(matches!(store.job(&id), Err(StoreError::Json(_))));
+    }
+}

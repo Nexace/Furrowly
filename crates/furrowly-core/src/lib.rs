@@ -17,6 +17,7 @@ pub mod filters;
 pub mod frontier;
 pub mod governor;
 pub mod imports;
+pub mod jobs;
 pub mod local;
 pub mod merge;
 pub mod pack;
