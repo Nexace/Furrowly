@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/furrowly-core", "crates/furrowly-cli"]
+members = ["crates/furrowly-core", "crates/furrowly-cli", "crates/furrowly-http"]
 
 [workspace.package]
 version = "0.1.0"
