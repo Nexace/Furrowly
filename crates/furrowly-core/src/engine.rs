@@ -8,6 +8,8 @@ use chrono::DateTime;
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 
+use crate::browser::BrowserManager;
+use crate::browser::proxy::EgressPolicy;
 use crate::budget::utc_day;
 use crate::chunk::chunk;
 use crate::config::{Config, ConfigError};
@@ -271,6 +273,7 @@ pub struct Engine {
     pub(crate) allow_private: bool,
     secrets_file: PathBuf,
     pub(crate) docs_endpoints: DocsEndpoints,
+    browser: BrowserManager,
 }
 
 impl Engine {
@@ -347,7 +350,13 @@ impl Engine {
             Ok::<_, EngineError>(Store::open(&db_path)?)
         }))
         .await??;
+        let browser = BrowserManager::new(
+            config.browser.clone(),
+            config.data_dir.clone(),
+            EgressPolicy::default(),
+        );
         Ok(Engine {
+            browser,
             config: Arc::new(config),
             fetcher: Arc::new(fetcher),
             robots: Arc::new(RobotsCache::new()),
@@ -367,6 +376,11 @@ impl Engine {
     pub fn with_docs_endpoints(mut self, endpoints: DocsEndpoints) -> Self {
         self.docs_endpoints = endpoints;
         self
+    }
+
+    /// The on-demand headless browser (nothing runs until a page is opened).
+    pub fn browser(&self) -> &BrowserManager {
+        &self.browser
     }
 
     /// Reads API tokens from `path` instead of the default credentials file (tests).

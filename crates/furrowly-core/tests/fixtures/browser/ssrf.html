@@ -1,0 +1,11 @@
+<!doctype html>
+<html><head><title>ssrf</title></head>
+<body>
+<h1>ssrf</h1>
+<iframe src="http://{B}/iframe"></iframe>
+<img src="http://169.254.169.254/x">
+<script>
+fetch("http://{B}/fetch").catch(() => {});
+try { new WebSocket("ws://{B}/ws"); } catch (e) {}
+</script>
+</body></html>
