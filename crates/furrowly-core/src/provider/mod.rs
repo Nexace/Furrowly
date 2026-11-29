@@ -150,6 +150,10 @@ pub struct ChainResult {
     pub results: Vec<WebResult>,
     pub provider: Option<&'static str>,
     pub errors: Vec<(&'static str, ProviderError)>,
+    /// Filters the answering provider could not apply.
+    pub unapplied: Vec<FilterKind>,
+    /// Extra notes from the answering provider.
+    pub notes: Vec<String>,
 }
 
 pub struct ProviderChain {
@@ -163,14 +167,22 @@ impl ProviderChain {
 
     /// Tries providers in configured order and stops at the first non-empty success.
     pub async fn search(&self, query: &str, limit: usize) -> ChainResult {
+        self.search_with(query, limit, &SearchFilters::default())
+            .await
+    }
+
+    /// Like [`ProviderChain::search`], passing `f` to each provider.
+    pub async fn search_with(&self, query: &str, limit: usize, f: &SearchFilters) -> ChainResult {
         let mut errors = Vec::new();
         for provider in &self.providers {
-            match provider.search(query, limit).await {
-                Ok(results) if !results.is_empty() => {
+            match provider.search_with(query, limit, f).await {
+                Ok(found) if !found.results.is_empty() => {
                     return ChainResult {
-                        results,
+                        results: found.results,
                         provider: Some(provider.name()),
                         errors,
+                        unapplied: found.unapplied,
+                        notes: found.notes,
                     };
                 }
                 Ok(_) => {}
@@ -181,6 +193,8 @@ impl ProviderChain {
             results: Vec::new(),
             provider: None,
             errors,
+            unapplied: Vec::new(),
+            notes: Vec::new(),
         }
     }
 }

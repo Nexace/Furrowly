@@ -125,7 +125,7 @@ pub fn search_docs_with(
     )
 }
 
-fn search_docs_matching(
+pub fn search_docs_matching(
     store: &Store,
     query: &str,
     limit: usize,

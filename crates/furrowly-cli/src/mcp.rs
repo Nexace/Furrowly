@@ -563,6 +563,7 @@ fn public_message(error: &EngineError) -> String {
         | EngineError::Fetch(_)
         | EngineError::Refused(_)
         | EngineError::Unsupported(_)
+        | EngineError::InvalidFilter(_)
         | EngineError::Domain(_)
         | EngineError::Docs(_)
         | EngineError::HistoryDisabled => error.to_string(),

@@ -4,6 +4,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use chrono::DateTime;
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 
@@ -15,6 +16,7 @@ use crate::docs::{DocsEndpoints, DocsError};
 use crate::evict::EvictPolicy;
 use crate::extract::Extracted;
 use crate::fetch::{Body, FetchError, FetchLimits, FetchOptions, FetchOutcome, Fetcher, RawPage};
+use crate::filters::{self, FilterError, SearchFilters, category_boost, post_filter_web};
 use crate::frontier::{
     ApprovedDomain, Candidate, DomainError, EnqueueResult, FrontierCaps, FrontierStats, QueuedUrl,
     SkipReason,
@@ -23,11 +25,11 @@ use crate::governor::{FixedPower, PowerProbe, PowerState};
 use crate::imports::github::fetch_github_stars;
 use crate::imports::raindrop_api::fetch_raindrop;
 use crate::imports::{ImportError, ImportItem, ImportKind};
-use crate::local::{self, PassageHit};
+use crate::local::{self, LocalFilter, PassageHit};
 use crate::merge::{Origin, SearchResult, rrf_merge};
 use crate::pack::PackError;
 use crate::poller::FeedKind;
-use crate::prefs::{Prefs, RuleAction, Topic, apply_ranking};
+use crate::prefs::{Prefs, RuleAction, Topic, apply_ranking_boosted};
 use crate::provider::{Provider, ProviderChain, ProviderError};
 use crate::robots::RobotsCache;
 use crate::schedule::{Clock, SystemClock, priority};
@@ -90,6 +92,8 @@ pub enum EngineError {
     Pack(#[from] PackError),
     #[error("browser history import is disabled (set imports.allow_history = true)")]
     HistoryDisabled,
+    #[error("invalid filter: {0}")]
+    InvalidFilter(#[from] FilterError),
     #[error("unsupported: {0}")]
     Unsupported(String),
     /// The URL may not be indexed (credentials, not crawlable); the message never echoes it.
@@ -380,7 +384,23 @@ impl Engine {
         mode: Mode,
         limit: usize,
     ) -> Result<SearchResponse, EngineError> {
+        self.search_filtered(query, mode, limit, &SearchFilters::default())
+            .await
+    }
+
+    /// [`Engine::search`] under search filters. Providers apply what they can natively, domain
+    /// and date filters also post-filter live results, the local index filters in SQL, and
+    /// each filter a provider cannot apply becomes one notice.
+    pub async fn search_filtered(
+        &self,
+        query: &str,
+        mode: Mode,
+        limit: usize,
+        f: &SearchFilters,
+    ) -> Result<SearchResponse, EngineError> {
+        let f = f.clone().normalized()?;
         let now = self.clock.now();
+        let local_filter = LocalFilter::from_filters(&f, now);
         let wide = limit.saturating_mul(2);
         let personalize = self.config.ranking.personalize;
         let prefs = Arc::new(self.prefs().await?);
@@ -390,10 +410,11 @@ impl Engine {
             }
             let (query, prefs) = (query.to_owned(), Arc::clone(&prefs));
             self.with_store(move |store| {
-                local::search_docs_with(
+                local::search_docs_matching(
                     store,
                     &query,
                     wide,
+                    &local_filter,
                     &|host| prefs.is_blocked(host),
                     personalize,
                 )
@@ -404,7 +425,7 @@ impl Engine {
             if mode == Mode::Local {
                 return None;
             }
-            Some(self.chain.search(query, wide).await)
+            Some(self.chain.search_with(query, wide, &f).await)
         };
         let (local, live) = tokio::join!(local, live);
         let mut notices = Vec::new();
@@ -430,7 +451,14 @@ impl Engine {
                 if offline {
                     notices.push(OFFLINE_NOTICE.to_owned());
                 }
-                (chain.results, chain.provider)
+                if let Some(name) = chain.provider {
+                    notices.extend(chain.unapplied.iter().map(|k| filters::notice(name, *k)));
+                    notices.extend(chain.notes);
+                }
+                let today = DateTime::from_timestamp(now, 0)
+                    .unwrap_or_default()
+                    .date_naive();
+                (post_filter_web(chain.results, &f, today), chain.provider)
             }
             None => (Vec::new(), None),
         };
@@ -441,7 +469,23 @@ impl Engine {
             notices.push(format!("discovery: {err}"));
         }
         let merged = rrf_merge(&local, &web, provider, wide);
-        let results = apply_ranking(merged, &prefs, now, limit);
+        let country_tld = f.country.as_deref().map(|cc| match cc {
+            "GB" => "uk".to_owned(),
+            other => other.to_ascii_lowercase(),
+        });
+        let boost = |r: &SearchResult| {
+            let host = r.url.host_str().unwrap_or_default();
+            let local = !matches!(r.origin, Origin::Live { .. });
+            let mut boost = f.category.map_or(1.0, |c| category_boost(host, c));
+            if local && f.category == Some(filters::Category::News) && r.published_at.is_some() {
+                boost *= 2.0;
+            }
+            if local && country_tld.as_deref() == host.rsplit('.').next() {
+                boost *= 1.5;
+            }
+            boost
+        };
+        let results = apply_ranking_boosted(merged, &prefs, now, limit, &boost);
         let coverage = self
             .coverage(query, &results, now)
             .await
@@ -1164,18 +1208,27 @@ impl Engine {
                     },
                     kind: ContentKind::Text,
                     validators,
+                    lang: None,
+                    published_at: None,
                 });
             }
             Body::Xml(_) => return Err(FetchError::UnsupportedType("xml".to_owned()).into()),
         };
-        let (extracted, kind) = match self.workers.run(job).await? {
-            JobOutput::Html { extracted, .. } => (extracted, ContentKind::Html),
-            JobOutput::Pdf { extracted } => (extracted, ContentKind::Pdf),
+        let (extracted, kind, lang, published_at) = match self.workers.run(job).await? {
+            JobOutput::Html { extracted, signals } => (
+                extracted,
+                ContentKind::Html,
+                signals.lang,
+                signals.published_at,
+            ),
+            JobOutput::Pdf { extracted } => (extracted, ContentKind::Pdf, None, None),
         };
         Ok(Parsed {
             extracted,
             kind,
             validators,
+            lang,
+            published_at,
         })
     }
 
@@ -1210,8 +1263,10 @@ impl Engine {
         let budget = self.config.storage_budget_bytes;
         let snapshots = self.config.snapshots.clone();
         let policy = self.evict_policy();
+        let (lang, published_at) = (parsed.lang.clone(), parsed.published_at);
         self.with_store(move |store| {
             let outcome = store.upsert_tracked(&doc, &meta)?;
+            store.set_doc_meta(outcome.doc_id, lang.as_deref(), published_at)?;
             // Asking for a stored page again counts as an access.
             if let Change::Changed {
                 prev_hash,
@@ -1291,6 +1346,8 @@ struct Parsed {
     extracted: Extracted,
     kind: ContentKind,
     validators: crate::fetch::Validators,
+    lang: Option<String>,
+    published_at: Option<i64>,
 }
 
 async fn join<T>(handle: tokio::task::JoinHandle<T>) -> Result<T, EngineError> {
