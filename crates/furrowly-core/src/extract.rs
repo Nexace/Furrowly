@@ -5,7 +5,9 @@
 //! dropped, and text that merely reads like a prompt is kept as plain data.
 
 use std::collections::HashSet;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use chrono::{DateTime, NaiveDate, NaiveDateTime};
 use dom_query::Document;
 use dom_smoothie::Readability;
 use scraper::{Html, Selector};
@@ -30,6 +32,15 @@ pub struct PageSignals {
     pub nofollow: bool,
     pub canonical: Option<Url>,
     pub feeds: Vec<Url>,
+    /// `<html lang>`, else `<meta http-equiv="content-language">`, lowercase.
+    #[serde(default)]
+    pub lang: Option<String>,
+    /// Publication time in Unix seconds; unparseable or future dates are dropped.
+    #[serde(default)]
+    pub published_at: Option<i64>,
+    /// Meta description, whitespace collapsed, at most 500 chars.
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 /// Most links taken from one page.
@@ -79,20 +90,100 @@ pub fn extract(html: &str, base: &Url) -> Extracted {
 pub fn page_signals(html: &str, base: &Url) -> PageSignals {
     let doc = Html::parse_document(html);
     // These static selectors are valid; if one were not, it would yield nothing.
-    let (Ok(anchor), Ok(meta), Ok(link)) = (
+    let (Ok(anchor), Ok(meta), Ok(link), Ok(root), Ok(itemprop), Ok(time), Ok(script)) = (
         Selector::parse("a[href]"),
-        Selector::parse("meta[name=robots]"),
+        Selector::parse("meta"),
         Selector::parse("link[rel][href]"),
+        Selector::parse("html"),
+        Selector::parse(r#"[itemprop="datePublished"]"#),
+        Selector::parse("article time[datetime]"),
+        Selector::parse("script[type]"),
     ) else {
         return PageSignals::default();
     };
 
+    let now = unix_now();
     let mut signals = PageSignals::default();
+    let (
+        mut article_date,
+        mut named_date,
+        mut named_description,
+        mut og_description,
+        mut meta_lang,
+    ) = (None, None, None, None, None);
     for tag in doc.select(&meta) {
-        let content = tag.value().attr("content").unwrap_or_default();
-        signals.noindex |= has_token(content, "noindex");
-        signals.nofollow |= has_token(content, "nofollow");
+        let attr = tag.value();
+        let content = attr.attr("content").unwrap_or_default();
+        let name = attr.attr("name").unwrap_or_default();
+        let property = attr.attr("property").unwrap_or_default();
+        if name.eq_ignore_ascii_case("robots") {
+            signals.noindex |= has_token(content, "noindex");
+            signals.nofollow |= has_token(content, "nofollow");
+        }
+        if property.eq_ignore_ascii_case("article:published_time") {
+            article_date = article_date.or_else(|| parse_published(content, now));
+        }
+        if is_date_name(name) {
+            named_date = named_date.or_else(|| parse_published(content, now));
+        }
+        if name.eq_ignore_ascii_case("description") {
+            named_description = named_description.or_else(|| clean_description(content));
+        } else if property.eq_ignore_ascii_case("og:description") {
+            og_description = og_description.or_else(|| clean_description(content));
+        }
+        if attr
+            .attr("http-equiv")
+            .is_some_and(|value| value.eq_ignore_ascii_case("content-language"))
+        {
+            meta_lang = meta_lang.or_else(|| language(content));
+        }
     }
+
+    // Publication date, first source wins: article meta, named date meta,
+    // microdata, JSON-LD, then the first time element in an article.
+    let mut published = article_date.or(named_date);
+    if published.is_none() {
+        published = doc.select(&itemprop).find_map(|tag| {
+            let attr = tag.value();
+            parse_published(attr.attr("content").or_else(|| attr.attr("datetime"))?, now)
+        });
+    }
+    if published.is_none() {
+        published = doc.select(&script).find_map(|tag| {
+            let attr = tag.value();
+            if !attr
+                .attr("type")
+                .is_some_and(|value| value.eq_ignore_ascii_case("application/ld+json"))
+            {
+                return None;
+            }
+            let json: serde_json::Value =
+                serde_json::from_str(&tag.text().collect::<String>()).ok()?;
+            let date = json
+                .get("datePublished")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| {
+                    json.get("@graph")?
+                        .as_array()?
+                        .iter()
+                        .find_map(|node| node.get("datePublished")?.as_str())
+                });
+            parse_published(date?, now)
+        });
+    }
+    if published.is_none() {
+        published = doc
+            .select(&time)
+            .find_map(|tag| parse_published(tag.value().attr("datetime")?, now));
+    }
+    signals.published_at = published;
+    signals.description = named_description.or(og_description);
+    signals.lang = doc
+        .select(&root)
+        .next()
+        .and_then(|tag| tag.value().attr("lang"))
+        .and_then(language)
+        .or(meta_lang);
 
     let mut seen = HashSet::new();
     for tag in doc.select(&anchor) {
@@ -130,6 +221,51 @@ pub fn page_signals(html: &str, base: &Url) -> PageSignals {
         }
     }
     signals
+}
+
+/// Whether a meta `name` is one of the publication-date names.
+fn is_date_name(name: &str) -> bool {
+    ["date", "pubdate", "publish-date", "dc.date"]
+        .iter()
+        .any(|candidate| name.eq_ignore_ascii_case(candidate))
+}
+
+/// Normalize a language tag: trimmed, lowercase, `_` as `-`; empty is `None`.
+fn language(value: &str) -> Option<String> {
+    let value = value.trim().to_lowercase().replace('_', "-");
+    (!value.is_empty()).then_some(value)
+}
+
+/// Collapse whitespace and cap at 500 chars; empty is `None`.
+fn clean_description(text: &str) -> Option<String> {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text: String = text.chars().take(500).collect();
+    (!text.is_empty()).then_some(text)
+}
+
+/// Parse an RFC 3339, `YYYY-MM-DDTHH:MM:SS` (UTC) or `YYYY-MM-DD` (UTC
+/// midnight) time; `None` when unparseable or more than a day after `now`.
+fn parse_published(value: &str, now: i64) -> Option<i64> {
+    let value = value.trim();
+    let at = if let Ok(time) = DateTime::parse_from_rfc3339(value) {
+        time.timestamp()
+    } else if let Ok(time) = NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S") {
+        time.and_utc().timestamp()
+    } else {
+        NaiveDate::parse_from_str(value, "%Y-%m-%d")
+            .ok()?
+            .and_hms_opt(0, 0, 0)?
+            .and_utc()
+            .timestamp()
+    };
+    (at <= now.saturating_add(86_400)).then_some(at)
+}
+
+/// Current Unix time in seconds; 0 if the system clock is before the epoch.
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs() as i64)
 }
 
 /// Whether a comma- or whitespace-separated token list contains `token`.

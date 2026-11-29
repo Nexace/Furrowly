@@ -61,6 +61,9 @@ pub enum Job {
 }
 
 /// What a job produced.
+// A frame is serialized across the worker pipe once per page; its in-memory size
+// does not matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum JobOutput {

@@ -1,4 +1,4 @@
-use furrowly_core::extract::{MAX_LINKS_PER_PAGE, extract, page_signals};
+use furrowly_core::extract::{MAX_LINKS_PER_PAGE, PageSignals, extract, page_signals};
 use url::Url;
 
 fn base() -> Url {
@@ -105,6 +105,7 @@ fn never_panics_on_odd_input() {
         "plain text",
     ] {
         let _ = extract(html, &base());
+        let _ = page_signals(html, &base());
     }
 }
 
@@ -192,6 +193,89 @@ fn caps_links() {
         signals.links[MAX_LINKS_PER_PAGE - 1].as_str(),
         "https://example.com/p/499"
     );
+}
+
+#[test]
+fn reads_html_lang() {
+    let signals = page_signals(fixture!("meta"), &base());
+    assert_eq!(signals.lang.as_deref(), Some("pt-br"));
+
+    let html = r#"<html><head><meta http-equiv="content-language" content="EN_us"></head><body></body></html>"#;
+    assert_eq!(page_signals(html, &base()).lang.as_deref(), Some("en-us"));
+}
+
+#[test]
+fn published_from_article_meta_then_jsonld() {
+    assert_eq!(
+        page_signals(fixture!("meta"), &base()).published_at,
+        Some(1_714_979_289)
+    );
+
+    let graph = r#"<html><head><script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"Article","datePublished":"2023-04-05"}]}</script></head><body></body></html>"#;
+    assert_eq!(
+        page_signals(graph, &base()).published_at,
+        Some(1_680_652_800)
+    );
+
+    let top = r#"<html><head><script type="application/ld+json">{"datePublished":"2023-04-05T00:00:00"}</script></head><body></body></html>"#;
+    assert_eq!(page_signals(top, &base()).published_at, Some(1_680_652_800));
+}
+
+#[test]
+fn date_only_and_future_dates() {
+    let date = r#"<html><head><meta property="article:published_time" content="2026-03-01"></head><body></body></html>"#;
+    assert_eq!(
+        page_signals(date, &base()).published_at,
+        Some(1_772_323_200)
+    );
+
+    let datetime = r#"<html><head><meta name="pubdate" content="2026-03-01T00:00:00"></head><body></body></html>"#;
+    assert_eq!(
+        page_signals(datetime, &base()).published_at,
+        Some(1_772_323_200)
+    );
+
+    let itemprop =
+        r#"<html><body><span itemprop="datePublished" content="2026-03-01"></span></body></html>"#;
+    assert_eq!(
+        page_signals(itemprop, &base()).published_at,
+        Some(1_772_323_200)
+    );
+
+    let time =
+        r#"<html><body><article><time datetime="2026-03-01">March</time></article></body></html>"#;
+    assert_eq!(
+        page_signals(time, &base()).published_at,
+        Some(1_772_323_200)
+    );
+
+    let future = r#"<html><head><meta property="article:published_time" content="2999-01-01"></head><body></body></html>"#;
+    assert_eq!(page_signals(future, &base()).published_at, None);
+}
+
+#[test]
+fn description_capped_at_500() {
+    let signals = page_signals(fixture!("meta"), &base());
+    let description = signals.description.expect("description");
+    assert_eq!(description.chars().count(), 500, "{description}");
+    assert!(description.starts_with("Short description of the page."));
+    assert!(!description.contains("  "), "{description}");
+
+    let og = r#"<html><head><meta property="og:description" content=" from   og "></head><body></body></html>"#;
+    assert_eq!(
+        page_signals(og, &base()).description.as_deref(),
+        Some("from og")
+    );
+}
+
+#[test]
+fn old_frames_without_fields_decode() {
+    let old = r#"{"links":[],"noindex":true,"nofollow":false,"canonical":null,"feeds":[]}"#;
+    let signals: PageSignals = serde_json::from_str(old).unwrap();
+    assert!(signals.noindex);
+    assert_eq!(signals.lang, None);
+    assert_eq!(signals.published_at, None);
+    assert_eq!(signals.description, None);
 }
 
 #[test]
