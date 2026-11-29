@@ -1,6 +1,7 @@
 //! Background job types and their store operations.
 
 pub mod store;
+pub mod webhook;
 
 // Imported for `str_enum!`, which expands to `FromStr`, `ToSql` and `FromSql` impls.
 use std::str::FromStr;
