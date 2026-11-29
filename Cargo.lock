@@ -1223,6 +1223,7 @@ dependencies = [
  "feed-rs",
  "flate2",
  "htmd",
+ "httparse",
  "httpdate",
  "insta",
  "jsonschema",
