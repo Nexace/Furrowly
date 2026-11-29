@@ -2,6 +2,9 @@
 
 use std::collections::HashSet;
 
+use rusqlite::types::Value;
+
+use crate::filters::SearchFilters;
 use crate::store::{Store, StoreError};
 use crate::urlnorm::Url;
 
@@ -13,6 +16,49 @@ pub struct LocalHit {
     pub snippet: String,
     pub fetched_at: i64,
     pub score: f64,
+    pub published_at: Option<i64>,
+    pub lang: Option<String>,
+}
+
+/// Optional filters over stored document metadata.
+#[derive(Debug, Clone, Default)]
+pub struct LocalFilter {
+    pub include_domains: Vec<String>,
+    pub exclude_domains: Vec<String>,
+    pub published_from: Option<i64>,
+    pub published_to: Option<i64>,
+    pub language: Option<String>,
+}
+
+impl LocalFilter {
+    /// Translate provider-agnostic filters; `now` is epoch seconds.
+    pub fn from_filters(f: &SearchFilters, now: i64) -> LocalFilter {
+        let start = f
+            .date_from
+            .and_then(|date| date.and_hms_opt(0, 0, 0))
+            .map(|day| day.and_utc().timestamp());
+        let end = f
+            .date_to
+            .and_then(|date| date.and_hms_opt(23, 59, 59))
+            .map(|day| day.and_utc().timestamp());
+        LocalFilter {
+            include_domains: f
+                .include_domains
+                .iter()
+                .map(|domain| domain.to_ascii_lowercase())
+                .collect(),
+            exclude_domains: f
+                .exclude_domains
+                .iter()
+                .map(|domain| domain.to_ascii_lowercase())
+                .collect(),
+            published_from: f
+                .recency_days
+                .map_or(start, |days| Some(now - i64::from(days) * 86_400)),
+            published_to: end,
+            language: f.language.as_deref().map(str::to_lowercase),
+        }
+    }
 }
 
 /// A matching passage, largest score first.
@@ -46,7 +92,17 @@ pub fn est_tokens(text: &str) -> usize {
 /// returned document gets a snippet from its best-matching passage and its
 /// `last_accessed` refreshed.
 pub fn search_docs(store: &Store, query: &str, limit: usize) -> Result<Vec<LocalHit>, StoreError> {
-    search_docs_with(store, query, limit, &|_| false, true)
+    search_docs_filtered(store, query, limit, &LocalFilter::default())
+}
+
+/// Like [`search_docs`], keeping only documents that match the metadata filter.
+pub fn search_docs_filtered(
+    store: &Store,
+    query: &str,
+    limit: usize,
+    f: &LocalFilter,
+) -> Result<Vec<LocalHit>, StoreError> {
+    search_docs_matching(store, query, limit, f, &|_| false, true)
 }
 
 /// Like [`search_docs`], but hosts for which `blocked` is true are skipped before they count
@@ -59,10 +115,28 @@ pub fn search_docs_with(
     blocked: &dyn Fn(&str) -> bool,
     count_access: bool,
 ) -> Result<Vec<LocalHit>, StoreError> {
+    search_docs_matching(
+        store,
+        query,
+        limit,
+        &LocalFilter::default(),
+        blocked,
+        count_access,
+    )
+}
+
+fn search_docs_matching(
+    store: &Store,
+    query: &str,
+    limit: usize,
+    f: &LocalFilter,
+    blocked: &dyn Fn(&str) -> bool,
+    count_access: bool,
+) -> Result<Vec<LocalHit>, StoreError> {
     let mut hits = Vec::new();
     let mut seen = HashSet::new();
     let mut ids = Vec::new();
-    for row in ranked_hits(store, &terms(query), None)? {
+    for row in ranked_hits(store, &terms(query), None, f)? {
         if hits.len() >= limit {
             break;
         }
@@ -77,6 +151,8 @@ pub fn search_docs_with(
             snippet: snippet(&row.text),
             fetched_at: row.fetched_at,
             score: row.score,
+            published_at: row.published_at,
+            lang: row.lang,
         });
     }
     touch(store, &ids, count_access);
@@ -131,7 +207,33 @@ pub fn search_passages(
     token_budget: usize,
     max_passages: usize,
 ) -> Result<Vec<PassageHit>, StoreError> {
-    search_passages_with(store, query, token_budget, max_passages, &|_| false, true)
+    search_passages_filtered(
+        store,
+        query,
+        token_budget,
+        max_passages,
+        &LocalFilter::default(),
+    )
+}
+
+/// Like [`search_passages`], keeping only documents that match the metadata filter.
+pub fn search_passages_filtered(
+    store: &Store,
+    query: &str,
+    token_budget: usize,
+    max_passages: usize,
+    f: &LocalFilter,
+) -> Result<Vec<PassageHit>, StoreError> {
+    passage_hits(
+        store,
+        query,
+        token_budget,
+        max_passages,
+        f,
+        &|_| false,
+        true,
+        None,
+    )
 }
 
 /// Like [`search_passages`], skipping hosts for which `blocked` is true; see [`search_docs_with`].
@@ -148,6 +250,7 @@ pub fn search_passages_with(
         query,
         token_budget,
         max_passages,
+        &LocalFilter::default(),
         blocked,
         count_access,
         None,
@@ -167,18 +270,22 @@ pub fn search_package_passages(
         query,
         token_budget,
         max_passages,
+        &LocalFilter::default(),
         &|_| false,
         true,
         Some(package_id),
     )
 }
 
-/// Shared passage search: rank order, budget and count caps, and an optional package filter.
+/// Shared passage search: rank order, budget and count caps, and optional package and metadata
+/// filters.
+#[allow(clippy::too_many_arguments)]
 fn passage_hits(
     store: &Store,
     query: &str,
     token_budget: usize,
     max_passages: usize,
+    f: &LocalFilter,
     blocked: &dyn Fn(&str) -> bool,
     count_access: bool,
     package_id: Option<i64>,
@@ -186,7 +293,7 @@ fn passage_hits(
     let mut hits = Vec::new();
     let mut remaining = token_budget;
     let mut touched = HashSet::new();
-    for row in ranked_hits(store, &terms(query), package_id)? {
+    for row in ranked_hits(store, &terms(query), package_id, f)? {
         if hits.len() >= max_passages {
             break;
         }
@@ -221,6 +328,8 @@ struct Ranked {
     url: String,
     title: String,
     fetched_at: i64,
+    published_at: Option<i64>,
+    lang: Option<String>,
     text: String,
     score: f64,
 }
@@ -239,43 +348,132 @@ fn ranked_hits(
     store: &Store,
     terms: &[String],
     package_id: Option<i64>,
+    filter: &LocalFilter,
 ) -> Result<Vec<Ranked>, StoreError> {
     if terms.is_empty() {
         return Ok(Vec::new());
     }
-    let rows = ranked(store, &terms.join(" "), package_id)?;
+    let rows = ranked(store, &terms.join(" "), package_id, filter)?;
     if rows.is_empty() && terms.len() > 1 {
-        return ranked(store, &terms.join(" OR "), package_id);
+        return ranked(store, &terms.join(" OR "), package_id, filter);
     }
     Ok(rows)
 }
 
-fn ranked(store: &Store, fts: &str, package_id: Option<i64>) -> Result<Vec<Ranked>, StoreError> {
-    let mut stmt = store.conn().prepare(
-        "SELECT p.doc_id, d.url, d.title, d.fetched_at, p.text,
+fn ranked(
+    store: &Store,
+    fts: &str,
+    package_id: Option<i64>,
+    filter: &LocalFilter,
+) -> Result<Vec<Ranked>, StoreError> {
+    let (conditions, filter_args) = filter_sql(filter);
+    let mut sql = String::from(
+        "SELECT p.doc_id, d.url, d.title, d.fetched_at, d.published_at, d.lang, p.text,
                 bm25(passages_fts, 5.0, 1.0) AS rank
          FROM passages_fts
          JOIN passages p ON p.id = passages_fts.rowid
          JOIN documents d ON d.id = p.doc_id
          WHERE passages_fts MATCH ?1
            AND (?2 IS NULL OR p.doc_id IN
-                (SELECT doc_id FROM package_docs WHERE package_id = ?2))
-         ORDER BY rank",
-    )?;
+                (SELECT doc_id FROM package_docs WHERE package_id = ?2))",
+    );
+    if !conditions.is_empty() {
+        sql.push_str(" AND ");
+        sql.push_str(&conditions.join(" AND "));
+    }
+    sql.push_str(" ORDER BY rank");
+    let mut stmt = store.conn().prepare(&sql)?;
+    let mut args = vec![
+        Value::Text(fts.to_owned()),
+        package_id.map_or(Value::Null, Value::Integer),
+    ];
+    args.extend(filter_args);
     let rows = stmt
-        .query_map(rusqlite::params![fts, package_id], |row| {
+        .query_map(rusqlite::params_from_iter(args), |row| {
             Ok(Ranked {
                 doc_id: row.get(0)?,
                 url: row.get(1)?,
                 title: row.get(2)?,
                 fetched_at: row.get(3)?,
-                text: row.get(4)?,
+                published_at: row.get(4)?,
+                lang: row.get(5)?,
+                text: row.get(6)?,
                 // bm25 is more negative for better matches.
-                score: -row.get::<_, f64>(5)?,
+                score: -row.get::<_, f64>(7)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
+}
+
+/// SQL predicates over `documents` for `filter`, with values bound as `?3`, `?4`, …
+fn filter_sql(filter: &LocalFilter) -> (Vec<String>, Vec<Value>) {
+    fn domain_clause(n: usize) -> String {
+        format!(
+            "(host = ?{n} OR (length(host) > length(?{n}) AND \
+             substr(host, length(host) - length(?{n})) = '.' || ?{n}))"
+        )
+    }
+
+    let mut clauses = Vec::new();
+    let mut values = Vec::new();
+
+    if !filter.include_domains.is_empty() {
+        let mut any = Vec::with_capacity(filter.include_domains.len());
+        for domain in &filter.include_domains {
+            let n = values.len() + 3;
+            values.push(Value::Text(domain.clone()));
+            any.push(domain_clause(n));
+        }
+        clauses.push(format!("({})", any.join(" OR ")));
+    }
+
+    if !filter.exclude_domains.is_empty() {
+        let mut any = Vec::with_capacity(filter.exclude_domains.len());
+        for domain in &filter.exclude_domains {
+            let n = values.len() + 3;
+            values.push(Value::Text(domain.clone()));
+            any.push(domain_clause(n));
+        }
+        clauses.push(format!("NOT ({})", any.join(" OR ")));
+    }
+
+    if let Some(language) = &filter.language {
+        let n = values.len() + 3;
+        values.push(Value::Text(language.clone()));
+        clauses.push(format!(
+            "(lang IS NULL OR lang = ?{n} OR substr(lang, 1, length(?{n}) + 1) = ?{n} || '-')"
+        ));
+    }
+
+    match (filter.published_from, filter.published_to) {
+        (Some(from), Some(to)) => {
+            let n = values.len() + 3;
+            values.push(Value::Integer(from));
+            values.push(Value::Integer(to));
+            clauses.push(format!(
+                "(published_at IS NOT NULL AND published_at BETWEEN ?{n} AND ?{})",
+                n + 1
+            ));
+        }
+        (Some(from), None) => {
+            let n = values.len() + 3;
+            values.push(Value::Integer(from));
+            clauses.push(format!(
+                "(published_at IS NOT NULL AND published_at >= ?{n})"
+            ));
+        }
+        (None, Some(to)) => {
+            let n = values.len() + 3;
+            values.push(Value::Integer(to));
+            clauses.push(format!(
+                "(published_at IS NOT NULL AND published_at <= ?{n})"
+            ));
+        }
+        (None, None) => {}
+    }
+
+    (clauses, values)
 }
 
 /// The snippet is the best passage's text, capped at 300 characters.
@@ -289,6 +487,9 @@ mod tests {
 
     use std::path::Path;
 
+    use chrono::NaiveDate;
+
+    use crate::filters::SearchFilters;
     use crate::store::{DocSource, NewDocument};
 
     fn add_doc<S: AsRef<str>>(
@@ -725,5 +926,188 @@ mod tests {
         assert_eq!(count_matches(&store, "runtime notes").unwrap(), 2);
         assert_eq!(count_matches(&store, "zzz").unwrap(), 0);
         assert_eq!(count_matches(&store, "  ").unwrap(), 0);
+    }
+
+    fn sorted_urls(hits: &[LocalHit]) -> Vec<&str> {
+        let mut urls = hits.iter().map(|hit| hit.url.as_str()).collect::<Vec<_>>();
+        urls.sort_unstable();
+        urls
+    }
+
+    fn domain_store() -> Store {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        for url in [
+            "https://example.com/tokio",
+            "https://docs.example.com/tokio",
+            "https://badexample.com/tokio",
+        ] {
+            add_doc(&mut store, url, "Tokio", &["tokio runtime"], 100);
+        }
+        store
+    }
+
+    #[test]
+    fn include_domain_matches_subdomains_not_lookalikes() {
+        let store = domain_store();
+        let filter = LocalFilter {
+            include_domains: vec!["example.com".to_owned()],
+            ..LocalFilter::default()
+        };
+
+        let hits = search_docs_filtered(&store, "tokio", 10, &filter).unwrap();
+
+        assert_eq!(
+            sorted_urls(&hits),
+            [
+                "https://docs.example.com/tokio",
+                "https://example.com/tokio"
+            ]
+        );
+    }
+
+    #[test]
+    fn exclude_domain_removes_hits() {
+        let store = domain_store();
+        let filter = LocalFilter {
+            exclude_domains: vec!["example.com".to_owned()],
+            ..LocalFilter::default()
+        };
+
+        let hits = search_docs_filtered(&store, "tokio", 10, &filter).unwrap();
+
+        assert_eq!(sorted_urls(&hits), ["https://badexample.com/tokio"]);
+    }
+
+    #[test]
+    fn date_filter_drops_unknown_published() {
+        let now = 1_000_000_000;
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        for (url, published_at) in [
+            ("https://example.com/recent", Some(now - 86_400)),
+            ("https://example.com/old", Some(now - 8 * 86_400)),
+            ("https://example.com/unknown", None),
+        ] {
+            add_doc(&mut store, url, "Tokio", &["tokio runtime"], 100);
+            let id = doc_id(&store, url);
+            store.set_doc_meta(id, None, published_at).unwrap();
+        }
+        let filter = LocalFilter::from_filters(
+            &SearchFilters {
+                recency_days: Some(7),
+                ..SearchFilters::default()
+            },
+            now,
+        );
+
+        let hits = search_docs_filtered(&store, "tokio", 10, &filter).unwrap();
+
+        assert_eq!(sorted_urls(&hits), ["https://example.com/recent"]);
+        assert_eq!(hits[0].published_at, Some(now - 86_400));
+    }
+
+    #[test]
+    fn language_passes_unknown_and_prefix() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        for (url, lang) in [
+            ("https://example.com/pt", Some("pt")),
+            ("https://example.com/pt-br", Some("pt-br")),
+            ("https://example.com/unknown", None),
+            ("https://example.com/en", Some("en")),
+        ] {
+            add_doc(&mut store, url, "Tokio", &["tokio runtime"], 100);
+            let id = doc_id(&store, url);
+            store.set_doc_meta(id, lang, None).unwrap();
+        }
+        let filter = LocalFilter {
+            language: Some("pt".to_owned()),
+            ..LocalFilter::default()
+        };
+
+        let hits = search_docs_filtered(&store, "tokio", 10, &filter).unwrap();
+
+        assert_eq!(
+            sorted_urls(&hits),
+            [
+                "https://example.com/pt",
+                "https://example.com/pt-br",
+                "https://example.com/unknown"
+            ]
+        );
+        assert!(hits.iter().all(|hit| hit.lang.as_deref() != Some("en")));
+    }
+
+    #[test]
+    fn default_filter_matches_phase1_results() {
+        let store = seeded_store();
+        for query in ["tokio", "runtime", "other", "tokio nonexistentterm", "zzz"] {
+            let phase1 = search_docs(&store, query, 10).unwrap();
+            let filtered =
+                search_docs_filtered(&store, query, 10, &LocalFilter::default()).unwrap();
+            assert_eq!(phase1.len(), filtered.len(), "{query}");
+            for (a, b) in phase1.iter().zip(&filtered) {
+                assert_eq!(a.url, b.url, "{query}");
+                assert_eq!(a.title, b.title, "{query}");
+                assert_eq!(a.snippet, b.snippet, "{query}");
+                assert_eq!(a.fetched_at, b.fetched_at, "{query}");
+                assert_eq!(a.score.to_bits(), b.score.to_bits(), "{query}");
+            }
+        }
+    }
+
+    #[test]
+    fn many_domains_bind_without_error() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        add_doc(
+            &mut store,
+            "https://d42.test/tokio",
+            "Tokio",
+            &["tokio"],
+            100,
+        );
+        let filter = LocalFilter {
+            include_domains: (0..300).map(|i| format!("d{i}.test")).collect(),
+            exclude_domains: (0..150).map(|i| format!("x{i}.test")).collect(),
+            ..LocalFilter::default()
+        };
+
+        let hits = search_docs_filtered(&store, "tokio", 10, &filter).unwrap();
+
+        assert_eq!(sorted_urls(&hits), ["https://d42.test/tokio"]);
+    }
+
+    #[test]
+    fn from_filters_maps_recency_and_utc_day_bounds() {
+        let recency = LocalFilter::from_filters(
+            &SearchFilters {
+                recency_days: Some(7),
+                ..SearchFilters::default()
+            },
+            1_000_000,
+        );
+        assert_eq!(recency.published_from, Some(1_000_000 - 7 * 86_400));
+        assert_eq!(recency.published_to, None);
+
+        let range = LocalFilter::from_filters(
+            &SearchFilters {
+                date_from: NaiveDate::from_ymd_opt(2026, 3, 1),
+                date_to: NaiveDate::from_ymd_opt(2026, 3, 2),
+                ..SearchFilters::default()
+            },
+            0,
+        );
+        let start = NaiveDate::from_ymd_opt(2026, 3, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp();
+        let end = NaiveDate::from_ymd_opt(2026, 3, 2)
+            .unwrap()
+            .and_hms_opt(23, 59, 59)
+            .unwrap()
+            .and_utc()
+            .timestamp();
+        assert_eq!(range.published_from, Some(start));
+        assert_eq!(range.published_to, Some(end));
     }
 }

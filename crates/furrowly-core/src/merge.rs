@@ -116,6 +116,8 @@ mod tests {
             snippet: format!("{title} local snippet"),
             fetched_at: 1_000,
             score: 1.0,
+            published_at: None,
+            lang: None,
         }
     }
 
