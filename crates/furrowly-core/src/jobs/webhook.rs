@@ -5,6 +5,7 @@
 //! never follows redirects. Error strings never carry the URL or header values.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -26,6 +27,9 @@ const MAX_HEADER_BYTES: usize = 1024;
 const MAX_PAYLOAD_BYTES: usize = 10 * 1024 * 1024;
 /// Events waiting for one job's delivery task; beyond this new events are dropped, not blocked on.
 const QUEUE_CAP: usize = 1024;
+/// Serialized bytes waiting for one job's delivery task (plus a fixed per-event envelope).
+const QUEUE_MAX_BYTES: usize = 32 * 1024 * 1024;
+const EVENT_OVERHEAD: usize = 512;
 /// Hop-by-hop or framing headers the client sets itself.
 const FORBIDDEN_HEADERS: &[&str] = &[
     "host",
@@ -154,6 +158,8 @@ impl WebhookTarget {
     }
 }
 
+/// Sends job events. `guarded` must be the production client from `Fetcher::client()` built with
+/// `allow_private = false`: it is the only SSRF protection for targets outside the allow-list.
 pub struct WebhookSender {
     guarded: reqwest::Client,
     /// Used only for allow-listed origins; follows no redirects.
@@ -188,7 +194,8 @@ impl WebhookSender {
         self
     }
 
-    /// Delivers one event, with retries. Events not in `t.events` are skipped (`Ok`).
+    /// Delivers one event, with retries. Events not in `t.events` are skipped (`Ok`). Any
+    /// redirect counts as a failed attempt.
     pub async fn send(
         &self,
         t: &WebhookTarget,
@@ -198,10 +205,28 @@ impl WebhookSender {
         data: Vec<Value>,
         error: Option<&str>,
     ) -> Result<(), WebhookError> {
+        self.send_inner(t, job_kind, job_id, event, data, error)
+            .await
+            .map_err(|f| f.error)
+    }
+
+    async fn send_inner(
+        &self,
+        t: &WebhookTarget,
+        job_kind: &str,
+        job_id: &str,
+        event: WebhookEvent,
+        data: Vec<Value>,
+        error: Option<&str>,
+    ) -> Result<(), Failure> {
+        let refused = |error| Failure {
+            error,
+            gave_up: false,
+        };
         if !t.events.is_empty() && !t.events.contains(&event) {
             return Ok(());
         }
-        validate_with(t, &self.allow)?;
+        validate_with(t, &self.allow).map_err(refused)?;
         let payload = json!({
             "success": event != WebhookEvent::Failed,
             "type": format!("{job_kind}.{}", event.as_str()),
@@ -211,11 +236,11 @@ impl WebhookSender {
             "error": error,
         });
         let body = serde_json::to_vec(&payload)
-            .map_err(|_| WebhookError::Delivery("payload not serializable".into()))?;
+            .map_err(|_| refused(WebhookError::Delivery("payload not serializable".into())))?;
         if body.len() > MAX_PAYLOAD_BYTES {
-            return Err(WebhookError::Delivery("payload too large".into()));
+            return Err(refused(WebhookError::Delivery("payload too large".into())));
         }
-        let mut headers = build_headers(&t.headers)?;
+        let mut headers = build_headers(&t.headers).map_err(refused)?;
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         let client = if is_allow_listed(&t.url, &self.allow) {
             &self.local
@@ -234,6 +259,11 @@ impl WebhookSender {
                 .await;
             // The response is dropped unread: the body is never needed and may be hostile.
             last = match sent {
+                // The guarded client follows redirects; reqwest turns a redirected POST into a
+                // body-less GET, so a 200 from the new URL is not a delivery.
+                Ok(response) if redirected(&t.url, response.url()) => {
+                    WebhookError::Delivery("redirect refused".into())
+                }
                 Ok(response) if response.status().is_success() => return Ok(()),
                 Ok(response) => {
                     WebhookError::Delivery(format!("status {}", response.status().as_u16()))
@@ -244,12 +274,20 @@ impl WebhookSender {
                 tokio::time::sleep(*wait).await;
             }
         }
-        Err(last)
+        Err(Failure {
+            error: last,
+            gave_up: true,
+        })
     }
 
     /// Starts the delivery task for one job. Events are sent one at a time in push order, off
     /// the caller's path; each delivered event records its sequence number so that a restart
     /// does not resend it.
+    ///
+    /// Delivery is best effort. Once one event has used all its attempts the target is treated
+    /// as dead: the rest of the queue is dropped, later pushes return false and the task ends.
+    /// A given-up event can also be overtaken by a later seq, so there is no at-least-once
+    /// guarantee.
     pub fn spawn_queue(
         self: Arc<Self>,
         target: WebhookTarget,
@@ -258,10 +296,15 @@ impl WebhookSender {
         store: Arc<Mutex<Store>>,
     ) -> WebhookQueue {
         let (tx, mut rx) = mpsc::channel::<Queued>(QUEUE_CAP);
+        let state = Arc::new(QueueState {
+            open: AtomicBool::new(true),
+            bytes: AtomicUsize::new(0),
+        });
+        let task_state = Arc::clone(&state);
         tokio::spawn(async move {
             while let Some(q) = rx.recv().await {
                 let sent = self
-                    .send(
+                    .send_inner(
                         &target,
                         &job_kind,
                         &job_id,
@@ -270,8 +313,17 @@ impl WebhookSender {
                         q.error.as_deref(),
                     )
                     .await;
-                if sent.is_err() {
-                    continue; // gave up on this event; later ones still go out
+                task_state.bytes.fetch_sub(q.bytes, Ordering::SeqCst);
+                match sent {
+                    Ok(()) => {}
+                    Err(f) if f.gave_up => {
+                        task_state.open.store(false, Ordering::SeqCst);
+                        rx.close();
+                        while rx.try_recv().is_ok() {}
+                        task_state.bytes.store(0, Ordering::SeqCst);
+                        return;
+                    }
+                    Err(_) => continue, // this event cannot be sent; later ones still go out
                 }
                 let (store, id) = (Arc::clone(&store), job_id.clone());
                 // shortcut: a failed write only means a resend after a restart.
@@ -283,8 +335,19 @@ impl WebhookSender {
                 .await;
             }
         });
-        WebhookQueue { tx }
+        WebhookQueue { tx, state }
     }
+}
+
+/// A failed send; `gave_up` means every attempt was used against the target.
+struct Failure {
+    error: WebhookError,
+    gave_up: bool,
+}
+
+/// True when the response came from a different URL than the one posted to.
+fn redirected(sent: &Url, landed: &Url) -> bool {
+    sent != landed
 }
 
 fn describe(e: &reqwest::Error) -> &'static str {
@@ -304,15 +367,24 @@ struct Queued {
     event: WebhookEvent,
     data: Vec<Value>,
     error: Option<String>,
+    bytes: usize,
+}
+
+struct QueueState {
+    open: AtomicBool,
+    /// Serialized size of events queued or in flight.
+    bytes: AtomicUsize,
 }
 
 /// Handle to one job's delivery task. Dropping it lets the task finish what is queued.
 pub struct WebhookQueue {
     tx: mpsc::Sender<Queued>,
+    state: Arc<QueueState>,
 }
 
 impl WebhookQueue {
-    /// Queues an event without waiting. Returns false (event dropped) when the queue is full.
+    /// Queues an event without waiting. Returns false (event dropped) when the queue is full
+    /// by count or bytes, or after the target was given up on.
     pub fn push(
         &self,
         seq: i64,
@@ -320,14 +392,34 @@ impl WebhookQueue {
         data: Vec<Value>,
         error: Option<String>,
     ) -> bool {
-        self.tx
-            .try_send(Queued {
-                seq,
-                event,
-                data,
-                error,
-            })
-            .is_ok()
+        if !self.state.open.load(Ordering::SeqCst) {
+            return false;
+        }
+        let Ok(data_json) = serde_json::to_vec(&data) else {
+            return false;
+        };
+        let bytes = data_json.len() + error.as_ref().map_or(0, String::len) + EVENT_OVERHEAD;
+        if self.state.bytes.fetch_add(bytes, Ordering::SeqCst) + bytes > QUEUE_MAX_BYTES {
+            self.state.bytes.fetch_sub(bytes, Ordering::SeqCst);
+            return false;
+        }
+        let queued = Queued {
+            seq,
+            event,
+            data,
+            error,
+            bytes,
+        };
+        let ok = self.tx.try_send(queued).is_ok();
+        if !ok {
+            self.state.bytes.fetch_sub(bytes, Ordering::SeqCst);
+        }
+        ok
+    }
+
+    /// True once the task has ended (target given up on).
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
     }
 }
 
@@ -437,7 +529,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, WebhookError::BadUrl(_)), "{err:?}");
         assert_eq!(requests(&server).await, 0);
-        // Hostname form is stopped by the guarded resolver at connect time.
+        // `localhost` is refused up front by validate (intranet name), before any connect.
         let port = server.address().port();
         let err = send_page(&sender(&[]), &target(&format!("http://localhost:{port}/"))).await;
         assert!(err.is_err());
@@ -727,5 +819,113 @@ mod tests {
             queue.push(n, WebhookEvent::Page, vec![], None);
         }
         assert!(start.elapsed() < Duration::from_millis(100));
+    }
+
+    #[tokio::test]
+    async fn dead_target_stops_the_queue_after_one_given_up_event() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(
+            Store::open(&dir.path().join("db.sqlite")).unwrap(),
+        ));
+        let queue = Arc::new(sender(&[&server.uri()])).spawn_queue(
+            target(&server.uri()),
+            "crawl".into(),
+            "j".into(),
+            store,
+        );
+        for n in 0..6 {
+            queue.push(n, WebhookEvent::Page, vec![json!({ "n": n })], None);
+        }
+        for _ in 0..200 {
+            if queue.is_closed() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(queue.is_closed());
+        assert!(!queue.push(9, WebhookEvent::Page, vec![], None));
+        assert_eq!(requests(&server).await, 3);
+    }
+
+    #[tokio::test]
+    async fn oversized_event_does_not_trip_the_breaker() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(
+            Store::open(&dir.path().join("db.sqlite")).unwrap(),
+        ));
+        let queue = Arc::new(sender(&[&server.uri()])).spawn_queue(
+            target(&server.uri()),
+            "crawl".into(),
+            "j".into(),
+            store,
+        );
+        let big = json!({ "m": "x".repeat(MAX_PAYLOAD_BYTES) });
+        assert!(queue.push(0, WebhookEvent::Page, vec![big], None));
+        assert!(queue.push(1, WebhookEvent::Page, vec![], None));
+        for _ in 0..200 {
+            if requests(&server).await == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(requests(&server).await, 1);
+        assert!(!queue.is_closed());
+    }
+
+    #[tokio::test]
+    async fn queue_is_bounded_by_bytes() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(2)))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(
+            Store::open(&dir.path().join("db.sqlite")).unwrap(),
+        ));
+        let queue = Arc::new(sender(&[&server.uri()])).spawn_queue(
+            target(&server.uri()),
+            "crawl".into(),
+            "j".into(),
+            store,
+        );
+        let page = || vec![json!({ "m": "x".repeat(8 * 1024 * 1024) })];
+        let accepted: Vec<bool> = (0..5)
+            .map(|n| queue.push(n, WebhookEvent::Page, page(), None))
+            .collect();
+        assert_eq!(accepted, [true, true, true, false, false]);
+        // Small events still fit under the cap.
+        assert!(queue.push(9, WebhookEvent::Page, vec![json!({})], None));
+    }
+
+    #[test]
+    fn any_redirect_counts_as_failure() {
+        let u = |s: &str| Url::parse(s).unwrap();
+        assert!(!redirected(
+            &u("https://h.example/a?x=1"),
+            &u("https://h.example/a?x=1")
+        ));
+        assert!(redirected(
+            &u("https://h.example/a"),
+            &u("https://h.example/b")
+        ));
+        assert!(redirected(
+            &u("https://h.example/a"),
+            &u("https://other.example/a")
+        ));
+        assert!(redirected(
+            &u("https://h.example/a"),
+            &u("http://h.example/a")
+        ));
     }
 }
