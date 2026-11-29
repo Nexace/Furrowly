@@ -5,6 +5,7 @@ use serde_json::Value;
 use url::Url;
 
 pub mod jsonld;
+pub mod microdata;
 
 pub use jsonld::{read_jsonld, read_opengraph};
 
