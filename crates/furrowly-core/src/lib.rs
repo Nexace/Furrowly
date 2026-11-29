@@ -30,6 +30,7 @@ mod schema;
 pub mod secrets;
 pub mod snapshots;
 pub mod store;
+pub mod structured;
 pub mod urlnorm;
 pub mod urlpolicy;
 pub mod worker;
