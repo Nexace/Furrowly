@@ -6,6 +6,7 @@ use url::Url;
 
 pub mod jschema;
 pub mod jsonld;
+pub mod llm;
 pub mod mapping;
 pub mod microdata;
 pub mod tables;
