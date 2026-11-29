@@ -1256,6 +1256,7 @@ dependencies = [
 name = "furrowly-http"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "furrowly-core",
  "serde",
  "serde_json",
