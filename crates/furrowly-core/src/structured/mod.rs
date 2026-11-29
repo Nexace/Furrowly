@@ -6,6 +6,7 @@ use url::Url;
 
 pub mod jsonld;
 pub mod microdata;
+pub mod tables;
 
 pub use jsonld::{read_jsonld, read_opengraph};
 
