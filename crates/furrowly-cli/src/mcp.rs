@@ -566,7 +566,14 @@ fn public_message(error: &EngineError) -> String {
         | EngineError::InvalidFilter(_)
         | EngineError::Domain(_)
         | EngineError::Docs(_)
+        | EngineError::Shape(_)
         | EngineError::HistoryDisabled => error.to_string(),
+        // Launch and protocol messages can carry local paths and OS text.
+        EngineError::Browser(
+            furrowly_core::browser::BrowserError::Launch(_)
+            | furrowly_core::browser::BrowserError::Cdp(_),
+        ) => "the browser could not be driven".to_owned(),
+        EngineError::Browser(_) => error.to_string(),
         EngineError::Worker(_) => "the page content could not be processed".to_owned(),
         // The I/O, store and exists variants carry local paths and OS messages.
         EngineError::Pack(PackError::Io(_) | PackError::Exists(_)) => "internal error".to_owned(),

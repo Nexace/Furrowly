@@ -8,15 +8,15 @@ use chrono::DateTime;
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 
-use crate::browser::BrowserManager;
 use crate::browser::proxy::EgressPolicy;
+use crate::browser::{BrowserError, BrowserManager};
 use crate::budget::utc_day;
 use crate::chunk::chunk;
 use crate::config::{Config, ConfigError};
 use crate::crawler::{CrawlDeps, CrawlReport, Crawler, RunMode, worker_isolation};
 use crate::docs::{DocsEndpoints, DocsError};
 use crate::evict::EvictPolicy;
-use crate::extract::Extracted;
+use crate::extract::{Extracted, ShapeError};
 use crate::fetch::{Body, FetchError, FetchLimits, FetchOptions, FetchOutcome, Fetcher, RawPage};
 use crate::filters::{self, FilterError, SearchFilters, category_boost, post_filter_web};
 use crate::frontier::{
@@ -35,6 +35,7 @@ use crate::prefs::{Prefs, RuleAction, Topic, apply_ranking_boosted};
 use crate::provider::{Provider, ProviderChain, ProviderError};
 use crate::robots::RobotsCache;
 use crate::schedule::{Clock, SystemClock, priority};
+use crate::scrape::{RenderMode, ScrapeOptions};
 use crate::secrets::{SecretsError, load_secrets, secrets_path};
 use crate::snapshots::{
     ChangedDoc, PageDiff, SnapshotInfo, changed_since, diff_since, list_snapshots, record_snapshot,
@@ -60,7 +61,7 @@ const FORGET_BATCH: usize = 200;
 /// Documents read per page by `export` (bounds memory).
 const EXPORT_PAGE: i64 = 50;
 /// Skip reason when a redirect leads somewhere that must not be stored.
-const REDIRECT_REFUSED: &str = "redirected to a URL that cannot be indexed";
+pub(crate) const REDIRECT_REFUSED: &str = "redirected to a URL that cannot be indexed";
 const GITHUB_API: &str = "https://api.github.com";
 const RAINDROP_API: &str = "https://api.raindrop.io";
 
@@ -101,6 +102,11 @@ pub enum EngineError {
     /// The URL may not be indexed (credentials, not crawlable); the message never echoes it.
     #[error("refused: {0}")]
     Refused(String),
+    /// The text is exactly the browser's, so a missing browser reads the same everywhere.
+    #[error("{0}")]
+    Browser(#[from] BrowserError),
+    #[error("{0}")]
+    Shape(#[from] ShapeError),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,6 +170,9 @@ pub struct EngineOptions {
     /// Test-only: parse PDFs in this process when the pool is not isolated. PDF parsers can
     /// overflow the stack on hostile input, so production leaves this off.
     pub allow_in_process_pdf: bool,
+    /// Test-only: addresses the browser's egress proxy may reach beyond the public internet.
+    /// Production leaves it empty.
+    pub egress_policy: EgressPolicy,
 }
 
 impl Default for EngineOptions {
@@ -177,6 +186,7 @@ impl Default for EngineOptions {
             power: Arc::new(FixedPower(PowerState::default())),
             clock: Arc::new(SystemClock),
             allow_in_process_pdf: false,
+            egress_policy: EgressPolicy::default(),
         }
     }
 }
@@ -320,6 +330,7 @@ impl Engine {
             power,
             clock,
             allow_in_process_pdf,
+            egress_policy,
         } = opts;
         let allow_private = limits.allow_private;
         let fetcher = Fetcher::new(limits)?;
@@ -353,7 +364,7 @@ impl Engine {
         let browser = BrowserManager::new(
             config.browser.clone(),
             config.data_dir.clone(),
-            EgressPolicy::default(),
+            egress_policy,
         );
         Ok(Engine {
             browser,
@@ -598,44 +609,22 @@ impl Engine {
     /// URL with credentials or one that is not crawlable is refused before any request, and a
     /// page that redirects to such a URL is returned but not stored.
     pub async fn fetch_page(&self, url: &str, index: bool) -> Result<FetchOutput, EngineError> {
-        let url = if index {
-            indexable(url)?
-        } else {
-            canonicalize(url)?
-        };
-        let mut allowed = index && self.robots.allowed(&self.fetcher, &url).await;
-        let (final_url, page) = self.fetch_raw(&url).await?;
-        let final_ok = final_indexable(&page, &final_url);
-        // A redirect can land on a path or origin robots.txt forbids.
-        if allowed && final_url != url && final_ok {
-            allowed = self.robots.allowed(&self.fetcher, &final_url).await;
-        }
-        let parsed = self.parse(page, &final_url).await?;
-        let fetched_at = self.clock.now();
-        let indexed = if !index {
-            IndexOutcome::Disabled
-        } else if !final_ok {
-            IndexOutcome::Skipped(REDIRECT_REFUSED.into())
-        } else if !allowed {
-            IndexOutcome::Skipped("robots.txt".into())
-        } else {
-            // The page downloaded fine; a store failure must not lose it.
-            self.store_page(
-                &final_url,
-                &parsed,
-                fetched_at,
-                DocSource::AgentFetch,
-                false,
+        let out = self
+            .scrape(
+                url,
+                &ScrapeOptions {
+                    index,
+                    render: RenderMode::Never,
+                    ..ScrapeOptions::default()
+                },
             )
-            .await
-            .unwrap_or_else(|err| IndexOutcome::Skipped(format!("index error: {err}")))
-        };
+            .await?;
         Ok(FetchOutput {
-            url: final_url,
-            title: parsed.extracted.title,
-            markdown: parsed.extracted.markdown,
-            fetched_at,
-            indexed,
+            url: out.final_url,
+            title: out.title,
+            markdown: out.markdown,
+            fetched_at: out.fetched_at,
+            indexed: out.indexed,
         })
     }
 
@@ -1174,7 +1163,7 @@ impl Engine {
     }
 
     /// Downloads `url` (HTML, text or PDF) with the guarded fetcher.
-    async fn fetch_raw(&self, url: &Url) -> Result<(Url, RawPage), EngineError> {
+    pub(crate) async fn fetch_raw(&self, url: &Url) -> Result<(Url, RawPage), EngineError> {
         let outcome = self
             .fetcher
             .fetch_with(url, &FetchOptions::default())
@@ -1195,10 +1184,19 @@ impl Engine {
     }
 
     /// Parses fetched bytes through the worker pool. PDFs are never parsed in this process.
-    async fn parse(&self, page: RawPage, base: &Url) -> Result<Parsed, EngineError> {
+    pub(crate) async fn parse(&self, page: RawPage, base: &Url) -> Result<Parsed, EngineError> {
         let RawPage {
             body, validators, ..
         } = page;
+        self.parse_body(body, validators, base).await
+    }
+
+    pub(crate) async fn parse_body(
+        &self,
+        body: Body,
+        validators: crate::fetch::Validators,
+        base: &Url,
+    ) -> Result<Parsed, EngineError> {
         let job = match body {
             Body::Html(html) => Job::ExtractHtml {
                 html,
@@ -1224,29 +1222,32 @@ impl Engine {
                     validators,
                     lang: None,
                     published_at: None,
+                    links: Vec::new(),
+                    description: None,
                 });
             }
             Body::Xml(_) => return Err(FetchError::UnsupportedType("xml".to_owned()).into()),
         };
-        let (extracted, kind, lang, published_at) = match self.workers.run(job).await? {
-            JobOutput::Html { extracted, signals } => (
+        let (extracted, kind, signals) = match self.workers.run(job).await? {
+            JobOutput::Html { extracted, signals } => (extracted, ContentKind::Html, signals),
+            JobOutput::Pdf { extracted } => (
                 extracted,
-                ContentKind::Html,
-                signals.lang,
-                signals.published_at,
+                ContentKind::Pdf,
+                crate::extract::PageSignals::default(),
             ),
-            JobOutput::Pdf { extracted } => (extracted, ContentKind::Pdf, None, None),
         };
         Ok(Parsed {
             extracted,
             kind,
             validators,
-            lang,
-            published_at,
+            lang: signals.lang,
+            published_at: signals.published_at,
+            links: signals.links,
+            description: signals.description,
         })
     }
 
-    async fn store_page(
+    pub(crate) async fn store_page(
         &self,
         url: &Url,
         parsed: &Parsed,
@@ -1356,12 +1357,21 @@ pub(crate) fn enforce_configured(
     store.enforce_budget_with(budget, &policy, now)
 }
 
-struct Parsed {
-    extracted: Extracted,
-    kind: ContentKind,
-    validators: crate::fetch::Validators,
-    lang: Option<String>,
-    published_at: Option<i64>,
+pub(crate) struct Parsed {
+    pub(crate) extracted: Extracted,
+    pub(crate) kind: ContentKind,
+    pub(crate) validators: crate::fetch::Validators,
+    pub(crate) lang: Option<String>,
+    pub(crate) published_at: Option<i64>,
+    pub(crate) links: Vec<Url>,
+    pub(crate) description: Option<String>,
+}
+
+/// Runs bounded CPU work on a blocking thread; a panic becomes an error, not a crash.
+pub(crate) async fn join_blocking<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, EngineError> {
+    join(tokio::task::spawn_blocking(f)).await
 }
 
 async fn join<T>(handle: tokio::task::JoinHandle<T>) -> Result<T, EngineError> {
@@ -1381,7 +1391,7 @@ fn display_name(provider: &str) -> &str {
 /// Canonicalizes `raw` for indexing, refusing URLs with credentials (checked before
 /// canonicalizing, which drops fragments) and URLs the crawler would not fetch. The error
 /// never contains the URL.
-fn indexable(raw: &str) -> Result<Url, EngineError> {
+pub(crate) fn indexable(raw: &str) -> Result<Url, EngineError> {
     let url = canonicalize(raw)?;
     if Url::parse(raw.trim()).is_ok_and(|parsed| has_credentials(&parsed)) || has_credentials(&url)
     {
@@ -1394,8 +1404,13 @@ fn indexable(raw: &str) -> Result<Url, EngineError> {
 }
 
 /// Whether a fetched page may be stored under its final URL (the redirect target).
-fn final_indexable(page: &RawPage, final_url: &Url) -> bool {
-    !has_credentials(&page.final_url) && !has_credentials(final_url) && is_crawlable(final_url)
+pub(crate) fn final_indexable(page: &RawPage, final_url: &Url) -> bool {
+    !has_credentials(&page.final_url) && final_url_indexable(final_url)
+}
+
+/// Whether a page at `final_url` may be stored there.
+pub(crate) fn final_url_indexable(final_url: &Url) -> bool {
+    !has_credentials(final_url) && is_crawlable(final_url)
 }
 
 /// The URL a domain crawl starts from: a pasted URL's origin, else `https://<domain>/`.
