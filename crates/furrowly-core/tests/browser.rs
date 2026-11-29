@@ -158,7 +158,9 @@ async fn page_subresources_to_private_targets_never_arrive() {
     serve(
         &a,
         "/ssrf.html",
-        fixture("ssrf.html").replace("{B}", &host(&b)),
+        fixture("ssrf.html")
+            .replace("{B}", &host(&b))
+            .replace("{BPORT}", &b.address().port().to_string()),
     )
     .await;
     let e = env(&a);
@@ -168,6 +170,8 @@ async fn page_subresources_to_private_targets_never_arrive() {
     assert_untouched(&b).await;
     let n = noticed(&page, "169.254.169.254");
     assert!(n.iter().any(|t| t.contains(&host(&b))), "{n:?}");
+    // `localhost` by name goes through the proxy (`<-loopback>`), which refuses it.
+    assert!(n.iter().any(|t| t.contains("localhost")), "{n:?}");
     page.close().await;
 }
 
@@ -335,7 +339,13 @@ async fn popups_closed() {
     settle().await;
     // Without a user gesture the browser's own popup blocker already stops `window.open`.
     assert!(page.take_notices().is_empty());
+    // A plain eval grants no user activation, so it cannot open one either.
     page.eval_isolated("document.getElementById('l').click()")
+        .await
+        .unwrap();
+    settle().await;
+    assert!(page.take_notices().is_empty());
+    page.eval_isolated_with_gesture("document.getElementById('l').click()")
         .await
         .unwrap();
     settle().await;
@@ -566,6 +576,10 @@ async fn workers_and_cross_site_frames_are_guarded_and_still_run() {
     for p in ["/from-frame", "/from-worker", "/from-sw", "/from-shared"] {
         assert!(seen.iter().any(|s| s == p), "{p} never ran: {seen:?}");
     }
+    for r in a.received_requests().await.unwrap() {
+        let ua = r.headers.get("user-agent").unwrap().to_str().unwrap();
+        assert!(ua.ends_with(" Furrowly/0.1"), "{}: {ua}", r.url.path());
+    }
     assert_untouched(&b).await;
     page.close().await;
 }
@@ -643,4 +657,200 @@ async fn relaunches_after_a_crash() {
     let page = e.mgr.open_page(None).await.unwrap();
     page.navigate(&url(&a, "/p"), NAV).await.unwrap();
     page.close().await;
+}
+
+#[tokio::test]
+async fn cdp_reader_death_closes_the_connection() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        // Larger than the client's message cap.
+        let huge = "x".repeat(40 * 1024 * 1024);
+        let _ = ws.send(Message::text(huge)).await;
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    });
+    let conn = furrowly_core::browser::cdp::CdpConn::connect(&format!("ws://{addr}/"))
+        .await
+        .unwrap();
+    let mut events = conn.events();
+    let got = tokio::time::timeout(Duration::from_secs(10), events.recv()).await;
+    assert!(
+        matches!(
+            got,
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed))
+        ),
+        "events not closed: {got:?}"
+    );
+    assert!(conn.is_closed());
+    assert!(
+        conn.call(None, "Browser.getVersion", serde_json::json!({}))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn oversized_cdp_message_kills_the_browser_and_it_relaunches() {
+    let Some(_gate) = require_browser().await else {
+        return;
+    };
+    let a = MockServer::start().await;
+    serve(&a, "/p", "<p>p</p>".into()).await;
+    let e = env(&a);
+    let page = e.mgr.open_page(None).await.unwrap();
+    page.navigate(&url(&a, "/p"), NAV).await.unwrap();
+    assert!(
+        page.eval_isolated("'x'.repeat(40 * 1024 * 1024)")
+            .await
+            .is_err()
+    );
+    let mut stopped = false;
+    for _ in 0..50 {
+        if !e.mgr.status().running {
+            stopped = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(stopped, "browser kept running without its CDP connection");
+    drop(page);
+    let page = e.mgr.open_page(None).await.unwrap();
+    page.navigate(&url(&a, "/p"), NAV).await.unwrap();
+    page.close().await;
+}
+
+#[tokio::test]
+async fn one_isolated_world_per_document() {
+    let Some(_gate) = require_browser().await else {
+        return;
+    };
+    let a = MockServer::start().await;
+    serve(&a, "/p", "<p>p</p>".into()).await;
+    let e = env(&a);
+    let page = e.mgr.open_page(None).await.unwrap();
+    page.navigate(&url(&a, "/p"), NAV).await.unwrap();
+    for i in 0..50 {
+        assert_eq!(
+            page.eval_isolated(&format!("{i} + 1")).await.unwrap(),
+            i + 1
+        );
+    }
+    page.wait(
+        &furrowly_core::browser::WaitFor::Selector("#never".into()),
+        Duration::from_millis(500),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(page.isolated_worlds(), 1);
+    page.navigate(&url(&a, "/p"), NAV).await.unwrap();
+    assert_eq!(page.eval_isolated("2").await.unwrap(), 2);
+    assert_eq!(page.isolated_worlds(), 2);
+    page.close().await;
+}
+
+#[tokio::test]
+async fn dialogs_are_dismissed() {
+    let Some(_gate) = require_browser().await else {
+        return;
+    };
+    let a = MockServer::start().await;
+    serve(
+        &a,
+        "/alert",
+        "<!doctype html><body><script>alert('hi'); confirm('sure?'); document.body.id = 'done';</script></body>".into(),
+    )
+    .await;
+    let e = env(&a);
+    let page = e.mgr.open_page(None).await.unwrap();
+    let start = std::time::Instant::now();
+    page.navigate(&url(&a, "/alert"), NAV).await.unwrap();
+    page.wait(
+        &furrowly_core::browser::WaitFor::Selector("body#done".into()),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        start.elapsed()
+    );
+    page.close().await;
+}
+
+/// A loopback WebSocket server (allowed by the test policy) that greets each client.
+async fn ws_server() -> std::net::SocketAddr {
+    use futures_util::SinkExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                if let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await {
+                    let _ = ws
+                        .send(tokio_tungstenite::tungstenite::Message::text("hello"))
+                        .await;
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn allowed_websocket_connects_through_the_proxy() {
+    let Some(_gate) = require_browser().await else {
+        return;
+    };
+    let a = MockServer::start().await;
+    let ws = ws_server().await;
+    serve(
+        &a,
+        "/ws",
+        format!(
+            "<!doctype html><body><script>const w = new WebSocket('ws://{ws}/');\
+             w.onmessage = (e) => {{ document.body.dataset.ws = e.data; }};</script></body>"
+        ),
+    )
+    .await;
+    let policy = EgressPolicy {
+        allow: vec![*a.address(), ws],
+        ..EgressPolicy::default()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = BrowserManager::new(BrowserConfig::default(), dir.path().to_path_buf(), policy);
+    let page = mgr.open_page(None).await.unwrap();
+    page.navigate(&url(&a, "/ws"), NAV).await.unwrap();
+    page.wait(
+        &furrowly_core::browser::WaitFor::Selector("body[data-ws=hello]".into()),
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("websocket never connected: {e:?} {:?}", page.take_notices()));
+    page.close().await;
+}
+
+#[test]
+fn dropping_a_page_without_a_runtime_frees_its_profile() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let Some(gate) = rt.block_on(require_browser()) else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = BrowserManager::new(
+        BrowserConfig::default(),
+        dir.path().to_path_buf(),
+        EgressPolicy::default(),
+    );
+    let page = rt.block_on(mgr.open_page(Some("work"))).unwrap();
+    drop(page); // outside any runtime context
+    assert_eq!(mgr.status().sessions, 0);
+    let page = rt.block_on(mgr.open_page(Some("work"))).unwrap();
+    rt.block_on(page.close());
+    drop(gate);
 }

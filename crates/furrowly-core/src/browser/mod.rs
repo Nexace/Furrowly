@@ -291,6 +291,10 @@ impl BrowserManager {
         if !valid_profile_name(name) {
             return Err(BrowserError::BadProfileName);
         }
+        // Held while checking and deleting, so no launch or login can start in between.
+        let Ok(_l) = self.inner.launch.try_lock() else {
+            return Err(BrowserError::ProfileInUse(name.to_owned()));
+        };
         {
             let procs = lock(&self.inner.procs);
             if procs.named.get(name).is_some_and(|p| p.alive()) || procs.logins.contains(name) {
@@ -420,7 +424,12 @@ impl Inner {
         }
         let generation = proc.idle_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let (me, proc) = (self.clone(), proc.clone());
-        tokio::spawn(async move {
+        // Without a runtime (a page dropped after shutdown) there is no idle timer;
+        // the process dies with the last `Arc`.
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        rt.spawn(async move {
             tokio::time::sleep(Duration::from_secs(me.cfg.idle_secs)).await;
             let _l = me.launch.lock().await;
             if proc.pages.load(Ordering::SeqCst) != 0
@@ -518,6 +527,8 @@ impl Inner {
                 json!({"behavior": "deny"}),
             )
             .await?;
+            conn.call(None, "Target.setDiscoverTargets", json!({"discover": true}))
+                .await?;
             conn.call(
                 None,
                 "Target.setAutoAttach",
@@ -534,10 +545,13 @@ impl Inner {
             }
         };
         let flag = alive.clone();
+        let mut closed = conn.closed_watch();
         tokio::spawn(async move {
             tokio::select! {
                 _ = child.wait() => {}
                 _ = kill_rx => {}
+                // Without CDP, paused targets would hang and new ones run unguarded.
+                _ = closed.wait_for(|c| *c) => {}
                 // The interceptor stops only if it lost events: fail closed.
                 _ = &mut task => {}
             }
@@ -754,34 +768,34 @@ impl PageHandle {
                 BrowserError::Cdp(format!("navigation failed: {err}"))
             });
         }
-        let loader = res["loaderId"].as_str().unwrap_or("").to_owned();
-        let mut status = None;
-        let mut loaded = false;
-        while !loaded {
+        // `Page.navigate` returned without an error, so the document has committed.
+        loop {
             let ev = match tokio::time::timeout_at(deadline, events.recv()).await {
                 Err(_) => break,
                 Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
                 Ok(Err(_)) => return Err(BrowserError::Cdp("browser connection closed".into())),
                 Ok(Ok(ev)) => ev,
             };
-            if ev.session.as_deref() != Some(&p.session) {
-                continue;
-            }
-            match ev.method.as_str() {
-                "Network.responseReceived"
-                    if ev.params["type"] == "Document"
-                        && ev.params["loaderId"] == loader.as_str() =>
-                {
-                    status = ev.params["response"]["status"].as_u64().map(|s| s as u16);
-                }
-                "Page.loadEventFired" => loaded = true,
-                _ => {}
+            if ev.session.as_deref() == Some(&p.session) && ev.method == "Page.loadEventFired" {
+                break;
             }
         }
         p.check()?;
-        if !loaded && status.is_none() {
-            return Err(BrowserError::Timeout);
-        }
+        // Read from the document itself so `Network.enable` (and its event volume, including
+        // page-controlled WebSocket frame payloads) is never needed.
+        let status = tokio::time::timeout(
+            Duration::from_secs(2),
+            self.eval(
+                "(() => { const e = performance.getEntriesByType('navigation')[0]; \
+                 return e && e.responseStatus ? e.responseStatus : null; })()",
+                false,
+            ),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|v| v.as_u64())
+        .and_then(|s| u16::try_from(s).ok());
         let history = p.call("Page.getNavigationHistory", json!({})).await?;
         let current = history["currentIndex"].as_u64().unwrap_or(0) as usize;
         let final_url = history["entries"][current]["url"]
@@ -817,37 +831,62 @@ impl PageHandle {
         }
     }
 
-    /// Runs `script` in a fresh `furrowly` isolated world of the current document, so
-    /// the page's own globals cannot shadow or observe it. It runs as a user gesture
-    /// (actions are user-like); the popups and downloads that allows are still closed
-    /// and denied.
+    /// Runs `script` in the document's `furrowly` isolated world (one per document), so
+    /// the page's own globals cannot shadow or observe it. No user gesture.
     pub async fn eval_isolated(&self, script: &str) -> Result<Value, BrowserError> {
-        self.eval(script, true).await
+        self.eval(script, false).await
     }
 
-    /// `gesture: false` for Furrowly's own reads, which must not grant the page activation.
     async fn eval(&self, script: &str, gesture: bool) -> Result<Value, BrowserError> {
         let p = self.p();
-        let tree = p.call("Page.getFrameTree", json!({})).await?;
-        let frame = tree["frameTree"]["frame"]["id"].as_str().unwrap_or("");
-        let world = p
-            .call(
-                "Page.createIsolatedWorld",
-                json!({"frameId": frame, "worldName": "furrowly"}),
-            )
-            .await?;
-        let mut r = p
-            .call(
-                "Runtime.evaluate",
-                json!({
-                    "expression": script,
-                    "contextId": world["executionContextId"],
-                    "returnByValue": true,
-                    "awaitPromise": true,
-                    "userGesture": gesture,
-                }),
-            )
-            .await?;
+        let mut retried = false;
+        let mut r = loop {
+            let world = match p.state.world() {
+                Some(w) => w,
+                None => {
+                    let tree = p.call("Page.getFrameTree", json!({})).await?;
+                    let frame = tree["frameTree"]["frame"]["id"].as_str().unwrap_or("");
+                    let made = p
+                        .call(
+                            "Page.createIsolatedWorld",
+                            json!({"frameId": frame, "worldName": "furrowly"}),
+                        )
+                        .await?;
+                    let id = made["executionContextId"]
+                        .as_i64()
+                        .ok_or_else(|| BrowserError::Cdp("no isolated world".into()))?;
+                    p.state.set_world(id);
+                    id
+                }
+            };
+            let res = p
+                .call(
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": script,
+                        "contextId": world,
+                        "returnByValue": true,
+                        "awaitPromise": true,
+                        "userGesture": gesture,
+                    }),
+                )
+                .await;
+            match res {
+                // The cached world belonged to a document that is gone; the script never
+                // ran, so one retry in a fresh world is safe.
+                Err(BrowserError::Cdp(m)) if m.contains("Cannot find context") && !retried => {
+                    p.state.clear_world();
+                    retried = true;
+                }
+                Err(e) => {
+                    if matches!(&e, BrowserError::Cdp(m) if m.contains("context was destroyed")) {
+                        p.state.clear_world();
+                    }
+                    return Err(e);
+                }
+                Ok(r) => break r,
+            }
+        };
         if let Some(ex) = r.get("exceptionDetails") {
             let msg = ex["exception"]["description"]
                 .as_str()
@@ -905,6 +944,19 @@ impl PageHandle {
         })
     }
 
+    /// As `eval_isolated`, but as a user gesture (transient activation), only for
+    /// actions that emulate real input. The popups and downloads that allows are still
+    /// closed and denied.
+    pub async fn eval_isolated_with_gesture(&self, script: &str) -> Result<Value, BrowserError> {
+        self.eval(script, true).await
+    }
+
+    /// Isolated worlds created so far (one per document; tests).
+    #[doc(hidden)]
+    pub fn isolated_worlds(&self) -> u32 {
+        self.p().state.worlds()
+    }
+
     /// Main-frame documents committed so far, including script-driven navigations.
     pub fn page_loads(&self) -> u32 {
         self.p().state.loads()
@@ -940,8 +992,11 @@ impl Drop for PageHandle {
                 Ok(h) => {
                     h.spawn(inner.close());
                 }
+                // No runtime to close the target: free the session and the profile now.
                 Err(_) => {
+                    inner.proc.intercept.unregister(&inner.ctx);
                     inner.mgr.sessions.fetch_sub(1, Ordering::SeqCst);
+                    Inner::release(&inner.mgr, &inner.proc);
                 }
             }
         }

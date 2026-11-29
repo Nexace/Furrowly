@@ -3,7 +3,7 @@
 //! their callers and fans events out on a bounded broadcast channel.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -11,7 +11,7 @@ use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{broadcast, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
@@ -21,12 +21,15 @@ use super::BrowserError;
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Screenshots and HTML arrive as single messages; anything larger is a hostile page.
-const MAX_MESSAGE: usize = 64 * 1024 * 1024;
+/// Screenshots (<= 5 MiB, base64) and HTML (<= 5 MiB, up to 6x when JSON-escaped)
+/// arrive as single messages. Anything larger ends the connection, which kills the browser.
+const MAX_MESSAGE: usize = 32 * 1024 * 1024;
 const EVENT_CAPACITY: usize = 4096;
 
 type Sink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
+/// `None` once the reader has stopped, so every receiver sees `Closed`.
+type Events = Arc<Mutex<Option<broadcast::Sender<CdpEvent>>>>;
 
 #[derive(Debug, Clone)]
 pub struct CdpEvent {
@@ -39,8 +42,8 @@ pub struct CdpConn {
     sink: tokio::sync::Mutex<Sink>,
     pending: Pending,
     next_id: AtomicU64,
-    events: broadcast::Sender<CdpEvent>,
-    closed: Arc<AtomicBool>,
+    events: Events,
+    closed: watch::Receiver<bool>,
     reader: JoinHandle<()>,
 }
 
@@ -58,10 +61,11 @@ impl CdpConn {
             .map_err(|_| BrowserError::Launch("could not connect to DevTools".into()))?;
         let (sink, mut stream) = ws.split();
         let pending = Pending::default();
-        let (events, _) = broadcast::channel(EVENT_CAPACITY);
-        let closed = Arc::new(AtomicBool::new(false));
+        let (tx, _) = broadcast::channel(EVENT_CAPACITY);
+        let events: Events = Arc::new(Mutex::new(Some(tx.clone())));
+        let (closed_tx, closed) = watch::channel(false);
         let reader = {
-            let (pending, events, closed) = (pending.clone(), events.clone(), closed.clone());
+            let (pending, shared, events) = (pending.clone(), events.clone(), tx);
             tokio::spawn(async move {
                 while let Some(Ok(msg)) = stream.next().await {
                     let Message::Text(text) = msg else { continue };
@@ -97,8 +101,11 @@ impl CdpConn {
                         });
                     }
                 }
-                closed.store(true, Ordering::SeqCst);
-                // Dropping the senders fails every in-flight call.
+                // Any end (close, error, a message over the cap): fail every in-flight
+                // call, close the event stream and tell the owner to kill the browser.
+                closed_tx.send_replace(true);
+                shared.lock().unwrap_or_else(PoisonError::into_inner).take();
+                drop(events);
                 pending
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -155,11 +162,19 @@ impl CdpConn {
     }
 
     pub fn events(&self) -> broadcast::Receiver<CdpEvent> {
-        self.events.subscribe()
+        match &*self.events.lock().unwrap_or_else(PoisonError::into_inner) {
+            Some(tx) => tx.subscribe(),
+            None => broadcast::channel(1).1,
+        }
     }
 
     pub fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::SeqCst)
+        *self.closed.borrow()
+    }
+
+    /// Becomes `true` when the connection is gone.
+    pub(crate) fn closed_watch(&self) -> watch::Receiver<bool> {
+        self.closed.clone()
     }
 }
 

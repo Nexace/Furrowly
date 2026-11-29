@@ -18,14 +18,27 @@ use crate::fetch::is_blocked_ip;
 
 const MAX_NOTICES: usize = 50;
 const MAX_NOTICE_LEN: usize = 2048;
-/// Committing a frame to one of these closes the page.
-const LOCAL_SCHEMES: [&str; 5] = [
+/// Committing a frame to one of these (or to `about:` other than blank/srcdoc) closes
+/// the page. `data:` and `blob:` documents stay allowed.
+const LOCAL_SCHEMES: [&str; 7] = [
     "file",
     "chrome",
     "chrome-extension",
+    "chrome-untrusted",
     "devtools",
     "view-source",
+    "filesystem",
 ];
+
+fn is_local(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    let scheme = lower.split(':').next().unwrap_or("");
+    if scheme == "about" {
+        let page = lower.split(['#', '?']).next().unwrap_or("");
+        return page != "about:blank" && page != "about:srcdoc";
+    }
+    LOCAL_SCHEMES.contains(&scheme)
+}
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -40,6 +53,9 @@ pub(crate) struct PageState {
     session: Mutex<Option<String>>,
     target: Mutex<Option<String>>,
     expect: Mutex<Option<oneshot::Sender<(String, String)>>>,
+    /// The current document's `furrowly` isolated world, cleared on main-frame commits.
+    world: Mutex<Option<i64>>,
+    worlds: AtomicU32,
 }
 
 impl PageState {
@@ -60,6 +76,23 @@ impl PageState {
 
     pub(crate) fn loads(&self) -> u32 {
         self.loads.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn world(&self) -> Option<i64> {
+        *lock(&self.world)
+    }
+
+    pub(crate) fn set_world(&self, id: i64) {
+        *lock(&self.world) = Some(id);
+        self.worlds.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn clear_world(&self) {
+        *lock(&self.world) = None;
+    }
+
+    pub(crate) fn worlds(&self) -> u32 {
+        self.worlds.load(Ordering::Relaxed)
     }
 }
 
@@ -143,7 +176,38 @@ impl Interceptor {
                 }
                 "Page.frameNavigated" => {
                     if let Some(sid) = ev.session {
-                        self.on_navigated(&sid, &ev.params).await;
+                        tokio::spawn(self.clone().on_navigated(sid, ev.params));
+                    }
+                }
+                // Dialogs would block every later call; dismiss them, but always let
+                // the page be left (`beforeunload`).
+                "Page.javascriptDialogOpening" => {
+                    if let Some(sid) = ev.session {
+                        let accept = ev.params["type"] == "beforeunload";
+                        let me = self.clone();
+                        tokio::spawn(async move {
+                            let _ = me
+                                .conn
+                                .call(
+                                    Some(&sid),
+                                    "Page.handleJavaScriptDialog",
+                                    json!({"accept": accept}),
+                                )
+                                .await;
+                        });
+                    }
+                }
+                // Backstop for pages that never auto-attach: a page in a context with
+                // no Furrowly page registered is not ours.
+                "Target.targetCreated" => {
+                    let info = &ev.params["targetInfo"];
+                    let ctx = info["browserContextId"].as_str().unwrap_or("");
+                    if info["type"] == "page"
+                        && !lock(&self.pages).contains_key(ctx)
+                        && let Some(t) = info["targetId"].as_str()
+                    {
+                        let (me, t) = (self.clone(), t.to_owned());
+                        tokio::spawn(async move { me.close_target(&t).await });
                     }
                 }
                 _ => {}
@@ -177,12 +241,17 @@ impl Interceptor {
         let page = lock(&self.pages).get(ctx).cloned();
         let mut expected = None;
         if kind == "page" {
-            expected = page.as_ref().and_then(|p| lock(&p.expect).take());
-            // A new page Furrowly did not ask for is a popup; it is still paused here.
-            // Pages that already existed when we attached (the launch `about:blank`) stay.
-            if expected.is_none() && waiting {
+            // Ours is created after auto-attach is on, so it attaches paused; a page that
+            // already existed (the launch `about:blank`) must not take its place.
+            if waiting {
+                expected = page.as_ref().and_then(|p| lock(&p.expect).take());
+            }
+            // A page Furrowly did not ask for is closed: a new one (still paused here)
+            // is a popup; one that already existed (the launch `about:blank`, restored
+            // tabs) is closed too.
+            if expected.is_none() {
                 self.close_target(target).await;
-                if let Some(page) = &page {
+                if let (true, Some(page)) = (waiting, &page) {
                     page.notice("popup blocked".into());
                 }
                 return;
@@ -221,12 +290,6 @@ impl Interceptor {
         match kind {
             "page" => attached
                 && call("Page.enable", json!({})).await.is_ok()
-                && call(
-                    "Network.enable",
-                    json!({"maxTotalBufferSize": 1_000_000, "maxResourceBufferSize": 500_000}),
-                )
-                .await
-                .is_ok()
                 && call("Network.setUserAgentOverride", ua).await.is_ok()
                 && call(
                     "Emulation.setDeviceMetricsOverride",
@@ -239,6 +302,12 @@ impl Interceptor {
                 attached && call("Page.enable", json!({})).await.is_ok()
             }
             // Workers: Fetch is what matters; their own auto-attach is best effort.
+            "shared_worker" => {
+                let _ = call("Network.setUserAgentOverride", ua).await;
+                true
+            }
+            // Dedicated workers use their frame's UA; a paused service worker never
+            // answers the UA override (its requests get the header in `on_paused`).
             _ => true,
         }
     }
@@ -250,7 +319,10 @@ impl Interceptor {
         let url = p["request"]["url"].as_str().unwrap_or("");
         let verdict = self.check(url);
         let (method, params) = match &verdict {
-            None => ("Fetch.continueRequest", json!({"requestId": id})),
+            None => (
+                "Fetch.continueRequest",
+                self.continue_params(id, &p["request"]["headers"]),
+            ),
             Some(_) => (
                 "Fetch.failRequest",
                 json!({"requestId": id, "errorReason": "BlockedByClient"}),
@@ -263,6 +335,27 @@ impl Interceptor {
                 truncate(url.to_owned(), 512)
             ));
         }
+    }
+
+    /// Service workers start (and fetch) before a UA override can land on their session,
+    /// so a request without the suffixed UA gets it as a header.
+    fn continue_params(&self, id: &str, headers: &Value) -> Value {
+        let Some(map) = headers.as_object() else {
+            return json!({"requestId": id});
+        };
+        let ua = map
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"));
+        if ua.is_some_and(|(_, v)| v.as_str() == Some(self.user_agent.as_str())) {
+            return json!({"requestId": id});
+        }
+        let mut headers: Vec<Value> = map
+            .iter()
+            .filter(|(k, _)| !k.eq_ignore_ascii_case("user-agent"))
+            .map(|(k, v)| json!({"name": k, "value": v.as_str().unwrap_or("")}))
+            .collect();
+        headers.push(json!({"name": "User-Agent", "value": self.user_agent}));
+        json!({"requestId": id, "headers": headers})
     }
 
     /// `None` lets the request continue; `Some(reason)` fails it.
@@ -285,26 +378,27 @@ impl Interceptor {
         None
     }
 
-    async fn on_navigated(&self, sid: &str, p: &Value) {
+    async fn on_navigated(self: Arc<Self>, sid: String, p: Value) {
         let url = p["frame"]["url"].as_str().unwrap_or("");
-        let scheme = url.split(':').next().unwrap_or("").to_ascii_lowercase();
         let main = p["frame"]["parentId"].is_null();
-        let page = self.page_of(sid);
+        let page = self.page_of(&sid);
         if let Some(page) = &page
             && main
-            && lock(&page.session).as_deref() == Some(sid)
+            && lock(&page.session).as_deref() == Some(sid.as_str())
         {
             page.loads.fetch_add(1, Ordering::Relaxed);
+            page.clear_world();
         }
-        if !LOCAL_SCHEMES.contains(&scheme.as_str()) {
+        if !is_local(url) {
             return;
         }
+        let scheme = url.split(':').next().unwrap_or("").to_ascii_lowercase();
         let target = match &page {
             Some(page) => {
                 *lock(&page.blocked) = Some(format!("a frame navigated to a {scheme}: URL"));
                 lock(&page.target).clone()
             }
-            None => lock(&self.sessions).get(sid).map(|s| s.1.clone()),
+            None => lock(&self.sessions).get(&sid).map(|s| s.1.clone()),
         };
         if let Some(t) = target {
             self.close_target(&t).await;
