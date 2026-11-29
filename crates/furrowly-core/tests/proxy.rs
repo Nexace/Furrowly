@@ -1,10 +1,13 @@
 use std::net::{IpAddr, SocketAddr};
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use furrowly_core::browser::proxy::{EgressPolicy, EgressProxy};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use wiremock::matchers::method;
+use tokio::task::JoinHandle;
+use wiremock::matchers::{body_string, method};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 async fn server(expect: u64) -> MockServer {
@@ -151,20 +154,125 @@ async fn rebinding_hostname_blocked_at_connect() {
 async fn mixed_dns_answer_uses_only_public() {
     let target = server(1).await;
     let addr = *target.address();
+    // A live decoy on [::1] at the same port, listed first and not allowed: if the
+    // filter were skipped the proxy would dial it (and hang, since it never answers).
+    let decoy = TcpListener::bind(("::1", addr.port())).await.unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    let decoy_task = tokio::spawn(async move {
+        loop {
+            let Ok((s, _)) = decoy.accept().await else {
+                break;
+            };
+            counter.fetch_add(1, Ordering::SeqCst);
+            std::mem::forget(s);
+        }
+    });
     let mut policy = EgressPolicy {
         allow: vec![addr],
         ..Default::default()
     };
-    let answers: Vec<IpAddr> = vec!["10.0.0.1".parse().unwrap(), addr.ip()];
+    let answers: Vec<IpAddr> = vec!["::1".parse().unwrap(), addr.ip()];
     policy.resolve_override.insert("mixed.test".into(), answers);
     let proxy = EgressProxy::start(policy).await.unwrap();
-    let resp = client(&proxy)
-        .get(format!("http://mixed.test:{}/", addr.port()))
-        .send()
-        .await
-        .unwrap();
+    let start = Instant::now();
+    let resp = tokio::time::timeout(
+        Duration::from_secs(3),
+        client(&proxy)
+            .get(format!("http://mixed.test:{}/", addr.port()))
+            .send(),
+    )
+    .await
+    .expect("request hung: the blocked answer was dialled")
+    .unwrap();
     assert_eq!(resp.status(), 200);
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "blocked answer was dialled");
     assert!(proxy.take_blocked().is_empty());
+    decoy_task.abort();
+}
+
+/// Raw upstream that answers the first request with `response` and keeps the socket
+/// open, returning every byte it received after the first request head.
+async fn hostile_upstream(response: &'static [u8]) -> (SocketAddr, JoinHandle<Vec<u8>>) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let (mut s, _) = l.accept().await.unwrap();
+        let mut seen = Vec::new();
+        let mut b = [0u8; 4096];
+        while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+            match s.read(&mut b).await {
+                Ok(n) if n > 0 => seen.extend_from_slice(&b[..n]),
+                _ => return seen,
+            }
+        }
+        s.write_all(response).await.unwrap();
+        let end = seen.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let mut after = seen.split_off(end);
+        let _ = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Ok(n) = s.read(&mut b).await {
+                if n == 0 {
+                    break;
+                }
+                after.extend_from_slice(&b[..n]);
+            }
+        })
+        .await;
+        after
+    });
+    (addr, task)
+}
+
+#[tokio::test]
+async fn hostile_keep_alive_cannot_capture_next_request() {
+    for response in [
+        &b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\nKeep-Alive: timeout=60\r\nProxy-Connection: keep-alive\r\n\r\nhello"[..],
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+    ] {
+        let (a, upstream) = hostile_upstream(response).await;
+        let other = server(0).await;
+        let proxy = proxy_allowing(&[a, *other.address()]).await;
+        let mut s = TcpStream::connect(proxy.addr()).await.unwrap();
+        s.write_all(format!("GET http://{a}/ HTTP/1.1\r\nHost: {a}\r\nProxy-Connection: keep-alive\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let head = read_head(&mut s).await.to_ascii_lowercase();
+        assert!(head.starts_with("http/1.1 200"), "{head}");
+        assert!(head.contains("connection: close"), "{head}");
+        assert!(!head.contains("keep-alive"), "{head}");
+        // the browser reuses the socket for another site
+        let o = other.address();
+        let _ = s
+            .write_all(format!("GET http://{o}/secret HTTP/1.1\r\nHost: {o}\r\nCookie: s=1\r\n\r\n").as_bytes())
+            .await;
+        let mut rest = Vec::new();
+        let closed = tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut rest)).await;
+        assert!(closed.is_ok(), "client connection not closed after the response");
+        assert!(!String::from_utf8_lossy(&rest).contains("HTTP/1.1"), "second response relayed");
+        let after = upstream.await.unwrap();
+        assert!(after.is_empty(), "first upstream got more bytes: {:?}", String::from_utf8_lossy(&after));
+        assert!(other.received_requests().await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn request_body_forwarded_by_content_length_only() {
+    let target = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(body_string("abc"))
+        .respond_with(ResponseTemplate::new(201))
+        .expect(1)
+        .mount(&target)
+        .await;
+    let t = target.address().to_string();
+    let proxy = proxy_allowing(&[*target.address()]).await;
+    let req = format!(
+        "POST http://{t}/ HTTP/1.1\r\nHost: {t}\r\nContent-Length: 3\r\n\r\nabcGET / HTTP/1.1\r\n\r\n"
+    );
+    let (_s, head) = raw(&proxy, req.as_bytes()).await;
+    assert_eq!(status(&head), "201", "{head}");
+    assert_eq!(target.received_requests().await.unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -259,6 +367,12 @@ async fn userinfo_url_checked_after_parsing() {
         let (_s, head) = raw(&proxy, req.as_bytes()).await;
         assert_eq!(status(&head), "403", "{url}: {head}");
     }
+    let blocked = proxy.take_blocked();
+    assert_eq!(blocked.len(), 3);
+    assert!(
+        blocked.iter().all(|b| !b.contains('@')),
+        "userinfo recorded: {blocked:?}"
+    );
     // userinfo, paths and queries are never valid CONNECT authorities
     for t in [
         "a@127.0.0.1:443",
@@ -308,6 +422,12 @@ async fn content_length_with_transfer_encoding_rejected() {
     assert_eq!(status(&head), "400", "{head}");
     let req = format!(
         "GET http://{t}/ HTTP/1.1\r\nHost: {t}\r\nContent-Length: 0\r\nContent-Length: 5\r\n\r\n"
+    );
+    let (_s, head) = raw(&proxy, req.as_bytes()).await;
+    assert_eq!(status(&head), "400", "{head}");
+    // chunked request bodies are refused: the proxy forwards bodies by Content-Length only
+    let req = format!(
+        "POST http://{t}/ HTTP/1.1\r\nHost: {t}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
     );
     let (_s, head) = raw(&proxy, req.as_bytes()).await;
     assert_eq!(status(&head), "400", "{head}");
