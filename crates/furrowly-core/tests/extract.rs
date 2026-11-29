@@ -471,3 +471,210 @@ fn shaping_never_panics_on_odd_input() {
     assert!(start.elapsed() < std::time::Duration::from_secs(10));
     let _ = shaped.len();
 }
+
+fn full(include: &[&str], exclude: &[&str]) -> Shape {
+    Shape {
+        only_main_content: false,
+        include_tags: include.iter().map(|s| (*s).into()).collect(),
+        exclude_tags: exclude.iter().map(|s| (*s).into()).collect(),
+        ..Shape::default()
+    }
+}
+
+#[test]
+fn nested_include_output_is_bounded() {
+    let start = std::time::Instant::now();
+    // 400 levels fit under the depth cap; 2000 do not and must fail fast.
+    for (n, fits) in [(400, true), (2000, false)] {
+        let html = format!("{}x{}", "<div>".repeat(n), "</div>".repeat(n));
+        match shape_html(&html, &full(&["div"], &[])) {
+            Ok(out) => assert!(
+                fits && out.len() < 3 * html.len(),
+                "{} vs {}",
+                out.len(),
+                html.len()
+            ),
+            Err(e) => assert!(!fits && e == ShapeError::TooLarge),
+        }
+    }
+    assert!(start.elapsed() < std::time::Duration::from_secs(2));
+}
+
+#[test]
+fn include_does_not_duplicate_nested_matches() {
+    let html = "<article><p>once only</p></article>";
+    let out = shape_html(html, &full(&["p", "article"], &[])).unwrap();
+    assert_eq!(out.matches("once only").count(), 1, "{out}");
+}
+
+#[test]
+fn oversized_output_or_input_is_too_large() {
+    let html = "<p>x</p>".repeat(600_000); // 4.8 MB, under the input cap, over the output cap
+    assert_eq!(
+        shape_html(&html, &full(&["p"], &[])),
+        Err(ShapeError::TooLarge)
+    );
+    let big = "a".repeat(5 * 1024 * 1024 + 1);
+    assert_eq!(
+        shape_html(&big, &Shape::default()),
+        Err(ShapeError::TooLarge)
+    );
+}
+
+#[test]
+fn deep_nesting_is_too_large_and_fast() {
+    let html = format!("{}x", "<div>".repeat(100_000));
+    for only_main_content in [true, false] {
+        let shape = Shape {
+            only_main_content,
+            ..Shape::default()
+        };
+        let start = std::time::Instant::now();
+        assert_eq!(
+            shaped_extract(&html, &base(), &shape),
+            Err(ShapeError::TooLarge)
+        );
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    }
+}
+
+#[test]
+fn selector_caps() {
+    let many: Vec<String> = (0..33).map(|i| format!("p.c{i}")).collect();
+    let shape = Shape {
+        include_tags: many[..20].to_vec(),
+        exclude_tags: many[20..].to_vec(),
+        ..Shape::default()
+    };
+    assert_eq!(
+        shape_html("<p>x</p>", &shape),
+        Err(ShapeError::BadSelector("p.c32".into()))
+    );
+    let long = format!("p.{}", "a".repeat(300));
+    let shape = Shape {
+        include_tags: vec!["p".into(), long.clone()],
+        ..Shape::default()
+    };
+    assert_eq!(
+        shape_html("<p>x</p>", &shape),
+        Err(ShapeError::BadSelector(long))
+    );
+    let ok = Shape {
+        include_tags: many[..32].to_vec(),
+        ..Shape::default()
+    };
+    assert!(shape_html("<p>x</p>", &ok).is_ok());
+}
+
+#[test]
+fn bad_selector_reports_offender_among_many() {
+    let shape = Shape {
+        exclude_tags: vec!["p".into(), "a".into(), "b[".into(), "i".into()],
+        ..Shape::default()
+    };
+    assert_eq!(
+        shape_html("<p>x</p>", &shape),
+        Err(ShapeError::BadSelector("b[".into()))
+    );
+}
+
+const EVASIONS: &str = "<html><body><p>keep this visible text</p>\
+<a href=\"JaVaScRiPt:alert(1)\">u1</a>\
+<a href=\"java&#9;script:alert(2)\">u2</a>\
+<a href=\"java&#10;script:alert(3)\">u3</a>\
+<a href=\" \u{1}javascript:alert(4)\">u4</a>\
+<a href=\"java\u{1}script:alert(5)\">u5</a>\
+<a href=\"VBScript:x\">u6</a>\
+<a href=\"DaTa:text/html,<b>evil</b>\">u7</a>\
+<a href=\"data:image/png;base64,AAAA\">u8</a>\
+<img src=\"data:image/svg+xml;base64,PHN2Zy8+\">\
+<img src=\"javascript:img\" srcset=\"javascript:set 1x\">\
+<video poster=\"javascript:p\"></video>\
+<blockquote cite=\"javascript:c\" longdesc=\"javascript:l\">quote</blockquote>\
+<div style=\"background:url(javascript:x)\" background=\"x.png\" ping=\"http://t\" ONCLICK=\"a()\" onmouseover=\"b()\">styled</div>\
+<form action=\"javascript:f\"><button formaction=\"javascript:g\">go</button></form>\
+<svg><a xlink:href=\"javascript:s\"><text>svgtext</text></a></svg><math><mi>m</mi></math>\
+<base href=\"http://evil/\"><meta http-equiv=\"refresh\" content=\"0;url=evil\"><link rel=\"stylesheet\" href=\"evil.css\">\
+<canvas>c</canvas><applet code=\"x\"></applet>\
+</body></html>";
+
+const NEEDLES: &[&str] = &[
+    "javascript",
+    "vbscript",
+    "data:text",
+    "svg+xml",
+    "data:image",
+    "onclick",
+    "onmouseover",
+    "srcset",
+    "style=",
+    "poster=",
+    "ping=",
+    "formaction",
+    "action=",
+    "background=",
+    "cite=",
+    "longdesc=",
+    "<svg",
+    "<math",
+    "<base",
+    "<meta",
+    "<link",
+    "<canvas",
+    "<applet",
+    "xlink",
+];
+
+#[test]
+fn shared_scrub_blocks_every_evasion_class() {
+    for only_main_content in [false, true] {
+        let shape = Shape {
+            only_main_content,
+            ..Shape::default()
+        };
+        let page = shaped_extract(EVASIONS, &base(), &shape).unwrap();
+        for (what, out) in [("html", &page.html), ("markdown", &page.extracted.markdown)] {
+            let lower = out.to_lowercase();
+            for needle in NEEDLES {
+                assert!(
+                    !lower.contains(needle),
+                    "main={only_main_content} {what} contains {needle}: {out}"
+                );
+            }
+        }
+        let md = &page.extracted.markdown;
+        assert!(md.contains("keep this visible text"), "{md}");
+    }
+    let html = shape_html(EVASIONS, &full(&[], &[])).unwrap();
+    assert!(html.contains("u7") && html.contains("quote"), "{html}");
+}
+
+#[test]
+fn base64_images_kept_on_main_content_path_when_asked() {
+    let html = r#"<html><body><article><p>Some real article text that is long enough to be kept as the main content of this page, with an image <img src="data:image/png;base64,AAAA" alt="pixel"> and a bad <img src="data:image/svg+xml;base64,PHN2Zy8+"> inside.</p></article></body></html>"#;
+    let kept = shaped_extract(
+        html,
+        &base(),
+        &Shape {
+            remove_base64_images: false,
+            ..Shape::default()
+        },
+    )
+    .unwrap();
+    assert!(kept.html.contains("data:image/png"), "{}", kept.html);
+    assert!(kept.extracted.markdown.contains("data:image/png"));
+    assert!(!kept.html.contains("svg+xml"), "{}", kept.html);
+    let dropped = shaped_extract(html, &base(), &Shape::default()).unwrap();
+    assert!(!dropped.html.contains("data:"), "{}", dropped.html);
+}
+
+#[test]
+fn comparisons_in_scripts_do_not_look_like_nesting() {
+    let html = format!(
+        "<html><body><script>{}</script><svg>{}</svg><p>kept</p></body></html>",
+        "for(i=0;i<n;i++){} ".repeat(20_000),
+        "<path/>".repeat(20_000)
+    );
+    let out = shape_html(&html, &full(&[], &[])).unwrap();
+    assert!(out.contains("kept"));
+}

@@ -69,6 +69,8 @@ impl Default for Shape {
 pub enum ShapeError {
     #[error("invalid CSS selector: {0}")]
     BadSelector(String),
+    #[error("page is too large or too deeply nested to shape")]
+    TooLarge,
 }
 
 /// Extracted content and the cleaned HTML it came from.
@@ -81,21 +83,43 @@ pub struct ShapedPage {
 /// Most links taken from one page.
 pub const MAX_LINKS_PER_PAGE: usize = 500;
 
-/// Elements removed by [`shape_html`] together with their content.
-const SHAPED_DROP: &str = "script, style, noscript, template, iframe, object, embed";
+/// Largest page [`shape_html`] accepts.
+pub const MAX_SHAPE_INPUT_BYTES: usize = 5 * 1024 * 1024;
+/// Largest HTML [`shape_html`] assembles from `include_tags` matches.
+pub const MAX_SHAPE_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+/// Deepest element nesting [`shape_html`] accepts.
+pub const MAX_SHAPE_DEPTH: usize = 512;
+/// Most selectors in `include_tags` and `exclude_tags` together, and longest one.
+const MAX_SELECTORS: usize = 32;
+const MAX_SELECTOR_BYTES: usize = 256;
 
 /// Elements removed with their content: executable, embedded or non-content.
 const DROP: &str = "script, style, iframe, frame, frameset, object, embed, applet, noscript, \
                     template, link, meta, base, svg, math, canvas, audio, video, source, track";
 
+/// Attributes removed outright (every `on*` handler goes too).
+const STRIP_ATTRS: [&str; 8] = [
+    "srcdoc",
+    "style",
+    "srcset",
+    "poster",
+    "background",
+    "ping",
+    "formaction",
+    "action",
+];
+
+/// Attributes holding a URL.
+const URL_ATTRS: [&str; 6] = ["href", "src", "xlink:href", "data", "cite", "longdesc"];
+
 /// Extract the main content of `html`; relative links resolve against `base`.
 /// Never panics and never fails: unparseable or empty pages give empty output.
 pub fn extract(html: &str, base: &Url) -> Extracted {
-    extract_article(html, base).0
+    extract_article(html, base, true).0
 }
 
 /// Main content and its sanitized HTML, computed in one pass.
-fn extract_article(html: &str, base: &Url) -> (Extracted, String) {
+fn extract_article(html: &str, base: &Url, remove_base64_images: bool) -> (Extracted, String) {
     let article = Readability::new(html, Some(base.as_str()), None)
         .and_then(|mut r| r.parse())
         .ok()
@@ -109,7 +133,7 @@ fn extract_article(html: &str, base: &Url) -> (Extracted, String) {
         ),
     };
 
-    let content = sanitize(&content, base);
+    let content = sanitize(&content, base, remove_base64_images);
     let markdown = to_markdown(&content);
     let text = strip_markdown(&markdown);
     let extracted = Extracted {
@@ -134,96 +158,204 @@ fn page_title(html: &str, base: &Url, readability_title: String) -> String {
     .unwrap_or_else(|| base.host_str().unwrap_or(base.as_str()).to_owned())
 }
 
-/// Clean `html` for API clients: drop [`SHAPED_DROP`] elements, `exclude_tags`
+/// Clean `html` for API clients: scrub it (see [`scrub`]), drop `exclude_tags`
 /// matches and, when `include_tags` is set, everything that does not match it.
-/// Event handlers, `srcdoc` and `javascript:` URLs are always removed, and so
-/// are `data:` image sources when `remove_base64_images` is set.
+/// Hostile input is bounded: pages over [`MAX_SHAPE_INPUT_BYTES`] or nested
+/// deeper than [`MAX_SHAPE_DEPTH`], and `include_tags` output over
+/// [`MAX_SHAPE_OUTPUT_BYTES`], give [`ShapeError::TooLarge`].
 pub fn shape_html(html: &str, shape: &Shape) -> Result<String, ShapeError> {
-    let exclude = matcher(&shape.exclude_tags)?;
-    let include = matcher(&shape.include_tags)?;
-    let doc = Document::from(html);
-    if let Some(exclude) = &exclude {
-        doc.select_matcher(exclude).remove();
+    let (include, exclude) = matchers(&shape.include_tags, &shape.exclude_tags)?;
+    if html.len() > MAX_SHAPE_INPUT_BYTES {
+        return Err(ShapeError::TooLarge);
     }
-    let doc = match include {
-        Some(include) => {
-            let mut body = String::new();
-            for node in doc.select_matcher(&include).nodes() {
+    // The HTML parser is quadratic in depth, so reject hopeless nesting first.
+    if nests_beyond(html, 16 * MAX_SHAPE_DEPTH) {
+        return Err(ShapeError::TooLarge);
+    }
+    let doc = Document::from(html);
+    if too_deep(&doc) {
+        return Err(ShapeError::TooLarge);
+    }
+    for matcher in &exclude {
+        doc.select_matcher(matcher).remove();
+    }
+    let doc = if include.is_empty() {
+        doc
+    } else {
+        // Document-order walk; a matched node is emitted whole and not entered,
+        // so nested matches are never emitted twice.
+        let mut body = String::new();
+        let mut stack = vec![doc.root()];
+        while let Some(node) = stack.pop() {
+            if include.iter().any(|m| node.is_match(m)) {
                 body.push_str(&node.html());
+                if body.len() > MAX_SHAPE_OUTPUT_BYTES {
+                    return Err(ShapeError::TooLarge);
+                }
+            } else {
+                stack.extend(node.children_it(true));
             }
-            Document::from(format!("<html><body>{body}</body></html>"))
         }
-        None => doc,
+        Document::from(format!("<html><body>{body}</body></html>"))
     };
-    doc.select(SHAPED_DROP).remove();
-    scrub_attrs(&doc, shape.remove_base64_images);
+    scrub(&doc, None, shape.remove_base64_images);
     Ok(doc.html().to_string())
 }
 
-/// Parse a tag list as one selector list, reporting the selector that is invalid.
-fn matcher(tags: &[String]) -> Result<Option<Matcher>, ShapeError> {
-    if tags.is_empty() {
-        return Ok(None);
-    }
-    let joined = tags.join(",");
-    match Matcher::new(&joined) {
-        Ok(matcher) => Ok(Some(matcher)),
-        Err(_) => Err(ShapeError::BadSelector(
-            tags.iter()
-                .find(|tag| Matcher::new(tag).is_err())
-                .cloned()
-                .unwrap_or(joined),
-        )),
-    }
+/// Parse the include and exclude selectors once each, enforcing the caps.
+/// The first selector that is invalid, too long or over the count is reported.
+fn matchers(
+    include: &[String],
+    exclude: &[String],
+) -> Result<(Vec<Matcher>, Vec<Matcher>), ShapeError> {
+    let mut all = include
+        .iter()
+        .chain(exclude)
+        .enumerate()
+        .map(|(i, tag)| {
+            if i >= MAX_SELECTORS || tag.len() > MAX_SELECTOR_BYTES {
+                return Err(ShapeError::BadSelector(tag.clone()));
+            }
+            Matcher::new(tag).map_err(|_| ShapeError::BadSelector(tag.clone()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let exclude = all.split_off(include.len());
+    Ok((all, exclude))
 }
 
-/// Remove event handlers, `srcdoc`, unsafe URL attributes and, if asked,
-/// `data:` image sources.
-fn scrub_attrs(doc: &Document, remove_base64_images: bool) {
+/// Elements that never add nesting: void, or closed implicitly by the parser.
+const FLAT: [&str; 29] = [
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
+    "track", "wbr", "p", "li", "dt", "dd", "tr", "td", "th", "tbody", "thead", "tfoot", "option",
+    "optgroup", "colgroup", "rt", "rp",
+];
+
+/// Linear-time estimate of whether `html` nests tags deeper than `limit`, from
+/// tag text alone, without building a tree. Script and style bodies are skipped.
+/// shortcut: counts unclosed non-void tags as open, so it can over-count on
+/// malformed markup; the limit leaves slack and the parsed tree is checked exactly.
+fn nests_beyond(html: &str, limit: usize) -> bool {
+    let b = html.as_bytes();
+    let (mut depth, mut i) = (0usize, 0usize);
+    while let Some(at) = b[i..].iter().position(|&c| c == b'<') {
+        i += at + 1;
+        let closing = b.get(i) == Some(&b'/');
+        let start = i + usize::from(closing);
+        let len = b[start..]
+            .iter()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .count();
+        let name = &b[start..start + len];
+        let after = start + len;
+        if name.is_empty() || FLAT.iter().any(|t| name.eq_ignore_ascii_case(t.as_bytes())) {
+            continue;
+        }
+        if !closing && (name.eq_ignore_ascii_case(b"script") || name.eq_ignore_ascii_case(b"style"))
+        {
+            let end = [&b"</script"[..], b"</style"].map(|needle| {
+                b[after..]
+                    .windows(needle.len())
+                    .position(|w| w.eq_ignore_ascii_case(needle))
+            });
+            match end.into_iter().flatten().min() {
+                Some(end) => i = after + end,
+                None => return false,
+            }
+            continue;
+        }
+        // Self-closing only if `/>` ends the tag before the next `<`.
+        let tag_end = b[after..].iter().position(|&c| c == b'<' || c == b'>');
+        let self_closing =
+            tag_end.is_some_and(|q| b[after + q] == b'>' && q > 0 && b[after + q - 1] == b'/');
+        if closing {
+            depth = depth.saturating_sub(1);
+        } else if !self_closing {
+            depth += 1;
+            if depth > limit {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether the tree nests deeper than [`MAX_SHAPE_DEPTH`]; iterative, so hostile
+/// nesting cannot overflow the stack.
+fn too_deep(doc: &Document) -> bool {
+    let mut stack = vec![(doc.root(), 0usize)];
+    while let Some((node, depth)) = stack.pop() {
+        if depth > MAX_SHAPE_DEPTH {
+            return true;
+        }
+        stack.extend(node.children_it(false).map(|child| (child, depth + 1)));
+    }
+    false
+}
+
+/// The one scrub for untrusted pages, used by [`sanitize`] and [`shape_html`].
+/// Removes [`DROP`] elements, every `on*` attribute and [`STRIP_ATTRS`], and any
+/// [`URL_ATTRS`] value that, ignoring case, whitespace and control characters
+/// anywhere in it, starts with `javascript:`, `vbscript:` or `data:`. The one
+/// exception is an `<img src>` holding a png, jpeg, gif or webp data URL while
+/// `remove_base64_images` is false. With a `base`, `href` and `src` are also
+/// resolved against it and anything but http(s) and mailto is dropped.
+fn scrub(doc: &Document, base: Option<&Url>, remove_base64_images: bool) {
+    doc.select(DROP).remove();
     for node in doc.select("*").nodes() {
+        let is_img = node
+            .node_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("img"));
         for attr in node.attrs() {
             let name: &str = &attr.name.local;
             let lower = name.to_ascii_lowercase();
-            let unsafe_url = matches!(
-                lower.as_str(),
-                "href" | "src" | "action" | "formaction" | "xlink:href"
-            ) && is_script_url(&attr.value);
-            let base64 = remove_base64_images
-                && (lower == "src" || lower == "xlink:href")
-                && is_data_url(&attr.value);
-            if lower.starts_with("on") || lower == "srcdoc" || unsafe_url || base64 {
+            if lower.starts_with("on") || STRIP_ATTRS.contains(&lower.as_str()) {
                 node.remove_attr(name);
+            } else if URL_ATTRS.contains(&lower.as_str()) {
+                // Only the scheme matters; bound the work on huge data URLs.
+                let head: String = attr
+                    .value
+                    .chars()
+                    .filter(|c| !c.is_ascii_whitespace() && !c.is_ascii_control())
+                    .take(24)
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+                if is_img && lower == "src" && !remove_base64_images && is_inline_image(&head) {
+                    continue;
+                }
+                if ["javascript:", "vbscript:", "data:"]
+                    .iter()
+                    .any(|scheme| head.starts_with(scheme))
+                {
+                    node.remove_attr(name);
+                } else if let (Some(base), "href" | "src") = (base, lower.as_str()) {
+                    match safe_url(&attr.value, base) {
+                        Some(url) => node.set_attr(name, &url),
+                        None => node.remove_attr(name),
+                    }
+                }
             }
         }
     }
 }
 
-/// Whether a URL value uses a script scheme, ignoring case, leading whitespace
-/// and control characters, and tabs or newlines inside the scheme.
-fn is_script_url(value: &str) -> bool {
-    let cleaned: String = value
-        .trim_start_matches(|c: char| c.is_ascii_whitespace() || c.is_ascii_control())
-        .chars()
-        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
-        .collect();
-    let scheme = cleaned.split(':').next().unwrap_or_default();
-    scheme.eq_ignore_ascii_case("javascript") || scheme.eq_ignore_ascii_case("vbscript")
-}
-
-/// Whether a URL value is a `data:` URL, ignoring case and leading whitespace.
-fn is_data_url(value: &str) -> bool {
-    value
-        .trim_start()
-        .get(..5)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+/// Whether a cleaned, lowercase URL head is a png, jpeg, gif or webp data URL.
+fn is_inline_image(head: &str) -> bool {
+    head.strip_prefix("data:image/").is_some_and(|rest| {
+        ["png", "jpeg", "gif", "webp"].iter().any(|kind| {
+            rest.strip_prefix(kind)
+                .is_some_and(|tail| tail.starts_with([';', ',']))
+        })
+    })
 }
 
 /// Shape `html` and extract it: main content when asked, the whole body
 /// otherwise. `html` of the result is always the cleaned HTML.
 pub fn shaped_extract(html: &str, base: &Url, shape: &Shape) -> Result<ShapedPage, ShapeError> {
+    // shape_html enforces the size and depth caps, so Readability, which is
+    // quadratic in depth, only ever sees bounded input.
     let shaped = shape_html(html, shape)?;
     if shape.only_main_content {
-        let (extracted, html) = extract_article(&shaped, base);
+        let (extracted, html) = extract_article(&shaped, base, shape.remove_base64_images);
         return Ok(ShapedPage { extracted, html });
     }
 
@@ -439,25 +571,10 @@ fn resolved(href: &str, base: &Url) -> Option<Url> {
     canonicalize(url.as_str()).ok()
 }
 
-/// Remove active content, drop event handlers and unsafe URLs, absolutize links.
-fn sanitize(content: &str, base: &Url) -> String {
+/// Scrub active content and unsafe URLs, absolutize links.
+fn sanitize(content: &str, base: &Url, remove_base64_images: bool) -> String {
     let doc = Document::from(content);
-    doc.select(DROP).remove();
-    for node in doc.select("*").nodes() {
-        for attr in node.attrs() {
-            let name: &str = &attr.name.local;
-            if name.starts_with("on") {
-                node.remove_attr(name);
-            } else if matches!(name, "href" | "src") {
-                match safe_url(&attr.value, base) {
-                    Some(url) => node.set_attr(name, &url),
-                    None => node.remove_attr(name),
-                }
-            } else if matches!(name, "srcset" | "style" | "formaction" | "action") {
-                node.remove_attr(name);
-            }
-        }
-    }
+    scrub(&doc, Some(base), remove_base64_images);
     doc.select("body").inner_html().to_string()
 }
 
