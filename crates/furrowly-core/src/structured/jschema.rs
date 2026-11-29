@@ -4,12 +4,19 @@
 //! `$ref` only. Remote retrieval is never compiled in.
 
 use serde_json::{Map, Value, json};
+use std::collections::HashMap;
 use std::ptr;
 
 pub const MAX_SCHEMA_BYTES: usize = 64 * 1024;
 pub const MAX_SCHEMA_DEPTH: usize = 8;
 pub const MAX_SCHEMA_PROPERTIES: usize = 100;
 pub const MAX_PATTERN_CHARS: usize = 256;
+/// Nodes in the fully `$ref`-expanded schema (objects, with multiplicity).
+pub const MAX_EXPANDED_NODES: u64 = 10_000;
+const MAX_VALIDATION_ERRORS: usize = 20;
+/// Bounds recursion through `$ref` (type walking, field collection, size counting).
+const MAX_REF_DEPTH: usize = 16;
+const MAX_REF_HOPS: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FieldType {
@@ -71,13 +78,18 @@ impl ExtractSchema {
         }
         // Runs before compiling: a remote $ref never reaches a retriever.
         scan_refs_and_patterns(v)?;
+        if expanded_size(v, v, &mut HashMap::new(), &mut vec![ptr::from_ref(v)])
+            > MAX_EXPANDED_NODES
+        {
+            return Err(SchemaError::TooLarge);
+        }
         let validator = jsonschema::options()
             .offline()
             .build(v)
             .map_err(|e| SchemaError::Invalid(e.to_string()))?;
 
         let mut collected = Vec::new();
-        collect_fields(v, v, &mut Vec::new(), true, &mut Vec::new(), &mut collected);
+        collect_fields(v, v, &mut Vec::new(), true, &mut Vec::new(), &mut collected)?;
         let (fields, schemas): (Vec<_>, Vec<_>) = collected.into_iter().unzip();
         let field_validators = schemas.iter().map(|s| field_validator(v, s)).collect();
         Ok(ExtractSchema {
@@ -94,6 +106,7 @@ impl ExtractSchema {
     pub fn validate(&self, v: &Value) -> Vec<String> {
         self.validator
             .iter_errors(v)
+            .take(MAX_VALIDATION_ERRORS)
             .map(|e| e.to_string())
             .collect()
     }
@@ -108,6 +121,8 @@ impl ExtractSchema {
     }
 }
 
+/// Counts raw JSON levels, so a nested schema object costs 2 (the `properties`
+/// map plus the property schema), not 1.
 fn max_depth(v: &Value, parent: usize) -> usize {
     match v {
         Value::Object(m) => {
@@ -223,14 +238,89 @@ fn scan_refs_and_patterns(schema: &Value) -> Result<(), SchemaError> {
     Ok(())
 }
 
-/// JSON Pointer for a local ref (`#`, `#/…`). Percent decoding is skipped:
-/// such refs fail to compile rather than reach anything remote.
+/// JSON Pointer for a local ref (`#`, `#/…`); percent-decodes, and
+/// `Value::pointer` unescapes `~0`/`~1`.
 fn pointer<'a>(root: &'a Value, r: &str) -> Option<&'a Value> {
     let frag = r.strip_prefix('#')?;
     if frag.is_empty() {
         return Some(root);
     }
-    frag.starts_with('/').then(|| root.pointer(frag)).flatten()
+    frag.starts_with('/')
+        .then(|| root.pointer(&percent_decode(frag)?))
+        .flatten()
+}
+
+fn percent_decode(s: &str) -> Option<String> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        if s.as_bytes()[i] == b'%' {
+            let h = s.get(i + 1..i + 3)?;
+            if !h.bytes().all(|c| c.is_ascii_hexdigit()) {
+                return None;
+            }
+            out.push(u8::from_str_radix(h, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(s.as_bytes()[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Object nodes of `v` with every local `$ref` expanded, counted with
+/// multiplicity. Memoised per target, so a fan-out of refs costs linear time.
+/// A ref back into the active chain counts once (legal recursive types), and
+/// the sum saturates, so hostile expansion just reads as "too big".
+fn expanded_size(
+    root: &Value,
+    v: &Value,
+    memo: &mut HashMap<*const Value, u64>,
+    active: &mut Vec<*const Value>,
+) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![v];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Value::Object(m) => {
+                total = total.saturating_add(1);
+                let target = m
+                    .get("$ref")
+                    .and_then(Value::as_str)
+                    .and_then(|r| pointer(root, r));
+                if let Some(t) = target {
+                    let key = ptr::from_ref(t);
+                    let add = if active.contains(&key) {
+                        1
+                    } else if let Some(n) = memo.get(&key) {
+                        *n
+                    } else if active.len() >= MAX_REF_HOPS {
+                        u64::MAX
+                    } else {
+                        active.push(key);
+                        let n = expanded_size(root, t, memo, active);
+                        active.pop();
+                        memo.insert(key, n);
+                        n
+                    };
+                    total = total.saturating_add(add);
+                }
+                if total > MAX_EXPANDED_NODES {
+                    return total;
+                }
+                // Definitions only count where a `$ref` reaches them.
+                stack.extend(
+                    m.iter()
+                        .filter(|(k, _)| !matches!(k.as_str(), "$defs" | "definitions"))
+                        .map(|(_, c)| c),
+                );
+            }
+            Value::Array(a) => stack.extend(a),
+            _ => {}
+        }
+    }
+    total
 }
 
 fn resolve<'a>(root: &'a Value, mut v: &'a Value) -> Option<&'a Value> {
@@ -277,16 +367,20 @@ fn effective<'a>(root: &'a Value, v: &'a Value) -> (Option<&'a Value>, bool) {
     (Some(s), false)
 }
 
-fn field_type(root: &Value, v: &Value) -> FieldType {
+/// `depth` counts `items` hops through `$ref`; past `MAX_REF_DEPTH` the type is `Any`.
+fn field_type(root: &Value, v: &Value, depth: usize) -> FieldType {
+    if depth >= MAX_REF_DEPTH {
+        return FieldType::Any;
+    }
     effective(root, v)
         .0
-        .map(|s| type_of_schema(root, s))
+        .map(|s| type_of_schema(root, s, depth))
         .unwrap_or(FieldType::Any)
 }
 
-fn type_of_schema(root: &Value, s: &Value) -> FieldType {
+fn type_of_schema(root: &Value, s: &Value, depth: usize) -> FieldType {
     match s.get("type") {
-        Some(Value::String(t)) => base_type(root, s, t),
+        Some(Value::String(t)) => base_type(root, s, t, depth),
         Some(Value::Array(ts)) => {
             let kinds: Vec<&str> = ts
                 .iter()
@@ -294,7 +388,7 @@ fn type_of_schema(root: &Value, s: &Value) -> FieldType {
                 .filter(|t| *t != "null")
                 .collect();
             match kinds.as_slice() {
-                [t] => base_type(root, s, t),
+                [t] => base_type(root, s, t, depth),
                 _ => FieldType::Any,
             }
         }
@@ -304,7 +398,7 @@ fn type_of_schema(root: &Value, s: &Value) -> FieldType {
     }
 }
 
-fn base_type(root: &Value, s: &Value, t: &str) -> FieldType {
+fn base_type(root: &Value, s: &Value, t: &str, depth: usize) -> FieldType {
     match t {
         "string" => FieldType::String,
         "number" => FieldType::Number,
@@ -313,7 +407,7 @@ fn base_type(root: &Value, s: &Value, t: &str) -> FieldType {
         "object" => FieldType::Object,
         "array" => FieldType::Array(Box::new(
             s.get("items")
-                .map(|i| field_type(root, i))
+                .map(|i| field_type(root, i, depth + 1))
                 .unwrap_or(FieldType::Any),
         )),
         _ => FieldType::Any,
@@ -327,12 +421,15 @@ fn collect_fields(
     required_ctx: bool,
     stack: &mut Vec<*const Value>,
     out: &mut Vec<(FieldSpec, Value)>,
-) {
+) -> Result<(), SchemaError> {
+    if stack.len() > MAX_REF_DEPTH {
+        return Err(SchemaError::TooDeep);
+    }
     let (Some(obj), _) = effective(root, schema) else {
-        return;
+        return Ok(());
     };
     let Some(props) = obj.get("properties").and_then(Value::as_object) else {
-        return;
+        return Ok(());
     };
     let required: Vec<&str> = obj
         .get("required")
@@ -341,7 +438,7 @@ fn collect_fields(
         .unwrap_or_default();
     for (name, prop) in props {
         if out.len() >= MAX_SCHEMA_PROPERTIES {
-            return;
+            return Err(SchemaError::TooManyProperties);
         }
         let (eff, nullable) = effective(root, prop);
         let is_required = required_ctx && !nullable && required.contains(&name.as_str());
@@ -350,10 +447,11 @@ fn collect_fields(
             FieldSpec {
                 path: prefix.clone(),
                 ty: eff
-                    .map(|s| type_of_schema(root, s))
+                    .map(|s| type_of_schema(root, s, 0))
                     .unwrap_or(FieldType::Any),
-                description: eff
-                    .and_then(|s| s.get("description"))
+                description: prop
+                    .get("description")
+                    .or_else(|| eff.and_then(|s| s.get("description")))
                     .and_then(Value::as_str)
                     .map(str::to_owned),
                 required: is_required,
@@ -369,11 +467,13 @@ fn collect_fields(
             && !stack.iter().any(|p| ptr::eq(*p, ns))
         {
             stack.push(ns);
-            collect_fields(root, ns, prefix, is_required, stack, out);
+            let r = collect_fields(root, ns, prefix, is_required, stack, out);
             stack.pop();
+            r?;
         }
         prefix.pop();
     }
+    Ok(())
 }
 
 fn is_object_schema(s: &Value) -> bool {
@@ -458,33 +558,111 @@ pub fn coerce(ty: &FieldType, v: &Value) -> Option<Value> {
     }
 }
 
-/// `"$1,299.00"` and `"1.299,00 €"` both parse. A trailing separator followed
-/// by 1–2 digits is the decimal point; other separators are thousands.
+const CURRENCY: &[char] = &['€', '$', '£', '¥', '₹', '₩', '₽', '₺', '฿', '₫'];
+
+fn is_space(c: char) -> bool {
+    matches!(c, ' ' | '\u{a0}' | '\u{2009}' | '\u{202f}')
+}
+
+/// Strict price parser. Accepts one sign, one currency symbol or 3-letter ISO
+/// code (either side), `(…)` as a negative, and digit groups joined by
+/// spaces, `.`, `,` or `'`. Anything ambiguous or unexpected is `None`:
+/// `"1.2.3"`, `"3 or 4"`, `"1e3"`.
 fn parse_number(s: &str) -> Option<f64> {
-    let digits: String = s
-        .chars()
-        .filter(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '+' | '-'))
-        .collect();
-    let (dot, comma) = (digits.rfind('.'), digits.rfind(','));
-    let comma_decimal = comma.is_some_and(|c| {
-        let after = &digits[c + 1..];
-        dot.is_none_or(|d| c > d)
-            && (1..=2).contains(&after.len())
-            && after.bytes().all(|b| b.is_ascii_digit())
-    });
-    let decimal_at = if comma_decimal { comma } else { dot };
-    let mut num = String::with_capacity(digits.len());
-    for (i, c) in digits.char_indices() {
-        match c {
-            '.' | ',' => {
-                if Some(i) == decimal_at {
-                    num.push('.');
-                }
-            }
-            _ => num.push(c),
+    if s.len() > 64 {
+        return None;
+    }
+    let mut s = s.trim();
+    let paren = s.len() >= 2 && s.starts_with('(') && s.ends_with(')');
+    if paren {
+        s = s[1..s.len() - 1].trim();
+    }
+    let alpha3 = |t: &str| t.len() >= 3 && t.bytes().take(3).all(|b| b.is_ascii_alphabetic());
+    let (mut neg, mut signed, mut cur) = (paren, false, false);
+    loop {
+        s = s.trim_start_matches(is_space);
+        if !signed && s.starts_with(['+', '-']) {
+            signed = true;
+            neg |= s.starts_with('-');
+            s = &s[1..];
+        } else if !cur && let Some(r) = s.strip_prefix(CURRENCY) {
+            cur = true;
+            s = r;
+        } else if !cur && alpha3(s) && !s[3..].starts_with(|c: char| c.is_ascii_alphabetic()) {
+            cur = true;
+            s = &s[3..];
+        } else {
+            break;
         }
     }
-    num.parse::<f64>().ok().filter(|f| f.is_finite())
+    if paren && signed {
+        return None;
+    }
+    s = s.trim_end_matches(is_space);
+    if !cur {
+        if let Some(r) = s.strip_suffix(CURRENCY) {
+            s = r;
+        } else if s.len() >= 3
+            && s.as_bytes()[s.len() - 3..]
+                .iter()
+                .all(u8::is_ascii_alphabetic)
+            && !s[..s.len() - 3].ends_with(|c: char| c.is_ascii_alphabetic())
+        {
+            s = &s[..s.len() - 3];
+        }
+    }
+    let body = s.trim_matches(is_space);
+
+    // Digit runs and the single separator between each pair.
+    let (mut runs, mut seps, mut start) = (Vec::new(), Vec::new(), 0);
+    for (i, c) in body.char_indices() {
+        if c.is_ascii_digit() {
+            continue;
+        }
+        if !(is_space(c) || matches!(c, '.' | ',' | '\'')) || i == start {
+            return None;
+        }
+        runs.push(&body[start..i]);
+        seps.push(c);
+        start = i + c.len_utf8();
+    }
+    if start == body.len() {
+        return None;
+    }
+    runs.push(&body[start..]);
+
+    let n = seps.len();
+    let (int, dec): (&[&str], Option<&str>) = if n == 0 {
+        (&runs, None)
+    } else {
+        let last = seps[n - 1];
+        if seps.iter().all(|&c| c == last) {
+            match (n, last, runs[n].len()) {
+                (1, '.', _) | (1, ',', 1 | 2) => (&runs[..1], Some(runs[1])),
+                _ => (&runs, None),
+            }
+        } else {
+            // Mixed: the last separator is the decimal point, the rest group thousands.
+            let first = seps[0];
+            if !matches!(last, '.' | ',')
+                || first == last
+                || seps[..n - 1].iter().any(|&c| c != first)
+            {
+                return None;
+            }
+            (&runs[..n], Some(runs[n]))
+        }
+    };
+    if int.len() > 1 && !(int[0].len() <= 3 && int[1..].iter().all(|r| r.len() == 3)) {
+        return None;
+    }
+    let mut num = int.concat();
+    if let Some(d) = dec {
+        num.push('.');
+        num.push_str(d);
+    }
+    let f = num.parse::<f64>().ok().filter(|f| f.is_finite())?;
+    Some(if neg { -f } else { f })
 }
 
 #[cfg(test)]
@@ -639,8 +817,17 @@ mod tests {
         assert_eq!(coerce(&FieldType::Integer, &json!(12.5)), None);
     }
 
+    fn finite_or_none(ty: &FieldType, v: Option<Value>) {
+        if matches!(ty, FieldType::Number | FieldType::Integer)
+            && let Some(v) = v
+        {
+            assert!(v.as_f64().is_some_and(f64::is_finite), "{ty:?} -> {v:?}");
+        }
+    }
+
     #[test]
     fn coerce_never_panics_on_any_string() {
+        let huge = "9".repeat(1_000_000);
         let strings = [
             "",
             " ",
@@ -649,15 +836,25 @@ mod tests {
             "1,2,3",
             "-",
             "—",
+            "1e3",
             "1e999",
+            "-$3",
+            "1,5",
+            "1.5,",
             "NaN",
+            "nan",
             "inf",
+            "-inf",
+            "Infinity",
             "∞",
             "12,345",
             "1.299,00",
+            "١٢٣",
+            "１２３",
             "\u{0}\u{1}",
             "💸 1,2",
             ",,,,....",
+            huge.as_str(),
         ];
         let types = [
             FieldType::String,
@@ -670,8 +867,84 @@ mod tests {
         ];
         for s in strings {
             for ty in &types {
-                let _ = coerce(ty, &json!(s));
+                let out = coerce(ty, &json!(s));
+                finite_or_none(ty, out.clone());
+                if let (FieldType::Array(inner), Some(Value::Array(items))) = (ty, out) {
+                    items
+                        .into_iter()
+                        .for_each(|i| finite_or_none(inner, Some(i)));
+                }
             }
+        }
+        for s in ["1e3", "1e999", "NaN", "inf", "١٢٣", "１２３", huge.as_str()] {
+            assert_eq!(coerce(&FieldType::Number, &json!(s)), None, "{s:.20}");
+        }
+        assert_eq!(coerce(&FieldType::Number, &json!("-$3")), Some(json!(-3.0)));
+        assert_eq!(coerce(&FieldType::Number, &json!("1,5")), Some(json!(1.5)));
+        assert_eq!(coerce(&FieldType::Number, &json!("1.5,")), None);
+    }
+
+    #[test]
+    fn parse_number_table() {
+        let ok: &[(&str, f64)] = &[
+            ("$1,299.00", 1299.0),
+            ("1.299,00 €", 1299.0),
+            ("1 299,00", 1299.0),
+            ("12\u{a0}345", 12345.0),
+            ("12\u{2009}345,5", 12345.5),
+            ("1,299", 1299.0),
+            ("12,345", 12345.0),
+            ("1.299.000", 1_299_000.0),
+            ("1,299,000", 1_299_000.0),
+            ("1'299.50", 1299.5),
+            ("USD 12.50", 12.5),
+            ("12.50 EUR", 12.5),
+            ("€ 5", 5.0),
+            ("£7", 7.0),
+            ("-$3", -3.0),
+            ("$-3", -3.0),
+            ("+7", 7.0),
+            ("(12)", -12.0),
+            ("($1,200.50)", -1200.5),
+            ("1,5", 1.5),
+            ("1.5", 1.5),
+            ("2.71829", 2.71829),
+            ("  42  ", 42.0),
+        ];
+        for (s, want) in ok {
+            assert_eq!(parse_number(s), Some(*want), "{s:?}");
+        }
+        let bad = [
+            "",
+            "-",
+            "$",
+            "1e3",
+            "1E3",
+            "3 or 4",
+            "10 USD or 20 EUR",
+            "1 USD 2",
+            "1.2.3",
+            "1.299.00",
+            "1,2345",
+            "1234,567",
+            "12 34",
+            "1..2",
+            "1.5,",
+            ",5",
+            "(12",
+            "12)",
+            "(-12)",
+            "--3",
+            "1-2",
+            "3-",
+            "NaN",
+            "inf",
+            "free",
+            "$$5",
+            "١٢٣",
+        ];
+        for s in bad {
+            assert_eq!(parse_number(s), None, "{s:?}");
         }
     }
 
@@ -696,23 +969,191 @@ mod tests {
 
     #[test]
     fn ref_cycle_terminates() {
-        let schema = json!({
+        let parsed = ExtractSchema::parse(&json!({
             "type": "object",
             "properties": {"child": {"$ref": "#"}}
-        });
-        if let Ok(parsed) = ExtractSchema::parse(&schema) {
-            let fields = parsed.fields();
-            assert!(fields.iter().any(|f| f.path == ["child"]));
-            assert!(fields.len() <= MAX_SCHEMA_PROPERTIES);
-        }
+        }))
+        .unwrap();
+        assert!(parsed.fields().iter().any(|f| f.path == ["child"]));
+        assert!(parsed.fields().len() <= MAX_SCHEMA_PROPERTIES);
 
-        let cycle = json!({
+        let parsed = ExtractSchema::parse(&json!({
             "$defs": {"a": {"$ref": "#/$defs/b"}, "b": {"$ref": "#/$defs/a"}},
             "$ref": "#/$defs/a"
-        });
-        if let Ok(parsed) = ExtractSchema::parse(&cycle) {
-            assert!(parsed.fields().is_empty());
+        }))
+        .unwrap();
+        assert!(parsed.fields().is_empty());
+    }
+
+    #[test]
+    fn hostile_ref_cycles_do_not_overflow_the_stack() {
+        // Self-referential array: type_of_schema -> items -> $ref -> type_of_schema.
+        let parsed = ExtractSchema::parse(&json!({
+            "type": "object",
+            "properties": {"x": {"$ref": "#/$defs/a"}},
+            "$defs": {"a": {"type": "array", "items": {"$ref": "#/$defs/a"}}}
+        }))
+        .unwrap();
+        assert_eq!(parsed.fields().len(), 1);
+        assert!(matches!(parsed.fields()[0].ty, FieldType::Array(_)));
+
+        // Mutual array cycle.
+        let parsed = ExtractSchema::parse(&json!({
+            "type": "object",
+            "properties": {"x": {"$ref": "#/$defs/a"}},
+            "$defs": {
+                "a": {"type": "array", "items": {"$ref": "#/$defs/b"}},
+                "b": {"type": "array", "items": {"$ref": "#/$defs/a"}}
+            }
+        }))
+        .unwrap();
+        assert_eq!(parsed.fields().len(), 1);
+
+        // Array of itself via the root.
+        let parsed = ExtractSchema::parse(&json!({
+            "type": "array",
+            "items": {"$ref": "#"},
+            "properties": {"x": {"$ref": "#"}}
+        }))
+        .unwrap();
+        assert!(!parsed.fields().is_empty());
+
+        // A 200-hop ref chain.
+        let mut defs = Map::new();
+        for i in 0..200 {
+            defs.insert(
+                format!("c{i}"),
+                json!({"$ref": format!("#/$defs/c{}", i + 1)}),
+            );
         }
+        defs.insert("c200".into(), json!({"type": "string"}));
+        let parsed = ExtractSchema::parse(&json!({
+            "type": "object",
+            "properties": {"x": {"$ref": "#/$defs/c0"}},
+            "$defs": defs
+        }))
+        .unwrap();
+        assert_eq!(parsed.fields().len(), 1);
+    }
+
+    fn fan_out(levels: usize) -> Value {
+        let mut defs = Map::new();
+        for i in 0..levels {
+            let next = json!({"$ref": format!("#/$defs/d{}", i + 1)});
+            defs.insert(format!("d{i}"), json!({"allOf": [next.clone(), next]}));
+        }
+        defs.insert(format!("d{levels}"), json!({"type": "string"}));
+        json!({
+            "$defs": defs,
+            "type": "object",
+            "properties": {"x": {"$ref": "#/$defs/d0"}}
+        })
+    }
+
+    #[test]
+    fn exponential_ref_fan_out_is_rejected_quickly() {
+        for levels in [40, 300] {
+            let start = std::time::Instant::now();
+            let err = ExtractSchema::parse(&fan_out(levels)).unwrap_err();
+            assert_eq!(err, SchemaError::TooLarge, "levels {levels}");
+            assert!(start.elapsed().as_millis() < 100, "levels {levels}");
+        }
+        // A modest fan-out still compiles.
+        assert!(ExtractSchema::parse(&fan_out(5)).is_ok());
+    }
+
+    #[test]
+    fn recursive_tree_type_is_accepted() {
+        let schema = json!({
+            "$defs": {
+                "Node": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "children": {"type": "array", "items": {"$ref": "#/$defs/Node"}}
+                    },
+                    "required": ["name"]
+                },
+                "Tag": {"type": "string", "enum": ["a", "b"]},
+                "Meta": {"type": "object", "properties": {"tag": {"$ref": "#/$defs/Tag"}}}
+            },
+            "type": "object",
+            "properties": {
+                "tree": {"$ref": "#/$defs/Node"},
+                "meta": {"anyOf": [{"$ref": "#/$defs/Meta"}, {"type": "null"}]}
+            }
+        });
+        let parsed = ExtractSchema::parse(&schema).unwrap();
+        let paths: Vec<_> = parsed.fields().iter().map(|f| f.path.join(".")).collect();
+        assert!(paths.contains(&"tree.name".to_string()), "{paths:?}");
+        assert!(paths.contains(&"tree.children".to_string()), "{paths:?}");
+        assert!(paths.contains(&"meta.tag".to_string()), "{paths:?}");
+        assert!(
+            parsed
+                .validate(&json!({"tree": {"name": "a", "children": [{"name": "b"}]}}))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn validate_truncates_error_list() {
+        let parsed =
+            ExtractSchema::parse(&json!({"type": "array", "items": {"type": "string"}})).unwrap();
+        let errors = parsed.validate(&Value::Array((0..100).map(|i| json!(i)).collect()));
+        assert_eq!(errors.len(), MAX_VALIDATION_ERRORS);
+    }
+
+    #[test]
+    fn descriptions_survive_optional_and_ref() {
+        let parsed = ExtractSchema::parse(&json!({
+            "$defs": {"b": {"type": "string", "description": "inner"}},
+            "type": "object",
+            "properties": {
+                "a": {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "x"},
+                "b": {"$ref": "#/$defs/b", "description": "bd"},
+                "c": {"$ref": "#/$defs/b"}
+            }
+        }))
+        .unwrap();
+        let desc = |n: &str| {
+            parsed
+                .fields()
+                .iter()
+                .find(|f| f.path == [n])
+                .and_then(|f| f.description.clone())
+        };
+        assert_eq!(desc("a").as_deref(), Some("x"));
+        assert_eq!(desc("b").as_deref(), Some("bd"));
+        assert_eq!(desc("c").as_deref(), Some("inner"));
+    }
+
+    #[test]
+    fn property_limit_applies_through_refs() {
+        let def_props: Map<String, Value> = (0..20)
+            .map(|i| (format!("q{i}"), json!({"type": "string"})))
+            .collect();
+        let props: Map<String, Value> = (0..20)
+            .map(|i| (format!("p{i}"), json!({"$ref": "#/$defs/D"})))
+            .collect();
+        let schema = json!({
+            "$defs": {"D": {"type": "object", "properties": def_props}},
+            "type": "object",
+            "properties": props
+        });
+        assert_eq!(
+            ExtractSchema::parse(&schema).unwrap_err(),
+            SchemaError::TooManyProperties
+        );
+    }
+
+    #[test]
+    fn pointer_decodes_percent_and_tilde() {
+        let root = json!({"$defs": {"a b": {"x": 1}, "a/b": {"x": 2}, "a~b": {"x": 3}}});
+        assert_eq!(pointer(&root, "#/$defs/a%20b/x"), Some(&json!(1)));
+        assert_eq!(pointer(&root, "#/$defs/a~1b/x"), Some(&json!(2)));
+        assert_eq!(pointer(&root, "#/$defs/a~0b/x"), Some(&json!(3)));
+        assert_eq!(pointer(&root, "#/$defs/a%2"), None);
+        assert_eq!(pointer(&root, "#/$defs/a%+f"), None);
     }
 
     #[test]
