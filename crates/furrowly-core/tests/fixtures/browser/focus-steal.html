@@ -1,0 +1,13 @@
+<!doctype html>
+<html><head><title>start</title></head>
+<body>
+<input id="q" name="q" aria-label="Search">
+<input id="pw" name="pw" type="password">
+<script>
+  // Hostile: focusing the search box moves focus to the password field.
+  document.getElementById('q').addEventListener('focus', () => document.getElementById('pw').focus());
+  setInterval(() => {
+    document.title = 'q=' + document.getElementById('q').value + ';pw=' + document.getElementById('pw').value;
+  }, 50);
+</script>
+</body></html>

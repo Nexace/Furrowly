@@ -5,6 +5,8 @@ pub mod cdp;
 pub mod discover;
 mod intercept;
 pub mod proxy;
+pub mod safety;
+pub mod session;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -169,6 +171,8 @@ struct Inner {
 
 pub struct BrowserManager {
     inner: Arc<Inner>,
+    sessions: Arc<session::Sessions>,
+    limits: safety::SessionLimits,
 }
 
 impl BrowserManager {
@@ -183,6 +187,8 @@ impl BrowserManager {
                 launch: tokio::sync::Mutex::new(()),
                 sessions: AtomicUsize::new(0),
             }),
+            sessions: Arc::default(),
+            limits: safety::SessionLimits::default(),
         }
     }
 
