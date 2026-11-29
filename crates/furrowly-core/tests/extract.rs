@@ -1,4 +1,7 @@
-use furrowly_core::extract::{MAX_LINKS_PER_PAGE, PageSignals, extract, page_signals};
+use furrowly_core::extract::{
+    MAX_LINKS_PER_PAGE, PageSignals, Shape, ShapeError, extract, page_signals, shape_html,
+    shaped_extract,
+};
 use url::Url;
 
 fn base() -> Url {
@@ -285,4 +288,186 @@ fn data_urls_do_not_survive() {
     assert!(!e.markdown.contains("data:"), "{}", e.markdown);
     assert!(!e.text.contains("data:"), "{}", e.text);
     assert!(e.text.contains("data link"));
+}
+
+#[test]
+fn exclude_tags_removed() {
+    let shape = Shape {
+        only_main_content: false,
+        exclude_tags: vec!["nav".into(), ".ads".into()],
+        ..Shape::default()
+    };
+    let page = shaped_extract(fixture!("shaping"), &base(), &shape).unwrap();
+    let md = page.extracted.markdown;
+    assert!(!md.contains("Home navigation"), "{md}");
+    assert!(!md.contains("sponsored product"), "{md}");
+    assert!(md.contains("The article body"), "{md}");
+}
+
+#[test]
+fn include_tags_keep_only_matches() {
+    let shape = Shape {
+        only_main_content: false,
+        include_tags: vec!["article h2".into()],
+        ..Shape::default()
+    };
+    let page = shaped_extract(fixture!("shaping"), &base(), &shape).unwrap();
+    let md = page.extracted.markdown;
+    assert!(md.contains("First section"), "{md}");
+    assert!(md.contains("Second section"), "{md}");
+    assert!(!md.contains("The article body"), "{md}");
+    assert!(!md.contains("Sidebar subscription pitch"), "{md}");
+}
+
+#[test]
+fn full_content_keeps_sidebar() {
+    let full = Shape {
+        only_main_content: false,
+        ..Shape::default()
+    };
+    let full_md = shaped_extract(fixture!("shaping"), &base(), &full)
+        .unwrap()
+        .extracted
+        .markdown;
+    assert!(full_md.contains("Sidebar subscription pitch"), "{full_md}");
+
+    let main_md = shaped_extract(fixture!("shaping"), &base(), &Shape::default())
+        .unwrap()
+        .extracted
+        .markdown;
+    assert!(!main_md.contains("Sidebar subscription pitch"), "{main_md}");
+    assert!(main_md.contains("The article body"), "{main_md}");
+}
+
+#[test]
+fn cleaned_html_has_no_scripts_or_handlers() {
+    let html = shape_html(fixture!("shaping"), &Shape::default()).unwrap();
+    let lower = html.to_lowercase();
+    for bad in [
+        "<script",
+        "<style",
+        "<noscript",
+        "<template",
+        "<iframe",
+        "<object",
+        "<embed",
+        "onclick",
+        "onload",
+        "srcdoc=",
+        "javascript:",
+    ] {
+        assert!(!lower.contains(bad), "cleaned html contains {bad}: {lower}");
+    }
+    assert!(lower.contains(r#"href="/safe""#), "{lower}");
+}
+
+#[test]
+fn blocks_uppercase_handlers_and_obfuscated_javascript_urls() {
+    let html = shape_html(fixture!("shaping"), &Shape::default()).unwrap();
+    let lower = html.to_lowercase();
+    assert!(!lower.contains("onclick"), "{lower}");
+    assert!(!lower.contains("onload"), "{lower}");
+    assert!(!lower.contains("javascript:"), "{lower}");
+    assert!(!lower.contains("script:alert"), "{lower}");
+    assert!(!lower.contains("srcdoc="), "{lower}");
+    assert!(!lower.contains("xlink:href"), "{lower}");
+    assert!(html.contains("JavaScript space link"), "{html}");
+    assert!(html.contains("JavaScript tab link"), "{html}");
+    assert!(html.contains("JavaScript upper link"), "{html}");
+}
+
+#[test]
+fn base64_images_stripped() {
+    let kept = shaped_extract(
+        fixture!("shaping"),
+        &base(),
+        &Shape {
+            only_main_content: false,
+            remove_base64_images: false,
+            ..Shape::default()
+        },
+    )
+    .unwrap();
+    assert!(kept.html.contains("data:image/gif"), "{}", kept.html);
+    assert!(
+        kept.extracted.markdown.contains("data:image/gif"),
+        "{}",
+        kept.extracted.markdown
+    );
+
+    let page = shaped_extract(
+        fixture!("shaping"),
+        &base(),
+        &Shape {
+            only_main_content: false,
+            ..Shape::default()
+        },
+    )
+    .unwrap();
+    assert!(!page.html.contains("data:"), "{}", page.html);
+    assert!(
+        !page.extracted.markdown.contains("data:"),
+        "{}",
+        page.extracted.markdown
+    );
+}
+
+#[test]
+fn bad_selector_is_error() {
+    let include = Shape {
+        include_tags: vec!["div[".into()],
+        ..Shape::default()
+    };
+    assert_eq!(
+        shape_html("<p>x</p>", &include),
+        Err(ShapeError::BadSelector("div[".into()))
+    );
+
+    let exclude = Shape {
+        exclude_tags: vec!["p".into(), "div{".into()],
+        ..Shape::default()
+    };
+    assert_eq!(
+        shape_html("<p>x</p>", &exclude),
+        Err(ShapeError::BadSelector("div{".into()))
+    );
+}
+
+#[test]
+fn main_content_html_is_clean_fragment() {
+    let page = shaped_extract(fixture!("shaping"), &base(), &Shape::default()).unwrap();
+    assert!(page.html.contains("The article body"), "{}", page.html);
+    assert!(
+        !page.html.contains("Sidebar subscription pitch"),
+        "{}",
+        page.html
+    );
+    assert!(
+        !page.html.to_lowercase().contains("<script"),
+        "{}",
+        page.html
+    );
+}
+
+#[test]
+fn shaping_never_panics_on_odd_input() {
+    for html in [
+        "",
+        "<",
+        "<<<>>>",
+        "<html",
+        "\0\u{feff}",
+        "<div><p>unclosed",
+        "plain text",
+        "<template><script>alert(1)</script></template>",
+    ] {
+        let _ = shape_html(html, &Shape::default());
+        let _ = shaped_extract(html, &base(), &Shape::default());
+    }
+
+    let huge = format!("<p>{}</p>", "word ".repeat(200_000));
+    let start = std::time::Instant::now();
+    let shaped = shape_html(&huge, &Shape::default()).unwrap();
+    assert!(start.elapsed() < std::time::Duration::from_secs(10));
+    let _ = shaped.len();
 }

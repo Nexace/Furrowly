@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime};
-use dom_query::Document;
+use dom_query::{Document, Matcher};
 use dom_smoothie::Readability;
 use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
@@ -43,8 +43,46 @@ pub struct PageSignals {
     pub description: Option<String>,
 }
 
+/// How much of a page to keep and clean.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Shape {
+    pub only_main_content: bool,
+    pub include_tags: Vec<String>,
+    pub exclude_tags: Vec<String>,
+    pub remove_base64_images: bool,
+}
+
+impl Default for Shape {
+    fn default() -> Self {
+        Self {
+            only_main_content: true,
+            include_tags: Vec::new(),
+            exclude_tags: Vec::new(),
+            remove_base64_images: true,
+        }
+    }
+}
+
+/// Why shaping a page failed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ShapeError {
+    #[error("invalid CSS selector: {0}")]
+    BadSelector(String),
+}
+
+/// Extracted content and the cleaned HTML it came from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShapedPage {
+    pub extracted: Extracted,
+    pub html: String,
+}
+
 /// Most links taken from one page.
 pub const MAX_LINKS_PER_PAGE: usize = 500;
+
+/// Elements removed by [`shape_html`] together with their content.
+const SHAPED_DROP: &str = "script, style, noscript, template, iframe, object, embed";
 
 /// Elements removed with their content: executable, embedded or non-content.
 const DROP: &str = "script, style, iframe, frame, frameset, object, embed, applet, noscript, \
@@ -53,6 +91,11 @@ const DROP: &str = "script, style, iframe, frame, frameset, object, embed, apple
 /// Extract the main content of `html`; relative links resolve against `base`.
 /// Never panics and never fails: unparseable or empty pages give empty output.
 pub fn extract(html: &str, base: &Url) -> Extracted {
+    extract_article(html, base).0
+}
+
+/// Main content and its sanitized HTML, computed in one pass.
+fn extract_article(html: &str, base: &Url) -> (Extracted, String) {
     let article = Readability::new(html, Some(base.as_str()), None)
         .and_then(|mut r| r.parse())
         .ok()
@@ -66,23 +109,139 @@ pub fn extract(html: &str, base: &Url) -> Extracted {
         ),
     };
 
-    let markdown = to_markdown(&sanitize(&content, base));
+    let content = sanitize(&content, base);
+    let markdown = to_markdown(&content);
     let text = strip_markdown(&markdown);
+    let extracted = Extracted {
+        title: page_title(html, base, title),
+        markdown,
+        text,
+    };
+    (extracted, content)
+}
+
+/// First non-empty of the Readability title, `<title>` and `<h1>`, else the host.
+fn page_title(html: &str, base: &Url, readability_title: String) -> String {
     let doc = Document::from(html);
-    let title = [
-        title,
+    [
+        readability_title,
         doc.select("title").text().to_string(),
         doc.select("h1").first().text().to_string(),
     ]
     .iter()
     .map(|t| t.split_whitespace().collect::<Vec<_>>().join(" "))
     .find(|t| !t.is_empty())
-    .unwrap_or_else(|| base.host_str().unwrap_or(base.as_str()).to_owned());
-    Extracted {
-        title,
+    .unwrap_or_else(|| base.host_str().unwrap_or(base.as_str()).to_owned())
+}
+
+/// Clean `html` for API clients: drop [`SHAPED_DROP`] elements, `exclude_tags`
+/// matches and, when `include_tags` is set, everything that does not match it.
+/// Event handlers, `srcdoc` and `javascript:` URLs are always removed, and so
+/// are `data:` image sources when `remove_base64_images` is set.
+pub fn shape_html(html: &str, shape: &Shape) -> Result<String, ShapeError> {
+    let exclude = matcher(&shape.exclude_tags)?;
+    let include = matcher(&shape.include_tags)?;
+    let doc = Document::from(html);
+    if let Some(exclude) = &exclude {
+        doc.select_matcher(exclude).remove();
+    }
+    let doc = match include {
+        Some(include) => {
+            let mut body = String::new();
+            for node in doc.select_matcher(&include).nodes() {
+                body.push_str(&node.html());
+            }
+            Document::from(format!("<html><body>{body}</body></html>"))
+        }
+        None => doc,
+    };
+    doc.select(SHAPED_DROP).remove();
+    scrub_attrs(&doc, shape.remove_base64_images);
+    Ok(doc.html().to_string())
+}
+
+/// Parse a tag list as one selector list, reporting the selector that is invalid.
+fn matcher(tags: &[String]) -> Result<Option<Matcher>, ShapeError> {
+    if tags.is_empty() {
+        return Ok(None);
+    }
+    let joined = tags.join(",");
+    match Matcher::new(&joined) {
+        Ok(matcher) => Ok(Some(matcher)),
+        Err(_) => Err(ShapeError::BadSelector(
+            tags.iter()
+                .find(|tag| Matcher::new(tag).is_err())
+                .cloned()
+                .unwrap_or(joined),
+        )),
+    }
+}
+
+/// Remove event handlers, `srcdoc`, unsafe URL attributes and, if asked,
+/// `data:` image sources.
+fn scrub_attrs(doc: &Document, remove_base64_images: bool) {
+    for node in doc.select("*").nodes() {
+        for attr in node.attrs() {
+            let name: &str = &attr.name.local;
+            let lower = name.to_ascii_lowercase();
+            let unsafe_url = matches!(
+                lower.as_str(),
+                "href" | "src" | "action" | "formaction" | "xlink:href"
+            ) && is_script_url(&attr.value);
+            let base64 = remove_base64_images
+                && (lower == "src" || lower == "xlink:href")
+                && is_data_url(&attr.value);
+            if lower.starts_with("on") || lower == "srcdoc" || unsafe_url || base64 {
+                node.remove_attr(name);
+            }
+        }
+    }
+}
+
+/// Whether a URL value uses a script scheme, ignoring case, leading whitespace
+/// and control characters, and tabs or newlines inside the scheme.
+fn is_script_url(value: &str) -> bool {
+    let cleaned: String = value
+        .trim_start_matches(|c: char| c.is_ascii_whitespace() || c.is_ascii_control())
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    let scheme = cleaned.split(':').next().unwrap_or_default();
+    scheme.eq_ignore_ascii_case("javascript") || scheme.eq_ignore_ascii_case("vbscript")
+}
+
+/// Whether a URL value is a `data:` URL, ignoring case and leading whitespace.
+fn is_data_url(value: &str) -> bool {
+    value
+        .trim_start()
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+}
+
+/// Shape `html` and extract it: main content when asked, the whole body
+/// otherwise. `html` of the result is always the cleaned HTML.
+pub fn shaped_extract(html: &str, base: &Url, shape: &Shape) -> Result<ShapedPage, ShapeError> {
+    let shaped = shape_html(html, shape)?;
+    if shape.only_main_content {
+        let (extracted, html) = extract_article(&shaped, base);
+        return Ok(ShapedPage { extracted, html });
+    }
+
+    let body = Document::from(shaped.as_str())
+        .select("body")
+        .inner_html()
+        .to_string();
+    let markdown = to_markdown(&body);
+    let text = strip_markdown(&markdown);
+    let extracted = Extracted {
+        title: page_title(&shaped, base, String::new()),
         markdown,
         text,
-    }
+    };
+    Ok(ShapedPage {
+        extracted,
+        html: shaped,
+    })
 }
 
 /// Crawl signals of `html`; relative URLs resolve against `base`.
