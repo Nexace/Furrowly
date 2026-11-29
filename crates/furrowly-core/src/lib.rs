@@ -19,6 +19,7 @@ pub mod governor;
 pub mod imports;
 pub mod jobs;
 pub mod local;
+pub mod map;
 pub mod merge;
 pub mod pack;
 pub mod pdf;

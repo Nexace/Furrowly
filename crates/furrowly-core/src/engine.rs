@@ -263,7 +263,7 @@ pub struct Engine {
     pub(crate) robots: Arc<RobotsCache>,
     pub(crate) store: Arc<Mutex<Store>>,
     chain: ProviderChain,
-    workers: Arc<WorkerPool>,
+    pub(crate) workers: Arc<WorkerPool>,
     power: Arc<dyn PowerProbe>,
     pub(crate) clock: Arc<dyn Clock>,
     allow_in_process_pdf: bool,
