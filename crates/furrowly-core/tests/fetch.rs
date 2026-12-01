@@ -1,6 +1,9 @@
 use std::time::Duration;
 
-use furrowly_core::fetch::{FetchError, FetchLimits, Fetcher};
+use furrowly_core::fetch::{
+    Accept, Body, FEED_MAX_BYTES, FetchError, FetchLimits, FetchOptions, FetchOutcome, Fetcher,
+    PDF_MAX_BYTES, RawPage, Validators,
+};
 use url::Url;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -49,7 +52,7 @@ async fn rejects_oversize_body() {
     let body = vec![b'a'; 6 * 1024 * 1024];
     let server = serve(ResponseTemplate::new(200).set_body_raw(body, "text/html")).await;
     let err = test_fetcher().fetch(&url(&server, "/")).await.unwrap_err();
-    assert!(matches!(err, FetchError::TooLarge), "{err:?}");
+    assert!(matches!(err, FetchError::TooLarge { .. }), "{err:?}");
 }
 
 #[tokio::test]
@@ -79,7 +82,7 @@ async fn rejects_oversize_chunked_body_without_content_length() {
     .expect("fetcher");
     let target = Url::parse(&format!("http://{addr}/")).expect("url");
     let err = fetcher.fetch(&target).await.unwrap_err();
-    assert!(matches!(err, FetchError::TooLarge), "{err:?}");
+    assert!(matches!(err, FetchError::TooLarge { .. }), "{err:?}");
 }
 
 #[tokio::test]
@@ -336,4 +339,510 @@ fn default_limits() {
     assert_eq!(l.max_bytes, 5 * 1024 * 1024);
     assert_eq!(l.max_redirects, 5);
     assert!(!l.allow_private);
+}
+
+// ---- Fetcher v2 ----
+
+fn feed_opts() -> FetchOptions {
+    FetchOptions {
+        accept: Accept::Feed,
+        ..FetchOptions::default()
+    }
+}
+
+async fn fetched(f: &Fetcher, u: &Url, opts: &FetchOptions) -> RawPage {
+    match f.fetch_with(u, opts).await.expect("fetch_with") {
+        FetchOutcome::Fetched(p) => p,
+        other => panic!("expected Fetched, got {other:?}"),
+    }
+}
+
+fn gzip(data: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    enc.write_all(data).expect("gzip");
+    enc.finish().expect("finish")
+}
+
+#[tokio::test]
+async fn conditional_request_maps_304() {
+    let server = serve(ResponseTemplate::new(304)).await;
+    let opts = FetchOptions {
+        validators: Validators {
+            etag: Some("\"abc\"".into()),
+            last_modified: Some("Wed, 01 Jan 2025 00:00:00 GMT".into()),
+        },
+        ..FetchOptions::default()
+    };
+    let out = test_fetcher()
+        .fetch_with(&url(&server, "/p"), &opts)
+        .await
+        .expect("fetch_with");
+    let FetchOutcome::NotModified {
+        final_url,
+        validators,
+        fetched_at,
+    } = out
+    else {
+        panic!("expected NotModified");
+    };
+    assert_eq!(final_url, url(&server, "/p"));
+    assert_eq!(validators, opts.validators);
+    assert!(fetched_at > 1_700_000_000);
+    let req = &server.received_requests().await.expect("recorded")[0];
+    assert_eq!(req.headers.get("if-none-match").expect("inm"), "\"abc\"");
+    assert_eq!(
+        req.headers.get("if-modified-since").expect("ims"),
+        "Wed, 01 Jan 2025 00:00:00 GMT"
+    );
+}
+
+#[tokio::test]
+async fn unsolicited_304_is_an_http_error() {
+    let server = serve(ResponseTemplate::new(304)).await;
+    let err = test_fetcher()
+        .fetch_with(&url(&server, "/"), &FetchOptions::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, FetchError::Http(304)), "{err:?}");
+}
+
+#[tokio::test]
+async fn returns_response_validators() {
+    let server = serve(
+        ResponseTemplate::new(200)
+            .insert_header("etag", "\"v1\"")
+            .insert_header("last-modified", "Wed, 01 Jan 2025 00:00:00 GMT")
+            .set_body_raw("<html>x</html>", "text/html"),
+    )
+    .await;
+    let page = fetched(
+        &test_fetcher(),
+        &url(&server, "/"),
+        &FetchOptions::default(),
+    )
+    .await;
+    assert_eq!(page.validators.etag.as_deref(), Some("\"v1\""));
+    assert_eq!(
+        page.validators.last_modified.as_deref(),
+        Some("Wed, 01 Jan 2025 00:00:00 GMT")
+    );
+    assert!(matches!(page.body, Body::Html(ref h) if h == "<html>x</html>"));
+    assert_eq!(page.bytes_read, 14);
+}
+
+#[tokio::test]
+async fn pdf_body_is_bytes() {
+    let pdf = b"%PDF-1.4 hello".to_vec();
+    let server =
+        serve(ResponseTemplate::new(200).set_body_raw(pdf.clone(), "application/pdf")).await;
+    let page = fetched(
+        &test_fetcher(),
+        &url(&server, "/a.pdf"),
+        &FetchOptions::default(),
+    )
+    .await;
+    assert!(matches!(page.body, Body::Pdf(ref b) if *b == pdf));
+    assert_eq!(page.bytes_read, pdf.len() as u64);
+    assert_eq!(page.content_type, "application/pdf");
+}
+
+#[tokio::test]
+async fn sniffs_pdf_magic() {
+    let server = serve(
+        ResponseTemplate::new(200).set_body_raw(b"%PDF-1.7 x".to_vec(), "application/octet-stream"),
+    )
+    .await;
+    let page = fetched(
+        &test_fetcher(),
+        &url(&server, "/dl"),
+        &FetchOptions::default(),
+    )
+    .await;
+    assert!(matches!(page.body, Body::Pdf(_)));
+
+    let other = serve(
+        ResponseTemplate::new(200)
+            .set_body_raw(b"MZ not a pdf".to_vec(), "application/octet-stream"),
+    )
+    .await;
+    let err = test_fetcher()
+        .fetch_with(&url(&other, "/dl"), &FetchOptions::default())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, FetchError::Interrupted { cause, .. }
+            if matches!(&**cause, FetchError::UnsupportedType(t) if t == "application/octet-stream")),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn pdf_over_cap_is_too_large() {
+    let body = vec![b'a'; PDF_MAX_BYTES + 1];
+    let server = serve(ResponseTemplate::new(200).set_body_raw(body, "application/pdf")).await;
+    let err = test_fetcher()
+        .fetch_with(&url(&server, "/"), &FetchOptions::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, FetchError::TooLarge { .. }), "{err:?}");
+}
+
+#[tokio::test]
+async fn feed_accept_returns_xml_and_page_accept_rejects_it() {
+    let server = serve(
+        ResponseTemplate::new(200).set_body_raw("<rss version=\"2.0\"/>", "application/rss+xml"),
+    )
+    .await;
+    let u = url(&server, "/feed");
+    let page = fetched(&test_fetcher(), &u, &feed_opts()).await;
+    assert!(matches!(page.body, Body::Xml(ref b) if b == b"<rss version=\"2.0\"/>"));
+
+    let err = test_fetcher()
+        .fetch_with(&u, &FetchOptions::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(&err, FetchError::UnsupportedType(t) if t == "application/rss+xml"));
+
+    // and the reverse: a feed fetch refuses HTML
+    let html = serve(ResponseTemplate::new(200).set_body_raw("<html/>", "text/html")).await;
+    let err = test_fetcher()
+        .fetch_with(&url(&html, "/"), &feed_opts())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, FetchError::UnsupportedType(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn per_call_max_bytes_wins() {
+    let server =
+        serve(ResponseTemplate::new(200).set_body_raw(vec![b'a'; 2000], "text/html")).await;
+    let opts = FetchOptions {
+        max_bytes: Some(1000),
+        ..FetchOptions::default()
+    };
+    // Cap below the type's normal one: allowance exhaustion, not a URL failure.
+    let err = test_fetcher()
+        .fetch_with(&url(&server, "/"), &opts)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, FetchError::AllowanceExhausted { .. }),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn streamed_overrun_reports_bytes_read() {
+    // Chunked with no Content-Length, so the cap trips mid-stream.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let Ok((mut sock, _)) = listener.accept() else {
+            return;
+        };
+        let mut buf = [0u8; 1024];
+        let _ = sock.read(&mut buf);
+        let _ = sock.write_all(
+            b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ntransfer-encoding: chunked\r\n\r\n",
+        );
+        let chunk = format!("{:x}\r\n{}\r\n", 600, "y".repeat(600));
+        for _ in 0..4 {
+            if sock.write_all(chunk.as_bytes()).is_err() {
+                return;
+            }
+        }
+        let _ = sock.write_all(b"0\r\n\r\n");
+    });
+    let target = Url::parse(&format!("http://{addr}/")).expect("url");
+    let opts = FetchOptions {
+        max_bytes: Some(1000),
+        ..FetchOptions::default()
+    };
+    let err = test_fetcher().fetch_with(&target, &opts).await.unwrap_err();
+    // The second 600-byte chunk crosses the 1,000-byte cap: 1,200 bytes were read.
+    assert!(
+        matches!(err, FetchError::AllowanceExhausted { bytes_read: 1200 }),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn max_bytes_above_normal_cap_is_plain_too_large() {
+    let server =
+        serve(ResponseTemplate::new(200).set_body_raw(vec![b'a'; 6 << 20], "text/html")).await;
+    let opts = FetchOptions {
+        max_bytes: Some(100 << 20),
+        ..FetchOptions::default()
+    };
+    let err = test_fetcher()
+        .fetch_with(&url(&server, "/"), &opts)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, FetchError::TooLarge { .. }), "{err:?}");
+}
+
+#[tokio::test]
+async fn identity_feed_over_wire_cap_is_too_large() {
+    let body = vec![b' '; FEED_MAX_BYTES + 1];
+    let server = serve(ResponseTemplate::new(200).set_body_raw(body, "application/xml")).await;
+    let err = test_fetcher()
+        .fetch_with(&url(&server, "/sitemap.xml"), &feed_opts())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, FetchError::TooLarge { .. }), "{err:?}");
+}
+
+#[tokio::test]
+async fn gzip_encoded_feed_may_decode_past_wire_cap_but_not_past_50_mib() {
+    let ok = vec![b' '; 12 << 20];
+    let server = serve(
+        ResponseTemplate::new(200)
+            .insert_header("content-encoding", "gzip")
+            .set_body_raw(gzip(&ok), "application/xml"),
+    )
+    .await;
+    let page = fetched(&test_fetcher(), &url(&server, "/s.xml"), &feed_opts()).await;
+    assert_eq!(page.bytes_read, 12 << 20);
+
+    let bomb = vec![b' '; (50 << 20) + 1];
+    let server = serve(
+        ResponseTemplate::new(200)
+            .insert_header("content-encoding", "gzip")
+            .set_body_raw(gzip(&bomb), "application/xml"),
+    )
+    .await;
+    let err = test_fetcher()
+        .fetch_with(&url(&server, "/s.xml"), &feed_opts())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, FetchError::TooLarge { .. }), "{err:?}");
+}
+
+#[tokio::test]
+async fn rate_limited_with_retry_after() {
+    let server = serve(ResponseTemplate::new(429).insert_header("retry-after", "120")).await;
+    let err = test_fetcher()
+        .fetch_with(&url(&server, "/"), &FetchOptions::default())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, FetchError::RateLimited { retry_after: Some(d) } if d == Duration::from_secs(120)),
+        "{err:?}"
+    );
+
+    let when = httpdate::fmt_http_date(std::time::SystemTime::now() + Duration::from_secs(120));
+    let server =
+        serve(ResponseTemplate::new(503).insert_header("retry-after", when.as_str())).await;
+    let err = test_fetcher()
+        .fetch_with(&url(&server, "/"), &FetchOptions::default())
+        .await
+        .unwrap_err();
+    match err {
+        FetchError::RateLimited {
+            retry_after: Some(d),
+        } => assert!((100..=120).contains(&d.as_secs()), "{d:?}"),
+        other => panic!("{other:?}"),
+    }
+
+    // Phase 1 `fetch` yields the same variant.
+    let server = serve(ResponseTemplate::new(503)).await;
+    let err = test_fetcher().fetch(&url(&server, "/")).await.unwrap_err();
+    assert!(
+        matches!(err, FetchError::RateLimited { retry_after: None }),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn gzip_response_decoded() {
+    let html = "<html><body>zipped</body></html>";
+    let server = serve(
+        ResponseTemplate::new(200)
+            .insert_header("content-encoding", "gzip")
+            .set_body_raw(gzip(html.as_bytes()), "text/html"),
+    )
+    .await;
+    let page = fetched(
+        &test_fetcher(),
+        &url(&server, "/"),
+        &FetchOptions::default(),
+    )
+    .await;
+    assert!(matches!(page.body, Body::Html(ref h) if h == html));
+    assert_eq!(page.bytes_read, html.len() as u64);
+    let req = &server.received_requests().await.expect("recorded")[0];
+    let ae = req
+        .headers
+        .get("accept-encoding")
+        .expect("ae")
+        .to_str()
+        .expect("ascii");
+    assert!(ae.contains("gzip") && ae.contains("br"), "{ae}");
+}
+
+#[tokio::test]
+async fn ssrf_guard_applies_to_fetch_with() {
+    let fetcher = Fetcher::new(FetchLimits::default()).expect("fetcher");
+    for u in [
+        "http://127.0.0.1:1/",
+        "http://169.254.169.254/",
+        "http://localhost:1/",
+    ] {
+        for accept in [Accept::Page, Accept::Feed] {
+            let opts = FetchOptions {
+                accept,
+                ..FetchOptions::default()
+            };
+            let err = fetcher
+                .fetch_with(&Url::parse(u).expect("url"), &opts)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, FetchError::Blocked(_)), "{u}: {err:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn phase1_fetch_unchanged_for_pdf() {
+    let server =
+        serve(ResponseTemplate::new(200).set_body_raw(b"%PDF-1.4".to_vec(), "application/pdf"))
+            .await;
+    let err = test_fetcher().fetch(&url(&server, "/")).await.unwrap_err();
+    assert!(
+        matches!(&err, FetchError::UnsupportedType(t) if t == "application/pdf"),
+        "{err:?}"
+    );
+}
+
+// ---- Fetcher v2 fix round 1 ----
+
+/// Raw server: sends a 1,000-byte declared body, delivers `sent` bytes, then closes (or stalls).
+fn partial_body_server(sent: usize, stall: bool) -> Url {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let Ok((mut sock, _)) = listener.accept() else {
+            return;
+        };
+        let mut buf = [0u8; 1024];
+        let _ = sock.read(&mut buf);
+        let head = "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: 1000\r\n\r\n";
+        let _ = sock.write_all(head.as_bytes());
+        let _ = sock.write_all(&vec![b'x'; sent]);
+        let _ = sock.flush();
+        if stall {
+            std::thread::sleep(Duration::from_secs(3));
+        }
+    });
+    Url::parse(&format!("http://{addr}/")).expect("url")
+}
+
+#[tokio::test]
+async fn mid_body_failures_report_bytes_read() {
+    let target = partial_body_server(300, false);
+    let err = test_fetcher()
+        .fetch_with(&target, &FetchOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(err.bytes_read(), 300, "{err:?}");
+    assert!(
+        matches!(&err, FetchError::Interrupted { cause, .. } if matches!(**cause, FetchError::Network(_))),
+        "{err:?}"
+    );
+
+    let target = partial_body_server(300, true);
+    let fetcher = Fetcher::new(FetchLimits {
+        allow_private: true,
+        timeout: Duration::from_millis(500),
+        ..FetchLimits::default()
+    })
+    .expect("fetcher");
+    let err = fetcher
+        .fetch_with(&target, &FetchOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(err.bytes_read(), 300, "{err:?}");
+    assert!(
+        matches!(&err, FetchError::Interrupted { cause, .. } if matches!(**cause, FetchError::Timeout)),
+        "{err:?}"
+    );
+
+    // Phase 1 `fetch` keeps the plain error shape.
+    let target = partial_body_server(300, true);
+    let err = fetcher.fetch(&target).await.unwrap_err();
+    assert!(matches!(err, FetchError::Timeout), "{err:?}");
+}
+
+#[tokio::test]
+async fn sniff_rejection_reports_bytes_read() {
+    let server = serve(
+        ResponseTemplate::new(200)
+            .set_body_raw(b"MZ not a pdf".to_vec(), "application/octet-stream"),
+    )
+    .await;
+    let err = test_fetcher()
+        .fetch_with(&url(&server, "/"), &FetchOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(err.bytes_read(), 12, "{err:?}");
+    assert!(
+        matches!(&err, FetchError::Interrupted { cause, .. } if matches!(**cause, FetchError::UnsupportedType(_))),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn cross_origin_304_is_an_http_error() {
+    let target = serve(ResponseTemplate::new(304)).await;
+    let redirector =
+        serve(ResponseTemplate::new(302).insert_header("location", url(&target, "/x").as_str()))
+            .await;
+    let opts = FetchOptions {
+        validators: Validators {
+            etag: Some("\"abc\"".into()),
+            last_modified: None,
+        },
+        ..FetchOptions::default()
+    };
+    let err = test_fetcher()
+        .fetch_with(&url(&redirector, "/"), &opts)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, FetchError::Http(304)), "{err:?}");
+}
+
+#[tokio::test]
+async fn unsendable_validators_do_not_make_a_304_conditional() {
+    let server = serve(ResponseTemplate::new(304)).await;
+    let opts = FetchOptions {
+        validators: Validators {
+            etag: Some("bad\nvalue".into()),
+            last_modified: None,
+        },
+        ..FetchOptions::default()
+    };
+    let err = test_fetcher()
+        .fetch_with(&url(&server, "/"), &opts)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, FetchError::Http(304)), "{err:?}");
+}
+
+#[tokio::test]
+async fn retry_after_is_clamped_to_a_day() {
+    let server = serve(
+        ResponseTemplate::new(429).insert_header("retry-after", u64::MAX.to_string().as_str()),
+    )
+    .await;
+    let err = test_fetcher()
+        .fetch_with(&url(&server, "/"), &FetchOptions::default())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, FetchError::RateLimited { retry_after: Some(d) } if d == Duration::from_secs(24 * 3600)),
+        "{err:?}"
+    );
 }

@@ -1,4 +1,4 @@
-use furrowly_core::extract::extract;
+use furrowly_core::extract::{MAX_LINKS_PER_PAGE, extract, page_signals};
 use url::Url;
 
 fn base() -> Url {
@@ -124,6 +124,74 @@ fn deeply_nested_brackets_are_fast_and_do_not_panic() {
         assert!(start.elapsed() < std::time::Duration::from_secs(10));
         let _ = e.text.len();
     }
+}
+
+#[test]
+fn links_resolved_canonical_deduped() {
+    let signals = page_signals(fixture!("signals"), &base());
+    let links: Vec<&str> = signals.links.iter().map(Url::as_str).collect();
+    assert_eq!(
+        links,
+        [
+            "https://example.com/docs/next",
+            "https://example.com/docs/overview",
+            "https://example.com/changelog",
+            "https://other.example.org/guide",
+        ]
+    );
+}
+
+#[test]
+fn skips_nofollow_and_non_http_links() {
+    let signals = page_signals(fixture!("signals"), &base());
+    let links: Vec<&str> = signals.links.iter().map(Url::as_str).collect();
+    assert!(
+        !links.iter().any(|link| {
+            link.contains("/private")
+                || link.starts_with("mailto:")
+                || link.starts_with("javascript:")
+        }),
+        "{links:?}"
+    );
+}
+
+#[test]
+fn meta_robots_noindex_nofollow() {
+    let signals = page_signals(fixture!("noindex"), &base());
+    assert!(signals.noindex);
+    assert!(signals.nofollow);
+    assert!(signals.links.is_empty());
+}
+
+#[test]
+fn canonical_and_feed_autodiscovery() {
+    let signals = page_signals(fixture!("signals"), &base());
+    assert_eq!(
+        signals.canonical.as_ref().map(Url::as_str),
+        Some("https://example.com/docs/start")
+    );
+    let feeds: Vec<&str> = signals.feeds.iter().map(Url::as_str).collect();
+    assert_eq!(
+        feeds,
+        [
+            "https://example.com/feed.xml",
+            "https://example.com/atom.xml",
+        ]
+    );
+}
+
+#[test]
+fn caps_links() {
+    let html: String = (0..600)
+        .map(|i| format!(r#"<a href="/p/{i}">{i}</a>"#))
+        .collect();
+    let signals = page_signals(&html, &base());
+    assert_eq!(signals.links.len(), MAX_LINKS_PER_PAGE);
+    assert_eq!(signals.links[0].as_str(), "https://example.com/p/0");
+    assert_eq!(
+        signals.links[MAX_LINKS_PER_PAGE - 1].as_str(),
+        "https://example.com/p/499"
+    );
 }
 
 #[test]

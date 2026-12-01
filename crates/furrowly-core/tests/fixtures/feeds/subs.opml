@@ -1,0 +1,5 @@
+<?xml version="1.0"?>
+<opml version="2.0"><head><title>subs</title></head><body>
+<outline text="Tech"><outline type="rss" text="A" xmlUrl="https://a.example.com/feed"/><outline type="rss" text="B" xmlUrl="https://b.example.com/rss"/></outline>
+<outline text="News"><outline type="rss" text="C" xmlUrl="https://c.example.com/atom.xml"/></outline>
+</body></opml>

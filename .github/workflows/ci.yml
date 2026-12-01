@@ -18,6 +18,13 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: No dead Pocket API
+        shell: bash
+        run: |
+          if grep -rn "getpocket.com" crates/; then
+            echo "crates/ must not reference the dead Pocket API"
+            exit 1
+          fi
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --workspace

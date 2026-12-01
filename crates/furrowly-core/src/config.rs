@@ -12,6 +12,7 @@ const QUALIFIER: &str = "dev";
 const ORGANIZATION: &str = "furrowly";
 const APPLICATION: &str = "furrowly";
 const DATA_DIR_ENV: &str = "FURROWLY_DATA_DIR";
+const CONFIG_DIR_ENV: &str = "FURROWLY_CONFIG_DIR";
 const CONFIG_FILE: &str = "furrowly.toml";
 
 /// A search provider the chain may use, in configured order.
@@ -50,9 +51,16 @@ impl fmt::Debug for ProviderConfig {
 #[serde(default)]
 pub struct Config {
     pub data_dir: PathBuf,
+    #[serde(deserialize_with = "de_storage_budget")]
     pub storage_budget_bytes: u64,
     pub providers: Vec<ProviderConfig>,
     pub ddg_min_interval_secs: u64,
+    pub crawl: CrawlConfig,
+    pub resources: ResourceConfig,
+    pub imports: ImportConfig,
+    pub snapshots: SnapshotConfig,
+    pub retention: RetentionConfig,
+    pub ranking: RankingConfig,
 }
 
 impl Default for Config {
@@ -62,7 +70,131 @@ impl Default for Config {
             storage_budget_bytes: 500_000_000,
             providers: vec![ProviderConfig::DuckDuckGo],
             ddg_min_interval_secs: 2,
+            crawl: CrawlConfig::default(),
+            resources: ResourceConfig::default(),
+            imports: ImportConfig::default(),
+            snapshots: SnapshotConfig::default(),
+            retention: RetentionConfig::default(),
+            ranking: RankingConfig::default(),
         }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct CrawlConfig {
+    pub concurrency: usize,
+    pub per_host_delay_ms: u64,
+    pub max_frontier: u64,
+    pub max_frontier_per_host: u64,
+    pub domain_max_pages: u32,
+    pub domain_max_depth: u8,
+    pub discover_from_search: bool,
+    pub background_interval_mins: u32,
+    pub background_max_runtime_mins: u32,
+}
+
+impl Default for CrawlConfig {
+    fn default() -> Self {
+        Self {
+            concurrency: 4,
+            per_host_delay_ms: 2000,
+            max_frontier: 100_000,
+            max_frontier_per_host: 5_000,
+            domain_max_pages: 500,
+            domain_max_depth: 3,
+            discover_from_search: false,
+            background_interval_mins: 30,
+            background_max_runtime_mins: 20,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ResourceConfig {
+    pub memory_target_mb: u32,
+    pub cpu_target_percent: u8,
+    pub bandwidth_bytes_per_sec: u64,
+    pub daily_bandwidth_bytes: u64,
+    pub pause_on_battery: bool,
+    pub isolate_workers: bool,
+    pub worker_memory_mb: u32,
+}
+
+impl Default for ResourceConfig {
+    fn default() -> Self {
+        Self {
+            memory_target_mb: 150,
+            cpu_target_percent: 25,
+            bandwidth_bytes_per_sec: 524_288,
+            daily_bandwidth_bytes: 250_000_000,
+            pause_on_battery: true,
+            isolate_workers: true,
+            worker_memory_mb: 512,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ImportConfig {
+    pub allow_history: bool,
+    pub history_days: u32,
+}
+
+impl Default for ImportConfig {
+    fn default() -> Self {
+        Self {
+            allow_history: false,
+            history_days: 90,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct SnapshotConfig {
+    pub enabled: bool,
+    pub keep_per_doc: u32,
+    pub max_age_days: u32,
+}
+
+impl Default for SnapshotConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            keep_per_doc: 5,
+            max_age_days: 90,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct RetentionConfig {
+    pub evict_unaccessed_days: u32,
+    pub history_unaccessed_days: u32,
+}
+
+impl Default for RetentionConfig {
+    fn default() -> Self {
+        Self {
+            evict_unaccessed_days: 0,
+            history_unaccessed_days: 90,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct RankingConfig {
+    pub personalize: bool,
+}
+
+impl Default for RankingConfig {
+    fn default() -> Self {
+        Self { personalize: true }
     }
 }
 
@@ -70,7 +202,7 @@ impl Config {
     /// Load from `path`, or the platform config path when `None`. A missing
     /// file means defaults; `FURROWLY_DATA_DIR` overrides `data_dir`.
     pub fn load(path: Option<&Path>) -> Result<Config, ConfigError> {
-        let path = path.map_or_else(default_config_path, Path::to_path_buf);
+        let path = path.map_or_else(|| config_dir().join(CONFIG_FILE), Path::to_path_buf);
         let mut config = match std::fs::read_to_string(&path) {
             Ok(text) => toml::from_str(&text).map_err(|source| ConfigError::Parse {
                 path: path.clone(),
@@ -80,7 +212,36 @@ impl Config {
             Err(source) => return Err(ConfigError::Read { path, source }),
         };
         apply_data_dir_env(&mut config, std::env::var_os(DATA_DIR_ENV).as_deref());
+        config.validate()?;
         Ok(config)
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.storage_budget_bytes < 50_000_000 {
+            return Err(ConfigError::Invalid(format!(
+                "storage_budget_bytes must be at least 50000000, got {}",
+                self.storage_budget_bytes
+            )));
+        }
+        if !(1..=16).contains(&self.crawl.concurrency) {
+            return Err(ConfigError::Invalid(format!(
+                "crawl.concurrency must be 1..=16, got {}",
+                self.crawl.concurrency
+            )));
+        }
+        if !(1..=100).contains(&self.resources.cpu_target_percent) {
+            return Err(ConfigError::Invalid(format!(
+                "resources.cpu_target_percent must be 1..=100, got {}",
+                self.resources.cpu_target_percent
+            )));
+        }
+        if !(1..=1439).contains(&self.crawl.background_interval_mins) {
+            return Err(ConfigError::Invalid(format!(
+                "crawl.background_interval_mins must be 1..=1439, got {}",
+                self.crawl.background_interval_mins
+            )));
+        }
+        Ok(())
     }
 
     pub fn db_path(&self) -> PathBuf {
@@ -107,6 +268,47 @@ pub enum ConfigError {
         #[source]
         source: toml::de::Error,
     },
+    #[error("invalid size {0:?}: expected bytes or a number with KB, MB or GB")]
+    InvalidSize(String),
+    #[error("invalid configuration: {0}")]
+    Invalid(String),
+}
+
+/// Parse `"500"`, `"500MB"`, `"1GB"` or `"10 gb"` into bytes (decimal units).
+pub fn parse_size(s: &str) -> Result<u64, ConfigError> {
+    let s = s.trim();
+    let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+    let (number, unit) = s.split_at(digits);
+    let value: u64 = number
+        .parse()
+        .map_err(|_| ConfigError::InvalidSize(s.to_owned()))?;
+    let factor = match unit.trim().to_ascii_uppercase().as_str() {
+        "" => 1,
+        "KB" => 1_000,
+        "MB" => 1_000_000,
+        "GB" => 1_000_000_000,
+        _ => return Err(ConfigError::InvalidSize(s.to_owned())),
+    };
+    value
+        .checked_mul(factor)
+        .ok_or_else(|| ConfigError::InvalidSize(s.to_owned()))
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SizeValue {
+    Bytes(u64),
+    Text(String),
+}
+
+fn de_storage_budget<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match SizeValue::deserialize(deserializer)? {
+        SizeValue::Bytes(bytes) => Ok(bytes),
+        SizeValue::Text(text) => parse_size(&text).map_err(serde::de::Error::custom),
+    }
 }
 
 fn project_dirs() -> Option<ProjectDirs> {
@@ -120,11 +322,15 @@ fn default_data_dir() -> PathBuf {
     )
 }
 
-fn default_config_path() -> PathBuf {
-    project_dirs().map_or_else(
-        || PathBuf::from(CONFIG_FILE),
-        |dirs| dirs.config_dir().join(CONFIG_FILE),
-    )
+/// `FURROWLY_CONFIG_DIR`, else the platform config directory.
+pub fn config_dir() -> PathBuf {
+    match std::env::var_os(CONFIG_DIR_ENV).filter(|dir| !dir.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => project_dirs().map_or_else(
+            || PathBuf::from("."),
+            |dirs| dirs.config_dir().to_path_buf(),
+        ),
+    }
 }
 
 fn apply_data_dir_env(config: &mut Config, value: Option<&OsStr>) {
@@ -199,10 +405,96 @@ type = "duckduckgo"
 
     #[test]
     fn missing_fields_fall_back_to_defaults() {
-        let (_dir, file) = write_toml("storage_budget_bytes = 42\n");
+        let (_dir, file) = write_toml("storage_budget_bytes = 500_000_000\n");
         let c = Config::load(Some(&file)).unwrap();
         assert_eq!(c.providers, vec![ProviderConfig::DuckDuckGo]);
         assert_eq!(c.ddg_min_interval(), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn phase2_defaults_match_spec() {
+        let c = Config::default();
+        assert_eq!(c.crawl.concurrency, 4);
+        assert_eq!(c.crawl.per_host_delay_ms, 2000);
+        assert_eq!(c.resources.daily_bandwidth_bytes, 250_000_000);
+        assert!(!c.imports.allow_history);
+        assert!(!c.crawl.discover_from_search);
+        assert_eq!(c.snapshots.keep_per_doc, 5);
+        assert!(c.ranking.personalize);
+    }
+
+    #[test]
+    fn size_presets() {
+        assert_eq!(parse_size("500MB").unwrap(), 500_000_000);
+        assert_eq!(parse_size("1GB").unwrap(), 1_000_000_000);
+        assert_eq!(parse_size("10 gb").unwrap(), 10_000_000_000);
+        assert_eq!(parse_size("12345").unwrap(), 12_345);
+        assert!(parse_size("ten").is_err());
+    }
+
+    #[test]
+    fn toml_budget_string_and_sections() {
+        let (_dir, file) =
+            write_toml("storage_budget_bytes = \"5GB\"\n\n[crawl]\nconcurrency = 2\n");
+        let c = Config::load(Some(&file)).unwrap();
+        assert_eq!(c.storage_budget_bytes, 5_000_000_000);
+        assert_eq!(c.crawl.concurrency, 2);
+        assert_eq!(c.crawl.per_host_delay_ms, 2000);
+    }
+
+    #[test]
+    fn validate_rejects_tiny_budget_and_bad_concurrency() {
+        let tiny = Config {
+            storage_budget_bytes: 10_000_000,
+            ..Config::default()
+        };
+        assert!(tiny.validate().is_err());
+
+        for concurrency in [0, 17] {
+            let c = Config {
+                crawl: CrawlConfig {
+                    concurrency,
+                    ..CrawlConfig::default()
+                },
+                ..Config::default()
+            };
+            assert!(c.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn validate_rejects_bad_cpu_and_background_interval() {
+        for cpu_target_percent in [0, 101] {
+            let c = Config {
+                resources: ResourceConfig {
+                    cpu_target_percent,
+                    ..ResourceConfig::default()
+                },
+                ..Config::default()
+            };
+            assert!(c.validate().is_err());
+        }
+
+        for background_interval_mins in [0, 1440] {
+            let c = Config {
+                crawl: CrawlConfig {
+                    background_interval_mins,
+                    ..CrawlConfig::default()
+                },
+                ..Config::default()
+            };
+            assert!(c.validate().is_err());
+        }
+
+        assert!(Config::default().validate().is_ok());
+    }
+
+    #[test]
+    fn config_dir_env_override() {
+        // SAFETY: test-only; no other test reads this variable.
+        unsafe { std::env::set_var("FURROWLY_CONFIG_DIR", "/tmp/c") };
+        assert_eq!(config_dir(), PathBuf::from("/tmp/c"));
+        unsafe { std::env::remove_var("FURROWLY_CONFIG_DIR") };
     }
 
     #[test]

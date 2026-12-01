@@ -4,17 +4,36 @@
 //! instructions: scripts, event handlers, iframes and unsafe link schemes are
 //! dropped, and text that merely reads like a prompt is kept as plain data.
 
+use std::collections::HashSet;
+
 use dom_query::Document;
 use dom_smoothie::Readability;
+use scraper::{Html, Selector};
+use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::urlnorm::canonicalize;
+
 /// Main content of a page.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Extracted {
     pub title: String,
     pub markdown: String,
     pub text: String,
 }
+
+/// Crawl signals of a page.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageSignals {
+    pub links: Vec<Url>,
+    pub noindex: bool,
+    pub nofollow: bool,
+    pub canonical: Option<Url>,
+    pub feeds: Vec<Url>,
+}
+
+/// Most links taken from one page.
+pub const MAX_LINKS_PER_PAGE: usize = 500;
 
 /// Elements removed with their content: executable, embedded or non-content.
 const DROP: &str = "script, style, iframe, frame, frameset, object, embed, applet, noscript, \
@@ -53,6 +72,76 @@ pub fn extract(html: &str, base: &Url) -> Extracted {
         markdown,
         text,
     }
+}
+
+/// Crawl signals of `html`; relative URLs resolve against `base`.
+/// Unparseable pages give empty signals, never a panic.
+pub fn page_signals(html: &str, base: &Url) -> PageSignals {
+    let doc = Html::parse_document(html);
+    // These static selectors are valid; if one were not, it would yield nothing.
+    let (Ok(anchor), Ok(meta), Ok(link)) = (
+        Selector::parse("a[href]"),
+        Selector::parse("meta[name=robots]"),
+        Selector::parse("link[rel][href]"),
+    ) else {
+        return PageSignals::default();
+    };
+
+    let mut signals = PageSignals::default();
+    for tag in doc.select(&meta) {
+        let content = tag.value().attr("content").unwrap_or_default();
+        signals.noindex |= has_token(content, "noindex");
+        signals.nofollow |= has_token(content, "nofollow");
+    }
+
+    let mut seen = HashSet::new();
+    for tag in doc.select(&anchor) {
+        if signals.nofollow || signals.links.len() >= MAX_LINKS_PER_PAGE {
+            break;
+        }
+        let attr = tag.value();
+        if has_token(attr.attr("rel").unwrap_or_default(), "nofollow") {
+            continue;
+        }
+        if let Some(url) = resolved(attr.attr("href").unwrap_or_default(), base)
+            && seen.insert(url.clone())
+        {
+            signals.links.push(url);
+        }
+    }
+
+    for tag in doc.select(&link) {
+        let attr = tag.value();
+        let href = attr.attr("href").unwrap_or_default();
+        let rel = attr.attr("rel").unwrap_or_default();
+        if signals.canonical.is_none() && has_token(rel, "canonical") {
+            signals.canonical = resolved(href, base);
+        }
+        let is_feed = attr.attr("type").is_some_and(|kind| {
+            let mime = kind.split_once(';').map_or(kind, |(mime, _)| mime);
+            mime.trim().eq_ignore_ascii_case("application/rss+xml")
+                || mime.trim().eq_ignore_ascii_case("application/atom+xml")
+        });
+        if is_feed
+            && let Some(url) = resolved(href, base)
+            && !signals.feeds.contains(&url)
+        {
+            signals.feeds.push(url);
+        }
+    }
+    signals
+}
+
+/// Whether a comma- or whitespace-separated token list contains `token`.
+fn has_token(list: &str, token: &str) -> bool {
+    list.split(|c: char| c == ',' || c.is_ascii_whitespace())
+        .any(|word| word.eq_ignore_ascii_case(token))
+}
+
+/// Resolve `href` against `base` and canonicalize it; only http(s) survive.
+fn resolved(href: &str, base: &Url) -> Option<Url> {
+    let url = base.join(href.trim()).ok()?;
+    canonicalize(url.as_str()).ok()
 }
 
 /// Remove active content, drop event handlers and unsafe URLs, absolutize links.

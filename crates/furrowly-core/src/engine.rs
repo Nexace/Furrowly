@@ -1,19 +1,62 @@
-//! The engine: hybrid search, robots-aware fetching and agent-fed indexing.
+//! The engine: hybrid search, robots-aware fetching, agent-fed indexing and index management.
 
+use std::io::Write;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 
+use crate::budget::utc_day;
 use crate::chunk::chunk;
 use crate::config::{Config, ConfigError};
-use crate::extract::{Extracted, extract};
-use crate::fetch::{FetchError, FetchLimits, Fetcher};
+use crate::crawler::{CrawlDeps, CrawlReport, Crawler, RunMode, worker_isolation};
+use crate::evict::EvictPolicy;
+use crate::extract::Extracted;
+use crate::fetch::{Body, FetchError, FetchLimits, FetchOptions, FetchOutcome, Fetcher, RawPage};
+use crate::frontier::{
+    ApprovedDomain, Candidate, DomainError, EnqueueResult, FrontierCaps, FrontierStats, QueuedUrl,
+    SkipReason,
+};
+use crate::governor::{FixedPower, PowerProbe, PowerState};
+use crate::imports::github::fetch_github_stars;
+use crate::imports::raindrop_api::fetch_raindrop;
+use crate::imports::{ImportError, ImportItem, ImportKind};
 use crate::local::{self, PassageHit};
-use crate::merge::{SearchResult, rrf_merge};
-use crate::provider::{Provider, ProviderChain};
+use crate::merge::{Origin, SearchResult, rrf_merge};
+use crate::poller::FeedKind;
+use crate::prefs::{Prefs, RuleAction, Topic, apply_ranking};
+use crate::provider::{Provider, ProviderChain, ProviderError};
 use crate::robots::RobotsCache;
-use crate::store::{DocSource, IndexStatus, NewDocument, Store, StoreError};
-use crate::urlnorm::{Url, UrlError, canonicalize};
+use crate::schedule::{Clock, SystemClock, priority};
+use crate::secrets::{SecretsError, load_secrets, secrets_path};
+use crate::snapshots::{
+    ChangedDoc, PageDiff, SnapshotInfo, changed_since, diff_since, list_snapshots, record_snapshot,
+};
+use crate::store::{
+    Change, ContentKind, DocRecord, DocSource, FetchMeta, IndexStatus, NewDocument, Store,
+    StoreError, compact_fts,
+};
+use crate::urlnorm::{Url, UrlError, canonicalize, host_key};
+use crate::urlpolicy::{
+    has_credentials, host_in_domain, is_crawlable, is_private_ip_host, redact_input,
+};
+use crate::worker::{Isolation, Job, JobOutput, WorkerError, WorkerPool};
+
+/// One week, the refresh interval of a page indexed on request.
+const WEEK_SECS: i64 = 604_800;
+/// Largest page of any listing the engine returns.
+const MAX_LIST: usize = 1_000;
+/// Items imported per store lock, so searches are not stalled by a huge import.
+const IMPORT_BATCH: usize = 500;
+/// Documents deleted per store lock by `forget`.
+const FORGET_BATCH: usize = 200;
+/// Documents read per page by `export` (bounds memory).
+const EXPORT_PAGE: i64 = 50;
+/// Skip reason when a redirect leads somewhere that must not be stored.
+const REDIRECT_REFUSED: &str = "redirected to a URL that cannot be indexed";
+const GITHUB_API: &str = "https://api.github.com";
+const RAINDROP_API: &str = "https://api.raindrop.io";
 
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
@@ -31,6 +74,21 @@ pub enum EngineError {
     Join(String),
     #[error("store lock poisoned")]
     Poisoned,
+    #[error("worker error: {0}")]
+    Worker(#[from] WorkerError),
+    #[error("credentials error: {0}")]
+    Secrets(#[from] SecretsError),
+    #[error("import error: {0}")]
+    Import(#[from] ImportError),
+    #[error("domain error: {0}")]
+    Domain(#[from] DomainError),
+    #[error("browser history import is disabled (set imports.allow_history = true)")]
+    HistoryDisabled,
+    #[error("unsupported: {0}")]
+    Unsupported(String),
+    /// The URL may not be indexed (credentials, not crawlable); the message never echoes it.
+    #[error("refused: {0}")]
+    Refused(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,7 +102,27 @@ pub enum Mode {
 pub struct SearchResponse {
     pub results: Vec<SearchResult>,
     pub notices: Vec<String>,
+    /// Live search ran and every provider failed with a network error.
+    pub offline: bool,
+    pub coverage: Coverage,
 }
+
+/// How much of the index backs a search. Ages and `stale_results` describe the local results
+/// returned; `local_matches` counts every matching document, blocked hosts included.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
+pub struct Coverage {
+    pub local_matches: u64,
+    pub index_documents: u64,
+    pub newest_fetched_at: Option<i64>,
+    pub oldest_fetched_at: Option<i64>,
+    /// Local results whose `next_refresh_at` has passed.
+    pub stale_results: u32,
+}
+
+/// Exact text of the notice added when live search failed only on the network.
+pub const OFFLINE_NOTICE: &str = "Offline: showing cached results only.";
+/// Live results enqueued by `crawl.discover_from_search`.
+const DISCOVER_TOP: usize = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum IndexOutcome {
@@ -62,17 +140,142 @@ pub struct FetchOutput {
     pub indexed: IndexOutcome,
 }
 
+/// Everything `Engine::open_with_options` can inject (tests, the CLI and the MCP server).
+pub struct EngineOptions {
+    pub limits: FetchLimits,
+    /// Replaces the DuckDuckGo base URL (tests).
+    pub provider_base_override: Option<Url>,
+    /// Where untrusted HTML and PDF bytes are parsed.
+    pub isolation: Isolation,
+    pub power: Arc<dyn PowerProbe>,
+    pub clock: Arc<dyn Clock>,
+    /// Test-only: parse PDFs in this process when the pool is not isolated. PDF parsers can
+    /// overflow the stack on hostile input, so production leaves this off.
+    pub allow_in_process_pdf: bool,
+}
+
+impl Default for EngineOptions {
+    /// Phase 1 behaviour: default limits, in-process parsing, a fixed "plugged in" power state
+    /// and the system clock.
+    fn default() -> Self {
+        EngineOptions {
+            limits: FetchLimits::default(),
+            provider_base_override: None,
+            isolation: Isolation::InProcess,
+            power: Arc::new(FixedPower(PowerState::default())),
+            clock: Arc::new(SystemClock),
+            allow_in_process_pdf: false,
+        }
+    }
+}
+
+/// What an import did, by outcome. Items skipped for credentials, blocked domains or any other
+/// reason are counted but never stored.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ImportReport {
+    pub seen: u32,
+    pub enqueued: u32,
+    pub duplicates: u32,
+    pub skipped_credentials: u32,
+    pub skipped_blocked: u32,
+    pub skipped_other: u32,
+    pub feeds_added: u32,
+}
+
+impl ImportReport {
+    fn absorb(&mut self, other: &ImportReport) {
+        self.enqueued += other.enqueued;
+        self.duplicates += other.duplicates;
+        self.skipped_credentials += other.skipped_credentials;
+        self.skipped_blocked += other.skipped_blocked;
+        self.skipped_other += other.skipped_other;
+        self.feeds_added += other.feeds_added;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct DomainSeed {
+    /// Sitemap feeds newly registered (robots.txt `Sitemap:` lines plus `/sitemap.xml`).
+    pub sitemaps: u32,
+    pub enqueued: u32,
+}
+
+#[derive(Debug, Clone)]
+pub enum ForgetTarget {
+    Url(String),
+    /// A domain and its subdomains; `host:port` limits it to that one origin.
+    Domain(String),
+    /// Every document that came from browser history.
+    AllHistory,
+    /// Every document with this source.
+    Source(DocSource),
+}
+
+#[derive(Debug, Serialize)]
+pub struct Inspection {
+    pub doc: DocRecord,
+    pub snapshots: Vec<SnapshotInfo>,
+    pub queued: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DomainStats {
+    /// `host` or `host:port` when the port is not the scheme default.
+    pub host: String,
+    pub documents: u64,
+    pub bytes: u64,
+    pub queued: u64,
+    pub approved: bool,
+    pub rule: Option<RuleAction>,
+    pub last_fetched: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub enum Changes {
+    Diff(Option<PageDiff>),
+    List(Vec<ChangedDoc>),
+}
+
+/// Named to stay apart from the Task 2 `CrawlStatus` enum.
+#[derive(Debug, Clone, Serialize)]
+pub struct CrawlSummary {
+    pub frontier: FrontierStats,
+    pub bandwidth_today: u64,
+    pub daily_cap: u64,
+    pub feeds: u64,
+    pub snapshots: u64,
+    pub pinned: u64,
+}
+
 pub struct Engine {
-    config: Config,
-    fetcher: Fetcher,
-    robots: RobotsCache,
+    config: Arc<Config>,
+    fetcher: Arc<Fetcher>,
+    robots: Arc<RobotsCache>,
     store: Arc<Mutex<Store>>,
     chain: ProviderChain,
+    workers: Arc<WorkerPool>,
+    power: Arc<dyn PowerProbe>,
+    clock: Arc<dyn Clock>,
+    allow_in_process_pdf: bool,
+    /// The fetcher may reach private addresses (tests), so imports keep them too.
+    allow_private: bool,
+    secrets_file: PathBuf,
 }
 
 impl Engine {
+    /// Production engine: parsing runs in a `__worker` child of the current executable when
+    /// `resources.isolate_workers` is set, in this process otherwise.
     pub async fn open(config: Config) -> Result<Engine, EngineError> {
-        Self::open_with(config, FetchLimits::default(), None).await
+        let isolation = worker_isolation(&config, std::env::current_exe()?);
+        Self::open_with_options(
+            config,
+            EngineOptions {
+                isolation,
+                power: Arc::new(crate::power::SystemPower),
+                ..EngineOptions::default()
+            },
+        )
+        .await
     }
 
     /// `provider_base_override` replaces the DuckDuckGo base URL (tests).
@@ -81,6 +284,30 @@ impl Engine {
         limits: FetchLimits,
         provider_base_override: Option<Url>,
     ) -> Result<Engine, EngineError> {
+        Self::open_with_options(
+            config,
+            EngineOptions {
+                limits,
+                provider_base_override,
+                ..EngineOptions::default()
+            },
+        )
+        .await
+    }
+
+    pub async fn open_with_options(
+        config: Config,
+        opts: EngineOptions,
+    ) -> Result<Engine, EngineError> {
+        let EngineOptions {
+            limits,
+            provider_base_override,
+            isolation,
+            power,
+            clock,
+            allow_in_process_pdf,
+        } = opts;
+        let allow_private = limits.allow_private;
         let fetcher = Fetcher::new(limits)?;
         let providers = config
             .providers
@@ -110,33 +337,60 @@ impl Engine {
         }))
         .await??;
         Ok(Engine {
-            config,
-            fetcher,
-            robots: RobotsCache::new(),
+            config: Arc::new(config),
+            fetcher: Arc::new(fetcher),
+            robots: Arc::new(RobotsCache::new()),
             store: Arc::new(Mutex::new(store)),
             chain: ProviderChain::new(providers),
+            workers: Arc::new(WorkerPool::new(isolation)),
+            power,
+            clock,
+            allow_in_process_pdf,
+            allow_private,
+            secrets_file: secrets_path(&crate::config::config_dir()),
         })
     }
 
+    /// Reads API tokens from `path` instead of the default credentials file (tests).
+    pub fn with_secrets_file(mut self, path: PathBuf) -> Self {
+        self.secrets_file = path;
+        self
+    }
+
+    /// Searches the local index and/or the live providers, drops blocked hosts, and ranks the
+    /// merged list with the user's preferences. Candidates are fetched at `limit * 2` so
+    /// blocking and diversity do not shrink the page below `limit`.
     pub async fn search(
         &self,
         query: &str,
         mode: Mode,
         limit: usize,
     ) -> Result<SearchResponse, EngineError> {
+        let now = self.clock.now();
+        let wide = limit.saturating_mul(2);
+        let personalize = self.config.ranking.personalize;
+        let prefs = Arc::new(self.prefs().await?);
         let local = async {
             if mode == Mode::Live {
                 return Ok(Vec::new());
             }
-            let query = query.to_owned();
-            self.with_store(move |store| local::search_docs(store, &query, limit))
-                .await
+            let (query, prefs) = (query.to_owned(), Arc::clone(&prefs));
+            self.with_store(move |store| {
+                local::search_docs_with(
+                    store,
+                    &query,
+                    wide,
+                    &|host| prefs.is_blocked(host),
+                    personalize,
+                )
+            })
+            .await
         };
         let live = async {
             if mode == Mode::Local {
                 return None;
             }
-            Some(self.chain.search(query, limit).await)
+            Some(self.chain.search(query, wide).await)
         };
         let (local, live) = tokio::join!(local, live);
         let mut notices = Vec::new();
@@ -144,6 +398,7 @@ impl Engine {
             notices.push(format!("local index: {err}"));
             Vec::new()
         });
+        let mut offline = false;
         let (web, provider) = match live {
             Some(chain) => {
                 notices.extend(
@@ -152,65 +407,204 @@ impl Engine {
                         .iter()
                         .map(|(name, err)| format!("{}: {err}", display_name(name))),
                 );
+                offline = chain.provider.is_none()
+                    && !chain.errors.is_empty()
+                    && chain
+                        .errors
+                        .iter()
+                        .all(|(_, err)| matches!(err, ProviderError::Network(_)));
+                if offline {
+                    notices.push(OFFLINE_NOTICE.to_owned());
+                }
                 (chain.results, chain.provider)
             }
             None => (Vec::new(), None),
         };
+        if self.config.crawl.discover_from_search
+            && mode != Mode::Local
+            && let Err(err) = self.discover(&web, &prefs, now).await
+        {
+            notices.push(format!("discovery: {err}"));
+        }
+        let merged = rrf_merge(&local, &web, provider, wide);
+        let results = apply_ranking(merged, &prefs, now, limit);
+        let coverage = self
+            .coverage(query, &results, now)
+            .await
+            .unwrap_or_else(|err| {
+                notices.push(format!("coverage: {err}"));
+                Coverage::default()
+            });
         Ok(SearchResponse {
-            results: rrf_merge(&local, &web, provider, limit),
+            results,
             notices,
+            offline,
+            coverage,
         })
     }
 
-    /// Fetches a page for an agent and, when `index` is set, adds it to the index.
+    /// Queues the top live results for the crawler (never fetched here). The frontier applies
+    /// `is_crawlable`, block rules and caps.
+    async fn discover(
+        &self,
+        web: &[crate::provider::WebResult],
+        prefs: &Arc<Prefs>,
+        now: i64,
+    ) -> Result<(), EngineError> {
+        let urls: Vec<Url> = web
+            .iter()
+            .take(DISCOVER_TOP)
+            .map(|r| r.url.clone())
+            .collect();
+        let (prefs, caps) = (Arc::clone(prefs), self.frontier_caps());
+        self.with_store(move |store| {
+            for url in urls {
+                let candidate = Candidate {
+                    url,
+                    priority: priority::SEARCH,
+                    source: DocSource::SearchResult,
+                    depth: 0,
+                    not_before: now,
+                    title_hint: None,
+                };
+                store.enqueue(&candidate, &prefs, &caps, now)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn coverage(
+        &self,
+        query: &str,
+        results: &[SearchResult],
+        now: i64,
+    ) -> Result<Coverage, EngineError> {
+        let query = query.to_owned();
+        let local_urls: Vec<String> = results
+            .iter()
+            .filter(|r| !matches!(r.origin, Origin::Live { .. }))
+            .map(|r| r.url.as_str().to_owned())
+            .collect();
+        self.with_store(move |store| {
+            let local_matches = local::count_matches(store, &query)?;
+            let documents: i64 =
+                store
+                    .conn()
+                    .query_row("SELECT count(*) FROM documents", [], |row| row.get(0))?;
+            let mut coverage = Coverage {
+                local_matches,
+                index_documents: u64::try_from(documents).unwrap_or(0),
+                ..Coverage::default()
+            };
+            let mut stmt = store
+                .conn()
+                .prepare("SELECT fetched_at, next_refresh_at FROM documents WHERE url = ?1")?;
+            for url in &local_urls {
+                let row = stmt
+                    .query_row([url], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+                    })
+                    .optional()?;
+                let Some((fetched, refresh)) = row else {
+                    continue;
+                };
+                coverage.newest_fetched_at = coverage.newest_fetched_at.max(Some(fetched));
+                coverage.oldest_fetched_at = Some(
+                    coverage
+                        .oldest_fetched_at
+                        .map_or(fetched, |o| o.min(fetched)),
+                );
+                coverage.stale_results += u32::from(refresh < now);
+            }
+            Ok(coverage)
+        })
+        .await
+    }
+
+    /// Fetches a page for an agent and, when `index` is set, adds it to the index. Indexing a
+    /// URL with credentials or one that is not crawlable is refused before any request, and a
+    /// page that redirects to such a URL is returned but not stored.
     pub async fn fetch_page(&self, url: &str, index: bool) -> Result<FetchOutput, EngineError> {
-        let url = canonicalize(url)?;
+        let url = if index {
+            indexable(url)?
+        } else {
+            canonicalize(url)?
+        };
         let mut allowed = index && self.robots.allowed(&self.fetcher, &url).await;
-        let page = self.fetcher.fetch(&url).await?;
-        let final_url = canonicalize(page.final_url.as_str())?;
+        let (final_url, page) = self.fetch_raw(&url).await?;
+        let final_ok = final_indexable(&page, &final_url);
         // A redirect can land on a path or origin robots.txt forbids.
-        if allowed && final_url != url {
+        if allowed && final_url != url && final_ok {
             allowed = self.robots.allowed(&self.fetcher, &final_url).await;
         }
-        let extracted = extract_blocking(page.body, page.final_url).await?;
+        let parsed = self.parse(page, &final_url).await?;
+        let fetched_at = self.clock.now();
         let indexed = if !index {
             IndexOutcome::Disabled
+        } else if !final_ok {
+            IndexOutcome::Skipped(REDIRECT_REFUSED.into())
         } else if !allowed {
             IndexOutcome::Skipped("robots.txt".into())
         } else {
             // The page downloaded fine; a store failure must not lose it.
             self.store_page(
                 &final_url,
-                &extracted,
-                page.fetched_at,
+                &parsed,
+                fetched_at,
                 DocSource::AgentFetch,
+                false,
             )
             .await
             .unwrap_or_else(|err| IndexOutcome::Skipped(format!("index error: {err}")))
         };
         Ok(FetchOutput {
             url: final_url,
-            title: extracted.title,
-            markdown: extracted.markdown,
-            fetched_at: page.fetched_at,
+            title: parsed.extracted.title,
+            markdown: parsed.extracted.markdown,
+            fetched_at,
             indexed,
         })
     }
 
     /// Fetches and indexes a page on explicit request.
     pub async fn index_url(&self, url: &str) -> Result<IndexOutcome, EngineError> {
-        let url = canonicalize(url)?;
+        Ok(self.index_explicit(url, false).await?.0)
+    }
+
+    /// Indexes `url` as an explicit request, optionally pinning it in the same step, and
+    /// returns the outcome with the URL the page was stored under (after redirects).
+    async fn index_explicit(
+        &self,
+        url: &str,
+        pinned: bool,
+    ) -> Result<(IndexOutcome, Option<Url>), EngineError> {
+        let url = match indexable(url) {
+            Ok(url) => url,
+            Err(EngineError::Refused(why)) => return Ok((IndexOutcome::Skipped(why), None)),
+            Err(other) => return Err(other),
+        };
         if !self.robots.allowed(&self.fetcher, &url).await {
-            return Ok(IndexOutcome::Skipped("robots.txt".into()));
+            return Ok((IndexOutcome::Skipped("robots.txt".into()), None));
         }
-        let page = self.fetcher.fetch(&url).await?;
-        let final_url = canonicalize(page.final_url.as_str())?;
+        let (final_url, page) = self.fetch_raw(&url).await?;
+        if !final_indexable(&page, &final_url) {
+            return Ok((IndexOutcome::Skipped(REDIRECT_REFUSED.into()), None));
+        }
         if final_url != url && !self.robots.allowed(&self.fetcher, &final_url).await {
-            return Ok(IndexOutcome::Skipped("robots.txt".into()));
+            return Ok((IndexOutcome::Skipped("robots.txt".into()), None));
         }
-        let extracted = extract_blocking(page.body, page.final_url).await?;
-        self.store_page(&final_url, &extracted, page.fetched_at, DocSource::Explicit)
-            .await
+        let parsed = self.parse(page, &final_url).await?;
+        let outcome = self
+            .store_page(
+                &final_url,
+                &parsed,
+                self.clock.now(),
+                DocSource::Explicit,
+                pinned,
+            )
+            .await?;
+        Ok((outcome, Some(final_url)))
     }
 
     pub async fn search_passages(
@@ -220,8 +614,17 @@ impl Engine {
         max_passages: usize,
     ) -> Result<Vec<PassageHit>, EngineError> {
         let query = query.to_owned();
+        let prefs = self.prefs().await?;
+        let personalize = self.config.ranking.personalize;
         self.with_store(move |store| {
-            local::search_passages(store, &query, token_budget, max_passages)
+            local::search_passages_with(
+                store,
+                &query,
+                token_budget,
+                max_passages,
+                &|host| prefs.is_blocked(host),
+                personalize,
+            )
         })
         .await
     }
@@ -231,13 +634,546 @@ impl Engine {
         self.with_store(move |store| store.status(budget)).await
     }
 
+    // ---- imports -------------------------------------------------------------------------
+
+    /// Queues imported links for the crawler. Nothing is fetched here. A history item while
+    /// `imports.allow_history` is off refuses the whole import before anything is written.
+    /// Links with credentials, intranet or non-web hosts and blocked domains are counted and
+    /// dropped; bookmarks, history and stars enter the frontier at `IMPORT` priority, feeds are
+    /// registered as feeds.
+    pub async fn import(&self, items: Vec<ImportItem>) -> Result<ImportReport, EngineError> {
+        if !self.config.imports.allow_history
+            && items
+                .iter()
+                .any(|item| matches!(item.kind, ImportKind::History { .. }))
+        {
+            return Err(EngineError::HistoryDisabled);
+        }
+        let now = self.clock.now();
+        let caps = self.frontier_caps();
+        let personalize = self.config.ranking.personalize;
+        let allow_private = self.allow_private;
+        let mut report = ImportReport {
+            seen: u32::try_from(items.len()).unwrap_or(u32::MAX),
+            ..ImportReport::default()
+        };
+        for batch in items.chunks(IMPORT_BATCH) {
+            let batch = batch.to_vec();
+            let part = self
+                .with_store(move |store| {
+                    let prefs = store.load_prefs(personalize)?;
+                    let mut part = ImportReport::default();
+                    for item in &batch {
+                        import_one(store, &prefs, &caps, item, now, allow_private, &mut part)?;
+                    }
+                    Ok(part)
+                })
+                .await?;
+            report.absorb(&part);
+        }
+        Ok(report)
+    }
+
+    /// Imports the user's GitHub stars (`user` for a public account, else the token's own).
+    pub async fn import_github(&self, user: Option<&str>) -> Result<ImportReport, EngineError> {
+        self.import_github_from(&canonicalize(GITHUB_API)?, user)
+            .await
+    }
+
+    /// As [`import_github`](Self::import_github) against another API base (tests).
+    pub async fn import_github_from(
+        &self,
+        base: &Url,
+        user: Option<&str>,
+    ) -> Result<ImportReport, EngineError> {
+        // The token stays in this scope: it is never logged, stored or returned.
+        let token = load_secrets(&self.secrets_file)?.github_token;
+        let items = fetch_github_stars(self.fetcher.client(), base, user, token.as_deref()).await?;
+        self.import(items).await
+    }
+
+    /// Imports every Raindrop.io bookmark of the token's account.
+    pub async fn import_raindrop(&self) -> Result<ImportReport, EngineError> {
+        self.import_raindrop_from(&canonicalize(RAINDROP_API)?)
+            .await
+    }
+
+    /// As [`import_raindrop`](Self::import_raindrop) against another API base (tests).
+    pub async fn import_raindrop_from(&self, base: &Url) -> Result<ImportReport, EngineError> {
+        let token = load_secrets(&self.secrets_file)?
+            .raindrop_token
+            .ok_or_else(|| ImportError::NotConfigured("raindrop token".to_owned()))?;
+        let items = fetch_raindrop(self.fetcher.client(), base, &token).await?;
+        self.import(items).await
+    }
+
+    // ---- crawling ------------------------------------------------------------------------
+
+    /// Approves `domain` (a host, `host:port` or a pasted URL) and seeds its crawl: sitemaps
+    /// from robots.txt and `/sitemap.xml` become feeds, the home page is queued at `EXPLICIT`
+    /// priority. A bare host is seeded over https.
+    pub async fn index_domain(
+        &self,
+        domain: &str,
+        max_pages: Option<u32>,
+        max_depth: Option<u8>,
+    ) -> Result<DomainSeed, EngineError> {
+        let origin = seed_origin(domain)?;
+        let host = origin
+            .host_str()
+            .ok_or_else(|| DomainError::Invalid(domain.to_owned()))?
+            .to_owned();
+        let approved = ApprovedDomain {
+            domain: host,
+            max_pages: max_pages.unwrap_or(self.config.crawl.domain_max_pages),
+            max_depth: max_depth.unwrap_or(self.config.crawl.domain_max_depth),
+        };
+        let mut sitemaps = self.robots.policy(&self.fetcher, &origin).await.sitemaps;
+        if let Ok(default) = origin.join("sitemap.xml") {
+            sitemaps.push(default);
+        }
+        let (now, caps, personalize) = (
+            self.clock.now(),
+            self.frontier_caps(),
+            self.config.ranking.personalize,
+        );
+        let to_approve = approved.clone();
+        let approved_domain = approved.domain.clone();
+        self.with_store(move |store| Ok(store.approve_domain(&to_approve, now)))
+            .await??;
+        self.with_store(move |store| {
+            let prefs = store.load_prefs(personalize)?;
+            let mut urls: Vec<Url> = Vec::new();
+            for url in sitemaps {
+                // A robots.txt `Sitemap:` may point anywhere; only the approved domain's own
+                // hosts may be registered.
+                let usable = canonicalize(url.as_str()).ok().filter(|u| {
+                    is_crawlable(u)
+                        && u.host_str().is_some_and(|h| {
+                            host_in_domain(h, &approved_domain) && !prefs.is_blocked(h)
+                        })
+                });
+                if let Some(url) = usable
+                    && !urls.contains(&url)
+                {
+                    urls.push(url);
+                }
+            }
+            let registered = store.register_sitemaps(&urls, false, now)?;
+            let seed = Candidate {
+                url: origin,
+                priority: priority::EXPLICIT,
+                source: DocSource::Explicit,
+                depth: 0,
+                not_before: now,
+                title_hint: None,
+            };
+            let enqueued = matches!(
+                store.enqueue(&seed, &prefs, &caps, now)?,
+                EnqueueResult::Added | EnqueueResult::Updated
+            );
+            Ok(DomainSeed {
+                sitemaps: registered.added,
+                enqueued: u32::from(enqueued),
+            })
+        })
+        .await
+    }
+
+    /// Runs the crawler with this engine's fetcher, robots cache, worker pool and store.
+    pub async fn crawl(&self, mode: RunMode) -> Result<CrawlReport, EngineError> {
+        Crawler::new(CrawlDeps {
+            store: Arc::clone(&self.store),
+            fetcher: Arc::clone(&self.fetcher),
+            robots: Arc::clone(&self.robots),
+            workers: Arc::clone(&self.workers),
+            power: Arc::clone(&self.power),
+            clock: Arc::clone(&self.clock),
+            config: Arc::clone(&self.config),
+            allow_in_process_pdf: self.allow_in_process_pdf,
+        })
+        .run(mode)
+        .await
+    }
+
+    pub async fn crawl_status(&self) -> Result<CrawlSummary, EngineError> {
+        let now = self.clock.now();
+        let daily_cap = self.config.resources.daily_bandwidth_bytes;
+        self.with_store(move |store| {
+            let count = |sql: &str| -> Result<u64, StoreError> {
+                let n: i64 = store.conn().query_row(sql, [], |row| row.get(0))?;
+                Ok(u64::try_from(n).unwrap_or(0))
+            };
+            Ok(CrawlSummary {
+                frontier: store.frontier_stats(now)?,
+                bandwidth_today: store.bandwidth_used(&utc_day(now))?,
+                daily_cap,
+                feeds: count("SELECT count(*) FROM feeds")?,
+                snapshots: count("SELECT count(*) FROM snapshots")?,
+                pinned: count("SELECT count(*) FROM documents WHERE pinned = 1")?,
+            })
+        })
+        .await
+    }
+
+    /// The frontier, leased rows first, then by priority.
+    pub async fn crawl_queue(&self, limit: usize) -> Result<Vec<QueuedUrl>, EngineError> {
+        let (now, limit) = (self.clock.now(), limit.min(MAX_LIST));
+        self.with_store(move |store| store.frontier_list(now, limit))
+            .await
+    }
+
+    // ---- index management ----------------------------------------------------------------
+
+    /// Pins or unpins a document. Pinning a URL that is not indexed indexes it first (and pins
+    /// the URL it ends up stored under, which differs after a redirect). Returns false when the
+    /// URL still is not in the index (refused, robots.txt, or an unpin of an unknown URL).
+    pub async fn pin(&self, url: &str, pinned: bool) -> Result<bool, EngineError> {
+        let known = canonicalize(url)?;
+        if self
+            .with_store(move |store| store.set_pinned(&known, pinned))
+            .await?
+        {
+            return Ok(true);
+        }
+        if !pinned {
+            return Ok(false);
+        }
+        // Pinned inside the store step, before eviction can drop the new page.
+        let (outcome, stored) = self.index_explicit(url, true).await?;
+        Ok(outcome == IndexOutcome::Indexed && stored.is_some())
+    }
+
+    pub async fn pinned(&self, limit: usize) -> Result<Vec<DocRecord>, EngineError> {
+        let limit = limit.min(MAX_LIST);
+        self.with_store(move |store| store.pinned_docs(limit)).await
+    }
+
+    /// Deletes matching documents (with passages, FTS rows and snapshots), frontier rows and
+    /// feeds. `Domain` also removes its politeness rows and every crawl approval at or under it
+    /// (unless limited to one `host:port`). Returns the documents removed.
+    pub async fn forget(&self, target: ForgetTarget) -> Result<u64, EngineError> {
+        let ids = match target {
+            ForgetTarget::Url(url) => {
+                let url = canonicalize(&url)?;
+                self.with_store(move |store| {
+                    let ids = store.doc_by_url(&url)?.map(|d| d.id).into_iter().collect();
+                    for table in ["frontier", "feeds"] {
+                        store.conn().execute(
+                            &format!("DELETE FROM {table} WHERE url = ?1"),
+                            [url.as_str()],
+                        )?;
+                    }
+                    Ok(ids)
+                })
+                .await?
+            }
+            ForgetTarget::Domain(domain) => {
+                let m = HostMatch::parse(&domain)?;
+                self.with_store(move |store| {
+                    let ids = collect_ids(store, &m)?;
+                    forget_rows(store, &m)?;
+                    Ok(ids)
+                })
+                .await?
+            }
+            ForgetTarget::AllHistory => self.forget_source(DocSource::History).await?,
+            ForgetTarget::Source(source) => self.forget_source(source).await?,
+        };
+        let mut removed = 0;
+        for batch in ids.chunks(FORGET_BATCH) {
+            let batch = batch.to_vec();
+            removed += self
+                .with_store(move |store| {
+                    let mut removed = 0u64;
+                    for id in batch {
+                        match store.delete_doc(id) {
+                            Ok(()) => removed += 1,
+                            // Removed by a concurrent crawler since the id list was read.
+                            Err(StoreError::NotFound(_)) => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    Ok(removed)
+                })
+                .await?;
+        }
+        if removed > 0 {
+            // Deleted text must not linger in FTS segments or free pages.
+            self.with_store(|store| compact_fts(store.conn())).await?;
+        }
+        Ok(removed)
+    }
+
+    async fn forget_source(&self, source: DocSource) -> Result<Vec<i64>, EngineError> {
+        self.with_store(move |store| {
+            let ids = {
+                let mut stmt = store
+                    .conn()
+                    .prepare("SELECT id FROM documents WHERE source = ?1 ORDER BY id")?;
+                stmt.query_map([source], |row| row.get(0))?
+                    .collect::<Result<Vec<i64>, _>>()?
+            };
+            store
+                .conn()
+                .execute("DELETE FROM frontier WHERE source = ?1", [source])?;
+            Ok(ids)
+        })
+        .await
+    }
+
+    /// Writes every document as one JSON line (`url, title, source, fetched_at, pinned,
+    /// markdown`), a page at a time. Documents whose URL carries credentials are left out.
+    /// Returns the lines written.
+    pub async fn export(&self, out: &mut (dyn Write + Send)) -> Result<u64, EngineError> {
+        let (mut after, mut written) = (0i64, 0u64);
+        loop {
+            let rows = self
+                .with_store(move |store| export_page(store, after))
+                .await?;
+            let Some(last) = rows.last() else {
+                return Ok(written);
+            };
+            after = last.id;
+            for row in &rows {
+                if Url::parse(&row.url).is_ok_and(|url| has_credentials(&url)) {
+                    continue;
+                }
+                serde_json::to_writer(&mut *out, &row.line())
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
+                out.write_all(b"\n")?;
+                written += 1;
+            }
+        }
+    }
+
+    pub async fn inspect(&self, url: &str) -> Result<Option<Inspection>, EngineError> {
+        let url = canonicalize(url)?;
+        self.with_store(move |store| {
+            let Some(doc) = store.doc_by_url(&url)? else {
+                return Ok(None);
+            };
+            let queued = store.conn().query_row(
+                "SELECT EXISTS (SELECT 1 FROM frontier WHERE url = ?1)",
+                [url.as_str()],
+                |row| row.get(0),
+            )?;
+            let snapshots = list_snapshots(store, doc.id)?;
+            Ok(Some(Inspection {
+                doc,
+                snapshots,
+                queued,
+            }))
+        })
+        .await
+    }
+
+    /// Hosts with their stored documents and queued URLs, by stored bytes (largest first), then
+    /// host. Groups by the indexed `documents.host` column, never by URL prefix.
+    pub async fn domains(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<DomainStats>, EngineError> {
+        let limit = i64::try_from(limit.min(MAX_LIST)).unwrap_or(i64::MAX);
+        let offset = i64::try_from(offset).unwrap_or(i64::MAX);
+        let personalize = self.config.ranking.personalize;
+        self.with_store(move |store| {
+            let prefs = store.load_prefs(personalize)?;
+            let approved = store.approved_domains()?;
+            let mut stmt = store.conn().prepare(
+                "WITH d AS (SELECT host, count(*) AS n,
+                                   sum(length(CAST(markdown AS BLOB))) AS b,
+                                   max(fetched_at) AS last
+                            FROM documents WHERE host IS NOT NULL GROUP BY host),
+                      q AS (SELECT host, count(*) AS n FROM frontier GROUP BY host),
+                      h AS (SELECT host FROM d UNION SELECT host FROM q)
+                 SELECT h.host, COALESCE(d.n, 0), COALESCE(d.b, 0), COALESCE(q.n, 0), d.last
+                 FROM h LEFT JOIN d ON d.host = h.host LEFT JOIN q ON q.host = h.host
+                 ORDER BY COALESCE(d.b, 0) DESC, h.host LIMIT ?1 OFFSET ?2",
+            )?;
+            let rows = stmt
+                .query_map(params![limit, offset], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, Option<i64>>(4)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let n = |v: i64| u64::try_from(v).unwrap_or(0);
+            Ok(rows
+                .into_iter()
+                .map(|(host, documents, bytes, queued, last_fetched)| {
+                    let bare = split_host_key(&host).0;
+                    DomainStats {
+                        approved: approved.iter().any(|d| host_in_domain(bare, &d.domain)),
+                        rule: prefs.rule_for(bare),
+                        documents: n(documents),
+                        bytes: n(bytes),
+                        queued: n(queued),
+                        last_fetched,
+                        host,
+                    }
+                })
+                .collect())
+        })
+        .await
+    }
+
+    /// With a `url`: the diff against its stored snapshot (see `snapshots::diff_since`).
+    /// Without: documents changed after `since` (default: ever), most recent first.
+    pub async fn changes(
+        &self,
+        url: Option<&str>,
+        since: Option<i64>,
+        limit: usize,
+    ) -> Result<Changes, EngineError> {
+        let limit = limit.min(MAX_LIST);
+        match url {
+            Some(url) => {
+                let url = canonicalize(url)?;
+                Ok(Changes::Diff(
+                    self.with_store(move |store| diff_since(store, &url, since))
+                        .await?,
+                ))
+            }
+            None => Ok(Changes::List(
+                self.with_store(move |store| changed_since(store, since.unwrap_or(0), limit))
+                    .await?,
+            )),
+        }
+    }
+
+    // ---- preferences and crawl domains ---------------------------------------------------
+
+    pub async fn set_rule(&self, domain: &str, action: RuleAction) -> Result<(), EngineError> {
+        let domain = domain.to_owned();
+        self.with_store(move |store| store.set_rule(&domain, action))
+            .await
+    }
+
+    pub async fn remove_rule(&self, domain: &str) -> Result<bool, EngineError> {
+        let domain = domain.to_owned();
+        self.with_store(move |store| store.remove_rule(&domain))
+            .await
+    }
+
+    pub async fn set_topic(&self, topic: Topic) -> Result<(), EngineError> {
+        self.with_store(move |store| store.set_topic(&topic)).await
+    }
+
+    pub async fn remove_topic(&self, name: &str) -> Result<bool, EngineError> {
+        let name = name.to_owned();
+        self.with_store(move |store| store.remove_topic(&name))
+            .await
+    }
+
+    pub async fn prefs(&self) -> Result<Prefs, EngineError> {
+        let personalize = self.config.ranking.personalize;
+        self.with_store(move |store| store.load_prefs(personalize))
+            .await
+    }
+
+    pub async fn reset_prefs(&self) -> Result<(), EngineError> {
+        self.with_store(|store| store.reset_prefs()).await
+    }
+
+    pub async fn approved_domains(&self) -> Result<Vec<ApprovedDomain>, EngineError> {
+        self.with_store(|store| store.approved_domains()).await
+    }
+
+    /// Removes a crawl approval only; its documents stay.
+    pub async fn remove_domain(&self, domain: &str) -> Result<bool, EngineError> {
+        let domain = domain.to_owned();
+        self.with_store(move |store| store.remove_domain(&domain))
+            .await
+    }
+
+    // ---- internals -----------------------------------------------------------------------
+
+    fn frontier_caps(&self) -> FrontierCaps {
+        FrontierCaps {
+            max_total: self.config.crawl.max_frontier,
+            max_per_host: self.config.crawl.max_frontier_per_host,
+        }
+    }
+
+    /// Downloads `url` (HTML, text or PDF) with the guarded fetcher.
+    async fn fetch_raw(&self, url: &Url) -> Result<(Url, RawPage), EngineError> {
+        let outcome = self
+            .fetcher
+            .fetch_with(url, &FetchOptions::default())
+            .await
+            .map_err(|e| match e {
+                FetchError::Interrupted { cause, .. } => *cause,
+                other => other,
+            })?;
+        match outcome {
+            FetchOutcome::Fetched(page) => {
+                let final_url = canonicalize(page.final_url.as_str())?;
+                Ok((final_url, page))
+            }
+            FetchOutcome::NotModified { .. } => {
+                Err(FetchError::Network("unexpected 304 Not Modified".to_owned()).into())
+            }
+        }
+    }
+
+    /// Parses fetched bytes through the worker pool. PDFs are never parsed in this process.
+    async fn parse(&self, page: RawPage, base: &Url) -> Result<Parsed, EngineError> {
+        let RawPage {
+            body, validators, ..
+        } = page;
+        let job = match body {
+            Body::Html(html) => Job::ExtractHtml {
+                html,
+                base: base.clone(),
+            },
+            Body::Pdf(_) if !self.workers.is_isolated() && !self.allow_in_process_pdf => {
+                return Err(EngineError::Unsupported(
+                    "PDF needs isolated workers (resources.isolate_workers)".to_owned(),
+                ));
+            }
+            Body::Pdf(bytes) => Job::ExtractPdf {
+                bytes,
+                base: base.clone(),
+            },
+            Body::Text(text) => {
+                return Ok(Parsed {
+                    extracted: Extracted {
+                        title: base.to_string(),
+                        markdown: text.clone(),
+                        text,
+                    },
+                    kind: ContentKind::Text,
+                    validators,
+                });
+            }
+            Body::Xml(_) => return Err(FetchError::UnsupportedType("xml".to_owned()).into()),
+        };
+        let (extracted, kind) = match self.workers.run(job).await? {
+            JobOutput::Html { extracted, .. } => (extracted, ContentKind::Html),
+            JobOutput::Pdf { extracted } => (extracted, ContentKind::Pdf),
+        };
+        Ok(Parsed {
+            extracted,
+            kind,
+            validators,
+        })
+    }
+
     async fn store_page(
         &self,
         url: &Url,
-        extracted: &Extracted,
+        parsed: &Parsed,
         fetched_at: i64,
         source: DocSource,
+        pinned: bool,
     ) -> Result<IndexOutcome, EngineError> {
+        let extracted = &parsed.extracted;
         if extracted.text.trim().is_empty() {
             return Ok(IndexOutcome::Skipped("no extractable text".into()));
         }
@@ -250,10 +1186,55 @@ impl Engine {
             fetched_at,
             source,
         };
+        let meta = FetchMeta {
+            etag: parsed.validators.etag.clone(),
+            last_modified: parsed.validators.last_modified.clone(),
+            content_kind: parsed.kind,
+            refresh_interval_secs: WEEK_SECS,
+            next_refresh_at: fetched_at.saturating_add(WEEK_SECS),
+        };
         let budget = self.config.storage_budget_bytes;
+        let snapshots = self.config.snapshots.clone();
+        let policy = EvictPolicy {
+            topics: Vec::new(),
+            personalize: self.config.ranking.personalize,
+            snapshots: snapshots.clone(),
+            retention: self.config.retention.clone(),
+            // Per-document retention ran when the snapshot was recorded; the crawler's daily
+            // pass handles the rest.
+            prune_snapshots: false,
+        };
         self.with_store(move |store| {
-            store.upsert(&doc)?;
-            store.enforce_budget(budget)?;
+            let outcome = store.upsert_tracked(&doc, &meta)?;
+            // Asking for a stored page again counts as an access.
+            if let Change::Changed {
+                prev_hash,
+                prev_markdown,
+                prev_fetched_at,
+            } = &outcome.change
+            {
+                record_snapshot(
+                    store,
+                    outcome.doc_id,
+                    prev_markdown,
+                    prev_hash,
+                    *prev_fetched_at,
+                    &snapshots,
+                    fetched_at,
+                )?;
+            }
+            if outcome.change != Change::New {
+                store.touch(outcome.doc_id)?;
+            }
+            // Before eviction, which must not drop a page that was just pinned.
+            if pinned {
+                store.set_pinned(&doc.url, true)?;
+            }
+            let policy = EvictPolicy {
+                topics: store.load_prefs(policy.personalize)?.topics,
+                ..policy
+            };
+            store.enforce_budget_with(budget, &policy, fetched_at)?;
             Ok(())
         })
         .await?;
@@ -275,12 +1256,14 @@ impl Engine {
     }
 }
 
-async fn join<T>(handle: tokio::task::JoinHandle<T>) -> Result<T, EngineError> {
-    handle.await.map_err(|e| EngineError::Join(e.to_string()))
+struct Parsed {
+    extracted: Extracted,
+    kind: ContentKind,
+    validators: crate::fetch::Validators,
 }
 
-async fn extract_blocking(body: String, base: Url) -> Result<Extracted, EngineError> {
-    join(tokio::task::spawn_blocking(move || extract(&body, &base))).await
+async fn join<T>(handle: tokio::task::JoinHandle<T>) -> Result<T, EngineError> {
+    handle.await.map_err(|e| EngineError::Join(e.to_string()))
 }
 
 fn display_name(provider: &str) -> &str {
@@ -291,6 +1274,286 @@ fn display_name(provider: &str) -> &str {
         "tavily" => "Tavily",
         other => other,
     }
+}
+
+/// Canonicalizes `raw` for indexing, refusing URLs with credentials (checked before
+/// canonicalizing, which drops fragments) and URLs the crawler would not fetch. The error
+/// never contains the URL.
+fn indexable(raw: &str) -> Result<Url, EngineError> {
+    let url = canonicalize(raw)?;
+    if Url::parse(raw.trim()).is_ok_and(|parsed| has_credentials(&parsed)) || has_credentials(&url)
+    {
+        return Err(EngineError::Refused("the URL carries credentials".into()));
+    }
+    if !is_crawlable(&url) {
+        return Err(EngineError::Refused("the URL is not crawlable".into()));
+    }
+    Ok(url)
+}
+
+/// Whether a fetched page may be stored under its final URL (the redirect target).
+fn final_indexable(page: &RawPage, final_url: &Url) -> bool {
+    !has_credentials(&page.final_url) && !has_credentials(final_url) && is_crawlable(final_url)
+}
+
+/// The URL a domain crawl starts from: a pasted URL's origin, else `https://<domain>/`.
+fn seed_origin(domain: &str) -> Result<Url, EngineError> {
+    let text = domain.trim();
+    let text = if text.contains("://") {
+        text.to_owned()
+    } else {
+        format!("https://{text}")
+    };
+    let invalid = || DomainError::Invalid(redact_input(domain));
+    let mut url = Url::parse(&text).map_err(|_| invalid())?;
+    if !matches!(url.scheme(), "http" | "https")
+        || has_credentials(&url)
+        || url.host_str().is_none()
+    {
+        return Err(invalid().into());
+    }
+    url.set_path("/");
+    url.set_query(None);
+    url.set_fragment(None);
+    Ok(canonicalize(url.as_str())?)
+}
+
+/// Queues or registers one imported item, counting what happened to it.
+fn import_one(
+    store: &mut Store,
+    prefs: &Prefs,
+    caps: &FrontierCaps,
+    item: &ImportItem,
+    now: i64,
+    allow_private: bool,
+    report: &mut ImportReport,
+) -> Result<(), StoreError> {
+    let Ok(url) = Url::parse(item.url.trim()) else {
+        report.skipped_other += 1;
+        return Ok(());
+    };
+    // Checked before canonicalizing, which would drop an OAuth fragment.
+    if has_credentials(&url) {
+        report.skipped_credentials += 1;
+        return Ok(());
+    }
+    // The fetcher refuses these at connect time; counting them here keeps them out of the queue.
+    if !allow_private && url.host_str().is_some_and(is_private_ip_host) {
+        report.skipped_other += 1;
+        return Ok(());
+    }
+    let source = match item.kind {
+        ImportKind::Feed => {
+            let Ok(feed) = canonicalize(url.as_str())
+                .map_err(|_| ())
+                .and_then(|u| is_crawlable(&u).then_some(u).ok_or(()))
+            else {
+                report.skipped_other += 1;
+                return Ok(());
+            };
+            if feed.host_str().is_some_and(|host| prefs.is_blocked(host)) {
+                report.skipped_blocked += 1;
+            } else if store.add_feed(&feed, FeedKind::Rss, now)? {
+                report.feeds_added += 1;
+            } else {
+                report.duplicates += 1;
+            }
+            return Ok(());
+        }
+        ImportKind::Bookmark => DocSource::Bookmark,
+        ImportKind::History { .. } => DocSource::History,
+        ImportKind::Starred => DocSource::Starred,
+    };
+    let candidate = Candidate {
+        url,
+        priority: priority::IMPORT,
+        source,
+        depth: 0,
+        not_before: now,
+        title_hint: None,
+    };
+    match store.enqueue(&candidate, prefs, caps, now)? {
+        EnqueueResult::Added => report.enqueued += 1,
+        EnqueueResult::Updated | EnqueueResult::Known => report.duplicates += 1,
+        EnqueueResult::Skipped(SkipReason::Credentials) => report.skipped_credentials += 1,
+        EnqueueResult::Skipped(SkipReason::Blocked) => report.skipped_blocked += 1,
+        EnqueueResult::Skipped(_) => report.skipped_other += 1,
+    }
+    Ok(())
+}
+
+/// A domain (with its subdomains) or one `host:port` origin.
+#[derive(Debug, Clone)]
+struct HostMatch {
+    host: String,
+    port: Option<u16>,
+}
+
+impl HostMatch {
+    fn parse(input: &str) -> Result<HostMatch, DomainError> {
+        let invalid = || DomainError::Invalid(redact_input(input));
+        let text = input.trim();
+        let text = if text.contains("://") {
+            text.to_owned()
+        } else {
+            format!("http://{text}")
+        };
+        let url = Url::parse(&text).map_err(|_| invalid())?;
+        let host = url.host_str().ok_or_else(invalid)?.trim_end_matches('.');
+        if host.is_empty() || has_credentials(&url) {
+            return Err(invalid());
+        }
+        Ok(HostMatch {
+            host: host.to_owned(),
+            port: url.port(),
+        })
+    }
+
+    /// `key` is a `documents.host` / `frontier.host` value (`host[:port]`).
+    fn matches(&self, key: &str) -> bool {
+        let (host, port) = split_host_key(key);
+        host_in_domain(host, &self.host)
+            && self
+                .port
+                .is_none_or(|want| port.is_some_and(|p| p == want.to_string()))
+    }
+}
+
+/// Splits a host key into host and port.
+fn split_host_key(key: &str) -> (&str, Option<&str>) {
+    match key.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+            (host, Some(port))
+        }
+        _ => (key, None),
+    }
+}
+
+/// Ids of the documents whose host matches. A row without a host column value (older rows) is
+/// matched by parsing its URL.
+fn collect_ids(store: &Store, m: &HostMatch) -> Result<Vec<i64>, StoreError> {
+    let mut stmt = store
+        .conn()
+        .prepare("SELECT id, host, CASE WHEN host IS NULL THEN url END FROM documents")?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows
+        .into_iter()
+        .filter(|(_, host, url)| match (host, url) {
+            (Some(host), _) => m.matches(host),
+            (None, Some(url)) => Url::parse(url).is_ok_and(|u| m.matches(&host_key(&u))),
+            (None, None) => false,
+        })
+        .map(|(id, _, _)| id)
+        .collect())
+}
+
+/// Removes a matching host's frontier rows, feeds, politeness rows and (for a whole domain,
+/// not one `host:port`) every crawl approval at or under it.
+fn forget_rows(store: &mut Store, m: &HostMatch) -> Result<(), StoreError> {
+    let frontier = {
+        let mut stmt = store.conn().prepare("SELECT url, host FROM frontier")?;
+        stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
+    let feeds = {
+        let mut stmt = store.conn().prepare("SELECT url FROM feeds")?;
+        stmt.query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    let hosts = {
+        let mut stmt = store.conn().prepare("SELECT host FROM hosts")?;
+        stmt.query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    let tx = store.conn_mut().transaction()?;
+    for (url, host) in frontier {
+        if m.matches(&host) {
+            tx.execute("DELETE FROM frontier WHERE url = ?1", [url])?;
+        }
+    }
+    for url in feeds {
+        if Url::parse(&url).is_ok_and(|u| m.matches(&host_key(&u))) {
+            tx.execute("DELETE FROM feeds WHERE url = ?1", [url])?;
+        }
+    }
+    for host in hosts {
+        if m.matches(&host) {
+            tx.execute("DELETE FROM hosts WHERE host = ?1", [host])?;
+        }
+    }
+    tx.commit()?;
+    if m.port.is_none() {
+        for approved in store.approved_domains()? {
+            if host_in_domain(&approved.domain, &m.host) {
+                store.remove_domain(&approved.domain)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+struct ExportRow {
+    id: i64,
+    url: String,
+    title: String,
+    source: DocSource,
+    fetched_at: i64,
+    pinned: bool,
+    markdown: String,
+}
+
+#[derive(Serialize)]
+struct ExportLine<'a> {
+    url: &'a str,
+    title: &'a str,
+    source: DocSource,
+    fetched_at: i64,
+    pinned: bool,
+    markdown: &'a str,
+}
+
+impl ExportRow {
+    fn line(&self) -> ExportLine<'_> {
+        ExportLine {
+            url: &self.url,
+            title: &self.title,
+            source: self.source,
+            fetched_at: self.fetched_at,
+            pinned: self.pinned,
+            markdown: &self.markdown,
+        }
+    }
+}
+
+/// The next page of documents after id `after`.
+fn export_page(store: &Store, after: i64) -> Result<Vec<ExportRow>, StoreError> {
+    let mut stmt = store.conn().prepare(
+        "SELECT id, url, title, source, fetched_at, pinned, markdown FROM documents
+         WHERE id > ?1 ORDER BY id LIMIT ?2",
+    )?;
+    Ok(stmt
+        .query_map(params![after, EXPORT_PAGE], |row| {
+            Ok(ExportRow {
+                id: row.get(0)?,
+                url: row.get(1)?,
+                title: row.get(2)?,
+                source: row.get(3)?,
+                fetched_at: row.get(4)?,
+                pinned: row.get(5)?,
+                markdown: row.get(6)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?)
 }
 
 #[cfg(test)]

@@ -46,6 +46,15 @@ fn is_tracker(key: &str) -> bool {
         )
 }
 
+/// Per-host counting key: the host, plus `:port` when the port is not the scheme default.
+pub fn host_key(url: &Url) -> String {
+    let host = url.host_str().unwrap_or_default();
+    match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    }
+}
+
 /// BLAKE3 hash of `text` as lowercase hex.
 pub fn content_hash(text: &str) -> String {
     blake3::hash(text.as_bytes()).to_hex().to_string()

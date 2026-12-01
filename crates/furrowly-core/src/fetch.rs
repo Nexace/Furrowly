@@ -18,12 +18,34 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use encoding_rs::{Encoding, UTF_8};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::CONTENT_TYPE;
+use reqwest::header::{
+    ACCEPT, ETAG, HeaderValue, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED, RETRY_AFTER,
+};
 use reqwest::redirect;
 use url::{Host, Url};
 
+use crate::feeds::MAX_SITEMAP_DECOMPRESSED;
+use crate::prefs::Prefs;
+use crate::urlpolicy::is_crawlable;
+
 const USER_AGENT: &str = "Furrowly/0.1";
-const ALLOWED_TYPES: [&str; 3] = ["text/html", "application/xhtml+xml", "text/plain"];
 const META_SNIFF_BYTES: usize = 1024;
+const PDF_MAGIC: &[u8] = b"%PDF-";
+const FEED_TYPES: [&str; 8] = [
+    "application/rss+xml",
+    "application/atom+xml",
+    "application/feed+json",
+    "application/json",
+    "application/xml",
+    "text/xml",
+    "application/gzip",
+    "application/x-gzip",
+];
+
+/// Cap on a PDF body.
+pub const PDF_MAX_BYTES: usize = 20 * 1024 * 1024;
+/// Cap on a feed or sitemap as sent on the wire.
+pub const FEED_MAX_BYTES: usize = 10 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct FetchLimits {
@@ -55,12 +77,90 @@ pub struct FetchedPage {
     pub fetched_at: i64,
 }
 
+/// Cache validators from a response (or to send back as a conditional request).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Validators {
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+}
+
+/// Which content types a fetch accepts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Accept {
+    /// HTML, XHTML, plain text and PDF.
+    #[default]
+    Page,
+    /// RSS, Atom, JSON Feed, XML sitemaps (plain or gzip).
+    Feed,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FetchOptions {
+    pub accept: Accept,
+    pub validators: Validators,
+    /// Lowers the per-type size cap for this call (the daily bandwidth allowance).
+    pub max_bytes: Option<usize>,
+    /// Crawl path: the URL after redirects must be crawlable and not blocked by these
+    /// preferences, checked from the response headers before any body byte is read.
+    pub crawl_prefs: Option<Arc<Prefs>>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Body {
+    Html(String),
+    Text(String),
+    Pdf(Vec<u8>),
+    /// Feed or sitemap bytes, still undecoded (XML, JSON Feed or gzip).
+    Xml(Vec<u8>),
+}
+
+#[derive(Debug, Clone)]
+pub struct RawPage {
+    pub final_url: Url,
+    pub status: u16,
+    pub content_type: String,
+    pub body: Body,
+    pub validators: Validators,
+    /// Unix seconds; the crawler overwrites it with its own clock.
+    pub fetched_at: i64,
+    /// Decoded body bytes read (after any gzip/brotli decoding).
+    pub bytes_read: u64,
+}
+
+#[derive(Debug, Clone)]
+pub enum FetchOutcome {
+    Fetched(RawPage),
+    NotModified {
+        final_url: Url,
+        validators: Validators,
+        fetched_at: i64,
+    },
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum FetchError {
     #[error("blocked: {0}")]
     Blocked(String),
+    /// The body passed the type's normal size cap.
     #[error("response body exceeds the size limit")]
-    TooLarge,
+    TooLarge { bytes_read: u64 },
+    /// The body was clipped at `FetchOptions::max_bytes`, a cap below the type's normal one
+    /// that comes from the daily bandwidth allowance: defer the URL, do not count a failure.
+    #[error("bandwidth allowance exhausted")]
+    AllowanceExhausted { bytes_read: u64 },
+    /// 429 or 503. `retry_after` is the parsed `Retry-After` header; capping it is the
+    /// scheduler's job.
+    #[error("rate limited")]
+    RateLimited { retry_after: Option<Duration> },
+    /// A failure after the response headers arrived and `bytes_read` (> 0) body bytes had
+    /// been downloaded: a mid-body timeout or network error, or a rejected PDF sniff. The
+    /// caller charges those bytes to the daily allowance and treats `cause` as the failure.
+    /// Only `fetch_with` returns it; Phase 1 `fetch` unwraps it back to `cause`.
+    #[error("{cause} after {bytes_read} bytes")]
+    Interrupted {
+        bytes_read: u64,
+        cause: Box<FetchError>,
+    },
     #[error("request timed out")]
     Timeout,
     #[error("unsupported content type: {0}")]
@@ -69,6 +169,28 @@ pub enum FetchError {
     Http(u16),
     #[error("network error: {0}")]
     Network(String),
+}
+
+impl FetchError {
+    /// Body bytes downloaded before this error (0 when none were, or none are known).
+    pub fn bytes_read(&self) -> u64 {
+        match self {
+            FetchError::TooLarge { bytes_read }
+            | FetchError::AllowanceExhausted { bytes_read }
+            | FetchError::Interrupted { bytes_read, .. } => *bytes_read,
+            _ => 0,
+        }
+    }
+
+    fn after_bytes(self, bytes_read: usize) -> FetchError {
+        match bytes_read {
+            0 => self,
+            n => FetchError::Interrupted {
+                bytes_read: n as u64,
+                cause: Box::new(self),
+            },
+        }
+    }
 }
 
 /// Raised inside reqwest (resolver, redirect policy) and found again in the error
@@ -106,6 +228,10 @@ impl Fetcher {
         // resolve names itself and bypass the guarded resolver.
         let mut builder = reqwest::Client::builder()
             .user_agent(USER_AGENT)
+            .gzip(true)
+            .brotli(true)
+            .pool_max_idle_per_host(1)
+            .pool_idle_timeout(Duration::from_secs(30))
             .timeout(limits.timeout)
             .redirect(policy)
             .referer(false) // redirects must not leak the previous URL
@@ -130,7 +256,56 @@ impl Fetcher {
         &self.client
     }
 
+    /// HTML, XHTML or plain text. PDFs and feeds are rejected as `UnsupportedType`.
     pub async fn fetch(&self, url: &Url) -> Result<FetchedPage, FetchError> {
+        let outcome = match self.fetch_inner(url, &FetchOptions::default(), false).await {
+            Ok(outcome) => outcome,
+            Err(FetchError::Interrupted { cause, .. }) => return Err(*cause),
+            Err(e) => return Err(e),
+        };
+        match outcome {
+            FetchOutcome::Fetched(RawPage {
+                final_url,
+                status,
+                content_type,
+                body: Body::Html(body) | Body::Text(body),
+                fetched_at,
+                ..
+            }) => Ok(FetchedPage {
+                final_url,
+                status,
+                content_type,
+                body,
+                fetched_at,
+            }),
+            FetchOutcome::Fetched(page) => Err(FetchError::UnsupportedType(page.content_type)),
+            FetchOutcome::NotModified { .. } => Err(FetchError::Http(304)),
+        }
+    }
+
+    /// Conditional fetch of a page (with PDFs) or a feed, through the same guarded client.
+    ///
+    /// Size caps, all on decoded bytes: HTML/text `FetchLimits::max_bytes`, PDF
+    /// [`PDF_MAX_BYTES`], feeds [`FEED_MAX_BYTES`], each lowered by `opts.max_bytes`.
+    /// A feed body that reqwest decoded from gzip/brotli (so no `Content-Length` is left to
+    /// check against the wire cap) may instead reach `MAX_SITEMAP_DECOMPRESSED` (50 MiB);
+    /// the read stops at that many decoded bytes, so a decompression bomb never goes past it.
+    /// shortcut: an identity-encoded chunked feed, which also has no `Content-Length`, gets the
+    /// same 50 MiB; upgrade by decoding bodies ourselves if the wire cap must be exact.
+    pub async fn fetch_with(
+        &self,
+        url: &Url,
+        opts: &FetchOptions,
+    ) -> Result<FetchOutcome, FetchError> {
+        self.fetch_inner(url, opts, true).await
+    }
+
+    async fn fetch_inner(
+        &self,
+        url: &Url,
+        opts: &FetchOptions,
+        allow_pdf: bool,
+    ) -> Result<FetchOutcome, FetchError> {
         let mut url = url.clone();
         // Never send credentials embedded in a URL (reqwest would turn them into Basic auth).
         // Both setters only fail for hostless URLs, which check_target rejects.
@@ -138,46 +313,190 @@ impl Fetcher {
         let _ = url.set_password(None);
         check_target(&url, self.limits.allow_private).map_err(|b| FetchError::Blocked(b.0))?;
 
-        let mut resp = self.client.get(url).send().await.map_err(map_err)?;
+        let request_origin = url.origin();
+        let mut req = self.client.get(url).header(
+            ACCEPT,
+            match opts.accept {
+                Accept::Page if allow_pdf => {
+                    "text/html, application/xhtml+xml, text/plain, application/pdf"
+                }
+                Accept::Page => "text/html, application/xhtml+xml, text/plain",
+                Accept::Feed => {
+                    "application/rss+xml, application/atom+xml, application/feed+json, \
+                     application/json, application/xml, text/xml, application/gzip, \
+                     application/x-gzip"
+                }
+            },
+        );
+        let mut conditional = false;
+        for (name, value) in [
+            (IF_NONE_MATCH, &opts.validators.etag),
+            (IF_MODIFIED_SINCE, &opts.validators.last_modified),
+        ] {
+            // A stored validator that is not a legal header value is simply not sent.
+            if let Some(v) = value.as_deref().and_then(|v| HeaderValue::from_str(v).ok()) {
+                req = req.header(name, v);
+                conditional = true;
+            }
+        }
+        let mut resp = req.send().await.map_err(map_err)?;
         let status = resp.status();
+        let final_url = resp.url().clone();
+        if let Some(prefs) = &opts.crawl_prefs
+            && (!is_crawlable(&final_url)
+                || final_url.host_str().is_some_and(|h| prefs.is_blocked(h)))
+        {
+            return Err(FetchError::Blocked(
+                "redirect target is not crawlable".into(),
+            ));
+        }
+        let validators = Validators {
+            etag: header_string(&resp, ETAG),
+            last_modified: header_string(&resp, LAST_MODIFIED),
+        };
+        // A 304 across origins (a redirect to another host) says nothing about this URL.
+        if status == reqwest::StatusCode::NOT_MODIFIED
+            && conditional
+            && final_url.origin() == request_origin
+        {
+            return Ok(FetchOutcome::NotModified {
+                final_url,
+                validators: Validators {
+                    etag: validators.etag.or_else(|| opts.validators.etag.clone()),
+                    last_modified: validators
+                        .last_modified
+                        .or_else(|| opts.validators.last_modified.clone()),
+                },
+                fetched_at: now_secs(),
+            });
+        }
+        if matches!(status.as_u16(), 429 | 503) {
+            let retry_after = header_string(&resp, RETRY_AFTER).and_then(|v| parse_retry_after(&v));
+            return Err(FetchError::RateLimited { retry_after });
+        }
         if !status.is_success() {
             return Err(FetchError::Http(status.as_u16()));
         }
-        let final_url = resp.url().clone();
         let header = resp
             .headers()
             .get(CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
         let (content_type, charset) = parse_content_type(header);
-        if !ALLOWED_TYPES.contains(&content_type.as_str()) {
-            return Err(FetchError::UnsupportedType(content_type));
-        }
+        let (kind, mut sniff_pdf) = classify(opts.accept, allow_pdf, &content_type)
+            .ok_or_else(|| FetchError::UnsupportedType(content_type.clone()))?;
 
-        let max = self.limits.max_bytes;
-        if resp.content_length().is_some_and(|n| n > max as u64) {
-            return Err(FetchError::TooLarge);
+        let content_length = resp.content_length();
+        let normal = match kind {
+            Kind::Html | Kind::Text => self.limits.max_bytes,
+            Kind::Pdf => PDF_MAX_BYTES,
+            // No Content-Length left means reqwest decoded the body (or it is chunked).
+            Kind::Feed if content_length.is_none() => MAX_SITEMAP_DECOMPRESSED,
+            Kind::Feed => FEED_MAX_BYTES,
+        };
+        let cap = normal.min(opts.max_bytes.unwrap_or(usize::MAX));
+        let allowance_limited = cap < normal;
+        let too_large = |bytes_read: u64, past_normal: bool| {
+            if allowance_limited && !past_normal {
+                FetchError::AllowanceExhausted { bytes_read }
+            } else {
+                FetchError::TooLarge { bytes_read }
+            }
+        };
+        if let Some(n) = content_length.filter(|&n| n > cap as u64) {
+            return Err(too_large(0, n > normal as u64));
         }
         let mut bytes = Vec::new();
-        while let Some(chunk) = resp.chunk().await.map_err(map_err)? {
-            if bytes.len() + chunk.len() > max {
-                return Err(FetchError::TooLarge);
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| map_err(e).after_bytes(bytes.len()))?
+        {
+            let total = bytes.len() + chunk.len();
+            if total > cap {
+                return Err(too_large(total as u64, total > normal));
             }
             bytes.extend_from_slice(&chunk);
+            // An octet-stream body must prove to be a PDF before we keep downloading it.
+            if sniff_pdf && bytes.len() >= PDF_MAGIC.len() {
+                if !bytes.starts_with(PDF_MAGIC) {
+                    return Err(FetchError::UnsupportedType(content_type).after_bytes(bytes.len()));
+                }
+                sniff_pdf = false;
+            }
+        }
+        if sniff_pdf {
+            return Err(FetchError::UnsupportedType(content_type).after_bytes(bytes.len()));
         }
 
-        Ok(FetchedPage {
+        let bytes_read = bytes.len() as u64;
+        let body = match kind {
+            // max_bytes caps response bytes; the decoded String can be larger (U+FFFD is
+            // 3 bytes in UTF-8, so a fully malformed body can grow up to 3x).
+            Kind::Html => Body::Html(decode(&bytes, charset.as_deref())),
+            Kind::Text => Body::Text(decode(&bytes, charset.as_deref())),
+            Kind::Pdf => Body::Pdf(bytes),
+            Kind::Feed => Body::Xml(bytes),
+        };
+        Ok(FetchOutcome::Fetched(RawPage {
             final_url,
             status: status.as_u16(),
             content_type,
-            // max_bytes caps response bytes; the decoded String can be larger (U+FFFD is
-            // 3 bytes in UTF-8, so a fully malformed body can grow up to 3x).
-            body: decode(&bytes, charset.as_deref()),
-            fetched_at: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs() as i64),
-        })
+            body,
+            validators,
+            fetched_at: now_secs(),
+            bytes_read,
+        }))
     }
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Html,
+    Text,
+    Pdf,
+    Feed,
+}
+
+/// The body kind for a content type, and whether it still has to prove to be a PDF.
+fn classify(accept: Accept, allow_pdf: bool, content_type: &str) -> Option<(Kind, bool)> {
+    match (accept, content_type) {
+        (Accept::Page, "text/html" | "application/xhtml+xml") => Some((Kind::Html, false)),
+        (Accept::Page, "text/plain") => Some((Kind::Text, false)),
+        (Accept::Page, "application/pdf") if allow_pdf => Some((Kind::Pdf, false)),
+        (Accept::Page, "application/octet-stream") if allow_pdf => Some((Kind::Pdf, true)),
+        (Accept::Feed, t) if FEED_TYPES.contains(&t) => Some((Kind::Feed, false)),
+        _ => None,
+    }
+}
+
+fn header_string(resp: &reqwest::Response, name: reqwest::header::HeaderName) -> Option<String> {
+    resp.headers()
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// Longest `Retry-After` reported; the scheduler applies its own, tighter clamp too.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(24 * 3600);
+
+/// `Retry-After`: delta-seconds or an HTTP-date (a past date means zero), at most a day.
+fn parse_retry_after(value: &str) -> Option<Duration> {
+    let value = value.trim();
+    let wait = match value.parse::<u64>() {
+        Ok(secs) => Duration::from_secs(secs),
+        Err(_) => httpdate::parse_http_date(value)
+            .ok()?
+            .duration_since(SystemTime::now())
+            .unwrap_or_default(),
+    };
+    Some(wait.min(MAX_RETRY_AFTER))
 }
 
 fn map_err(err: reqwest::Error) -> FetchError {
@@ -376,6 +695,28 @@ mod tests {
             let _ = decode(bytes, None);
             let _ = decode(bytes, Some(""));
         }
+    }
+
+    #[test]
+    fn parses_retry_after() {
+        assert_eq!(parse_retry_after(" 120 "), Some(Duration::from_secs(120)));
+        assert_eq!(
+            parse_retry_after("Thu, 01 Jan 1970 00:00:01 GMT"),
+            Some(Duration::ZERO)
+        );
+        let soon = httpdate::fmt_http_date(SystemTime::now() + Duration::from_secs(300));
+        let d = parse_retry_after(&soon).unwrap();
+        assert!((290..=300).contains(&d.as_secs()), "{d:?}");
+        assert_eq!(parse_retry_after("soon"), None);
+        assert_eq!(
+            parse_retry_after(&u64::MAX.to_string()),
+            Some(MAX_RETRY_AFTER)
+        );
+        assert_eq!(
+            parse_retry_after("Fri, 31 Dec 9999 23:59:59 GMT"),
+            Some(MAX_RETRY_AFTER)
+        );
+        assert_eq!(parse_retry_after(""), None);
     }
 
     #[test]
