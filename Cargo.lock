@@ -1241,8 +1241,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
+ "chrono",
  "clap",
  "furrowly-core",
+ "furrowly-http",
  "insta",
  "rmcp",
  "schemars",
@@ -1250,6 +1252,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-util",
  "url",
  "wiremock",
 ]

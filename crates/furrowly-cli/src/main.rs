@@ -1,10 +1,12 @@
 //! Furrowly command-line interface.
 
+mod api_cmd;
 mod docs_pack;
 mod imports;
 mod manage;
 mod mcp;
 mod service;
+mod web_cmd;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -12,9 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
 use furrowly_core::config::Config;
-use furrowly_core::engine::{Engine, EngineError, IndexOutcome, Mode, SearchResponse};
-use furrowly_core::merge::{Origin, SearchResult};
-use furrowly_core::urlnorm::UrlError;
+use furrowly_core::engine::{Engine, EngineError, IndexOutcome, Mode};
 
 use imports::ImportSource;
 use manage::{PrefsAction, RuleArg, SecretAction, ServiceAction, TopicAction};
@@ -43,6 +43,30 @@ enum Command {
         /// Maximum number of results.
         #[arg(long, default_value_t = 10)]
         limit: usize,
+        /// Include only these domains (repeatable).
+        #[arg(long = "site", value_name = "DOMAIN")]
+        sites: Vec<String>,
+        /// Drop these domains (repeatable).
+        #[arg(long = "exclude-site", value_name = "DOMAIN")]
+        exclude_sites: Vec<String>,
+        /// Only results from the last N days.
+        #[arg(long, value_name = "N")]
+        days: Option<u32>,
+        /// Only results on or after this date.
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        from: Option<String>,
+        /// Only results on or before this date.
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        to: Option<String>,
+        /// Language code or name.
+        #[arg(long, value_name = "L")]
+        lang: Option<String>,
+        /// Country code or name.
+        #[arg(long, value_name = "C")]
+        country: Option<String>,
+        /// Result category.
+        #[arg(long, value_enum, value_name = "CATEGORY")]
+        category: Option<web_cmd::CategoryArg>,
         /// Print the response as JSON.
         #[arg(long)]
         json: bool,
@@ -57,6 +81,52 @@ enum Command {
         /// Fetch without adding the page to the index.
         #[arg(long)]
         no_index: bool,
+        /// Render JavaScript: auto, never or always.
+        #[arg(long, value_enum, default_value_t = web_cmd::RenderArg::Auto)]
+        render: web_cmd::RenderArg,
+        /// Wait for milliseconds or a CSS selector before reading the page.
+        #[arg(long, value_name = "MS|SELECTOR")]
+        wait_for: Option<String>,
+        /// Write a JPEG screenshot here (the file must not exist).
+        #[arg(long, value_name = "FILE")]
+        screenshot: Option<PathBuf>,
+    },
+    /// List a site's URLs from its sitemaps, the index and a short walk.
+    Map {
+        /// Site to map (http or https).
+        url: String,
+        /// Rank URLs matching these words first.
+        #[arg(long, value_name = "Q")]
+        search: Option<String>,
+        /// Maximum URLs returned.
+        #[arg(long, default_value_t = 100, value_name = "N")]
+        limit: usize,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Extract structured values from pages.
+    Extract {
+        /// Pages to extract from (1-20); a URL ending in /* expands through the site map.
+        urls: Vec<String>,
+        /// Search the web and extract from the top results instead of URLs.
+        #[arg(long, value_name = "Q")]
+        query: Option<String>,
+        /// JSON Schema of the values to extract.
+        #[arg(long, value_name = "FILE")]
+        schema: Option<PathBuf>,
+        /// What to extract when there is no schema (uses the configured LLM).
+        #[arg(long, value_name = "TEXT")]
+        instructions: Option<String>,
+        /// CSS selector per field, overriding structured data (repeatable).
+        #[arg(long = "selector", value_name = "FIELD=CSS")]
+        selectors: Vec<String>,
+        /// Render JavaScript: auto, never or always.
+        #[arg(long, value_enum, default_value_t = web_cmd::RenderArg::Auto)]
+        render: web_cmd::RenderArg,
+        /// Print the response as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Fetch a page and add it to the index, or approve a whole domain for crawling.
     Index {
@@ -185,6 +255,24 @@ enum Command {
         #[command(subcommand)]
         action: docs_pack::PackAction,
     },
+    /// Serve the HTTP API, or print its token.
+    Api {
+        #[command(subcommand)]
+        action: Option<api_cmd::ApiAction>,
+        /// Port to listen on (default: api.port).
+        #[arg(long, value_name = "N")]
+        port: Option<u16>,
+    },
+    /// List, inspect or cancel background jobs.
+    Jobs {
+        #[command(subcommand)]
+        action: api_cmd::JobsAction,
+    },
+    /// Inspect and manage browser profiles.
+    Browser {
+        #[command(subcommand)]
+        action: api_cmd::BrowserAction,
+    },
     /// Serve the MCP interface.
     Mcp,
     /// Internal: isolated parse worker speaking the worker protocol on stdio.
@@ -210,7 +298,7 @@ impl From<ModeArg> for Mode {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum Format {
+pub(crate) enum Format {
     Md,
     Text,
     Json,
@@ -268,18 +356,24 @@ async fn run_main(cli: Cli) -> ExitCode {
                 return ExitCode::from(2);
             }
             match error.downcast_ref::<EngineError>() {
-                Some(EngineError::Url(url_error)) => {
-                    eprintln!("furrowly: {}", url_message(url_error));
-                    ExitCode::from(2)
+                Some(engine_error) => {
+                    // Only the public form may leave the process: the Display can carry
+                    // local paths and OS text from the store, filesystem and credentials.
+                    eprintln!("furrowly: {}", engine_error.public_message());
+                    let code = match engine_error {
+                        // Invalid input and refusals (bad URL, filter, schema or selector,
+                        // history off, credential URLs, bad domains) are usage errors.
+                        EngineError::Url(_)
+                        | EngineError::HistoryDisabled
+                        | EngineError::Refused(_)
+                        | EngineError::Domain(_)
+                        | EngineError::InvalidFilter(_)
+                        | EngineError::Extract(_) => 2,
+                        _ => 1,
+                    };
+                    ExitCode::from(code)
                 }
-                // Refusals (history off, credential URLs, bad domains) are usage errors.
-                Some(
-                    EngineError::HistoryDisabled | EngineError::Refused(_) | EngineError::Domain(_),
-                ) => {
-                    eprintln!("furrowly: {error:#}");
-                    ExitCode::from(2)
-                }
-                _ => {
+                None => {
                     eprintln!("furrowly: {error:#}");
                     ExitCode::from(1)
                 }
@@ -292,6 +386,14 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     // Commands that must not open the database (or need no config at all) run first.
     if let Command::Secret { action } = &cli.command {
         return manage::secret(action);
+    }
+    // The token is printed alone: no config warning, database or log line may join it.
+    if let Command::Api {
+        action: Some(api_cmd::ApiAction::Token { rotate }),
+        ..
+    } = &cli.command
+    {
+        return api_cmd::token(*rotate);
     }
     let config = Config::load(cli.config.as_deref())?;
     match &cli.command {
@@ -308,36 +410,89 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         } => imports::check_history_allowed(&config, cli.config.as_deref())?,
         _ => {}
     }
-    let engine = Engine::open(config.clone()).await?;
+    let engine = open_engine(config.clone()).await?;
     match cli.command {
         Command::Search {
             query,
             mode,
             limit,
+            sites,
+            exclude_sites,
+            days,
+            from,
+            to,
+            lang,
+            country,
+            category,
             json,
         } => {
-            let response = engine.search(&query, mode.into(), limit).await?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&response)?);
-            } else {
-                print_search(&response);
-            }
+            web_cmd::search(
+                &engine,
+                &query,
+                mode.into(),
+                limit,
+                json,
+                web_cmd::SearchOptions {
+                    sites,
+                    exclude_sites,
+                    days,
+                    from,
+                    to,
+                    lang,
+                    country,
+                    category: category.map(Into::into),
+                },
+            )
+            .await?
         }
         Command::Fetch {
             url,
             format,
             no_index,
+            render,
+            wait_for,
+            screenshot,
         } => {
-            let output = engine.fetch_page(&url, !no_index).await?;
-            match format {
-                Format::Json => println!("{}", serde_json::to_string_pretty(&output)?),
-                // shortcut: "text" prints the extracted markdown as-is; the
-                // engine exposes no plain-text body yet.
-                Format::Md | Format::Text => println!("{}", output.markdown),
-            }
-            if format != Format::Json {
-                print_index_outcome(&output.indexed);
-            }
+            let wait_for = wait_for.as_deref().map(web_cmd::wait_for_arg).transpose()?;
+            web_cmd::fetch(
+                &engine,
+                &url,
+                format,
+                no_index,
+                render.into(),
+                wait_for,
+                screenshot.as_deref(),
+            )
+            .await?
+        }
+        Command::Map {
+            url,
+            search,
+            limit,
+            json,
+        } => web_cmd::map(&engine, &url, search, limit, json).await?,
+        Command::Extract {
+            urls,
+            query,
+            schema,
+            instructions,
+            selectors,
+            render,
+            json,
+        } => {
+            web_cmd::extract(
+                &engine,
+                web_cmd::ExtractOptions {
+                    urls,
+                    query,
+                    schema,
+                    instructions,
+                    selectors,
+                    render: render.into(),
+                    json,
+                },
+            )
+            .await?
         }
         Command::Index {
             url,
@@ -387,54 +542,39 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         }
         Command::Docs { action } => docs_pack::docs(&engine, action).await?,
         Command::Pack { action } => docs_pack::pack(&engine, action).await?,
+        Command::Api { action: None, port } => api_cmd::api(engine, &config, port).await?,
+        Command::Jobs { action } => api_cmd::jobs(&engine, action).await?,
+        Command::Browser { action } => api_cmd::browser(&engine, action).await?,
         Command::Mcp => mcp::serve(engine).await?,
         Command::Secret { .. } | Command::Service { .. } => {
             anyhow::bail!("dispatched before the engine opens")
         }
+        Command::Api {
+            action: Some(_), ..
+        } => anyhow::bail!("the token is printed before startup"),
         Command::Worker => anyhow::bail!("__worker is dispatched before startup"),
     }
     Ok(())
 }
 
-fn print_search(response: &SearchResponse) {
-    for notice in &response.notices {
-        eprintln!("notice: {notice}");
-    }
-    if response.results.is_empty() {
-        println!("No results");
-    }
-    for (index, result) in response.results.iter().enumerate() {
-        if index > 0 {
-            println!();
+/// The production engine. CLI integration tests point `map` and `extract` at a wiremock site
+/// on loopback; debug builds only, so a release binary always uses the SSRF guard.
+async fn open_engine(config: Config) -> anyhow::Result<Engine> {
+    #[cfg(debug_assertions)]
+    {
+        if std::env::var_os("FURROWLY_TEST_ALLOW_PRIVATE").is_some() {
+            return Ok(Engine::open_with(
+                config,
+                furrowly_core::fetch::FetchLimits {
+                    allow_private: true,
+                    ..furrowly_core::fetch::FetchLimits::default()
+                },
+                None,
+            )
+            .await?);
         }
-        println!("{}", result.title);
-        println!("{}", result.url);
-        println!("{}", origin_label(result));
-        println!("{}", result.snippet);
     }
-    println!();
-    println!("{}", coverage_line(response));
-}
-
-/// `<n> local matches · index <N> pages · newest <age> ago`, plus ` · offline` when offline.
-fn coverage_line(response: &SearchResponse) -> String {
-    let coverage = &response.coverage;
-    let newest = coverage
-        .newest_fetched_at
-        .map_or_else(|| "n/a".to_owned(), |at| format!("{} ago", age_span(at)));
-    let offline = if response.offline { " · offline" } else { "" };
-    format!(
-        "{} local matches · index {} pages · newest {newest}{offline}",
-        coverage.local_matches, coverage.index_documents
-    )
-}
-
-fn origin_label(result: &SearchResult) -> String {
-    match result.origin {
-        Origin::Live { provider } => format!("live · {provider}"),
-        Origin::Both { .. } => "both".to_owned(),
-        Origin::Local => format!("local · cached {}", age(result.fetched_at)),
-    }
+    Ok(Engine::open(config).await?)
 }
 
 fn age(fetched_at: Option<i64>) -> String {
@@ -483,12 +623,4 @@ fn outcome_label(outcome: &IndexOutcome) -> String {
 
 fn mb(bytes: u64) -> u64 {
     bytes / 1_000_000
-}
-
-fn url_message(error: &UrlError) -> String {
-    match error {
-        // Already reads "unsupported URL scheme: ...".
-        UrlError::Scheme(_) => error.to_string(),
-        UrlError::Parse(_) => format!("unsupported URL: {error}"),
-    }
 }

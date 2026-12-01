@@ -31,6 +31,7 @@ const LOCK_FILE: &str = "crawl.lock";
 pub enum SecretName {
     Raindrop,
     Github,
+    Llm,
 }
 
 #[derive(Subcommand)]
@@ -108,6 +109,7 @@ pub fn secret(action: &SecretAction) -> Result<()> {
     let (key, label) = match name {
         SecretName::Raindrop => (SecretKey::Raindrop, "raindrop"),
         SecretName::Github => (SecretKey::Github, "github"),
+        SecretName::Llm => (SecretKey::LlmApiKey, "llm"),
     };
     if std::io::stdin().is_terminal() {
         return Err(UsageError(
