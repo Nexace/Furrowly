@@ -255,7 +255,8 @@ fn ground(v: &Value, page: &str, nums: &[f64]) -> Option<Option<bool>> {
     match v {
         Value::String(s) => {
             let n = normalize(s);
-            (!n.is_empty() && page.contains(&n)).then_some(Some(true))
+            // Under 3 characters nearly any page "contains" the string, so it proves nothing.
+            (n.chars().count() >= 3 && page.contains(&n)).then_some(Some(true))
         }
         Value::Number(n) => Some(Some(n.as_f64().is_some_and(|x| {
             nums.iter()
@@ -610,6 +611,20 @@ mod tests {
         assert_eq!(price.grounded, Some(false));
         let title = out.provenance.iter().find(|p| p.field == "title").unwrap();
         assert_eq!(title.grounded, Some(true));
+    }
+
+    #[tokio::test]
+    async fn strings_under_three_chars_are_never_grounded() {
+        // "a" and "in" occur in the page, but a hallucinated tiny string proves nothing.
+        let out = fill_with(
+            r#"{"name":"a","title":"in","price":19.99}"#,
+            PAGE,
+            &["name", "title", "price"],
+        )
+        .await
+        .unwrap();
+        assert_eq!(Value::Object(out.values), json!({"price": 19.99}));
+        assert_eq!(out.ungrounded, vec!["name".to_owned(), "title".to_owned()]);
     }
 
     #[tokio::test]

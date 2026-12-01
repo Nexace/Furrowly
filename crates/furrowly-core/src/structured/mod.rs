@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
+pub mod extract;
 pub mod jschema;
 pub mod jsonld;
 pub mod llm;

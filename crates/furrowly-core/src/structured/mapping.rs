@@ -351,7 +351,7 @@ fn has_children(fields: &[FieldSpec], prefix: &[String]) -> bool {
         .any(|f| f.path.len() > prefix.len() && f.path.starts_with(prefix))
 }
 
-fn is_filled(data: &Map<String, Value>, path: &[String]) -> bool {
+pub(crate) fn is_filled(data: &Map<String, Value>, path: &[String]) -> bool {
     data.get(&path[0])
         .is_some_and(|value| path.len() == 1 || has_path(value, &path[1..]))
 }

@@ -107,6 +107,9 @@ pub enum EngineError {
     Browser(#[from] BrowserError),
     #[error("{0}")]
     Shape(#[from] ShapeError),
+    /// A bad schema or selector, too many URLs, or nothing to extract with.
+    #[error("extract: {0}")]
+    Extract(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -392,6 +395,19 @@ impl Engine {
     /// The on-demand headless browser (nothing runs until a page is opened).
     pub fn browser(&self) -> &BrowserManager {
         &self.browser
+    }
+
+    /// The LLM client for `llm.base_url` (key from the credentials file or env); `None`
+    /// when unset, so nothing is ever sent.
+    pub(crate) fn llm_client(
+        &self,
+    ) -> Result<Option<crate::structured::llm::LlmClient>, EngineError> {
+        if self.config.llm.base_url.is_none() {
+            return Ok(None);
+        }
+        let key = load_secrets(&self.secrets_file)?.llm_api_key;
+        crate::structured::llm::LlmClient::from_config(&self.config.llm, key.as_deref())
+            .map_err(|e| EngineError::Extract(e.to_string()))
     }
 
     /// Reads API tokens from `path` instead of the default credentials file (tests).

@@ -567,6 +567,7 @@ fn public_message(error: &EngineError) -> String {
         | EngineError::Domain(_)
         | EngineError::Docs(_)
         | EngineError::Shape(_)
+        | EngineError::Extract(_)
         | EngineError::HistoryDisabled => error.to_string(),
         // Launch and protocol messages can carry local paths and OS text.
         EngineError::Browser(

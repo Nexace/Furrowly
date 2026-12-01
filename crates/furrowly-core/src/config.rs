@@ -337,6 +337,11 @@ impl Config {
             }
         }
         if let Some(base_url) = &self.llm.base_url {
+            if !base_url.username().is_empty() || base_url.password().is_some() {
+                return Err(ConfigError::Invalid(
+                    "llm.base_url must not contain credentials (use llm_api_key)".into(),
+                ));
+            }
             let loopback = matches!(
                 base_url.host_str(),
                 Some("localhost" | "127.0.0.1" | "[::1]")
@@ -345,6 +350,11 @@ impl Config {
                 return Err(ConfigError::Invalid(format!(
                     "llm.base_url {base_url} must be https, or http on localhost"
                 )));
+            }
+            if self.llm.timeout_secs == 0 {
+                return Err(ConfigError::Invalid(
+                    "llm.timeout_secs must be at least 1".into(),
+                ));
             }
             if self.llm.model.is_none() {
                 return Err(ConfigError::Invalid(
@@ -757,6 +767,26 @@ model = "llama3"
         for bad in ["http://example.com/v1", "http://10.0.0.2:11434/v1"] {
             assert!(llm_config(bad, Some("m")).validate().is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn llm_base_url_refuses_userinfo() {
+        for bad in [
+            "https://u:p@api.example.com/v1",
+            "https://user@api.example.com/v1",
+            "http://u:p@localhost:11434/v1",
+        ] {
+            assert!(llm_config(bad, Some("m")).validate().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn llm_timeout_must_be_positive() {
+        let mut c = llm_config("https://api.example.com/v1", Some("m"));
+        c.llm.timeout_secs = 0;
+        assert!(c.validate().is_err());
+        c.llm.timeout_secs = 1;
+        assert!(c.validate().is_ok());
     }
 
     #[test]
