@@ -597,3 +597,26 @@ async fn auto_render_refused_by_robots_keeps_the_plain_page() {
     );
     assert!(!engine.browser().status().running);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn auto_render_launch_failure_notice_hides_internals() {
+    use std::os::unix::fs::PermissionsExt;
+    let site = spa_site().await;
+    let dir = TempDir::new().unwrap();
+    let fake = dir.path().join("secret-launch-path-chrome");
+    std::fs::write(&fake, "#!/bin/sh\necho oops-internal-detail >&2\nexit 1\n").unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (engine, _dir) = engine_for(&site, |c| c.browser.executable = Some(fake)).await;
+    let out = engine
+        .scrape(&format!("{}/spa.html", site.uri()), &opts(RenderMode::Auto))
+        .await
+        .unwrap();
+    assert!(!out.rendered);
+    assert_eq!(
+        out.notices,
+        ["render failed: the browser could not be driven"],
+        "{:?}",
+        out.notices
+    );
+}

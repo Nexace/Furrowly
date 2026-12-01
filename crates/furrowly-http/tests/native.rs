@@ -132,6 +132,12 @@ async fn native_tool_call_matches_mcp() {
         }
     );
 
+    // The text block MCP sends is the metadata, serialized.
+    assert_eq!(
+        body["content"].as_array().unwrap().last().unwrap()["text"],
+        direct.structured.to_string()
+    );
+
     let (status, resp) = send(&e.app, "GET", "/api/v1/tools", None).await;
     assert_eq!(status, StatusCode::OK);
     let list = body_json(resp).await;
@@ -217,4 +223,47 @@ async fn native_page_text_sets_untrusted_header() {
         !body["structured"].to_string().contains("pelicans"),
         "page text leaked into metadata: {body}"
     );
+}
+
+#[tokio::test]
+async fn native_argument_errors_are_400() {
+    let e = env().await;
+    let url = format!("{}/page", e.site.uri());
+    for (tool, args, needle) in [
+        (
+            "browser_type",
+            json!({"session": "s", "selector": "#q", "text": "x".repeat(2001)}),
+            "2000",
+        ),
+        (
+            "browser_click",
+            json!({"session": "s", "ref": "e1", "selector": "#q"}),
+            "not both",
+        ),
+        (
+            "web_search",
+            json!({"query": "x", "mode": "local", "recency_days": 7, "date_from": "2026-01-01"}),
+            "",
+        ),
+        (
+            "web_search",
+            json!({"query": "x", "mode": "local", "include_domains": ["not a domain!"]}),
+            "",
+        ),
+        (
+            "extract",
+            json!({
+                "urls": [url],
+                "schema": {"type": "object", "properties": {"name": {"type": "string"}}},
+                "selectors": {"name": "!!not a selector"}
+            }),
+            "",
+        ),
+    ] {
+        let (status, resp) =
+            send(&e.app, "POST", &format!("/api/v1/tools/{tool}"), Some(args)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{tool}");
+        let body = body_json(resp).await;
+        assert!(body["error"].as_str().unwrap().contains(needle), "{body}");
+    }
 }

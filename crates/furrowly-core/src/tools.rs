@@ -378,11 +378,14 @@ struct BrowserPressArgs {
     key: String,
 }
 
+/// What one `browser_wait` can wait: the session's inner action budget is 13 s.
+const MAX_WAIT_MS: u64 = 13_000;
+
 #[derive(Deserialize, JsonSchema)]
 struct BrowserWaitArgs {
     /// Session id returned by browser_open.
     session: String,
-    /// Milliseconds to wait (default 1000, max 30000).
+    /// Milliseconds to wait (default 1000, up to 13000 per call; call again for longer).
     ms: Option<u64>,
     /// CSS selector to wait for instead.
     selector: Option<String>,
@@ -648,12 +651,17 @@ async fn fetch_page(engine: &Engine, args: FetchPageArgs) -> Result<ToolOutput, 
     };
     let page = engine.scrape(&args.url, &opts).await.map_err(failed)?;
     let (content, truncated) = truncate_tokens(&page.markdown, max_tokens);
-    Ok(output_with(
+    let (notices, blocks) = split_notices(
+        &page.final_url,
+        page.notices,
         vec![labelled(
             &page.final_url,
             page.fetched_at,
             &format!("{}\n\n{content}", page.title),
         )],
+    );
+    Ok(output_with(
+        blocks,
         page.screenshots.iter().map(image).collect(),
         json!({
             "url": page.final_url,
@@ -662,7 +670,7 @@ async fn fetch_page(engine: &Engine, args: FetchPageArgs) -> Result<ToolOutput, 
             "est_tokens": est_tokens(content),
             "indexed": index_outcome(&page.indexed),
             "rendered": page.rendered,
-            "notices": page.notices,
+            "notices": notices,
         }),
     ))
 }
@@ -736,21 +744,37 @@ async fn extract(engine: &Engine, args: ExtractArgs) -> Result<ToolOutput, ToolE
         include_subdomains: false,
         use_sitemap: false,
     };
-    let response = engine.extract(&req).await.map_err(failed)?;
+    let response = engine.extract(&req).await.map_err(|error| match error {
+        // A bad schema, selector or URL count is the caller's to fix.
+        EngineError::Extract(_) => {
+            eprintln!("furrowly: tool error: {error}");
+            ToolError::InvalidArgs(error.public_message())
+        }
+        other => failed(other),
+    })?;
     let now = unix_now();
     let mut blocks = Vec::new();
-    // Extracted values come from page text (or the LLM): fenced, never metadata.
+    // Extracted values and validation errors come from page text (or the LLM): fenced,
+    // never metadata.
+    let has_data = response
+        .data
+        .as_object()
+        .is_some_and(|data| !data.is_empty());
     if let Some(first) = response.pages.first()
-        && response
-            .data
-            .as_object()
-            .is_some_and(|data| !data.is_empty())
+        && (has_data || !response.errors.is_empty())
     {
-        blocks.push(labelled(
-            &first.url,
-            now,
-            &format!("Extracted data:\n{}", response.data),
-        ));
+        let sources: Vec<String> = response.pages.iter().map(|p| p.url.to_string()).collect();
+        let mut body = format!("Sources: {}\n", sources.join(", "));
+        if has_data {
+            body.push_str(&format!("Extracted data:\n{}", response.data));
+        }
+        if !response.errors.is_empty() {
+            body.push_str(&format!(
+                "\nValidation errors:\n{}",
+                response.errors.join("\n")
+            ));
+        }
+        blocks.push(labelled(&first.url, now, &body));
     }
     for page in &response.pages {
         if page.candidates.is_empty() {
@@ -799,7 +823,7 @@ async fn extract(engine: &Engine, args: ExtractArgs) -> Result<ToolOutput, ToolE
         blocks,
         json!({
             "valid": response.valid,
-            "errors": response.errors,
+            "error_count": response.errors.len(),
             "provenance": provenance,
             "pages": pages,
             "notices": response.notices,
@@ -826,16 +850,26 @@ async fn browser_open(engine: &Engine, args: BrowserOpenArgs) -> Result<ToolOutp
             return Err(ToolError::Failed("no such browser profile".to_owned()));
         }
     }
-    let info = engine
-        .browser()
-        .open_session(&url, args.profile.as_deref())
+    open_and_snapshot(engine.browser(), &url, args.profile.as_deref()).await
+}
+
+async fn open_and_snapshot(
+    browser: &crate::browser::BrowserManager,
+    url: &Url,
+    profile: Option<&str>,
+) -> Result<ToolOutput, ToolError> {
+    let info = browser
+        .open_session(url, profile)
         .await
         .map_err(browser_failed)?;
-    let snapshot = engine
-        .browser()
-        .snapshot(&info.id)
-        .await
-        .map_err(browser_failed)?;
+    let snapshot = match browser.snapshot(&info.id).await {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            // The caller never learns the id, so the slot would stay held until idle expiry.
+            let _ = browser.close_session(&info.id).await;
+            return Err(browser_failed(error));
+        }
+    };
     Ok(snapshot_output(&info.id, &snapshot))
 }
 
@@ -863,7 +897,7 @@ async fn browser_click(engine: &Engine, args: BrowserClickArgs) -> Result<ToolOu
 
 async fn browser_type(engine: &Engine, args: BrowserTypeArgs) -> Result<ToolOutput, ToolError> {
     if args.text.chars().count() > 2000 {
-        return Err(ToolError::Failed(
+        return Err(ToolError::InvalidArgs(
             "text is limited to 2000 characters".to_owned(),
         ));
     }
@@ -924,20 +958,26 @@ async fn browser_press(engine: &Engine, args: BrowserPressArgs) -> Result<ToolOu
 async fn browser_wait(engine: &Engine, args: BrowserWaitArgs) -> Result<ToolOutput, ToolError> {
     let wait = match args.selector.filter(|selector| !selector.trim().is_empty()) {
         Some(selector) => WaitFor::Selector(selector),
-        None => WaitFor::Ms(args.ms.unwrap_or(1000).min(30_000)),
+        None => WaitFor::Ms(args.ms.unwrap_or(1000).min(MAX_WAIT_MS)),
     };
-    let outcome = engine
+    let mut outcome = engine
         .browser()
         .act(&args.session, Action::Wait(wait))
         .await
         .map_err(browser_failed)?;
+    if args.ms.is_some_and(|ms| ms > MAX_WAIT_MS) {
+        outcome
+            .notices
+            .push(format!("waited {MAX_WAIT_MS} ms (maximum per call)"));
+    }
+    let (notices, blocks) = split_notices(&outcome.url, outcome.notices, Vec::new());
     Ok(output(
-        Vec::new(),
+        blocks,
         json!({
             "session": args.session,
             "url": outcome.url,
             "navigated": outcome.navigated,
-            "notices": outcome.notices,
+            "notices": notices,
         }),
     ))
 }
@@ -1016,18 +1056,17 @@ async fn acted_output(
         .snapshot(session)
         .await
         .map_err(browser_failed)?;
+    let (notices, mut blocks) = split_notices(&snapshot.url, outcome.notices, Vec::new());
+    blocks.insert(0, labelled(&snapshot.url, unix_now(), &snapshot.text));
     let meta = json!({
         "session": session,
         "url": outcome.url,
         "navigated": outcome.navigated,
-        "notices": outcome.notices,
+        "notices": notices,
         "elements": snapshot.elements,
         "truncated": snapshot.truncated,
     });
-    Ok(output(
-        vec![labelled(&snapshot.url, unix_now(), &snapshot.text)],
-        meta,
-    ))
+    Ok(output(blocks, meta))
 }
 
 fn snapshot_output(session: &str, snapshot: &Snapshot) -> ToolOutput {
@@ -1052,6 +1091,26 @@ fn target(reference: Option<String>, selector: Option<String>) -> Result<Target,
         )),
         (None, None) => Err(ToolError::InvalidArgs("pass ref or selector".to_owned())),
     }
+}
+
+/// Notices that quote a page-chosen URL ("blocked request to ...") become a labelled block;
+/// the fixed phrases stay in metadata. `blocks` is returned with that block appended.
+fn split_notices(
+    url: &Url,
+    notices: Vec<String>,
+    mut blocks: Vec<String>,
+) -> (Vec<String>, Vec<String>) {
+    let (page, fixed): (Vec<_>, Vec<_>) = notices
+        .into_iter()
+        .partition(|n| n.starts_with("blocked request to "));
+    if !page.is_empty() {
+        blocks.push(labelled(
+            url,
+            unix_now(),
+            &format!("Notices:\n{}", page.join("\n")),
+        ));
+    }
+    (fixed, blocks)
 }
 
 fn browser_failed(error: BrowserError) -> ToolError {
@@ -1319,7 +1378,10 @@ fn output(blocks: Vec<String>, meta: Value) -> ToolOutput {
 
 fn failed(error: EngineError) -> ToolError {
     eprintln!("furrowly: tool error: {error}");
-    ToolError::Failed(error.public_message())
+    match error {
+        EngineError::InvalidFilter(_) => ToolError::InvalidArgs(error.public_message()),
+        _ => ToolError::Failed(error.public_message()),
+    }
 }
 
 fn index_outcome(outcome: &IndexOutcome) -> Value {
@@ -1409,10 +1471,62 @@ mod tests {
     use crate::engine::EngineOptions;
     use crate::fetch::FetchLimits;
     use crate::pack::PackError;
+    use std::time::Duration;
     use wiremock::matchers::path_regex;
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
     const PAGES: usize = 60;
+
+    #[tokio::test]
+    async fn failed_first_snapshot_frees_the_session_slot() {
+        use crate::browser::proxy::EgressPolicy;
+        use crate::browser::safety::SessionLimits;
+        use crate::browser::{BrowserManager, discover::discover};
+        if discover(None).is_none() {
+            assert!(
+                std::env::var("FURROWLY_REQUIRE_BROWSER").as_deref() != Ok("1"),
+                "no browser found and FURROWLY_REQUIRE_BROWSER=1"
+            );
+            eprintln!("skipped: no browser");
+            return;
+        }
+        let site = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw("<html><body><button>x</button></body></html>", "text/html"),
+            )
+            .mount(&site)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        // A wall time that has passed by the time the first snapshot is taken.
+        let mgr = BrowserManager::new(
+            crate::config::BrowserConfig::default(),
+            dir.path().to_path_buf(),
+            EgressPolicy {
+                allow: vec![*site.address()],
+                resolve_override: Default::default(),
+            },
+        )
+        .with_session_limits(SessionLimits {
+            wall_time: Duration::from_millis(1),
+            ..SessionLimits::default()
+        });
+        let url = Url::parse(&format!("{}/", site.uri())).unwrap();
+        let result = open_and_snapshot(&mgr, &url, None).await;
+        assert!(matches!(result, Err(ToolError::Failed(_))), "{result:?}");
+        assert_eq!(mgr.status().sessions, 0);
+    }
+
+    #[test]
+    fn wait_cap_is_what_the_session_can_wait() {
+        assert_eq!(MAX_WAIT_MS, 13_000);
+        let spec = tool_specs()
+            .into_iter()
+            .find(|s| s.name == "browser_wait")
+            .unwrap();
+        assert!(spec.input_schema.to_string().contains("13000"));
+    }
 
     #[test]
     fn specs_cover_existing_tools() {

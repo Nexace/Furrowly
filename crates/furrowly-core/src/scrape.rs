@@ -272,7 +272,7 @@ impl Engine {
                     Err(EngineError::Browser(BrowserError::NotFound)) => {
                         notices.push(NOT_FOUND_MESSAGE.to_owned());
                     }
-                    Err(e) => notices.push(format!("render failed: {e}")),
+                    Err(e) => notices.push(format!("render failed: {}", e.public_message())),
                 }
                 if page.render.is_some() {
                     // The browser may have ended on another URL than the fetch.
