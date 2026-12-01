@@ -342,7 +342,15 @@ async fn map(
     State(st): State<ApiState>,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, Fail> {
-    let v = json_object(body)?;
+    let links = map_links(&st, json_object(body)?).await?;
+    Ok(untrusted(Json(MapResponseDto {
+        success: true,
+        links,
+    })))
+}
+
+/// Maps a site from a Firecrawl map body (shared with the v1 mapper).
+pub(crate) async fn map_links(st: &ApiState, v: Value) -> Result<Vec<MapLinkDto>, Fail> {
     // Firecrawl defaults both flags to true; the DTO cannot tell absent from false.
     let absent = |k: &str| v.get(k).is_none();
     let (sub_absent, query_absent) = (absent("includeSubdomains"), absent("ignoreQueryParameters"));
@@ -373,7 +381,7 @@ async fn map(
         None => run.await,
     }
     .map_err(|e| engine_fail(&e))?;
-    let links = result
+    Ok(result
         .links
         .into_iter()
         .map(|l| MapLinkDto {
@@ -381,9 +389,5 @@ async fn map(
             title: l.title,
             description: l.description,
         })
-        .collect();
-    Ok(untrusted(Json(MapResponseDto {
-        success: true,
-        links,
-    })))
+        .collect())
 }

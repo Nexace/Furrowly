@@ -81,7 +81,9 @@ impl std::error::Error for HttpError {}
 pub fn router(state: ApiState) -> Router {
     router_with(
         state,
-        firecrawl::v2::routes().merge(firecrawl::jobs::routes()),
+        firecrawl::v2::routes()
+            .merge(firecrawl::jobs::routes())
+            .merge(firecrawl::v1::routes()),
     )
 }
 
