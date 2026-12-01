@@ -1,7 +1,11 @@
 //! Background job types and their store operations.
 
+pub mod runner;
+pub mod spec;
 pub mod store;
 pub mod webhook;
+
+pub use spec::{BatchSpec, CrawlSpec, ExtractJobSpec, JobsError};
 
 // Imported for `str_enum!`, which expands to `FromStr`, `ToSql` and `FromSql` impls.
 use std::str::FromStr;

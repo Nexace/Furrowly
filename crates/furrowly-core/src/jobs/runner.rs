@@ -1,0 +1,811 @@
+//! The job runner: one per data dir, it runs queued crawl, batch-scrape and extract jobs and
+//! picks up where a stopped process left off.
+//!
+//! Rules that hold for every job:
+//! * One runner per data dir (`jobs.lock`, an OS advisory lock released when the runner ends).
+//! * At most one request in flight per host and the politeness delay between same-host starts,
+//!   across all running jobs; the item slots (`crawl.concurrency`) are shared too.
+//! * A bad job row, a panic in an item or in a job task fails that item or job with a generic
+//!   message and never reaches another job.
+//! * Webhooks never block progress. Event numbers are deterministic: `started` is 0, the page
+//!   event of item `seq` is `seq + 1`, and the final event is `max_items + 1`. Page events go out
+//!   in item order. The store records the highest delivered number (`webhook_seq`), and a
+//!   restarted runner sends only numbers above it. That makes delivery at most once per number:
+//!   an event that was given up on, or was still queued when the process died, is not retried
+//!   under a number a later event has already passed. Events the target never saw are re-sent
+//!   after a restart; events it did see are not.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{File, OpenOptions, TryLockError};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use base64::Engine as _;
+use serde_json::{Map, Value, json};
+use tokio::sync::{Notify, Semaphore};
+use tokio::task::{Id, JoinHandle, JoinSet};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+use super::spec::{CrawlSpec, JobsError, Scope, sitemap_options};
+use super::webhook::{WebhookEvent, WebhookQueue, WebhookSender, WebhookTarget};
+use super::{BatchSpec, ExtractJobSpec, ItemStatus, JobItem, JobKind, JobRow, JobStatus};
+use crate::engine::Engine;
+use crate::map::SitemapMode;
+use crate::robots::MAX_CRAWL_DELAY;
+use crate::schedule::host_delay;
+use crate::scrape::{Formats, ScrapeOptions, ScrapeOutput};
+use crate::structured::extract::{ExtractRequest, ExtractTargets, MAX_EXTRACT_URLS};
+use crate::structured::jschema::ExtractSchema;
+use crate::urlnorm::{Url, host_key};
+
+/// Longest wait between runner passes when nothing wakes it.
+const POLL: Duration = Duration::from_secs(5);
+/// How often a job checks for a cancel or shutdown while items run.
+const JOB_TICK: Duration = Duration::from_millis(250);
+const EXPIRE_EVERY_SECS: i64 = 60;
+/// Results kept per job.
+const RESULT_CAP: u64 = 50_000_000;
+const CAP_ERROR: &str = "result size cap reached";
+const ITEM_TIMEOUT: Duration = Duration::from_secs(180);
+/// Links taken from one page; the rest are dropped.
+const MAX_LINKS_PER_PAGE: usize = 2_000;
+/// Jobs looked at per pass (at most 20 are active).
+const RUNNABLE_PEEK: usize = 32;
+/// Host entries kept before idle ones are dropped.
+const MAX_HOSTS: usize = 1_024;
+
+/// Test hook: called with the URL of every item before it runs.
+pub type ItemHook = Arc<dyn Fn(&Url) + Send + Sync>;
+
+#[derive(Clone, Default)]
+pub struct RunnerOptions {
+    item_hook: Option<ItemHook>,
+}
+
+impl RunnerOptions {
+    #[doc(hidden)]
+    pub fn with_item_hook(hook: ItemHook) -> Self {
+        RunnerOptions {
+            item_hook: Some(hook),
+        }
+    }
+}
+
+/// One request per host at a time, and the delay between starts, shared by every job.
+struct HostGate {
+    hosts: Mutex<HashMap<String, HostSlot>>,
+}
+
+struct HostSlot {
+    busy: bool,
+    next_start: Instant,
+}
+
+/// Held while a request to the host runs; dropping it (also on a panic or abort) frees the host.
+struct HostPermit {
+    gate: Arc<HostGate>,
+    key: String,
+}
+
+impl Drop for HostPermit {
+    fn drop(&mut self) {
+        let mut hosts = self
+            .gate
+            .hosts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(slot) = hosts.get_mut(&self.key) {
+            slot.busy = false;
+        }
+    }
+}
+
+impl HostGate {
+    async fn acquire(self: &Arc<Self>, key: String, delay: Duration) -> HostPermit {
+        loop {
+            let wait = {
+                let mut hosts = self.hosts.lock().unwrap_or_else(PoisonError::into_inner);
+                let now = Instant::now();
+                if hosts.len() > MAX_HOSTS {
+                    hosts.retain(|_, s| s.busy || s.next_start > now);
+                }
+                let slot = hosts.entry(key.clone()).or_insert(HostSlot {
+                    busy: false,
+                    next_start: now,
+                });
+                if slot.busy {
+                    Duration::from_millis(50)
+                } else if slot.next_start > now {
+                    slot.next_start - now
+                } else {
+                    slot.busy = true;
+                    slot.next_start = now + delay;
+                    return HostPermit {
+                        gate: Arc::clone(self),
+                        key,
+                    };
+                }
+            };
+            tokio::time::sleep(wait).await;
+        }
+    }
+}
+
+struct Ctx {
+    engine: Arc<Engine>,
+    sender: Arc<WebhookSender>,
+    hosts: Arc<HostGate>,
+    slots: Arc<Semaphore>,
+    shutdown: CancellationToken,
+    hook: Option<ItemHook>,
+}
+
+impl Ctx {
+    fn retention(&self) -> i64 {
+        i64::from(self.engine.config.api.job_retention_hours) * 3600
+    }
+
+    async fn set_status(
+        &self,
+        id: &str,
+        status: JobStatus,
+        error: Option<String>,
+    ) -> Result<(), JobsError> {
+        let (id, now, keep) = (id.to_owned(), self.engine.clock.now(), self.retention());
+        self.engine
+            .with_store(move |s| s.set_job_status(&id, status, error.as_deref(), now, keep))
+            .await?;
+        Ok(())
+    }
+
+    /// Fails a job with a fixed, generic message; never panics, never returns an error.
+    async fn fail(&self, id: &str, message: &str) {
+        let _ = self
+            .set_status(id, JobStatus::Failed, Some(message.to_owned()))
+            .await;
+    }
+
+    async fn finish(
+        &self,
+        id: &str,
+        seq: i64,
+        status: ItemStatus,
+        doc: Option<Value>,
+        error: Option<String>,
+    ) -> Result<(), JobsError> {
+        let id = id.to_owned();
+        self.engine
+            .with_store(move |s| s.finish_item(&id, seq, status, doc.as_ref(), error.as_deref()))
+            .await?;
+        Ok(())
+    }
+}
+
+/// Runs queued jobs until `shutdown` fires. Dropping it does not stop the runner.
+pub struct JobRunner {
+    task: JoinHandle<()>,
+}
+
+impl JobRunner {
+    /// Takes `<data_dir>/jobs.lock`. When another runner holds it the error is
+    /// `Invalid("job runner already running")` and the caller serves the API without one.
+    pub fn start(
+        engine: Arc<Engine>,
+        notify: Arc<Notify>,
+        shutdown: CancellationToken,
+    ) -> Result<JobRunner, JobsError> {
+        Self::start_with(engine, notify, shutdown, RunnerOptions::default())
+    }
+
+    pub fn start_with(
+        engine: Arc<Engine>,
+        notify: Arc<Notify>,
+        shutdown: CancellationToken,
+        options: RunnerOptions,
+    ) -> Result<JobRunner, JobsError> {
+        let lock = take_lock(&engine)?;
+        // The guarded client is the only SSRF protection for webhook targets.
+        let sender = WebhookSender::new(
+            engine.fetcher.client().clone(),
+            engine.config.api.webhook_allow_local.clone(),
+        )
+        .map_err(|_| JobsError::Invalid("webhook setup failed".into()))?;
+        let ctx = Arc::new(Ctx {
+            slots: Arc::new(Semaphore::new(engine.config.crawl.concurrency.max(1))),
+            engine,
+            sender: Arc::new(sender),
+            hosts: Arc::new(HostGate {
+                hosts: Mutex::new(HashMap::new()),
+            }),
+            shutdown,
+            hook: options.item_hook,
+        });
+        Ok(JobRunner {
+            task: tokio::spawn(main_loop(ctx, notify, lock)),
+        })
+    }
+
+    /// Waits until the runner has stopped and released its lock.
+    pub async fn join(self) {
+        let _ = self.task.await;
+    }
+}
+
+fn take_lock(engine: &Engine) -> Result<File, JobsError> {
+    let path = engine.config.data_dir.join("jobs.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .map_err(|_| JobsError::Invalid("cannot open the job runner lock".into()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => {
+            Err(JobsError::Invalid("job runner already running".into()))
+        }
+        Err(TryLockError::Error(_)) => {
+            Err(JobsError::Invalid("cannot take the job runner lock".into()))
+        }
+    }
+}
+
+async fn main_loop(ctx: Arc<Ctx>, notify: Arc<Notify>, _lock: File) {
+    let _ = ctx.engine.with_store(|s| s.recover_jobs()).await;
+    let max_running = ctx.engine.config.api.max_running_jobs.max(1);
+    let mut running: HashMap<String, JoinHandle<()>> = HashMap::new();
+    let mut last_expire = i64::MIN;
+    while !ctx.shutdown.is_cancelled() {
+        running.retain(|_, handle| !handle.is_finished());
+        let now = ctx.engine.clock.now();
+        if now.saturating_sub(last_expire) >= EXPIRE_EVERY_SECS {
+            last_expire = now;
+            let _ = ctx.engine.with_store(move |s| s.expire_jobs(now)).await;
+        }
+        if running.len() < max_running
+            && let Ok(rows) = ctx
+                .engine
+                .with_store(|s| s.runnable_jobs(RUNNABLE_PEEK))
+                .await
+        {
+            for row in rows {
+                if running.len() >= max_running {
+                    break;
+                }
+                if !running.contains_key(&row.id) {
+                    let id = row.id.clone();
+                    running.insert(id, tokio::spawn(supervise(Arc::clone(&ctx), row)));
+                }
+            }
+        }
+        tokio::select! {
+            () = ctx.shutdown.cancelled() => {}
+            () = notify.notified() => {}
+            () = tokio::time::sleep(POLL) => {}
+        }
+    }
+    for (_, handle) in running {
+        let _ = handle.await;
+    }
+}
+
+/// Runs one job in its own task so that a panic, or a store error, fails only that job.
+async fn supervise(ctx: Arc<Ctx>, row: JobRow) {
+    let id = row.id.clone();
+    let inner = tokio::spawn(run_job(Arc::clone(&ctx), row));
+    if !matches!(inner.await, Ok(Ok(()))) {
+        ctx.fail(&id, "internal error").await;
+    }
+}
+
+enum Plan {
+    Crawl { spec: Box<CrawlSpec>, scope: Scope },
+    Batch(BatchSpec),
+    Extract(ExtractRequest),
+}
+
+impl Plan {
+    /// Decodes and re-validates the stored request; a row that fails is not run.
+    fn from_row(row: &JobRow) -> Result<Plan, JobsError> {
+        let request = row.request.clone();
+        let bad = |_| JobsError::Invalid("invalid job request".into());
+        match row.kind {
+            JobKind::Crawl => {
+                let spec: CrawlSpec = serde_json::from_value(request).map_err(bad)?;
+                let scope = Scope::compile(&spec)?;
+                Ok(Plan::Crawl {
+                    spec: Box::new(spec),
+                    scope,
+                })
+            }
+            JobKind::BatchScrape => {
+                let spec: BatchSpec = serde_json::from_value(request).map_err(bad)?;
+                spec.validate()?;
+                Ok(Plan::Batch(spec))
+            }
+            JobKind::Extract => {
+                let spec: ExtractJobSpec = serde_json::from_value(request).map_err(bad)?;
+                match &spec.request.targets {
+                    ExtractTargets::Urls(list)
+                        if !list.is_empty() && list.len() <= MAX_EXTRACT_URLS =>
+                    {
+                        Ok(Plan::Extract(spec.request))
+                    }
+                    _ => Err(JobsError::Invalid("invalid job request".into())),
+                }
+            }
+        }
+    }
+
+    fn is_crawl(&self) -> bool {
+        matches!(self, Plan::Crawl { .. })
+    }
+}
+
+/// Orders page events by item and numbers them; see the module docs.
+struct Emitter {
+    queue: Option<WebhookQueue>,
+    /// Item `seq` of the next page event to send.
+    next: i64,
+    held: BTreeMap<i64, Option<Value>>,
+}
+
+impl Emitter {
+    /// Item `seq` is finished: `Some(document)` when it produced a page, `None` otherwise.
+    fn resolve(&mut self, seq: i64, doc: Option<Value>) {
+        let Some(queue) = &self.queue else {
+            return;
+        };
+        if queue.is_closed() {
+            self.queue = None;
+            self.held.clear();
+            return;
+        }
+        if seq < self.next {
+            return;
+        }
+        self.held.insert(seq, doc);
+        while let Some(held) = self.held.remove(&self.next) {
+            if let Some(doc) = held {
+                queue.push(self.next + 1, WebhookEvent::Page, vec![doc], None);
+            }
+            self.next += 1;
+        }
+    }
+
+    fn send(&self, number: i64, event: WebhookEvent, error: Option<String>) {
+        if let Some(queue) = &self.queue {
+            queue.push(number, event, Vec::new(), error);
+        }
+    }
+}
+
+/// The per-job state that outlives one pass of the loop.
+struct Progress {
+    emitter: Emitter,
+    /// Task id -> item `seq`, for every item leased and not yet finished.
+    leased: HashMap<Id, i64>,
+    used: u64,
+    cap_hit: bool,
+}
+
+async fn run_job(ctx: Arc<Ctx>, row: JobRow) -> Result<(), JobsError> {
+    let id = row.id.clone();
+    let plan = match Plan::from_row(&row) {
+        Ok(plan) => Arc::new(plan),
+        Err(_) => {
+            ctx.fail(&id, "invalid job request").await;
+            return Ok(());
+        }
+    };
+    ctx.set_status(&id, JobStatus::Running, None).await?;
+    let counts = row.counts;
+    let fresh = counts.pending + counts.running + counts.done + counts.failed + counts.skipped == 0;
+    if let Plan::Crawl { spec, scope } = &*plan
+        && fresh
+        && !seed(&ctx, &id, spec, scope).await?
+    {
+        return Ok(());
+    }
+
+    let mut progress = Progress {
+        emitter: Emitter {
+            queue: webhook_queue(&ctx, &row),
+            next: row.webhook_seq.max(0),
+            held: BTreeMap::new(),
+        },
+        leased: HashMap::new(),
+        used: row.result_bytes,
+        cap_hit: row.result_bytes >= RESULT_CAP,
+    };
+    if progress.emitter.queue.is_some() {
+        if row.webhook_seq < 0 {
+            progress.emitter.send(0, WebhookEvent::Started, None);
+        }
+        if !fresh {
+            preload(&ctx, &id, &mut progress.emitter).await?;
+        }
+    }
+
+    let concurrency = ctx.engine.config.crawl.concurrency.max(1);
+    let mut inflight: JoinSet<Outcome> = JoinSet::new();
+    loop {
+        if ctx.shutdown.is_cancelled() {
+            return Ok(());
+        }
+        match ctx.engine.job(&id).await? {
+            None => return Ok(()),
+            Some(now) if is_final(now.status) => {
+                if now.status == JobStatus::Cancelled {
+                    drop_inflight(&ctx, &id, &mut inflight, &mut progress).await?;
+                }
+                return Ok(());
+            }
+            Some(_) => {}
+        }
+        if progress.cap_hit {
+            skip_pending(&ctx, &id, &mut progress.emitter, CAP_ERROR).await?;
+        } else {
+            let room = concurrency.saturating_sub(inflight.len());
+            if room > 0 {
+                let want = id.clone();
+                let items = ctx
+                    .engine
+                    .with_store(move |s| s.next_job_items(&want, room))
+                    .await?;
+                for item in items {
+                    let seq = item.seq;
+                    let handle = inflight.spawn(process(Arc::clone(&ctx), Arc::clone(&plan), item));
+                    progress.leased.insert(handle.id(), seq);
+                }
+            }
+        }
+        if inflight.is_empty() {
+            break;
+        }
+        tokio::select! {
+            () = ctx.shutdown.cancelled() => return Ok(()),
+            joined = inflight.join_next_with_id() => {
+                let Some(joined) = joined else { continue };
+                let outcome = match joined {
+                    Ok((task, outcome)) => {
+                        progress.leased.remove(&task);
+                        outcome
+                    }
+                    Err(e) => {
+                        // A panic in an item fails that item only.
+                        let Some(seq) = progress.leased.remove(&e.id()) else { continue };
+                        Outcome { seq, depth: 0, res: Res::Failed("internal error".into()) }
+                    }
+                };
+                apply(&ctx, &id, &plan, &mut progress, outcome).await?;
+            }
+            () = tokio::time::sleep(JOB_TICK) => {}
+        }
+    }
+    complete(&ctx, &row, &mut progress).await
+}
+
+fn is_final(status: JobStatus) -> bool {
+    matches!(
+        status,
+        JobStatus::Completed | JobStatus::Failed | JobStatus::Cancelled
+    )
+}
+
+/// The sink for webhook events, when the job has a valid target.
+fn webhook_queue(ctx: &Ctx, row: &JobRow) -> Option<WebhookQueue> {
+    let target: WebhookTarget = serde_json::from_value(row.webhook.clone()?).ok()?;
+    Some(Arc::clone(&ctx.sender).spawn_queue(
+        target,
+        row.kind.as_str().to_owned(),
+        row.id.clone(),
+        Arc::clone(&ctx.engine.store),
+    ))
+}
+
+/// Adds the seed and, unless sitemaps are off, the sitemap URLs. False when shut down.
+async fn seed(ctx: &Ctx, id: &str, spec: &CrawlSpec, scope: &Scope) -> Result<bool, JobsError> {
+    let mut items: Vec<(Url, u8)> = Vec::new();
+    if spec.sitemap != SitemapMode::Only {
+        items.push((spec.seed.clone(), 0));
+    }
+    if spec.sitemap != SitemapMode::Skip {
+        let opts = sitemap_options(spec);
+        let mapped = tokio::select! {
+            () = ctx.shutdown.cancelled() => return Ok(false),
+            mapped = ctx.engine.map_site(spec.seed.as_str(), &opts) => mapped,
+        };
+        // A site without a usable sitemap is not an error: the seed alone still crawls.
+        for link in mapped.into_iter().flat_map(|m| m.links) {
+            if let Some(url) = scope.admit(&link.url) {
+                items.push((url, 1));
+            }
+        }
+    }
+    let id = id.to_owned();
+    ctx.engine
+        .with_store(move |s| s.add_job_items(&id, &items))
+        .await?;
+    Ok(true)
+}
+
+/// Loads the finished items a restarted job may still owe webhook events for.
+async fn preload(ctx: &Ctx, id: &str, emitter: &mut Emitter) -> Result<(), JobsError> {
+    let mut skip = 0u64;
+    loop {
+        let page = ctx.engine.job_results(id, skip, 100, 10 << 20).await?;
+        skip += page.items.len() as u64;
+        for item in page.items {
+            emitter.resolve(item.seq, item.result);
+        }
+        if page.next_skip.is_none() {
+            break;
+        }
+    }
+    for item in ctx.engine.job_errors(id).await? {
+        emitter.resolve(item.seq, None);
+    }
+    Ok(())
+}
+
+/// Cancel: stop the running items and mark them skipped so the counts settle.
+async fn drop_inflight(
+    ctx: &Ctx,
+    id: &str,
+    inflight: &mut JoinSet<Outcome>,
+    progress: &mut Progress,
+) -> Result<(), JobsError> {
+    inflight.abort_all();
+    while inflight.join_next().await.is_some() {}
+    for (_, seq) in progress.leased.drain() {
+        ctx.finish(id, seq, ItemStatus::Skipped, None, Some("cancelled".into()))
+            .await?;
+    }
+    Ok(())
+}
+
+async fn skip_pending(
+    ctx: &Ctx,
+    id: &str,
+    emitter: &mut Emitter,
+    reason: &str,
+) -> Result<(), JobsError> {
+    loop {
+        let want = id.to_owned();
+        let items = ctx
+            .engine
+            .with_store(move |s| s.next_job_items(&want, 100))
+            .await?;
+        if items.is_empty() {
+            return Ok(());
+        }
+        for item in items {
+            ctx.finish(id, item.seq, ItemStatus::Skipped, None, Some(reason.into()))
+                .await?;
+            emitter.resolve(item.seq, None);
+        }
+    }
+}
+
+struct Outcome {
+    seq: i64,
+    depth: u8,
+    res: Res,
+}
+
+enum Res {
+    Done { doc: Value, links: Vec<Url> },
+    Failed(String),
+    Skipped(String),
+}
+
+/// Records one finished item, enforces the result cap and enqueues crawl links.
+async fn apply(
+    ctx: &Ctx,
+    id: &str,
+    plan: &Plan,
+    p: &mut Progress,
+    o: Outcome,
+) -> Result<(), JobsError> {
+    match o.res {
+        Res::Done { doc, links } => {
+            let size = serde_json::to_string(&doc).map_or(0, |t| t.len() as u64);
+            if p.used.saturating_add(size) > RESULT_CAP {
+                p.cap_hit = true;
+                ctx.finish(id, o.seq, ItemStatus::Skipped, None, Some(CAP_ERROR.into()))
+                    .await?;
+                p.emitter.resolve(o.seq, None);
+                return Ok(());
+            }
+            p.used += size;
+            let kept = p.emitter.queue.is_some().then(|| doc.clone());
+            ctx.finish(id, o.seq, ItemStatus::Done, Some(doc), None)
+                .await?;
+            p.emitter.resolve(o.seq, kept);
+            if let Plan::Crawl { spec, scope } = plan
+                && o.depth < spec.max_depth
+                && spec.sitemap != SitemapMode::Only
+            {
+                let next = o.depth + 1;
+                let found: Vec<(Url, u8)> = links
+                    .iter()
+                    .take(MAX_LINKS_PER_PAGE)
+                    .filter_map(|l| scope.admit(l))
+                    .map(|u| (u, next))
+                    .collect();
+                if !found.is_empty() {
+                    let id = id.to_owned();
+                    ctx.engine
+                        .with_store(move |s| s.add_job_items(&id, &found))
+                        .await?;
+                }
+            }
+        }
+        Res::Failed(message) => {
+            ctx.finish(id, o.seq, ItemStatus::Failed, None, Some(message))
+                .await?;
+            p.emitter.resolve(o.seq, None);
+        }
+        Res::Skipped(message) => {
+            ctx.finish(id, o.seq, ItemStatus::Skipped, None, Some(message))
+                .await?;
+            p.emitter.resolve(o.seq, None);
+        }
+    }
+    Ok(())
+}
+
+/// Every item is finished: set the final status and send the closing webhook event.
+async fn complete(ctx: &Ctx, row: &JobRow, p: &mut Progress) -> Result<(), JobsError> {
+    let Some(now) = ctx.engine.job(&row.id).await? else {
+        return Ok(());
+    };
+    if is_final(now.status) {
+        return Ok(());
+    }
+    let ok = now.counts.done > 0;
+    let error = if p.cap_hit {
+        Some(CAP_ERROR.to_owned())
+    } else if ok {
+        None
+    } else {
+        Some("nothing was scraped".to_owned())
+    };
+    let event = if ok {
+        WebhookEvent::Completed
+    } else {
+        WebhookEvent::Failed
+    };
+    p.emitter
+        .send(i64::from(row.max_items) + 1, event, error.clone());
+    let status = if ok {
+        JobStatus::Completed
+    } else {
+        JobStatus::Failed
+    };
+    ctx.set_status(&row.id, status, error).await
+}
+
+/// One item, start to finish. Never returns an error: failures are the item's result.
+async fn process(ctx: Arc<Ctx>, plan: Arc<Plan>, item: JobItem) -> Outcome {
+    let res = match tokio::time::timeout(ITEM_TIMEOUT, run_item(&ctx, &plan, &item)).await {
+        Ok(res) => res,
+        Err(_) => Res::Failed("timed out".into()),
+    };
+    Outcome {
+        seq: item.seq,
+        depth: item.depth,
+        res,
+    }
+}
+
+async fn run_item(ctx: &Ctx, plan: &Plan, item: &JobItem) -> Res {
+    if let Some(hook) = &ctx.hook {
+        hook(&item.url);
+    }
+    let engine = &ctx.engine;
+    let policy = engine.robots.policy(&engine.fetcher, &item.url).await;
+    if plan.is_crawl() && !policy.allowed {
+        return Res::Skipped("robots.txt".into());
+    }
+    let extra = match plan {
+        Plan::Crawl { spec, .. } => Duration::from_millis(spec.delay_ms).min(MAX_CRAWL_DELAY),
+        _ => Duration::ZERO,
+    };
+    let delay = host_delay(engine.config.crawl.per_host_delay_ms, policy.crawl_delay).max(extra);
+    let _host = ctx.hosts.acquire(host_key(&item.url), delay).await;
+    let Ok(_slot) = Arc::clone(&ctx.slots).acquire_owned().await else {
+        return Res::Failed("shutting down".into());
+    };
+    match plan {
+        Plan::Crawl { spec, .. } => scrape_item(engine, &item.url, &spec.scrape).await,
+        Plan::Batch(spec) => scrape_item(engine, &item.url, &spec.scrape).await,
+        Plan::Extract(req) => extract_item(engine, &item.url, req).await,
+    }
+}
+
+async fn scrape_item(engine: &Engine, url: &Url, opts: &ScrapeOptions) -> Res {
+    match engine.scrape(url.as_str(), opts).await {
+        Ok(mut out) => {
+            let links = std::mem::take(&mut out.links);
+            let doc = document(&out, &opts.formats, &links);
+            Res::Done { doc, links }
+        }
+        Err(e) => Res::Failed(e.public_message()),
+    }
+}
+
+async fn extract_item(engine: &Engine, url: &Url, req: &ExtractRequest) -> Res {
+    let schema = match req.schema.as_ref().map(ExtractSchema::parse).transpose() {
+        Ok(schema) => schema,
+        Err(_) => return Res::Failed("invalid schema".into()),
+    };
+    let page = engine
+        .extract_page(url.as_str(), schema.as_ref(), req)
+        .await;
+    if let Some(error) = page.error.as_deref() {
+        return Res::Failed(error.chars().take(300).collect());
+    }
+    match serde_json::to_value(&page) {
+        Ok(doc) => Res::Done {
+            doc,
+            links: Vec::new(),
+        },
+        Err(_) => Res::Failed("internal error".into()),
+    }
+}
+
+/// A Firecrawl-shaped document with the requested formats.
+fn document(out: &ScrapeOutput, formats: &Formats, links: &[Url]) -> Value {
+    let mut doc = Map::new();
+    if formats.markdown {
+        doc.insert("markdown".into(), json!(out.markdown));
+    }
+    if formats.html
+        && let Some(html) = &out.html
+    {
+        doc.insert("html".into(), json!(html));
+    }
+    if formats.raw_html
+        && let Some(raw) = &out.raw_html
+    {
+        doc.insert("rawHtml".into(), json!(raw));
+    }
+    if formats.links {
+        doc.insert(
+            "links".into(),
+            json!(links.iter().map(Url::as_str).collect::<Vec<_>>()),
+        );
+    }
+    if formats.screenshot.is_some()
+        && let Some(shot) = out.screenshots.first()
+    {
+        let data = base64::engine::general_purpose::STANDARD.encode(&shot.bytes);
+        doc.insert(
+            "screenshot".into(),
+            json!(format!("data:{};base64,{data}", shot.mime)),
+        );
+    }
+    if !out.action_scrapes.is_empty() {
+        doc.insert("actions".into(), json!({ "scrapes": out.action_scrapes }));
+    }
+    let mut meta = Map::new();
+    meta.insert("title".into(), json!(out.title));
+    if let Some(d) = &out.description {
+        meta.insert("description".into(), json!(d));
+    }
+    if let Some(l) = &out.language {
+        meta.insert("language".into(), json!(l));
+    }
+    meta.insert("sourceURL".into(), json!(out.url.as_str()));
+    meta.insert("url".into(), json!(out.final_url.as_str()));
+    meta.insert("statusCode".into(), json!(out.status));
+    meta.insert("contentType".into(), json!(out.content_type));
+    doc.insert("metadata".into(), Value::Object(meta));
+    if !out.notices.is_empty() {
+        doc.insert("warning".into(), json!(out.notices.join("; ")));
+    }
+    Value::Object(doc)
+}

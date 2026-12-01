@@ -27,7 +27,8 @@ const MAX_WALK_CANDIDATES: usize = 200;
 /// A site's `Crawl-delay` is honoured up to this long so a map stays interactive.
 const MAX_MAP_DELAY: Duration = Duration::from_secs(10);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum SitemapMode {
     Include,
     Skip,
