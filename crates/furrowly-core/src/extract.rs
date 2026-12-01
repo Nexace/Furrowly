@@ -592,7 +592,7 @@ fn to_markdown(html: &str) -> String {
 /// Plain text of the Markdown that [`to_markdown`] produces: no heading,
 /// emphasis, list or quote markers, no code fences, and links keep only their
 /// label.
-fn strip_markdown(md: &str) -> String {
+pub fn strip_markdown(md: &str) -> String {
     let mut out = Vec::new();
     let mut in_fence = false;
     for line in md.lines() {

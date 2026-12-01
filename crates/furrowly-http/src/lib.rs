@@ -83,7 +83,8 @@ pub fn router(state: ApiState) -> Router {
         state,
         firecrawl::v2::routes()
             .merge(firecrawl::jobs::routes())
-            .merge(firecrawl::v1::routes()),
+            .merge(firecrawl::v1::routes())
+            .merge(tavily::routes::routes()),
     )
 }
 

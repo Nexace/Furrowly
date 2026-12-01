@@ -1,0 +1,498 @@
+//! Tavily-compatible `POST /search` and `POST /extract`.
+//!
+//! Request bodies are hostile: every error is a short fixed or `public_message` text in the
+//! Tavily shape, and page text only ever travels inside JSON fields.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::extract::rejection::BytesRejection;
+use axum::http::{HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Json, Response};
+use axum::routing::post;
+use chrono::{DateTime, SecondsFormat};
+use furrowly_core::browser::BrowserError;
+use furrowly_core::chunk::chunk;
+use furrowly_core::engine::{Engine, EngineError, Mode};
+use furrowly_core::extract::strip_markdown;
+use furrowly_core::fetch::FetchError;
+use furrowly_core::filters::FilterError;
+use furrowly_core::scrape::{RenderMode, ScrapeOptions, ScrapeOutput};
+use furrowly_core::urlnorm::Url;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use tokio::task::JoinSet;
+
+use super::dto::{
+    TavilyExtractDto, TavilyExtractResponse, TavilyExtracted, TavilyFailed, TavilyResult,
+    TavilySearchDto, TavilySearchResponse, extract_ignored, search_ignored, to_filters,
+};
+use crate::firecrawl::v2::untrusted;
+use crate::{ApiState, Family, error_response};
+
+const MAX_RESULTS: u32 = 20;
+const MAX_CHUNKS_PER_SOURCE: u32 = 5;
+const MAX_URLS: usize = 20;
+const MAX_TIMEOUT_SECS: f64 = 60.0;
+const RAW_CONCURRENCY: usize = 4;
+const MAX_ECHO: usize = 200;
+
+pub fn routes() -> Router<ApiState> {
+    Router::new()
+        .route("/search", post(search))
+        .route("/extract", post(extract))
+}
+
+/// A Tavily-shaped error: `{"detail":{"error":…}}`, or a 422 `{"detail":[…]}` list.
+enum Error {
+    Simple(StatusCode, String),
+    Validation(Vec<Value>),
+}
+
+impl Error {
+    fn bad(msg: impl Into<String>) -> Self {
+        Self::Simple(StatusCode::BAD_REQUEST, msg.into())
+    }
+
+    fn body(msg: impl Into<String>) -> Self {
+        Self::Validation(vec![json!({"loc": ["body"], "msg": msg.into()})])
+    }
+
+    fn invalid(field: &str, msg: impl Into<String>) -> Self {
+        Self::Validation(vec![json!({"loc": ["body", field], "msg": msg.into()})])
+    }
+}
+
+impl IntoResponse for Error {
+    fn into_response(self) -> Response {
+        match self {
+            Error::Simple(status, msg) => error_response(Family::Tavily, status, &msg),
+            Error::Validation(detail) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({ "detail": detail })),
+            )
+                .into_response(),
+        }
+    }
+}
+
+/// 400 for caller mistakes, 502 for fetch failures, 500 otherwise; text is always public.
+fn engine_error(e: &EngineError) -> Error {
+    let status = match e {
+        EngineError::Url(_)
+        | EngineError::Refused(_)
+        | EngineError::Unsupported(_)
+        | EngineError::InvalidFilter(_)
+        | EngineError::Shape(_)
+        | EngineError::Extract(_)
+        | EngineError::Fetch(FetchError::Blocked(_))
+        | EngineError::Browser(
+            BrowserError::BadProfileName
+            | BrowserError::Blocked(_)
+            | BrowserError::Refused(_)
+            | BrowserError::ProfileInUse(_),
+        ) => StatusCode::BAD_REQUEST,
+        EngineError::Fetch(_) => StatusCode::BAD_GATEWAY,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    Error::Simple(status, e.public_message())
+}
+
+fn filter_error(e: &FilterError) -> Error {
+    let field = match e {
+        FilterError::BadLanguage(_) => "language",
+        FilterError::BadCountry(_) => "country",
+        FilterError::BadDomain(_) | FilterError::TooManyDomains => "domains",
+        FilterError::BadRange => "start_date",
+        FilterError::BadRecency | FilterError::RecencyAndRange => "time_range",
+    };
+    Error::invalid(field, e.to_string())
+}
+
+fn decode<T: DeserializeOwned>(body: Result<Bytes, BytesRejection>) -> Result<T, Error> {
+    let bytes = body.map_err(|r| Error::Simple(r.status(), "request body rejected".into()))?;
+    let value = serde_json::from_slice::<Value>(&bytes)
+        .map_err(|_| Error::body("request body is not valid JSON"))?;
+    if !value.is_object() {
+        return Err(Error::body("request body must be a JSON object"));
+    }
+    serde_json::from_value(value).map_err(|e| {
+        let text = e.to_string();
+        let missing = text
+            .split_once("missing field `")
+            .and_then(|(_, rest)| rest.split_once('`'))
+            .map(|(field, _)| field.to_owned());
+        let text: String = text.chars().take(MAX_ECHO).collect();
+        match missing {
+            Some(field) => Error::invalid(&field, format!("invalid request: {text}")),
+            None => Error::body(format!("invalid request: {text}")),
+        }
+    })
+}
+
+fn validate_search(d: &TavilySearchDto) -> Result<(), Error> {
+    if d.query.trim().is_empty() {
+        return Err(Error::invalid("query", "query must not be empty"));
+    }
+    if d.max_results > MAX_RESULTS {
+        return Err(Error::invalid(
+            "max_results",
+            format!("max_results must be between 0 and {MAX_RESULTS}"),
+        ));
+    }
+    if !(1..=MAX_CHUNKS_PER_SOURCE).contains(&d.chunks_per_source) {
+        return Err(Error::invalid(
+            "chunks_per_source",
+            format!("chunks_per_source must be between 1 and {MAX_CHUNKS_PER_SOURCE}"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_extract(d: &TavilyExtractDto) -> Result<(), Error> {
+    if !(1..=MAX_CHUNKS_PER_SOURCE).contains(&d.chunks_per_source) {
+        return Err(Error::invalid(
+            "chunks_per_source",
+            format!("chunks_per_source must be between 1 and {MAX_CHUNKS_PER_SOURCE}"),
+        ));
+    }
+    if !matches!(d.extract_depth.as_str(), "basic" | "advanced") {
+        return Err(Error::invalid(
+            "extract_depth",
+            "extract_depth must be basic or advanced",
+        ));
+    }
+    if !matches!(d.format.as_str(), "markdown" | "text") {
+        return Err(Error::invalid("format", "format must be markdown or text"));
+    }
+    if let Some(timeout) = d.timeout
+        && !(1.0..=MAX_TIMEOUT_SECS).contains(&timeout)
+    {
+        return Err(Error::invalid(
+            "timeout",
+            format!("timeout must be between 1 and {MAX_TIMEOUT_SECS} seconds"),
+        ));
+    }
+    Ok(())
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+fn today() -> chrono::NaiveDate {
+    DateTime::from_timestamp(now_secs(), 0)
+        .unwrap_or_default()
+        .date_naive()
+}
+
+/// UUID v4: clients parse it, and a random source failure keeps the shape.
+fn request_id() -> String {
+    let mut bytes = [0u8; 16];
+    if getrandom::fill(&mut bytes).is_err() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        bytes.copy_from_slice(&nanos.to_be_bytes());
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let mut id = String::with_capacity(36);
+    for (i, byte) in bytes.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            id.push('-');
+        }
+        id.push_str(&format!("{byte:02x}"));
+    }
+    id
+}
+
+fn favicon(url: &Url) -> Option<String> {
+    url.host_str()
+        .map(|host| format!("https://{host}/favicon.ico"))
+}
+
+fn with_ignored(response: Response, names: &[String]) -> Response {
+    let mut response = response;
+    if !names.is_empty()
+        && let Ok(value) = HeaderValue::from_str(&names.join(", "))
+    {
+        response.headers_mut().insert("x-furrowly-ignored", value);
+    }
+    response
+}
+
+fn raw_mode(value: &Value) -> Option<bool> {
+    match value {
+        Value::Bool(true) => Some(false),
+        Value::String(s) if s.eq_ignore_ascii_case("text") => Some(true),
+        Value::String(s)
+            if s.eq_ignore_ascii_case("markdown") || s.eq_ignore_ascii_case("true") =>
+        {
+            Some(false)
+        }
+        _ => None,
+    }
+}
+
+async fn search(
+    State(st): State<ApiState>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Response, Error> {
+    let started = Instant::now();
+    let dto: TavilySearchDto = decode(body)?;
+    validate_search(&dto)?;
+    let ignored = search_ignored(&dto);
+    let filters = to_filters(&dto, today()).map_err(|e| filter_error(&e))?;
+    let query = dto.query.trim().to_owned();
+
+    let results = if dto.max_results == 0 {
+        Vec::new()
+    } else {
+        let search = if dto.exact_match {
+            format!("\"{query}\"")
+        } else {
+            query.clone()
+        };
+        st.engine
+            .search_filtered(&search, Mode::Hybrid, dto.max_results as usize, &filters)
+            .await
+            .map_err(|e| engine_error(&e))?
+            .results
+    };
+
+    let chunks = dto.chunks_per_source as usize;
+    let mut passages: HashMap<String, Vec<String>> = HashMap::new();
+    if !results.is_empty()
+        && let Ok(hits) = st
+            .engine
+            .search_passages(&query, results.len() * chunks * 300, results.len() * chunks)
+            .await
+    {
+        for hit in hits {
+            passages
+                .entry(hit.url.to_string())
+                .or_default()
+                .push(hit.text);
+        }
+    }
+
+    let mut out: Vec<TavilyResult> = results
+        .iter()
+        .enumerate()
+        .map(|(rank, r)| TavilyResult {
+            title: r.title.clone(),
+            url: r.url.to_string(),
+            content: passages
+                .get(r.url.as_str())
+                .map(|texts| {
+                    texts
+                        .iter()
+                        .take(chunks)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(" [...] ")
+                })
+                .filter(|text| !text.is_empty())
+                .unwrap_or_else(|| r.snippet.clone()),
+            // Reciprocals of the 1-based rank: 1.0 for the best result, falling from there.
+            score: 1.0 / (rank as f64 + 1.0),
+            raw_content: None,
+            published_date: dto
+                .include_published_date
+                .then(|| {
+                    r.published_at
+                        .and_then(|at| DateTime::from_timestamp(at, 0))
+                        .map(|at| at.to_rfc3339_opts(SecondsFormat::Secs, true))
+                })
+                .flatten(),
+            favicon: dto.include_favicon.then(|| favicon(&r.url)).flatten(),
+        })
+        .collect();
+
+    if let Some(text) = raw_mode(&dto.include_raw_content) {
+        let urls = results
+            .iter()
+            .map(|r| r.url.to_string())
+            .collect::<Vec<_>>();
+        fill_raw(st.engine.clone(), urls, &mut out, text).await;
+    }
+
+    let body = TavilySearchResponse {
+        query: dto.query.clone(),
+        images: Vec::new(),
+        results: out,
+        response_time: started.elapsed().as_secs_f64(),
+        request_id: request_id(),
+        usage: dto.include_usage.then(|| json!({"credits": 0})),
+    };
+    Ok(with_ignored(untrusted(Json(body)), &ignored))
+}
+
+/// Fetches the top results through `scrape`, at most [`RAW_CONCURRENCY`] at a time;
+/// a failed fetch leaves `raw_content` absent.
+async fn fill_raw(engine: Arc<Engine>, urls: Vec<String>, out: &mut [TavilyResult], text: bool) {
+    let opts = ScrapeOptions {
+        render: RenderMode::Never,
+        ..ScrapeOptions::default()
+    };
+    let mut set = JoinSet::new();
+    let mut next = 0;
+    while next < urls.len() || !set.is_empty() {
+        while next < urls.len() && set.len() < RAW_CONCURRENCY {
+            let (engine, url, opts) = (engine.clone(), urls[next].clone(), opts.clone());
+            let index = next;
+            set.spawn(async move { (index, engine.scrape(&url, &opts).await) });
+            next += 1;
+        }
+        let Some(joined) = set.join_next().await else {
+            break;
+        };
+        if let Ok((index, Ok(page))) = joined {
+            out[index].raw_content = Some(if text {
+                strip_markdown(&page.markdown)
+            } else {
+                page.markdown
+            });
+        }
+    }
+}
+
+async fn extract(
+    State(st): State<ApiState>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Response, Error> {
+    let started = Instant::now();
+    let dto: TavilyExtractDto = decode(body)?;
+    let urls = dto.urls.clone().into_vec();
+    if urls.is_empty() || urls.len() > MAX_URLS {
+        return Err(Error::bad(format!(
+            "urls must contain between 1 and {MAX_URLS} URLs"
+        )));
+    }
+    validate_extract(&dto)?;
+    let ignored = extract_ignored(&dto);
+
+    let opts = ScrapeOptions {
+        render: if dto.extract_depth == "advanced" {
+            RenderMode::Auto
+        } else {
+            RenderMode::Never
+        },
+        timeout: dto
+            .timeout
+            .map_or(Duration::from_secs(30), Duration::from_secs_f64),
+        ..ScrapeOptions::default()
+    };
+    let pages = scrape_all(st.engine.clone(), urls.clone(), opts).await;
+    let chunks = dto.chunks_per_source as usize;
+    let query = dto
+        .query
+        .as_deref()
+        .map(str::trim)
+        .filter(|q| !q.is_empty());
+
+    let mut results = Vec::new();
+    let mut failed = Vec::new();
+    for (index, page) in pages.into_iter().enumerate() {
+        match page {
+            Some(Ok(page)) => {
+                let text = if dto.format == "text" {
+                    strip_markdown(&page.markdown)
+                } else {
+                    page.markdown
+                };
+                results.push(TavilyExtracted {
+                    url: urls[index].clone(),
+                    raw_content: match query {
+                        Some(query) => rank_chunks(&text, query, chunks),
+                        None => text,
+                    },
+                    images: Vec::new(),
+                    favicon: dto
+                        .include_favicon
+                        .then(|| favicon(&page.final_url))
+                        .flatten(),
+                });
+            }
+            Some(Err(e)) => failed.push(TavilyFailed {
+                url: urls[index].clone(),
+                error: e.public_message(),
+            }),
+            None => failed.push(TavilyFailed {
+                url: urls[index].clone(),
+                error: "internal error".to_owned(),
+            }),
+        }
+    }
+
+    let body = TavilyExtractResponse {
+        results,
+        failed_results: failed,
+        response_time: started.elapsed().as_secs_f64(),
+        request_id: request_id(),
+        usage: dto.include_usage.then(|| json!({"credits": 0})),
+    };
+    Ok(with_ignored(untrusted(Json(body)), &ignored))
+}
+
+/// Scrapes every URL, at most [`RAW_CONCURRENCY`] at a time, keeping input order.
+async fn scrape_all(
+    engine: Arc<Engine>,
+    urls: Vec<String>,
+    opts: ScrapeOptions,
+) -> Vec<Option<Result<ScrapeOutput, EngineError>>> {
+    let mut slots: Vec<Option<Result<ScrapeOutput, EngineError>>> =
+        urls.iter().map(|_| None).collect();
+    let mut set = JoinSet::new();
+    let mut next = 0;
+    while next < urls.len() || !set.is_empty() {
+        while next < urls.len() && set.len() < RAW_CONCURRENCY {
+            let (engine, url, opts) = (engine.clone(), urls[next].clone(), opts.clone());
+            let index = next;
+            set.spawn(async move { (index, engine.scrape(&url, &opts).await) });
+            next += 1;
+        }
+        let Some(joined) = set.join_next().await else {
+            break;
+        };
+        if let Ok((index, result)) = joined {
+            slots[index] = Some(result);
+        }
+    }
+    slots
+}
+
+/// Up to `max` passages, best query-term overlap first; ties keep page order.
+fn rank_chunks(text: &str, query: &str, max: usize) -> String {
+    let terms: Vec<String> = query
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|term| !term.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    let mut ranked: Vec<(usize, usize, String)> = chunk(text)
+        .into_iter()
+        .enumerate()
+        .map(|(index, text)| {
+            let lower = text.to_lowercase();
+            let hits = terms
+                .iter()
+                .filter(|term| lower.contains(term.as_str()))
+                .count();
+            (hits, index, text)
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    ranked.truncate(max);
+    ranked
+        .into_iter()
+        .map(|(_, _, text)| text)
+        .collect::<Vec<_>>()
+        .join(" [...] ")
+}
