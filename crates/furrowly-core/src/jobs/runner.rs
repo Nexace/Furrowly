@@ -15,8 +15,9 @@
 //!   under a number a later event has already passed. Events the target never saw are re-sent
 //!   after a restart; events it did see are not.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions, TryLockError};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -35,6 +36,7 @@ use crate::map::SitemapMode;
 use crate::robots::MAX_CRAWL_DELAY;
 use crate::schedule::host_delay;
 use crate::scrape::{Formats, ScrapeOptions, ScrapeOutput};
+use crate::store::{Store, StoreError};
 use crate::structured::extract::{ExtractRequest, ExtractTargets, MAX_EXTRACT_URLS};
 use crate::structured::jschema::ExtractSchema;
 use crate::urlnorm::{Url, host_key};
@@ -47,7 +49,13 @@ const EXPIRE_EVERY_SECS: i64 = 60;
 /// Results kept per job.
 const RESULT_CAP: u64 = 50_000_000;
 const CAP_ERROR: &str = "result size cap reached";
+/// Time one scrape or extraction may take, counted from when it starts.
 const ITEM_TIMEOUT: Duration = Duration::from_secs(180);
+/// Longest an item waits for its host and a slot; past it the lease goes back to the queue.
+const GATE_WAIT_MAX: Duration = Duration::from_secs(15 * 60);
+/// Retries of a job that hit a store error, with a doubling pause.
+const STORE_RETRIES: u32 = 3;
+const RETRY_PAUSE: Duration = Duration::from_millis(500);
 /// Links taken from one page; the rest are dropped.
 const MAX_LINKS_PER_PAGE: usize = 2_000;
 /// Jobs looked at per pass (at most 20 are active).
@@ -58,9 +66,16 @@ const MAX_HOSTS: usize = 1_024;
 /// Test hook: called with the URL of every item before it runs.
 pub type ItemHook = Arc<dyn Fn(&Url) + Send + Sync>;
 
+/// Test hook: called with an item's URL after its crawl links are stored and before the item
+/// is marked done. Returning true makes the job task stop there, like a crash; a panic in it is
+/// a panic of the job task.
+pub type StepHook = Arc<dyn Fn(&Url) -> bool + Send + Sync>;
+
 #[derive(Clone, Default)]
 pub struct RunnerOptions {
     item_hook: Option<ItemHook>,
+    step_hook: Option<StepHook>,
+    item_timeout: Option<Duration>,
 }
 
 impl RunnerOptions {
@@ -68,24 +83,76 @@ impl RunnerOptions {
     pub fn with_item_hook(hook: ItemHook) -> Self {
         RunnerOptions {
             item_hook: Some(hook),
+            ..Self::default()
         }
+    }
+
+    #[doc(hidden)]
+    pub fn step_hook(mut self, hook: StepHook) -> Self {
+        self.step_hook = Some(hook);
+        self
+    }
+
+    /// Replaces the time one scrape or extraction may take (tests).
+    #[doc(hidden)]
+    pub fn item_timeout(mut self, timeout: Duration) -> Self {
+        self.item_timeout = Some(timeout);
+        self
     }
 }
 
 /// One request per host at a time, and the delay between starts, shared by every job.
 struct HostGate {
     hosts: Mutex<HashMap<String, HostSlot>>,
+    tickets: AtomicU64,
 }
 
 struct HostSlot {
     busy: bool,
     next_start: Instant,
+    /// Items waiting for the host, lowest (item `seq`, ticket) first, so a job's pages go in order.
+    waiting: BTreeSet<(i64, u64)>,
+}
+
+/// An item's place in the queue for a host; leaving the queue (also by abort) frees the place.
+struct Waiting<'a> {
+    gate: &'a HostGate,
+    key: &'a str,
+    place: (i64, u64),
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        let mut hosts = self
+            .gate
+            .hosts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(slot) = hosts.get_mut(self.key) {
+            slot.waiting.remove(&self.place);
+        }
+    }
 }
 
 /// Held while a request to the host runs; dropping it (also on a panic or abort) frees the host.
 struct HostPermit {
     gate: Arc<HostGate>,
     key: String,
+}
+
+impl HostPermit {
+    /// The request starts now: the next one to this host may start `delay` from here. Called
+    /// once the item holds everything else it needs, so waiting for a slot never eats the delay.
+    fn started(&self, delay: Duration) {
+        let mut hosts = self
+            .gate
+            .hosts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(slot) = hosts.get_mut(&self.key) {
+            slot.next_start = Instant::now() + delay;
+        }
+    }
 }
 
 impl Drop for HostPermit {
@@ -102,28 +169,48 @@ impl Drop for HostPermit {
 }
 
 impl HostGate {
-    async fn acquire(self: &Arc<Self>, key: String, delay: Duration) -> HostPermit {
+    async fn acquire(self: &Arc<Self>, key: String, rank: i64) -> HostPermit {
+        let place = (rank, self.tickets.fetch_add(1, Ordering::Relaxed));
+        {
+            let mut hosts = self.hosts.lock().unwrap_or_else(PoisonError::into_inner);
+            let now = Instant::now();
+            if hosts.len() > MAX_HOSTS {
+                hosts.retain(|_, s| s.busy || s.next_start > now || !s.waiting.is_empty());
+            }
+            hosts
+                .entry(key.clone())
+                .or_insert(HostSlot {
+                    busy: false,
+                    next_start: now,
+                    waiting: BTreeSet::new(),
+                })
+                .waiting
+                .insert(place);
+        }
+        let _place = Waiting {
+            gate: self,
+            key: &key,
+            place,
+        };
         loop {
             let wait = {
                 let mut hosts = self.hosts.lock().unwrap_or_else(PoisonError::into_inner);
                 let now = Instant::now();
-                if hosts.len() > MAX_HOSTS {
-                    hosts.retain(|_, s| s.busy || s.next_start > now);
-                }
-                let slot = hosts.entry(key.clone()).or_insert(HostSlot {
-                    busy: false,
-                    next_start: now,
-                });
-                if slot.busy {
+                let Some(slot) = hosts.get_mut(&key) else {
+                    return HostPermit {
+                        gate: Arc::clone(self),
+                        key: key.clone(),
+                    };
+                };
+                if slot.busy || slot.waiting.first() != Some(&place) {
                     Duration::from_millis(50)
                 } else if slot.next_start > now {
                     slot.next_start - now
                 } else {
                     slot.busy = true;
-                    slot.next_start = now + delay;
                     return HostPermit {
                         gate: Arc::clone(self),
-                        key,
+                        key: key.clone(),
                     };
                 }
             };
@@ -139,9 +226,30 @@ struct Ctx {
     slots: Arc<Semaphore>,
     shutdown: CancellationToken,
     hook: Option<ItemHook>,
+    step_hook: Option<StepHook>,
+    item_timeout: Duration,
+    /// Wakes the main loop when a job task ends, so the next queued job starts at once.
+    wake: Arc<Notify>,
+    /// Ids of the jobs with a live task; a task removes its id just before it wakes the loop.
+    active: Mutex<HashSet<String>>,
 }
 
 impl Ctx {
+    fn active_count(&self) -> usize {
+        self.active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    /// Marks a job as running here; false when it already is.
+    fn activate(&self, id: &str) -> bool {
+        self.active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id.to_owned())
+    }
+
     fn retention(&self) -> i64 {
         i64::from(self.engine.config.api.job_retention_hours) * 3600
     }
@@ -217,9 +325,14 @@ impl JobRunner {
             sender: Arc::new(sender),
             hosts: Arc::new(HostGate {
                 hosts: Mutex::new(HashMap::new()),
+                tickets: AtomicU64::new(0),
             }),
             shutdown,
             hook: options.item_hook,
+            step_hook: options.step_hook,
+            item_timeout: options.item_timeout.unwrap_or(ITEM_TIMEOUT),
+            wake: Arc::clone(&notify),
+            active: Mutex::new(HashSet::new()),
         });
         Ok(JobRunner {
             task: tokio::spawn(main_loop(ctx, notify, lock)),
@@ -254,28 +367,27 @@ fn take_lock(engine: &Engine) -> Result<File, JobsError> {
 async fn main_loop(ctx: Arc<Ctx>, notify: Arc<Notify>, _lock: File) {
     let _ = ctx.engine.with_store(|s| s.recover_jobs()).await;
     let max_running = ctx.engine.config.api.max_running_jobs.max(1);
-    let mut running: HashMap<String, JoinHandle<()>> = HashMap::new();
+    let mut tasks: Vec<JoinHandle<()>> = Vec::new();
     let mut last_expire = i64::MIN;
     while !ctx.shutdown.is_cancelled() {
-        running.retain(|_, handle| !handle.is_finished());
+        tasks.retain(|handle| !handle.is_finished());
         let now = ctx.engine.clock.now();
         if now.saturating_sub(last_expire) >= EXPIRE_EVERY_SECS {
             last_expire = now;
             let _ = ctx.engine.with_store(move |s| s.expire_jobs(now)).await;
         }
-        if running.len() < max_running
+        if ctx.active_count() < max_running
             && let Ok(rows) = ctx
                 .engine
                 .with_store(|s| s.runnable_jobs(RUNNABLE_PEEK))
                 .await
         {
             for row in rows {
-                if running.len() >= max_running {
+                if ctx.active_count() >= max_running {
                     break;
                 }
-                if !running.contains_key(&row.id) {
-                    let id = row.id.clone();
-                    running.insert(id, tokio::spawn(supervise(Arc::clone(&ctx), row)));
+                if ctx.activate(&row.id) {
+                    tasks.push(tokio::spawn(supervise(Arc::clone(&ctx), row)));
                 }
             }
         }
@@ -285,18 +397,64 @@ async fn main_loop(ctx: Arc<Ctx>, notify: Arc<Notify>, _lock: File) {
             () = tokio::time::sleep(POLL) => {}
         }
     }
-    for (_, handle) in running {
+    for handle in tasks {
         let _ = handle.await;
     }
 }
 
-/// Runs one job in its own task so that a panic, or a store error, fails only that job.
+/// Runs one job in its own task so that a panic, or a store error, fails only that job. A
+/// store error (the database may be busy) is retried a few times before it fails the job.
 async fn supervise(ctx: Arc<Ctx>, row: JobRow) {
     let id = row.id.clone();
-    let inner = tokio::spawn(run_job(Arc::clone(&ctx), row));
-    if !matches!(inner.await, Ok(Ok(()))) {
-        ctx.fail(&id, "internal error").await;
+    supervise_inner(&ctx, row).await;
+    ctx.active
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&id);
+    ctx.wake.notify_one();
+}
+
+async fn supervise_inner(ctx: &Arc<Ctx>, row: JobRow) {
+    let id = row.id.clone();
+    let mut row = row;
+    for attempt in 0..=STORE_RETRIES {
+        match tokio::spawn(run_job(Arc::clone(ctx), row.clone())).await {
+            Ok(Ok(())) => return,
+            Ok(Err(JobsError::Store(_))) if attempt < STORE_RETRIES => {
+                tokio::select! {
+                    () = ctx.shutdown.cancelled() => return,
+                    () = tokio::time::sleep(RETRY_PAUSE * 2u32.pow(attempt)) => {}
+                }
+                let again = id.clone();
+                let requeued = ctx
+                    .engine
+                    .with_store(move |s| set_items(s, &again, None, "running", "pending", None))
+                    .await;
+                match ctx.engine.job(&id).await {
+                    Ok(Some(fresh)) if requeued.is_ok() && !is_final(fresh.status) => row = fresh,
+                    _ => continue,
+                }
+            }
+            _ => break,
+        }
     }
+    // Nothing of this job runs any more: settle its items so the counts say so.
+    let failed = id.clone();
+    let _ = ctx
+        .engine
+        .with_store(move |s| {
+            set_items(
+                s,
+                &failed,
+                None,
+                "running",
+                "failed",
+                Some("internal error"),
+            )?;
+            set_items(s, &failed, None, "pending", "skipped", Some("job failed"))
+        })
+        .await;
+    ctx.fail(&id, "internal error").await;
 }
 
 enum Plan {
@@ -479,7 +637,9 @@ async fn run_job(ctx: Arc<Ctx>, row: JobRow) -> Result<(), JobsError> {
                         Outcome { seq, depth: 0, res: Res::Failed("internal error".into()) }
                     }
                 };
-                apply(&ctx, &id, &plan, &mut progress, outcome).await?;
+                if apply(&ctx, &id, &plan, &mut progress, outcome).await? {
+                    return Ok(());
+                }
             }
             () = tokio::time::sleep(JOB_TICK) => {}
         }
@@ -511,11 +671,28 @@ async fn seed(ctx: &Ctx, id: &str, spec: &CrawlSpec, scope: &Scope) -> Result<bo
     if spec.sitemap != SitemapMode::Only {
         items.push((spec.seed.clone(), 0));
     }
-    if spec.sitemap != SitemapMode::Skip {
+    // Sitemap URLs sit one level below the seed, so a zero depth limit leaves them out.
+    let wants_sitemap = match spec.sitemap {
+        SitemapMode::Skip => false,
+        SitemapMode::Include => spec.max_depth >= 1,
+        SitemapMode::Only => true,
+    };
+    if wants_sitemap {
         let opts = sitemap_options(spec);
-        let mapped = tokio::select! {
-            () = ctx.shutdown.cancelled() => return Ok(false),
-            mapped = ctx.engine.map_site(spec.seed.as_str(), &opts) => mapped,
+        let map = ctx.engine.map_site(spec.seed.as_str(), &opts);
+        tokio::pin!(map);
+        let mapped = loop {
+            tokio::select! {
+                () = ctx.shutdown.cancelled() => return Ok(false),
+                mapped = &mut map => break mapped,
+                () = tokio::time::sleep(JOB_TICK) => {
+                    // A cancel while the sitemaps are read must not hold the runner.
+                    match ctx.engine.job(id).await? {
+                        Some(row) if !is_final(row.status) => {}
+                        _ => return Ok(false),
+                    }
+                }
+            }
         };
         // A site without a usable sitemap is not an error: the seed alone still crawls.
         for link in mapped.into_iter().flat_map(|m| m.links) {
@@ -596,9 +773,15 @@ struct Outcome {
 }
 
 enum Res {
-    Done { doc: Value, links: Vec<Url> },
+    Done {
+        doc: Value,
+        links: Vec<Url>,
+        url: Url,
+    },
     Failed(String),
     Skipped(String),
+    /// Never started; the lease goes back to pending.
+    Requeue,
 }
 
 /// Records one finished item, enforces the result cap and enqueues crawl links.
@@ -608,22 +791,19 @@ async fn apply(
     plan: &Plan,
     p: &mut Progress,
     o: Outcome,
-) -> Result<(), JobsError> {
+) -> Result<bool, JobsError> {
     match o.res {
-        Res::Done { doc, links } => {
+        Res::Done { doc, links, url } => {
             let size = serde_json::to_string(&doc).map_or(0, |t| t.len() as u64);
             if p.used.saturating_add(size) > RESULT_CAP {
                 p.cap_hit = true;
                 ctx.finish(id, o.seq, ItemStatus::Skipped, None, Some(CAP_ERROR.into()))
                     .await?;
                 p.emitter.resolve(o.seq, None);
-                return Ok(());
+                return Ok(false);
             }
-            p.used += size;
-            let kept = p.emitter.queue.is_some().then(|| doc.clone());
-            ctx.finish(id, o.seq, ItemStatus::Done, Some(doc), None)
-                .await?;
-            p.emitter.resolve(o.seq, kept);
+            // The links go in before the page is marked done: a crash in between then costs a
+            // re-run of this page, not its whole subtree (re-adding a link is harmless).
             if let Plan::Crawl { spec, scope } = plan
                 && o.depth < spec.max_depth
                 && spec.sitemap != SitemapMode::Only
@@ -642,6 +822,16 @@ async fn apply(
                         .await?;
                 }
             }
+            if let Some(hook) = &ctx.step_hook
+                && hook(&url)
+            {
+                return Ok(true);
+            }
+            p.used += size;
+            let kept = p.emitter.queue.is_some().then(|| doc.clone());
+            ctx.finish(id, o.seq, ItemStatus::Done, Some(doc), None)
+                .await?;
+            p.emitter.resolve(o.seq, kept);
         }
         Res::Failed(message) => {
             ctx.finish(id, o.seq, ItemStatus::Failed, None, Some(message))
@@ -653,8 +843,14 @@ async fn apply(
                 .await?;
             p.emitter.resolve(o.seq, None);
         }
+        Res::Requeue => {
+            let (id, seq) = (id.to_owned(), o.seq);
+            ctx.engine
+                .with_store(move |s| set_items(s, &id, Some(seq), "running", "pending", None))
+                .await?;
+        }
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Every item is finished: set the final status and send the closing webhook event.
@@ -688,12 +884,27 @@ async fn complete(ctx: &Ctx, row: &JobRow, p: &mut Progress) -> Result<(), JobsE
     ctx.set_status(&row.id, status, error).await
 }
 
+/// Moves a job's items between statuses (`seq` limits it to one item); used where the store has
+/// no operation for it.
+fn set_items(
+    s: &mut Store,
+    id: &str,
+    seq: Option<i64>,
+    from: &str,
+    to: &str,
+    error: Option<&str>,
+) -> Result<(), StoreError> {
+    s.conn().execute(
+        "UPDATE job_items SET status = ?4, error = COALESCE(?5, error)
+         WHERE job_id = ?1 AND status = ?3 AND (?2 IS NULL OR seq = ?2)",
+        rusqlite::params![id, seq, from, to, error],
+    )?;
+    Ok(())
+}
+
 /// One item, start to finish. Never returns an error: failures are the item's result.
 async fn process(ctx: Arc<Ctx>, plan: Arc<Plan>, item: JobItem) -> Outcome {
-    let res = match tokio::time::timeout(ITEM_TIMEOUT, run_item(&ctx, &plan, &item)).await {
-        Ok(res) => res,
-        Err(_) => Res::Failed("timed out".into()),
-    };
+    let res = run_item(&ctx, &plan, &item).await;
     Outcome {
         seq: item.seq,
         depth: item.depth,
@@ -701,29 +912,61 @@ async fn process(ctx: Arc<Ctx>, plan: Arc<Plan>, item: JobItem) -> Outcome {
     }
 }
 
-async fn run_item(ctx: &Ctx, plan: &Plan, item: &JobItem) -> Res {
-    if let Some(hook) = &ctx.hook {
-        hook(&item.url);
-    }
+/// What an item holds once it may go ahead.
+enum Ready {
+    Skip(String),
+    Go {
+        host: HostPermit,
+        slot: tokio::sync::OwnedSemaphorePermit,
+        delay: Duration,
+    },
+}
+
+/// Robots, the host's turn and a slot. Waiting here is queueing, not work.
+async fn wait_turn(ctx: &Ctx, plan: &Plan, item: &JobItem) -> Ready {
     let engine = &ctx.engine;
     let policy = engine.robots.policy(&engine.fetcher, &item.url).await;
     if plan.is_crawl() && !policy.allowed {
-        return Res::Skipped("robots.txt".into());
+        return Ready::Skip("robots.txt".into());
     }
     let extra = match plan {
         Plan::Crawl { spec, .. } => Duration::from_millis(spec.delay_ms).min(MAX_CRAWL_DELAY),
         _ => Duration::ZERO,
     };
     let delay = host_delay(engine.config.crawl.per_host_delay_ms, policy.crawl_delay).max(extra);
-    let _host = ctx.hosts.acquire(host_key(&item.url), delay).await;
-    let Ok(_slot) = Arc::clone(&ctx.slots).acquire_owned().await else {
-        return Res::Failed("shutting down".into());
-    };
-    match plan {
-        Plan::Crawl { spec, .. } => scrape_item(engine, &item.url, &spec.scrape).await,
-        Plan::Batch(spec) => scrape_item(engine, &item.url, &spec.scrape).await,
-        Plan::Extract(req) => extract_item(engine, &item.url, req).await,
+    let host = ctx.hosts.acquire(host_key(&item.url), item.seq).await;
+    match Arc::clone(&ctx.slots).acquire_owned().await {
+        Ok(slot) => Ready::Go { host, slot, delay },
+        Err(_) => Ready::Skip("shutting down".into()),
     }
+}
+
+async fn run_item(ctx: &Ctx, plan: &Plan, item: &JobItem) -> Res {
+    if let Some(hook) = &ctx.hook {
+        hook(&item.url);
+    }
+    let ready = match tokio::time::timeout(GATE_WAIT_MAX, wait_turn(ctx, plan, item)).await {
+        Ok(ready) => ready,
+        Err(_) => return Res::Requeue,
+    };
+    let (_host, _slot) = match ready {
+        Ready::Skip(why) => return Res::Skipped(why),
+        Ready::Go { host, slot, delay } => {
+            host.started(delay);
+            (host, slot)
+        }
+    };
+    let engine = &ctx.engine;
+    let work = async {
+        match plan {
+            Plan::Crawl { spec, .. } => scrape_item(engine, &item.url, &spec.scrape).await,
+            Plan::Batch(spec) => scrape_item(engine, &item.url, &spec.scrape).await,
+            Plan::Extract(req) => extract_item(engine, &item.url, req).await,
+        }
+    };
+    tokio::time::timeout(ctx.item_timeout, work)
+        .await
+        .unwrap_or_else(|_| Res::Failed("timed out".into()))
 }
 
 async fn scrape_item(engine: &Engine, url: &Url, opts: &ScrapeOptions) -> Res {
@@ -731,7 +974,11 @@ async fn scrape_item(engine: &Engine, url: &Url, opts: &ScrapeOptions) -> Res {
         Ok(mut out) => {
             let links = std::mem::take(&mut out.links);
             let doc = document(&out, &opts.formats, &links);
-            Res::Done { doc, links }
+            Res::Done {
+                doc,
+                links,
+                url: url.clone(),
+            }
         }
         Err(e) => Res::Failed(e.public_message()),
     }
@@ -752,6 +999,7 @@ async fn extract_item(engine: &Engine, url: &Url, req: &ExtractRequest) -> Res {
         Ok(doc) => Res::Done {
             doc,
             links: Vec::new(),
+            url: url.clone(),
         },
         Err(_) => Res::Failed("internal error".into()),
     }

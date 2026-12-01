@@ -1,14 +1,14 @@
 //! Job runner tests: batch, crawl and extract jobs against a wiremock site, a temp data dir and
 //! in-process parsing. Restart tests build a second engine on the same data dir.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use furrowly_core::config::Config;
 use furrowly_core::engine::{Engine, EngineOptions};
 use furrowly_core::fetch::FetchLimits;
-use furrowly_core::jobs::runner::{JobRunner, RunnerOptions};
+use furrowly_core::jobs::runner::{JobRunner, RunnerOptions, StepHook};
 use furrowly_core::jobs::webhook::WebhookTarget;
 use furrowly_core::jobs::{
     BatchSpec, CrawlSpec, ExtractJobSpec, ItemStatus, JobRow, JobStatus, JobsError,
@@ -103,8 +103,15 @@ impl Running {
     }
 
     fn start_with(engine: &Arc<Engine>, options: RunnerOptions) -> Running {
+        Self::start_stoppable(engine, options, CancellationToken::new())
+    }
+
+    fn start_stoppable(
+        engine: &Arc<Engine>,
+        options: RunnerOptions,
+        stop: CancellationToken,
+    ) -> Running {
         let notify = Arc::new(Notify::new());
-        let stop = CancellationToken::new();
         let runner = JobRunner::start_with(
             Arc::clone(engine),
             Arc::clone(&notify),
@@ -117,6 +124,25 @@ impl Running {
             stop,
             runner,
         }
+    }
+
+    /// Like `start`, for a lock a just-killed runtime may still be releasing.
+    async fn start_when_free(engine: &Arc<Engine>) -> Running {
+        for _ in 0..100 {
+            let notify = Arc::new(Notify::new());
+            let stop = CancellationToken::new();
+            if let Ok(runner) =
+                JobRunner::start(Arc::clone(engine), Arc::clone(&notify), stop.clone())
+            {
+                return Running {
+                    notify,
+                    stop,
+                    runner,
+                };
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the job runner lock was never released");
     }
 
     async fn shutdown(self) {
@@ -345,10 +371,11 @@ async fn job_resumes_after_restart_without_duplicates() {
     let id = a.start_batch(batch(urls), None).await.unwrap();
     let first = Running::start(&a);
     first.notify.notify_one();
-    wait_for(&a, &id, |r| r.counts.done >= 3).await;
+    wait_for(&a, &id, |r| r.counts.done >= 3 && r.counts.running >= 1).await;
     first.shutdown().await;
     let mid = a.job(&id).await.unwrap().unwrap();
     assert!(mid.counts.done < 10, "the first runner stopped early");
+    assert!(mid.counts.running >= 1, "an item was leased at shutdown");
     drop(a);
 
     let b = engine_with(&dir, config(&dir, 200)).await;
@@ -366,24 +393,6 @@ async fn job_resumes_after_restart_without_duplicates() {
     second.shutdown().await;
 }
 
-async fn webhook_receiver() -> MockServer {
-    let hook = MockServer::start().await;
-    Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(200))
-        .mount(&hook)
-        .await;
-    hook
-}
-
-async fn events(hook: &MockServer) -> Vec<Value> {
-    hook.received_requests()
-        .await
-        .unwrap()
-        .iter()
-        .map(|r| serde_json::from_slice(&r.body).unwrap())
-        .collect()
-}
-
 fn target(hook: &MockServer) -> WebhookTarget {
     WebhookTarget {
         url: Url::parse(&format!("{}/hook", hook.uri())).unwrap(),
@@ -399,74 +408,117 @@ fn hooked(dir: &TempDir, hook: &MockServer, delay_ms: u64) -> Config {
     c
 }
 
-fn typed(events: &[Value], kind: &str) -> Vec<Value> {
-    events
+/// Answers 200, or 500 for page events other than the first two while `blocked`; logs every request with its status.
+struct Gated {
+    blocked: Arc<AtomicBool>,
+    log: Arc<Mutex<Vec<(Value, u16)>>>,
+}
+
+impl Respond for Gated {
+    fn respond(&self, r: &Request) -> ResponseTemplate {
+        let body: Value = serde_json::from_slice(&r.body).unwrap_or(Value::Null);
+        let source = body["data"][0]["metadata"]["sourceURL"]
+            .as_str()
+            .unwrap_or("");
+        let refuse = self.blocked.load(Ordering::SeqCst)
+            && body["type"] == "batch_scrape.page"
+            && !source.ends_with("/s0")
+            && !source.ends_with("/s1");
+        let status = if refuse { 500 } else { 200 };
+        self.log.lock().unwrap().push((body, status));
+        ResponseTemplate::new(status)
+    }
+}
+
+fn acked(log: &Mutex<Vec<(Value, u16)>>, kind: &str) -> Vec<String> {
+    log.lock()
+        .unwrap()
         .iter()
-        .filter(|e| e["type"] == kind)
-        .cloned()
+        .filter(|(b, status)| *status == 200 && b["type"] == kind)
+        .map(|(b, _)| {
+            b["data"][0]["metadata"]["sourceURL"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned()
+        })
         .collect()
 }
 
+/// The first runner lives in its own runtime that is killed with events still queued, like a
+/// process crash; the target refuses page events meanwhile, so some are never acknowledged.
 #[tokio::test]
 async fn webhook_events_not_resent_after_restart() {
-    let (site, urls) = slow_site(6).await;
-    let hook = webhook_receiver().await;
-    let dir = TempDir::new().unwrap();
-    let a = engine_with(&dir, hooked(&dir, &hook, 400)).await;
-    let id = a
-        .start_batch(batch(urls), Some(target(&hook)))
+    let (_site, urls) = slow_site(6).await;
+    let blocked = Arc::new(AtomicBool::new(false));
+    let log = Arc::new(Mutex::new(Vec::new()));
+    blocked.store(true, Ordering::SeqCst);
+    let hook = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(Gated {
+            blocked: Arc::clone(&blocked),
+            log: Arc::clone(&log),
+        })
+        .mount(&hook)
+        .await;
+    let dir = Arc::new(TempDir::new().unwrap());
+    let config_a = hooked(&dir, &hook, 100);
+    let tgt = target(&hook);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (dir_a, log_a) = (Arc::clone(&dir), Arc::clone(&log));
+    let id = rt
+        .spawn(async move {
+            let a = engine_with(&dir_a, config_a).await;
+            let id = a.start_batch(batch(urls), Some(tgt)).await.unwrap();
+            let first = Running::start(&a);
+            first.notify.notify_one();
+            for _ in 0..500 {
+                let refused = log_a.lock().unwrap().iter().any(|(_, s)| *s == 500);
+                if refused && acked(&log_a, "batch_scrape.page").len() == 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            id
+        })
         .await
         .unwrap();
-    let first = Running::start(&a);
-    first.notify.notify_one();
-    // Stop right after a page event was delivered, so nothing is queued or in flight.
-    let mut stopped = false;
-    for _ in 0..400 {
-        let done = a.job(&id).await.unwrap().unwrap().counts.done as usize;
-        let delivered = typed(&events(&hook).await, "batch_scrape.page").len();
-        if done >= 2 && delivered == done {
-            stopped = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(stopped);
-    first.shutdown().await;
-    drop(a);
+    rt.shutdown_background();
+    let before = acked(&log, "batch_scrape.page");
+    assert!(
+        before.len() == 2,
+        "stopped with events undelivered: {before:?}"
+    );
+    assert!(log.lock().unwrap().iter().any(|(_, s)| *s == 500));
+    blocked.store(false, Ordering::SeqCst);
 
-    let b = engine_with(&dir, hooked(&dir, &hook, 400)).await;
-    let second = Running::start(&b);
+    let b = engine_with(&dir, hooked(&dir, &hook, 100)).await;
+    let second = Running::start_when_free(&b).await;
     let row = wait_for(&b, &id, finished).await;
     assert_eq!(row.status, JobStatus::Completed);
     for _ in 0..200 {
-        if !typed(&events(&hook).await, "batch_scrape.completed").is_empty() {
+        if !acked(&log, "batch_scrape.completed").is_empty() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let all = events(&hook).await;
-    assert_eq!(typed(&all, "batch_scrape.started").len(), 1);
-    assert_eq!(typed(&all, "batch_scrape.completed").len(), 1);
-    let pages = typed(&all, "batch_scrape.page");
-    assert_eq!(pages.len(), 6, "each item exactly once");
-    let mut sources: Vec<&str> = pages
-        .iter()
-        .map(|p| p["data"][0]["metadata"]["sourceURL"].as_str().unwrap())
-        .collect();
-    sources.sort();
-    sources.dedup();
-    assert_eq!(sources.len(), 6);
-    assert!(all.iter().all(|e| e["id"] == id.as_str()));
-    assert!(all.iter().all(|e| e["metadata"] == json!({"run": 1})));
-    // Page events arrive in item order.
-    let order: Vec<&str> = pages
-        .iter()
-        .map(|p| p["data"][0]["metadata"]["sourceURL"].as_str().unwrap())
-        .collect();
-    let mut sorted = order.clone();
+    assert_eq!(acked(&log, "batch_scrape.started").len(), 1);
+    assert_eq!(acked(&log, "batch_scrape.completed").len(), 1);
+    let pages = acked(&log, "batch_scrape.page");
+    let mut sorted = pages.clone();
     sorted.sort();
-    assert_eq!(order, sorted);
-    drop(site);
+    assert_eq!(pages, sorted, "item order");
+    sorted.dedup();
+    assert_eq!(pages.len(), 6, "each page acknowledged: {pages:?}");
+    assert_eq!(sorted.len(), 6, "none acknowledged twice");
+    assert_eq!(
+        pages[..before.len()],
+        before[..],
+        "delivered ones kept their place"
+    );
     second.shutdown().await;
 }
 
@@ -550,8 +602,10 @@ async fn over_budget_refuses_jobs() {
 struct Stamp(Arc<Mutex<Vec<Instant>>>);
 
 impl Respond for Stamp {
-    fn respond(&self, _: &Request) -> ResponseTemplate {
-        self.0.lock().unwrap().push(Instant::now());
+    fn respond(&self, r: &Request) -> ResponseTemplate {
+        if r.url.path() != "/robots.txt" {
+            self.0.lock().unwrap().push(Instant::now());
+        }
         html(page("T", &[]))
     }
 }
@@ -811,4 +865,231 @@ async fn corrupt_row_isolated() {
     }
     assert_eq!(status, "failed");
     running.shutdown().await;
+}
+
+#[tokio::test]
+async fn crawl_delay_longer_than_item_timeout_still_fetches_every_item() {
+    let site = MockServer::start().await;
+    serve_robots(&site, "User-agent: *\nCrawl-delay: 1\n").await;
+    for p in ["/a", "/b", "/c"] {
+        serve(&site, p, page(p, &[])).await;
+    }
+    let (engine, _dir) = engine(0).await;
+    let running = Running::start_with(
+        &engine,
+        RunnerOptions::default().item_timeout(Duration::from_millis(400)),
+    );
+    let urls = ["/a", "/b", "/c"].map(|p| url(&site, p)).to_vec();
+    let id = engine.start_batch(batch(urls), None).await.unwrap();
+    running.notify.notify_one();
+    let row = wait_for(&engine, &id, finished).await;
+    assert_eq!(
+        (row.status, row.counts.done, row.counts.failed),
+        (JobStatus::Completed, 3, 0),
+        "waiting at the host gate is not item time"
+    );
+    running.shutdown().await;
+}
+
+#[tokio::test]
+async fn same_host_starts_stay_spaced_under_slot_contention() {
+    let site = MockServer::start().await;
+    let starts = Arc::new(Mutex::new(Vec::new()));
+    Mock::given(method("GET"))
+        .respond_with(Stamp(Arc::clone(&starts)))
+        .mount(&site)
+        .await;
+    let other = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(html(page("slow", &[])).set_delay(Duration::from_millis(800)))
+        .mount(&other)
+        .await;
+    let dir = TempDir::new().unwrap();
+    let mut c = config(&dir, 300);
+    c.crawl.concurrency = 1;
+    c.api.max_running_jobs = 3;
+    let engine = engine_with(&dir, c).await;
+    let running = Running::start(&engine);
+    // The only slot is busy with the other host when the same-host jobs arrive.
+    let slow = engine
+        .start_batch(batch(vec![url(&other, "/slow")]), None)
+        .await
+        .unwrap();
+    running.notify.notify_one();
+    for _ in 0..200 {
+        if !other.received_requests().await.unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let urls = ["/1", "/2", "/3"].map(|p| url(&site, p)).to_vec();
+        ids.push(engine.start_batch(batch(urls), None).await.unwrap());
+    }
+    running.notify.notify_one();
+    for id in ids.iter().chain([&slow]) {
+        let row = wait_for(&engine, id, finished).await;
+        assert_eq!(row.counts.failed, 0);
+    }
+    let mut at = starts.lock().unwrap().clone();
+    at.sort();
+    assert_eq!(at.len(), 6);
+    for pair in at.windows(2) {
+        let gap = pair[1].duration_since(pair[0]);
+        assert!(gap >= Duration::from_millis(250), "starts {gap:?} apart");
+    }
+    running.shutdown().await;
+}
+
+/// The page's links must be stored before the page is marked done, so a crash between the two
+/// steps cannot lose the subtree.
+#[tokio::test]
+async fn crawl_links_survive_a_crash_between_the_steps() {
+    let site = MockServer::start().await;
+    serve(&site, "/", page("Home", &["/a", "/b"])).await;
+    serve(&site, "/a", page("A", &[])).await;
+    serve(&site, "/b", page("B", &[])).await;
+    let dir = TempDir::new().unwrap();
+    let a = engine_with(&dir, config(&dir, 0)).await;
+    let id = a.start_crawl(crawl(url(&site, "/")), None).await.unwrap();
+    let stop = CancellationToken::new();
+    let (token, fired) = (stop.clone(), Arc::new(AtomicBool::new(false)));
+    let hook: StepHook = Arc::new(move |u: &Url| {
+        let crash = u.path() == "/" && !fired.swap(true, Ordering::SeqCst);
+        if crash {
+            token.cancel();
+        }
+        crash
+    });
+    let first = Running::start_stoppable(&a, RunnerOptions::default().step_hook(hook), stop);
+    first.notify.notify_one();
+    first.runner.join().await;
+    drop(a);
+
+    let b = engine_with(&dir, config(&dir, 0)).await;
+    let second = Running::start(&b);
+    let row = wait_for(&b, &id, finished).await;
+    assert_eq!(row.status, JobStatus::Completed);
+    assert_eq!(done_urls(&b, &id).await, ["/", "/a", "/b"]);
+    second.shutdown().await;
+}
+
+#[tokio::test]
+async fn panic_of_a_whole_job_task_fails_that_job_cleanly() {
+    let site = MockServer::start().await;
+    for p in ["/p1", "/p2", "/p3", "/fine"] {
+        serve(&site, p, page(p, &[])).await;
+    }
+    let (engine, _dir) = engine(0).await;
+    let hook: StepHook = Arc::new(|u: &Url| {
+        assert!(u.path() != "/p1", "job task panic");
+        false
+    });
+    let running = Running::start_with(&engine, RunnerOptions::default().step_hook(hook));
+    let urls = ["/p1", "/p2", "/p3"].map(|p| url(&site, p)).to_vec();
+    let id = engine.start_batch(batch(urls), None).await.unwrap();
+    running.notify.notify_one();
+    let row = wait_for(&engine, &id, finished).await;
+    assert_eq!(row.status, JobStatus::Failed);
+    assert_eq!(row.error.as_deref(), Some("internal error"));
+    assert_eq!((row.counts.running, row.counts.pending), (0, 0));
+    let next = engine
+        .start_batch(batch(vec![url(&site, "/fine")]), None)
+        .await
+        .unwrap();
+    running.notify.notify_one();
+    let row = wait_for(&engine, &next, finished).await;
+    assert_eq!(row.status, JobStatus::Completed);
+    running.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancel_during_seeding_frees_the_runner() {
+    let site = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/sitemap.xml"))
+        .respond_with(ResponseTemplate::new(404).set_delay(Duration::from_secs(4)))
+        .mount(&site)
+        .await;
+    serve(&site, "/", page("Home", &[])).await;
+    serve(&site, "/b", page("B", &[])).await;
+    let dir = TempDir::new().unwrap();
+    let mut c = config(&dir, 0);
+    c.api.max_running_jobs = 1;
+    let engine = engine_with(&dir, c).await;
+    let running = Running::start(&engine);
+    let mut spec = crawl(url(&site, "/"));
+    spec.sitemap = SitemapMode::Include;
+    let seeding = engine.start_crawl(spec, None).await.unwrap();
+    running.notify.notify_one();
+    wait_for(&engine, &seeding, |r| r.status == JobStatus::Running).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(engine.cancel_job(&seeding).await.unwrap());
+    let started = Instant::now();
+    let next = engine
+        .start_batch(batch(vec![url(&site, "/b")]), None)
+        .await
+        .unwrap();
+    running.notify.notify_one();
+    let row = wait_for(&engine, &next, finished).await;
+    assert_eq!(row.status, JobStatus::Completed);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    running.shutdown().await;
+}
+
+#[tokio::test]
+async fn sitemap_urls_respect_a_zero_depth_limit() {
+    let site = MockServer::start().await;
+    let sitemap = format!(
+        "<?xml version=\"1.0\"?><urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\
+         <url><loc>{}/s1</loc></url></urlset>",
+        site.uri()
+    );
+    Mock::given(method("GET"))
+        .and(path("/sitemap.xml"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(sitemap.into_bytes(), "application/xml"),
+        )
+        .mount(&site)
+        .await;
+    for p in ["/", "/s1"] {
+        serve(&site, p, page(p, &[])).await;
+    }
+    let (engine, _dir) = engine(0).await;
+    let running = Running::start(&engine);
+    let mut spec = crawl(url(&site, "/"));
+    spec.sitemap = SitemapMode::Include;
+    spec.max_depth = 0;
+    let id = engine.start_crawl(spec, None).await.unwrap();
+    running.notify.notify_one();
+    wait_for(&engine, &id, finished).await;
+    assert_eq!(done_urls(&engine, &id).await, ["/"]);
+    running.shutdown().await;
+}
+
+#[tokio::test]
+async fn creation_errors_keep_their_public_text() {
+    let (engine, _dir) = engine(0).await;
+    let request = ExtractRequest {
+        targets: ExtractTargets::Urls(vec!["not a url".into()]),
+        schema: Some(json!({"type": "object", "properties": {"a": {"type": "string"}}})),
+        instructions: None,
+        selectors: Default::default(),
+        render: RenderMode::Never,
+        include_subdomains: false,
+        use_sitemap: true,
+    };
+    let err = engine
+        .start_extract(ExtractJobSpec { request })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, JobsError::Invalid(m) if m.starts_with("invalid URL")),
+        "{err}"
+    );
 }

@@ -59,10 +59,7 @@ impl From<EngineError> for JobsError {
     fn from(e: EngineError) -> Self {
         match e {
             EngineError::Store(e) => JobsError::Store(e),
-            EngineError::Extract(m) | EngineError::Unsupported(m) | EngineError::Refused(m) => {
-                JobsError::Invalid(m)
-            }
-            _ => JobsError::Invalid("internal error".into()),
+            other => JobsError::Invalid(other.public_message()),
         }
     }
 }
