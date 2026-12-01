@@ -1246,6 +1246,7 @@ dependencies = [
  "furrowly-core",
  "furrowly-http",
  "insta",
+ "reqwest",
  "rmcp",
  "schemars",
  "serde",
