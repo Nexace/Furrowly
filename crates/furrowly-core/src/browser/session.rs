@@ -864,6 +864,20 @@ impl BrowserManager {
         self.leave(id, held, r).await
     }
 
+    /// The current page's URL and raw HTML, unparsed. Callers extract it through the
+    /// worker pool, so page HTML is never parsed in this process.
+    pub async fn read_html(&self, id: &str) -> Result<(Url, String), BrowserError> {
+        let held = self.enter(id).await?;
+        let page = held.1.as_ref().expect("checked in enter");
+        let r = timed(async {
+            let html = page.html().await?;
+            let st = js(page, "state", json!({})).await?;
+            Ok((parse_url(&st["url"]), html))
+        })
+        .await;
+        self.leave(id, held, r).await
+    }
+
     /// Closes the page and its context and releases the profile.
     pub async fn close_session(&self, id: &str) -> Result<(), BrowserError> {
         self.sessions.close(id).await

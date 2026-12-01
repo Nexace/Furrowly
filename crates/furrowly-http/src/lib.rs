@@ -1,4 +1,5 @@
 pub mod firecrawl;
+pub mod native;
 pub mod tavily;
 
 pub mod guard;
@@ -84,7 +85,8 @@ pub fn router(state: ApiState) -> Router {
         firecrawl::v2::routes()
             .merge(firecrawl::jobs::routes())
             .merge(firecrawl::v1::routes())
-            .merge(tavily::routes::routes()),
+            .merge(tavily::routes::routes())
+            .merge(native::routes()),
     )
 }
 
