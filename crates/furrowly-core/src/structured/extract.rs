@@ -5,6 +5,7 @@
 //! passages, never to the LLM's error text.
 
 use std::collections::{BTreeMap, HashSet};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -31,6 +32,9 @@ const PROMPT_MAX_BYTES: usize = 16 * 1024;
 const PROMPT_MAX_DEPTH: usize = 4;
 /// Links asked of `map_site` for a glob before filtering by path prefix.
 const GLOB_MAP_LIMIT: usize = 200;
+/// Whole-call time limit of `extract`; pages not started by then are skipped.
+const EXTRACT_DEADLINE: Duration = Duration::from_secs(10 * 60);
+const SKIPPED: &str = "skipped: time limit";
 const FALLBACK_NOTICE: &str = "LLM fill failed; returned candidate passages";
 const UNTRUSTED_NOTICE: &str =
     "values with provenance layer llm come from a language model and are untrusted";
@@ -80,9 +84,15 @@ pub struct PageExtraction {
     /// Dotted paths no layer filled.
     pub missing: Vec<String>,
     pub candidates: Vec<CandidatePassage>,
+    /// Always an `EngineError::public_message`: this struct leaves the process.
     pub error: Option<String>,
     #[serde(default)]
     pub notices: Vec<String>,
+    /// True when any value came from the LLM, candidate passages were returned (page
+    /// text), or a prompt-only answer is present. MCP/HTTP wiring must fence `candidates`
+    /// and prompt-only `data` as untrusted content when this is set.
+    #[serde(default = "yes")]
+    pub untrusted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -92,6 +102,9 @@ pub struct ExtractResponse {
     pub errors: Vec<String>,
     pub pages: Vec<PageExtraction>,
     pub notices: Vec<String>,
+    /// Any page is `untrusted`; fence `data` (prompt-only) and `candidates` accordingly.
+    #[serde(default = "yes")]
+    pub untrusted: bool,
 }
 
 /// Prompt-only extraction has no caller schema: the LLM fills one object field `result`.
@@ -103,39 +116,92 @@ fn prompt_schema() -> ExtractSchema {
     .expect("static schema")
 }
 
+/// A URL to extract, or a glob entry that failed to expand.
+enum Target {
+    Url(String),
+    Failed(String, String),
+}
+
+fn all_paths(schema: Option<&ExtractSchema>) -> Vec<String> {
+    match schema {
+        Some(s) => s.fields().iter().map(|f| f.path.join(".")).collect(),
+        None => vec!["result".into()],
+    }
+}
+
+/// A page that produced nothing; `error` must already be public text.
+fn failed_page(url: &str, schema: Option<&ExtractSchema>, error: String) -> PageExtraction {
+    PageExtraction {
+        url: canonicalize(url)
+            .or_else(|_| Url::parse(url))
+            .unwrap_or_else(|_| Url::parse("about:blank").expect("static URL")),
+        data: Map::new(),
+        provenance: Vec::new(),
+        missing: all_paths(schema),
+        candidates: Vec::new(),
+        error: Some(error),
+        notices: Vec::new(),
+        untrusted: false,
+    }
+}
+
 impl Engine {
-    pub async fn extract(&self, req: &ExtractRequest) -> Result<ExtractResponse, EngineError> {
-        let schema = req
-            .schema
-            .as_ref()
-            .map(|v| ExtractSchema::parse(v).map_err(|e| EngineError::Extract(e.to_string())))
-            .transpose()?;
-        match &schema {
+    /// Checks everything `extract` and `extract_page` need before any fetch.
+    fn extract_precheck(
+        &self,
+        schema: Option<&ExtractSchema>,
+        req: &ExtractRequest,
+    ) -> Result<(), EngineError> {
+        match schema {
             Some(s) => {
                 // Parses every selector, so a bad one fails the call before any fetch.
                 let base = Url::parse("https://selectors.invalid/").expect("static URL");
                 apply_selectors("", &base, &req.selectors, s, &mut Fill::default(), &base)
-                    .map_err(|e| EngineError::Extract(e.to_string()))?;
+                    .map_err(|e| EngineError::Extract(e.to_string()))
+            }
+            None if !req.selectors.is_empty() => {
+                Err(EngineError::Extract("selectors need a schema".into()))
             }
             None => {
                 let prompt = req
                     .instructions
                     .as_deref()
                     .is_some_and(|i| !i.trim().is_empty());
-                if !prompt || self.llm_client()?.is_none() || !req.selectors.is_empty() {
-                    return Err(EngineError::Extract(NEEDS_INPUT.into()));
+                if prompt && self.llm_client()?.is_some() {
+                    Ok(())
+                } else {
+                    Err(EngineError::Extract(NEEDS_INPUT.into()))
                 }
             }
         }
+    }
+
+    pub async fn extract(&self, req: &ExtractRequest) -> Result<ExtractResponse, EngineError> {
+        self.extract_within(req, EXTRACT_DEADLINE).await
+    }
+
+    /// [`Engine::extract`] with its whole-call time limit (10 minutes) given explicitly.
+    pub async fn extract_within(
+        &self,
+        req: &ExtractRequest,
+        deadline: Duration,
+    ) -> Result<ExtractResponse, EngineError> {
+        let start = Instant::now();
+        let schema = req
+            .schema
+            .as_ref()
+            .map(|v| ExtractSchema::parse(v).map_err(|e| EngineError::Extract(e.to_string())))
+            .transpose()?;
+        self.extract_precheck(schema.as_ref(), req)?;
         let mut notices = Vec::new();
-        let urls = match &req.targets {
+        let targets = match &req.targets {
             ExtractTargets::Urls(list) => {
                 if list.is_empty() || list.len() > MAX_EXTRACT_URLS {
                     return Err(EngineError::Extract(format!(
                         "pass between 1 and {MAX_EXTRACT_URLS} URLs"
                     )));
                 }
-                self.expand_targets(list, req, &mut notices).await?
+                self.expand_targets(list, req, &mut notices).await
             }
             ExtractTargets::Query(q) => {
                 let found = self.search(q, Mode::Hybrid, QUERY_EXTRACT_URLS).await?;
@@ -144,16 +210,39 @@ impl Engine {
                     .results
                     .into_iter()
                     .take(QUERY_EXTRACT_URLS)
-                    .map(|r| r.url.to_string())
+                    .map(|r| Target::Url(r.url.to_string()))
                     .collect()
             }
         };
         // shortcut: pages run one after another; fine for <= 20 URLs, parallelize if slow.
         let mut pages = Vec::new();
-        for url in &urls {
-            pages.push(self.extract_page(url, schema.as_ref(), req).await);
+        let mut stopped = false;
+        for target in targets {
+            pages.push(match target {
+                Target::Failed(url, error) => failed_page(&url, schema.as_ref(), error),
+                Target::Url(url) => {
+                    let left = deadline.saturating_sub(start.elapsed());
+                    let done = if left.is_zero() {
+                        None
+                    } else {
+                        tokio::time::timeout(left, self.extract_page(&url, schema.as_ref(), req))
+                            .await
+                            .ok()
+                    };
+                    done.unwrap_or_else(|| {
+                        stopped = true;
+                        failed_page(&url, schema.as_ref(), SKIPPED.into())
+                    })
+                }
+            });
         }
-        let (data, valid, errors) = merge_pages(schema.as_ref(), &pages);
+        if stopped {
+            notices.push("extraction stopped after 10 minutes".into());
+        }
+        let (data, valid, errors, trimmed) = merge_all(schema.as_ref(), &pages);
+        if trimmed {
+            notices.push("merged prompt answer over the size limits was trimmed".into());
+        }
         let mut llm_used = false;
         for p in &pages {
             llm_used |= p.provenance.iter().any(|x| x.layer == Layer::Llm);
@@ -166,24 +255,26 @@ impl Engine {
         if llm_used {
             notices.push(UNTRUSTED_NOTICE.into());
         }
+        let untrusted = pages.iter().any(|p| p.untrusted);
         Ok(ExtractResponse {
             data,
             valid,
             errors,
             pages,
             notices,
+            untrusted,
         })
     }
 
-    /// Entries ending in `/*` become the mapped URLs under that path; the total stays
-    /// within `MAX_EXTRACT_URLS`.
+    /// Entries ending in `/*` become the mapped URLs under that path; a glob that cannot
+    /// be mapped becomes a failed entry and the rest go on. At most `MAX_EXTRACT_URLS` URLs.
     async fn expand_targets(
         &self,
         list: &[String],
         req: &ExtractRequest,
         notices: &mut Vec<String>,
-    ) -> Result<Vec<String>, EngineError> {
-        let mut out: Vec<String> = Vec::new();
+    ) -> Vec<Target> {
+        let mut out: Vec<Target> = Vec::new();
         let mut seen = HashSet::new();
         for entry in list {
             let found = match entry.strip_suffix('*').filter(|s| s.ends_with('/')) {
@@ -199,40 +290,61 @@ impl Engine {
                         },
                         ..MapOptions::default()
                     };
-                    let mapped = self.map_site(seed, &opts).await?;
-                    notices.extend(mapped.notices);
-                    let prefix = Url::parse(seed)
-                        .map(|u| u.path().to_owned())
-                        .unwrap_or_default();
-                    mapped
-                        .links
-                        .into_iter()
-                        .filter(|l| l.url.path().starts_with(&prefix))
-                        .map(|l| l.url.to_string())
-                        .collect()
+                    match self.map_site(seed, &opts).await {
+                        Err(e) => {
+                            out.push(Target::Failed(entry.clone(), e.public_message()));
+                            continue;
+                        }
+                        Ok(mapped) => {
+                            notices.extend(mapped.notices);
+                            let prefix = Url::parse(seed)
+                                .map(|u| u.path().to_owned())
+                                .unwrap_or_default();
+                            mapped
+                                .links
+                                .into_iter()
+                                .filter(|l| l.url.path().starts_with(&prefix))
+                                .map(|l| l.url.to_string())
+                                .collect()
+                        }
+                    }
                 }
             };
             for u in found {
                 if seen.insert(u.clone()) {
-                    out.push(u);
+                    out.push(Target::Url(u));
                 }
             }
         }
-        if out.len() > MAX_EXTRACT_URLS {
-            out.truncate(MAX_EXTRACT_URLS);
+        let urls = out.iter().filter(|t| matches!(t, Target::Url(_))).count();
+        if urls > MAX_EXTRACT_URLS {
+            let mut kept = 0;
+            out.retain(|t| match t {
+                Target::Url(_) => {
+                    kept += 1;
+                    kept <= MAX_EXTRACT_URLS
+                }
+                Target::Failed(..) => true,
+            });
             notices.push(format!("URL list truncated to {MAX_EXTRACT_URLS}"));
         }
-        Ok(out)
+        out
     }
 
     /// One URL. `schema: None` means prompt-only (needs `req.instructions` and an LLM).
-    /// Failures land in `error`, never as `Err`, so one bad URL does not lose the rest.
+    /// Checks its own input like `extract`, and failures land in `error`, never as `Err`,
+    /// so one bad URL does not lose the rest. `error` is always
+    /// [`EngineError::public_message`] text: callers (jobs, HTTP, MCP) must use that for
+    /// any error text that leaves the process.
     pub async fn extract_page(
         &self,
         url: &str,
         schema: Option<&ExtractSchema>,
         req: &ExtractRequest,
     ) -> PageExtraction {
+        if let Err(e) = self.extract_precheck(schema, req) {
+            return failed_page(url, schema, e.public_message());
+        }
         let synthetic;
         let (schema, prompt_only) = match schema {
             Some(s) => (s, false),
@@ -241,17 +353,8 @@ impl Engine {
                 (&synthetic, true)
             }
         };
-        let all_paths = || schema.fields().iter().map(|f| f.path.join(".")).collect();
-        let mut page = PageExtraction {
-            url: canonicalize(url)
-                .unwrap_or_else(|_| Url::parse("about:blank").expect("static URL")),
-            data: Map::new(),
-            provenance: Vec::new(),
-            missing: all_paths(),
-            candidates: Vec::new(),
-            error: None,
-            notices: Vec::new(),
-        };
+        let mut page = failed_page(url, (!prompt_only).then_some(schema), String::new());
+        page.error = None;
         let opts = ScrapeOptions {
             formats: Formats {
                 raw_html: true,
@@ -263,7 +366,7 @@ impl Engine {
         let out = match self.scrape(url, &opts).await {
             Ok(o) => o,
             Err(e) => {
-                page.error = Some(e.to_string());
+                page.error = Some(e.public_message());
                 return page;
             }
         };
@@ -281,7 +384,7 @@ impl Engine {
             // shortcut: readers run inline; they are size-capped, move to a blocking task if slow.
             let mut f = map_structured(&read_all(html, base), schema, base);
             if let Err(e) = apply_selectors(html, base, &req.selectors, schema, &mut f, base) {
-                page.error = Some(e.to_string());
+                page.error = Some(EngineError::Extract(e.to_string()).public_message());
                 return page;
             }
             f
@@ -337,6 +440,9 @@ impl Engine {
         page.candidates = candidates(&still, &out.markdown, base, extra);
         page.data = fill.data;
         page.provenance = fill.provenance;
+        page.untrusted = prompt_only
+            || !page.candidates.is_empty()
+            || page.provenance.iter().any(|p| p.layer == Layer::Llm);
         page
     }
 }
@@ -518,13 +624,45 @@ pub fn merge_pages(
     schema: Option<&ExtractSchema>,
     pages: &[PageExtraction],
 ) -> (Value, bool, Vec<String>) {
+    let (data, valid, errors, _) = merge_all(schema, pages);
+    (data, valid, errors)
+}
+
+/// `merge_pages` plus whether a prompt-only answer had to be trimmed to its caps.
+fn merge_all(
+    schema: Option<&ExtractSchema>,
+    pages: &[PageExtraction],
+) -> (Value, bool, Vec<String>, bool) {
     let mut data = Map::new();
     for p in pages {
         merge_into(&mut data, &p.data);
     }
-    let data = Value::Object(data);
+    let mut data = Value::Object(data);
+    // Prompt-only: the merge of several answers can exceed what each one was held to.
+    let trimmed = schema.is_none() && cap_prompt_result(&mut data);
     let errors = schema.map(|s| s.validate(&data)).unwrap_or_default();
-    (data, errors.is_empty(), errors)
+    (data, errors.is_empty(), errors, trimmed)
+}
+
+/// Brings `data.result` within the prompt-only caps by dropping keys (too deep first,
+/// then the last keys). Returns whether anything was dropped.
+fn cap_prompt_result(data: &mut Value) -> bool {
+    let Some(Value::Object(res)) = data.get_mut("result") else {
+        return false;
+    };
+    let before = res.len();
+    res.retain(|_, v| depth(v) < PROMPT_MAX_DEPTH);
+    let too_big = |m: &Map<String, Value>| {
+        m.len() > PROMPT_MAX_KEYS
+            || serde_json::to_vec(m).map_or(true, |b| b.len() > PROMPT_MAX_BYTES)
+    };
+    while too_big(res) {
+        let Some(last) = res.keys().next_back().cloned() else {
+            break;
+        };
+        res.remove(&last);
+    }
+    res.len() != before
 }
 
 #[cfg(test)]
@@ -571,6 +709,21 @@ mod tests {
             Value::Object(d),
             json!({"name": "A", "offers": {"price": 1, "currency": "USD"}, "x": {"y": 3}})
         );
+    }
+
+    #[test]
+    fn merged_prompt_answer_is_capped() {
+        let mut ok = json!({"result": {"a": 1}});
+        assert!(!cap_prompt_result(&mut ok));
+        let wide: Map<String, Value> = (0..60).map(|i| (format!("k{i:02}"), json!(1))).collect();
+        let mut d = json!({"result": Value::Object(wide)});
+        assert!(cap_prompt_result(&mut d));
+        assert_eq!(d["result"].as_object().unwrap().len(), PROMPT_MAX_KEYS);
+        let mut d = json!({"result": {"a": "x".repeat(10_000), "b": "y".repeat(10_000), "deep": {"a": {"b": {"c": 1}}}}});
+        assert!(cap_prompt_result(&mut d));
+        assert!(d["result"].get("deep").is_none(), "depth 5 dropped");
+        assert!(serde_json::to_vec(&d["result"]).unwrap().len() <= PROMPT_MAX_BYTES);
+        assert!(d["result"].get("a").is_some(), "earlier keys survive");
     }
 
     #[test]

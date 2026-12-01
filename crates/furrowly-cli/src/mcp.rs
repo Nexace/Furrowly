@@ -11,7 +11,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use furrowly_core::docs::{Ecosystem, PackageSpec, validate_package_name};
 use furrowly_core::engine::{Changes, Engine, EngineError, IndexOutcome, Mode};
 use furrowly_core::local::est_tokens;
-use furrowly_core::pack::PackError;
 use furrowly_core::urlnorm::Url;
 use furrowly_core::urlpolicy::has_credentials;
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -555,43 +554,9 @@ fn tool_error(error: &EngineError) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(public_message(error))])
 }
 
-/// What an agent may see of an error: input and fetch problems it can act on; nothing from the
-/// store, filesystem, worker processes or credentials, which can carry local paths.
+/// What an agent may see of an error: see `EngineError::public_message`.
 fn public_message(error: &EngineError) -> String {
-    let message = match error {
-        EngineError::Url(_)
-        | EngineError::Fetch(_)
-        | EngineError::Refused(_)
-        | EngineError::Unsupported(_)
-        | EngineError::InvalidFilter(_)
-        | EngineError::Domain(_)
-        | EngineError::Docs(_)
-        | EngineError::Shape(_)
-        | EngineError::Extract(_)
-        | EngineError::HistoryDisabled => error.to_string(),
-        // Launch and protocol messages can carry local paths and OS text.
-        EngineError::Browser(
-            furrowly_core::browser::BrowserError::Launch(_)
-            | furrowly_core::browser::BrowserError::Cdp(_),
-        ) => "the browser could not be driven".to_owned(),
-        EngineError::Browser(_) => error.to_string(),
-        EngineError::Worker(_) => "the page content could not be processed".to_owned(),
-        // The I/O, store and exists variants carry local paths and OS messages.
-        EngineError::Pack(PackError::Io(_) | PackError::Exists(_)) => "internal error".to_owned(),
-        EngineError::Pack(PackError::Store(_)) => "index storage error".to_owned(),
-        EngineError::Pack(_) => error.to_string(),
-        EngineError::Store(_) | EngineError::Poisoned => "index storage error".to_owned(),
-        EngineError::Config(_)
-        | EngineError::Io(_)
-        | EngineError::Join(_)
-        | EngineError::Secrets(_)
-        | EngineError::Import(_) => "internal error".to_owned(),
-    };
-    message
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .take(300)
-        .collect()
+    error.public_message()
 }
 
 /// Prefixes page-derived `body` with the untrusted-content label.
@@ -655,6 +620,7 @@ mod tests {
     use furrowly_core::config::Config;
     use furrowly_core::engine::EngineOptions;
     use furrowly_core::fetch::FetchLimits;
+    use furrowly_core::pack::PackError;
     use wiremock::matchers::path_regex;
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 

@@ -112,6 +112,51 @@ pub enum EngineError {
     Extract(String),
 }
 
+impl EngineError {
+    /// The only text of an error that may leave the process (MCP, HTTP, job items, any
+    /// `Ok` response that carries an error string). The `Display` form can carry local
+    /// paths and OS text from the store, filesystem, workers, browser launch and
+    /// credentials; this keeps what a caller can act on, one line, at most 300 chars.
+    pub fn public_message(&self) -> String {
+        use crate::browser::BrowserError as B;
+        let message = match self {
+            EngineError::Url(_)
+            | EngineError::Fetch(_)
+            | EngineError::Refused(_)
+            | EngineError::Unsupported(_)
+            | EngineError::InvalidFilter(_)
+            | EngineError::Domain(_)
+            | EngineError::Docs(_)
+            | EngineError::Shape(_)
+            | EngineError::Extract(_)
+            | EngineError::HistoryDisabled => self.to_string(),
+            // Launch and protocol messages can carry local paths and OS text.
+            EngineError::Browser(B::Launch(_) | B::Cdp(_)) => {
+                "the browser could not be driven".to_owned()
+            }
+            EngineError::Browser(_) => self.to_string(),
+            EngineError::Worker(_) => "the page content could not be processed".to_owned(),
+            // The I/O, store and exists variants carry local paths and OS messages.
+            EngineError::Pack(PackError::Io(_) | PackError::Exists(_)) => {
+                "internal error".to_owned()
+            }
+            EngineError::Pack(PackError::Store(_)) => "index storage error".to_owned(),
+            EngineError::Pack(_) => self.to_string(),
+            EngineError::Store(_) | EngineError::Poisoned => "index storage error".to_owned(),
+            EngineError::Config(_)
+            | EngineError::Io(_)
+            | EngineError::Join(_)
+            | EngineError::Secrets(_)
+            | EngineError::Import(_) => "internal error".to_owned(),
+        };
+        message
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .take(300)
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Hybrid,
@@ -1691,6 +1736,23 @@ fn export_page(store: &Store, after: i64) -> Result<Vec<ExportRow>, StoreError> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn public_message_hides_internals() {
+        use crate::browser::BrowserError;
+        let e = EngineError::Browser(BrowserError::Launch("/Users/me/chrome: denied".into()));
+        assert_eq!(e.public_message(), "the browser could not be driven");
+        let e = EngineError::Browser(BrowserError::Cdp("ws://127.0.0.1:1/x".into()));
+        assert_eq!(e.public_message(), "the browser could not be driven");
+        let e = EngineError::Io(std::io::Error::other("/Users/me/db"));
+        assert_eq!(e.public_message(), "internal error");
+        let e = EngineError::Store(crate::store::StoreError::Io(std::io::Error::other("/p")));
+        assert_eq!(e.public_message(), "index storage error");
+        let e = EngineError::Browser(BrowserError::Blocked("http://10.0.0.1/".into()));
+        assert!(e.public_message().starts_with("blocked: "));
+        let long = EngineError::Unsupported("a\nb".repeat(500)).public_message();
+        assert!(long.chars().count() <= 300 && !long.contains('\n'));
+    }
+
     use super::*;
     use wiremock::matchers::method;
     use wiremock::{Mock, MockServer, ResponseTemplate};
