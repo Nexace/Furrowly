@@ -1,0 +1,389 @@
+//! Firecrawl v2 `POST /v2/scrape` and `POST /v2/map`. Request bodies are hostile: every error
+//! is a short fixed or `public_message` text in the Firecrawl error shape, never a path.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::extract::rejection::BytesRejection;
+use axum::http::{HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Json, Response};
+use axum::routing::post;
+use base64::Engine as _;
+use furrowly_core::browser::discover::NOT_FOUND_MESSAGE;
+use furrowly_core::browser::{BrowserError, PageAction, Target, WaitFor};
+use furrowly_core::engine::{Engine, EngineError};
+use furrowly_core::fetch::FetchError;
+use furrowly_core::map::{MAP_MAX_LIMIT, MapOptions, SitemapMode};
+use furrowly_core::scrape::{Formats, RenderMode, ScrapeOptions, ScrapeOutput, ScreenshotOpts};
+use furrowly_core::structured::extract::{ExtractRequest, ExtractTargets};
+use furrowly_core::structured::jschema::ExtractSchema;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+use super::dto::{
+    ActionSpec, DocumentDto, FormatSpec, MapLinkDto, MapRequestDto, MapResponseDto, MetadataDto,
+    ScrapeOptionsDto, ScrapeRequestDto, ScrapeResponseDto, ignored_and_rejected,
+    map_ignored_and_rejected,
+};
+use crate::{ApiState, Family, error_response};
+
+const MAX_URL_BYTES: usize = 4096;
+const MAX_ACTIONS: usize = 50;
+const MAX_WAIT_MS: u64 = 30_000;
+const MAX_ERROR_ECHO: usize = 160;
+
+pub fn routes() -> Router<ApiState> {
+    Router::new()
+        .route("/v2/scrape", post(scrape))
+        .route("/v2/map", post(map))
+}
+
+/// A Firecrawl-shaped error: status plus public text.
+pub(crate) struct Fail(pub StatusCode, pub String);
+
+impl IntoResponse for Fail {
+    fn into_response(self) -> Response {
+        error_response(Family::Firecrawl, self.0, &self.1)
+    }
+}
+
+fn bad(msg: impl Into<String>) -> Fail {
+    Fail(StatusCode::BAD_REQUEST, msg.into())
+}
+
+/// 400 for caller mistakes, 502 for fetch failures, 500 otherwise; text is always public.
+pub(crate) fn engine_fail(e: &EngineError) -> Fail {
+    let status = match e {
+        EngineError::Url(_)
+        | EngineError::Refused(_)
+        | EngineError::Unsupported(_)
+        | EngineError::InvalidFilter(_)
+        | EngineError::Shape(_)
+        | EngineError::Extract(_)
+        | EngineError::Fetch(FetchError::Blocked(_))
+        | EngineError::Browser(
+            BrowserError::BadProfileName
+            | BrowserError::Blocked(_)
+            | BrowserError::Refused(_)
+            | BrowserError::ProfileInUse(_),
+        ) => StatusCode::BAD_REQUEST,
+        EngineError::Fetch(_) => StatusCode::BAD_GATEWAY,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    Fail(status, e.public_message())
+}
+
+fn json_object(body: Result<Bytes, BytesRejection>) -> Result<Value, Fail> {
+    let bytes = body.map_err(|r| Fail(r.status(), "request body rejected".into()))?;
+    match serde_json::from_slice::<Value>(&bytes) {
+        Ok(v) if v.is_object() => Ok(v),
+        Ok(_) => Err(bad("request body must be a JSON object")),
+        Err(_) => Err(bad("request body is not valid JSON")),
+    }
+}
+
+fn decode<T: DeserializeOwned>(v: Value) -> Result<T, Fail> {
+    serde_json::from_value(v).map_err(|e| {
+        let text: String = e.to_string().chars().take(MAX_ERROR_ECHO).collect();
+        bad(format!("invalid request: {text}"))
+    })
+}
+
+fn check_url(url: &str) -> Result<(), Fail> {
+    if url.trim().is_empty() {
+        Err(bad("url is required"))
+    } else if url.len() > MAX_URL_BYTES {
+        Err(bad("url is too long"))
+    } else {
+        Ok(())
+    }
+}
+
+fn untrusted(r: impl IntoResponse) -> Response {
+    let mut r = r.into_response();
+    r.headers_mut()
+        .insert("x-furrowly-content", HeaderValue::from_static("untrusted"));
+    r
+}
+
+fn join(names: &[String]) -> String {
+    names.join(", ")
+}
+
+/// Firecrawl scrape options → engine options. `json` has no engine format: the caller runs
+/// `extract_page` for it.
+pub(crate) fn to_scrape_options(d: &ScrapeOptionsDto) -> Result<ScrapeOptions, String> {
+    let mut formats = Formats {
+        markdown: d.formats.is_empty(),
+        ..Formats::default()
+    };
+    for spec in &d.formats {
+        match spec {
+            FormatSpec::Markdown => formats.markdown = true,
+            FormatSpec::Html => formats.html = true,
+            FormatSpec::RawHtml => formats.raw_html = true,
+            FormatSpec::Links => formats.links = true,
+            FormatSpec::Screenshot { full_page } => {
+                formats.screenshot = Some(ScreenshotOpts {
+                    full_page: *full_page,
+                });
+            }
+            FormatSpec::Json { .. } => {}
+            FormatSpec::Other(name) => return Err(format!("Unsupported by Furrowly: {name}")),
+        }
+    }
+    if d.actions.len() > MAX_ACTIONS {
+        return Err(format!("at most {MAX_ACTIONS} actions are supported"));
+    }
+    let actions = d
+        .actions
+        .iter()
+        .map(to_action)
+        .collect::<Result<Vec<_>, _>>()?;
+    let wait = d.wait_for.min(MAX_WAIT_MS);
+    Ok(ScrapeOptions {
+        formats,
+        shape: furrowly_core::extract::Shape {
+            only_main_content: d.only_main_content,
+            include_tags: d.include_tags.clone(),
+            exclude_tags: d.exclude_tags.clone(),
+            remove_base64_images: d.remove_base64_images,
+        },
+        render: if d.wait_for > 0 {
+            RenderMode::Always
+        } else {
+            RenderMode::Auto
+        },
+        wait_for: (wait > 0).then_some(WaitFor::Ms(wait)),
+        // The engine caps renders at 30 s on top of this.
+        timeout: Duration::from_millis(d.timeout.clamp(1_000, 120_000)),
+        // 0 means "never serve from the index".
+        max_age: (d.max_age > 0).then(|| Duration::from_millis(d.max_age)),
+        index: d.store_in_cache,
+        profile: d.profile.as_ref().and_then(|p| p.name.clone()),
+        actions,
+    })
+}
+
+fn to_action(a: &ActionSpec) -> Result<PageAction, String> {
+    Ok(match a {
+        ActionSpec::Wait {
+            milliseconds: Some(ms),
+            ..
+        } => PageAction::Wait(WaitFor::Ms((*ms).min(MAX_WAIT_MS))),
+        ActionSpec::Wait {
+            selector: Some(s), ..
+        } => PageAction::Wait(WaitFor::Selector(s.clone())),
+        ActionSpec::Wait { .. } => return Err("wait action needs milliseconds or selector".into()),
+        ActionSpec::Click { selector } => PageAction::Click(Target::Selector(selector.clone())),
+        // The engine types into the focused element.
+        ActionSpec::Write { text } => PageAction::Write(text.clone()),
+        ActionSpec::Press { key } => PageAction::Press(key.clone()),
+        ActionSpec::Scroll {
+            direction,
+            selector,
+        } => PageAction::Scroll {
+            down: direction.as_deref() != Some("up"),
+            target: selector.clone().map(Target::Selector),
+        },
+        ActionSpec::Screenshot { full_page } => PageAction::Screenshot {
+            full_page: *full_page,
+        },
+        ActionSpec::Scrape => PageAction::Scrape,
+        ActionSpec::Other(name) => return Err(format!("Unsupported by Furrowly: {name}")),
+    })
+}
+
+fn data_url(s: &furrowly_core::browser::Screenshot) -> String {
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&s.bytes);
+    format!("data:{};base64,{b64}", s.mime)
+}
+
+pub(crate) fn to_document(
+    out: &ScrapeOutput,
+    formats: &[FormatSpec],
+    json: Option<Value>,
+    warning: Option<String>,
+) -> DocumentDto {
+    let has = |f: fn(&FormatSpec) -> bool| formats.iter().any(f);
+    // The engine appends the format screenshot after the action screenshots.
+    let (page_shot, action_shots) = if has(|f| matches!(f, FormatSpec::Screenshot { .. })) {
+        match out.screenshots.split_last() {
+            Some((last, rest)) => (Some(last), rest),
+            None => (None, &[][..]),
+        }
+    } else {
+        (None, &out.screenshots[..])
+    };
+    let actions = (!action_shots.is_empty() || !out.action_scrapes.is_empty()).then(|| {
+        json!({
+            "screenshots": action_shots.iter().map(data_url).collect::<Vec<_>>(),
+            "scrapes": out.action_scrapes.iter()
+                .map(|html| json!({"url": out.final_url.as_str(), "html": html}))
+                .collect::<Vec<_>>(),
+        })
+    });
+    let non_empty = |s: &str| (!s.is_empty()).then(|| s.to_owned());
+    DocumentDto {
+        markdown: (formats.is_empty() || has(|f| matches!(f, FormatSpec::Markdown)))
+            .then(|| out.markdown.clone()),
+        html: has(|f| matches!(f, FormatSpec::Html))
+            .then(|| out.html.clone())
+            .flatten(),
+        raw_html: has(|f| matches!(f, FormatSpec::RawHtml))
+            .then(|| out.raw_html.clone())
+            .flatten(),
+        links: has(|f| matches!(f, FormatSpec::Links))
+            .then(|| out.links.iter().map(ToString::to_string).collect()),
+        screenshot: page_shot.map(data_url),
+        json,
+        actions,
+        warning,
+        metadata: MetadataDto {
+            title: non_empty(&out.title),
+            description: out.description.clone(),
+            language: out.language.clone(),
+            source_url: Some(out.url.to_string()),
+            url: Some(out.final_url.to_string()),
+            status_code: Some(out.status),
+            content_type: non_empty(&out.content_type),
+            error: None,
+        },
+    }
+}
+
+/// Scrapes `url` with Firecrawl options (shared by the v1 mappers, crawl and batch jobs).
+pub(crate) async fn scrape_document(
+    engine: &Engine,
+    url: &str,
+    dto: &ScrapeOptionsDto,
+) -> Result<DocumentDto, Fail> {
+    check_url(url)?;
+    let (ignored, rejected) = ignored_and_rejected(dto);
+    if !rejected.is_empty() {
+        return Err(bad(format!("Unsupported by Furrowly: {}", join(&rejected))));
+    }
+    let opts = to_scrape_options(dto).map_err(bad)?;
+    let json_spec = dto.formats.iter().find_map(|f| match f {
+        FormatSpec::Json { schema, prompt } => Some((schema, prompt)),
+        _ => None,
+    });
+    // `extract_page` fetches and indexes the page itself, so it cannot honor either.
+    if json_spec.is_some() && (!dto.store_in_cache || opts.profile.is_some()) {
+        return Err(bad(
+            "Unsupported by Furrowly: json format with storeInCache false or a profile",
+        ));
+    }
+    let out = engine
+        .scrape(url, &opts)
+        .await
+        .map_err(|e| engine_fail(&e))?;
+    let json = match json_spec {
+        Some((schema, prompt)) => {
+            Some(extract_json(engine, url, schema, prompt, opts.render).await?)
+        }
+        None => None,
+    };
+    let mut warning =
+        (!ignored.is_empty()).then(|| format!("Ignored by Furrowly: {}", join(&ignored)));
+    if out.notices.iter().any(|n| n == NOT_FOUND_MESSAGE) {
+        warning = Some(match warning {
+            Some(w) => format!("{w}. {NOT_FOUND_MESSAGE}"),
+            None => NOT_FOUND_MESSAGE.to_owned(),
+        });
+    }
+    Ok(to_document(&out, &dto.formats, json, warning))
+}
+
+async fn extract_json(
+    engine: &Engine,
+    url: &str,
+    schema: &Option<Value>,
+    prompt: &Option<String>,
+    render: RenderMode,
+) -> Result<Value, Fail> {
+    let schema = schema
+        .as_ref()
+        .map(ExtractSchema::parse)
+        .transpose()
+        .map_err(|e| engine_fail(&EngineError::Extract(e.to_string())))?;
+    let req = ExtractRequest {
+        targets: ExtractTargets::Urls(vec![url.to_owned()]),
+        schema: None,
+        instructions: prompt.clone(),
+        selectors: BTreeMap::new(),
+        render,
+        include_subdomains: false,
+        use_sitemap: false,
+    };
+    let page = engine.extract_page(url, schema.as_ref(), &req).await;
+    match page.error {
+        Some(message) => Err(bad(message)),
+        None => Ok(Value::Object(page.data)),
+    }
+}
+
+async fn scrape(
+    State(st): State<ApiState>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Response, Fail> {
+    let req: ScrapeRequestDto = decode(json_object(body)?)?;
+    let data = scrape_document(&st.engine, &req.url, &req.opts).await?;
+    Ok(untrusted(Json(ScrapeResponseDto {
+        success: true,
+        data,
+    })))
+}
+
+async fn map(
+    State(st): State<ApiState>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Response, Fail> {
+    let v = json_object(body)?;
+    // Firecrawl defaults both flags to true; the DTO cannot tell absent from false.
+    let absent = |k: &str| v.get(k).is_none();
+    let (sub_absent, query_absent) = (absent("includeSubdomains"), absent("ignoreQueryParameters"));
+    let req: MapRequestDto = decode(v)?;
+    check_url(&req.url)?;
+    let _ = map_ignored_and_rejected(&req);
+    let sitemap = match req.sitemap.as_deref() {
+        None | Some("include") => SitemapMode::Include,
+        Some("skip") => SitemapMode::Skip,
+        Some("only") => SitemapMode::Only,
+        Some(_) => return Err(bad("sitemap must be include, skip or only")),
+    };
+    let opts = MapOptions {
+        search: req.search.clone().filter(|s| !s.trim().is_empty()),
+        limit: usize::try_from(req.limit.unwrap_or(MAP_MAX_LIMIT as u32))
+            .unwrap_or(MAP_MAX_LIMIT)
+            .clamp(1, MAP_MAX_LIMIT),
+        sitemap,
+        include_subdomains: sub_absent || req.include_subdomains,
+        ignore_query: query_absent || req.ignore_query_parameters,
+        ..MapOptions::default()
+    };
+    let run = st.engine.map_site(&req.url, &opts);
+    let result = match req.timeout {
+        Some(ms) => tokio::time::timeout(Duration::from_millis(ms.clamp(1_000, 120_000)), run)
+            .await
+            .map_err(|_| Fail(StatusCode::GATEWAY_TIMEOUT, "map timed out".into()))?,
+        None => run.await,
+    }
+    .map_err(|e| engine_fail(&e))?;
+    let links = result
+        .links
+        .into_iter()
+        .map(|l| MapLinkDto {
+            url: l.url.to_string(),
+            title: l.title,
+            description: l.description,
+        })
+        .collect();
+    Ok(untrusted(Json(MapResponseDto {
+        success: true,
+        links,
+    })))
+}
