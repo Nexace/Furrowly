@@ -713,7 +713,10 @@ async fn extract_job_merges_pages() {
         use_sitemap: true,
     };
     let id = engine
-        .start_extract(ExtractJobSpec { request })
+        .start_extract(ExtractJobSpec {
+            request,
+            show_sources: false,
+        })
         .await
         .unwrap();
     let running = Running::start(&engine);
@@ -1085,7 +1088,10 @@ async fn creation_errors_keep_their_public_text() {
         use_sitemap: true,
     };
     let err = engine
-        .start_extract(ExtractJobSpec { request })
+        .start_extract(ExtractJobSpec {
+            request,
+            show_sources: false,
+        })
         .await
         .unwrap_err();
     assert!(

@@ -142,6 +142,9 @@ impl BatchSpec {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtractJobSpec {
     pub request: ExtractRequest,
+    /// Only shapes the HTTP status response: whether it lists per-field provenance.
+    #[serde(default)]
+    pub show_sources: bool,
 }
 
 fn scrapable(url: &Url) -> bool {
@@ -373,6 +376,7 @@ impl Engine {
     /// Queues an extraction over at most 20 URLs. Globs and `query` targets are expanded now,
     /// and the stored request lists the resulting URLs.
     pub async fn start_extract(&self, spec: ExtractJobSpec) -> Result<String, JobsError> {
+        let show_sources = spec.show_sources;
         let mut req = spec.request;
         let schema = parse_schema(&req)?;
         self.check_extract_inputs(schema.as_ref(), &req)?;
@@ -383,7 +387,10 @@ impl Engine {
         req.targets = ExtractTargets::Urls(urls.iter().map(Url::to_string).collect());
         let job = NewJob {
             kind: JobKind::Extract,
-            request: Self::request_value(&ExtractJobSpec { request: req })?,
+            request: Self::request_value(&ExtractJobSpec {
+                request: req,
+                show_sources,
+            })?,
             webhook: None,
             max_items: u32::try_from(urls.len()).unwrap_or(u32::MAX),
         };

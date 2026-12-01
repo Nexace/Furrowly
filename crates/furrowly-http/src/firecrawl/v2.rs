@@ -50,7 +50,7 @@ impl IntoResponse for Fail {
     }
 }
 
-fn bad(msg: impl Into<String>) -> Fail {
+pub(crate) fn bad(msg: impl Into<String>) -> Fail {
     Fail(StatusCode::BAD_REQUEST, msg.into())
 }
 
@@ -76,7 +76,7 @@ pub(crate) fn engine_fail(e: &EngineError) -> Fail {
     Fail(status, e.public_message())
 }
 
-fn json_object(body: Result<Bytes, BytesRejection>) -> Result<Value, Fail> {
+pub(crate) fn json_object(body: Result<Bytes, BytesRejection>) -> Result<Value, Fail> {
     let bytes = body.map_err(|r| Fail(r.status(), "request body rejected".into()))?;
     match serde_json::from_slice::<Value>(&bytes) {
         Ok(v) if v.is_object() => Ok(v),
@@ -85,14 +85,14 @@ fn json_object(body: Result<Bytes, BytesRejection>) -> Result<Value, Fail> {
     }
 }
 
-fn decode<T: DeserializeOwned>(v: Value) -> Result<T, Fail> {
+pub(crate) fn decode<T: DeserializeOwned>(v: Value) -> Result<T, Fail> {
     serde_json::from_value(v).map_err(|e| {
         let text: String = e.to_string().chars().take(MAX_ERROR_ECHO).collect();
         bad(format!("invalid request: {text}"))
     })
 }
 
-fn check_url(url: &str) -> Result<(), Fail> {
+pub(crate) fn check_url(url: &str) -> Result<(), Fail> {
     if url.trim().is_empty() {
         Err(bad("url is required"))
     } else if url.len() > MAX_URL_BYTES {
@@ -102,14 +102,14 @@ fn check_url(url: &str) -> Result<(), Fail> {
     }
 }
 
-fn untrusted(r: impl IntoResponse) -> Response {
+pub(crate) fn untrusted(r: impl IntoResponse) -> Response {
     let mut r = r.into_response();
     r.headers_mut()
         .insert("x-furrowly-content", HeaderValue::from_static("untrusted"));
     r
 }
 
-fn join(names: &[String]) -> String {
+pub(crate) fn join(names: &[String]) -> String {
     names.join(", ")
 }
 

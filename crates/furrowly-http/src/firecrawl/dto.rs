@@ -272,6 +272,7 @@ pub struct BatchScrapeRequestDto {
     pub urls: Vec<String>,
     pub webhook: Option<WebhookDto>,
     pub max_concurrency: Option<u32>,
+    #[serde(rename = "ignoreInvalidURLs", alias = "ignoreInvalidUrls")]
     pub ignore_invalid_urls: bool,
     pub scrape_options: Option<ScrapeOptionsDto>,
     #[serde(flatten)]
@@ -287,6 +288,7 @@ pub struct ExtractRequestDto {
     pub show_sources: bool,
     pub include_subdomains: bool,
     pub ignore_sitemap: bool,
+    #[serde(rename = "ignoreInvalidURLs", alias = "ignoreInvalidUrls")]
     pub ignore_invalid_urls: bool,
     pub scrape_options: Option<ScrapeOptionsDto>,
     #[serde(flatten)]

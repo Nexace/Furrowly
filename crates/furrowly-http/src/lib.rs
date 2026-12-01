@@ -79,7 +79,10 @@ impl fmt::Display for HttpError {
 impl std::error::Error for HttpError {}
 
 pub fn router(state: ApiState) -> Router {
-    router_with(state, firecrawl::v2::routes())
+    router_with(
+        state,
+        firecrawl::v2::routes().merge(firecrawl::jobs::routes()),
+    )
 }
 
 /// `router` plus extra routes that sit behind the same guard (tests, Phase 4 mounting).
