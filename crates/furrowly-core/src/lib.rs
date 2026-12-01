@@ -35,6 +35,7 @@ pub mod secrets;
 pub mod snapshots;
 pub mod store;
 pub mod structured;
+pub mod tools;
 pub mod urlnorm;
 pub mod urlpolicy;
 pub mod worker;

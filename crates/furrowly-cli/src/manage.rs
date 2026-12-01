@@ -13,8 +13,8 @@ use furrowly_core::crawler::{CrawlReport, RunMode};
 use furrowly_core::engine::{Changes, CrawlSummary, Engine, ForgetTarget};
 use furrowly_core::prefs::{Prefs, RuleAction, Topic};
 use furrowly_core::secrets::{SecretKey, SecretsError, save_secret, secrets_path};
+use furrowly_core::tools::untrusted_header;
 
-use crate::mcp::labelled;
 use crate::{ExitWith, UsageError, age, mb, outcome_label, service, unix_now};
 
 /// Pages per `crawl` call of a foreground run, so Ctrl-C can report what was done so far.
@@ -512,8 +512,9 @@ pub async fn changes(
         Changes::Diff(Some(diff)) if json => println!("{}", serde_json::to_string_pretty(&diff)?),
         Changes::Diff(Some(diff)) => {
             println!(
-                "{}",
-                labelled(diff.url.as_str(), diff.to_fetched_at, &diff.unified)
+                "{}\n\n{}",
+                untrusted_header(&diff.url, diff.to_fetched_at),
+                diff.unified
             );
             println!("+{} -{}", diff.added_lines, diff.removed_lines);
         }
