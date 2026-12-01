@@ -11,7 +11,7 @@ use crate::engine::{
     Engine, EngineError, IndexOutcome, Parsed, REDIRECT_REFUSED, final_indexable,
     final_url_indexable, indexable, join_blocking,
 };
-use crate::extract::{Shape, shaped_extract};
+use crate::extract::{Shape, ShapeError, shaped_extract};
 use crate::fetch::{Body, Validators};
 use crate::store::{ContentKind, DocSource};
 use crate::urlnorm::{Url, canonicalize};
@@ -20,6 +20,9 @@ use crate::urlnorm::{Url, canonicalize};
 pub const AUTO_RENDER_MIN_TEXT_CHARS: usize = 200;
 /// Total bytes of screenshots and `scrape` action results kept from one page's actions.
 const MAX_ACTION_OUTPUT: usize = 20 * 1024 * 1024;
+/// Longest `timeout` and longest `WaitFor::Ms` a request may ask for.
+pub const MAX_RENDER_TIMEOUT: Duration = Duration::from_secs(30);
+const TOO_LARGE_TO_SHAPE: &str = "page too large to shape; returned the default extraction";
 const THIN_NOTICE: &str = "page text is very short; render: always may help";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -91,6 +94,29 @@ impl Default for ScrapeOptions {
     }
 }
 
+impl ScrapeOptions {
+    /// The options with `timeout` and every wait capped at [`MAX_RENDER_TIMEOUT`], so one job
+    /// item cannot hold a browser session for hours.
+    pub fn normalized(&self) -> ScrapeOptions {
+        let mut o = self.clone();
+        o.timeout = o.timeout.min(MAX_RENDER_TIMEOUT);
+        o.wait_for = o.wait_for.map(clamp_wait);
+        for a in &mut o.actions {
+            if let PageAction::Wait(w) = a {
+                *w = clamp_wait(w.clone());
+            }
+        }
+        o
+    }
+}
+
+fn clamp_wait(w: WaitFor) -> WaitFor {
+    match w {
+        WaitFor::Ms(ms) => WaitFor::Ms(ms.min(MAX_RENDER_TIMEOUT.as_millis() as u64)),
+        other => other,
+    }
+}
+
 mod ms {
     use std::time::Duration;
 
@@ -101,7 +127,8 @@ mod ms {
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
-        Ok(Duration::from_millis(u64::deserialize(d)?))
+        // Only `timeout` uses this: a render never runs longer than the cap.
+        Ok(Duration::from_millis(u64::deserialize(d)?).min(super::MAX_RENDER_TIMEOUT))
     }
 }
 
@@ -172,6 +199,7 @@ impl Engine {
         url: &str,
         opts: &ScrapeOptions,
     ) -> Result<ScrapeOutput, EngineError> {
+        let opts = &opts.normalized();
         // A named profile holds logged-in content: nothing of it is ever stored.
         let index = opts.index && opts.profile.is_none();
         let url = if index {
@@ -209,7 +237,7 @@ impl Engine {
         let mut page = if forced {
             // Nothing is fetched here: `render` runs the robots and URL gate first.
             let r = self.render(&url, opts).await?;
-            self.page_from_render(r).await?
+            self.page_from_render(r, keep_html).await?
         } else {
             allowed = index && self.robots.allowed(&self.fetcher, &url).await;
             let (final_url, raw) = self.fetch_raw(&url).await?;
@@ -240,7 +268,7 @@ impl Engine {
                 notices.push(THIN_NOTICE.to_owned());
             } else if thin && scripted && opts.render == RenderMode::Auto {
                 match self.render(&page.final_url, opts).await {
-                    Ok(r) => page = self.page_from_render(r).await?,
+                    Ok(r) => page = self.page_from_render(r, keep_html).await?,
                     Err(EngineError::Browser(BrowserError::NotFound)) => {
                         notices.push(NOT_FOUND_MESSAGE.to_owned());
                     }
@@ -257,6 +285,25 @@ impl Engine {
         if forced {
             final_ok = final_url_indexable(&page.final_url);
             allowed = index && self.robots.allowed(&self.fetcher, &page.final_url).await;
+        }
+
+        // Shaping comes before indexing: a bad selector fails the request before anything is
+        // stored, and a page too big to shape degrades to the default extraction.
+        let mut shaped = None;
+        if needs_shape && let Some(source) = page.html.take() {
+            let (base, shape) = (page.final_url.clone(), opts.shape.clone());
+            let (source, result) = join_blocking(move || {
+                let r = shaped_extract(&source, &base, &shape);
+                (source, r)
+            })
+            .await?;
+            match result {
+                Ok(page) => shaped = Some(page),
+                Err(ShapeError::TooLarge) => notices.push(TOO_LARGE_TO_SHAPE.to_owned()),
+                Err(e) => return Err(e.into()),
+            }
+            // Only `raw_html` still needs the source.
+            page.html = opts.formats.raw_html.then_some(source);
         }
 
         let fetched_at = self.clock.now();
@@ -282,10 +329,7 @@ impl Engine {
         let mut title = std::mem::take(&mut page.parsed.extracted.title);
         let mut markdown = std::mem::take(&mut page.parsed.extracted.markdown);
         let mut html = None;
-        if needs_shape && let Some(source) = page.html.clone() {
-            let (base, shape) = (page.final_url.clone(), opts.shape.clone());
-            // Bounded by `shaped_extract`'s own size and depth caps.
-            let shaped = join_blocking(move || shaped_extract(&source, &base, &shape)).await??;
+        if let Some(shaped) = shaped {
             title = shaped.extracted.title;
             markdown = shaped.extracted.markdown;
             html = Some(shaped.html);
@@ -372,29 +416,36 @@ impl Engine {
         }))
     }
 
-    /// Parses rendered HTML through the worker pool, like fetched HTML.
-    async fn page_from_render(&self, r: Rendered) -> Result<Page, EngineError> {
+    /// Parses rendered HTML through the worker pool, like fetched HTML. The HTML is kept
+    /// only when `keep_html`, otherwise it moves into the parse job.
+    async fn page_from_render(
+        &self,
+        mut r: Rendered,
+        keep_html: bool,
+    ) -> Result<Page, EngineError> {
+        let html = std::mem::take(&mut r.html);
+        let kept = keep_html.then(|| html.clone());
         let parsed = self
-            .parse_body(
-                Body::Html(r.html.clone()),
-                Validators::default(),
-                &r.final_url,
-            )
+            .parse_body(Body::Html(html), Validators::default(), &r.final_url)
             .await?;
         Ok(Page {
             final_url: r.final_url.clone(),
             status: r.status.unwrap_or(200),
             content_type: "text/html".to_owned(),
             parsed,
-            html: Some(r.html.clone()),
+            html: kept,
             render: Some(r),
         })
     }
 
     /// Opens the page in the browser. robots.txt and the URL rules are checked first (the
     /// browser's own requests are proxied by the egress policy), and again for the URL the
-    /// browser ends on; a page robots forbids is never returned.
+    /// browser ends on; a page robots forbids is never returned. The whole browser session
+    /// runs under one deadline ([`render_budget`]) and the page is closed on every exit.
     async fn render(&self, url: &Url, opts: &ScrapeOptions) -> Result<Rendered, EngineError> {
+        if non_html_extension(url) {
+            return Err(EngineError::Refused(NOT_HTML.into()));
+        }
         if !final_url_indexable(url) {
             return Err(EngineError::Refused("the URL cannot be rendered".into()));
         }
@@ -403,8 +454,24 @@ impl Engine {
                 "robots.txt disallows rendering this URL".into(),
             ));
         }
+        let timeout = opts.timeout.min(MAX_RENDER_TIMEOUT);
         let page = self.browser().open_page(opts.profile.as_deref()).await?;
-        let nav = page.navigate(url, opts.timeout).await?;
+        let work = self.render_page(&page, url, opts, timeout);
+        let result = tokio::time::timeout(render_budget(timeout, !opts.actions.is_empty()), work)
+            .await
+            .unwrap_or(Err(EngineError::Browser(BrowserError::Timeout)));
+        page.close().await;
+        result
+    }
+
+    async fn render_page(
+        &self,
+        page: &crate::browser::PageHandle,
+        url: &Url,
+        opts: &ScrapeOptions,
+        timeout: Duration,
+    ) -> Result<Rendered, EngineError> {
+        let nav = page.navigate(url, timeout).await?;
         let final_url = canonicalize(nav.final_url.as_str())?;
         if final_url != *url
             && !(final_url_indexable(&final_url)
@@ -414,14 +481,21 @@ impl Engine {
                 "the page redirected to a URL that cannot be rendered".into(),
             ));
         }
+        // shortcut: a script that fails to run leaves the check out, never fails the render.
+        if let Ok(kind) = page.eval_isolated("document.contentType").await
+            && let Some(kind) = kind.as_str()
+            && !(kind.starts_with("text/html") || kind.starts_with("application/xhtml"))
+        {
+            return Err(EngineError::Refused(NOT_HTML.into()));
+        }
         if let Some(w) = &opts.wait_for {
-            page.wait(w, opts.timeout).await?;
+            page.wait(w, timeout).await?;
         }
         let (mut screenshots, mut scrapes) = (Vec::new(), Vec::new());
         let mut notices = Vec::new();
         let mut kept = 0usize;
         if !opts.actions.is_empty() {
-            for result in self.browser().run_actions(&page, &opts.actions).await? {
+            for result in self.browser().run_actions(page, &opts.actions).await? {
                 match result {
                     ActionResult::Screenshot(s) => {
                         keep(&mut screenshots, s.bytes.len(), s, &mut kept, &mut notices);
@@ -438,7 +512,6 @@ impl Engine {
             screenshots.push(page.screenshot(shot.full_page).await?);
         }
         notices.extend(page.take_notices());
-        page.close().await;
         Ok(Rendered {
             final_url,
             status: nav.status,
@@ -448,6 +521,35 @@ impl Engine {
             notices,
         })
     }
+}
+
+const NOT_HTML: &str = "not an HTML page";
+/// Session wall-clock the browser allows for actions (Task 22's limit).
+const ACTIONS_WALL: Duration = Duration::from_secs(600);
+/// Room for `html()` and a screenshot, each bounded by the browser's own 15 s.
+const RENDER_SLACK: Duration = Duration::from_secs(30);
+
+/// Deadline for a whole render: a navigation and a wait, the final capture and, when there are
+/// actions, their own wall-clock limit.
+fn render_budget(timeout: Duration, has_actions: bool) -> Duration {
+    let actions = if has_actions {
+        ACTIONS_WALL
+    } else {
+        Duration::ZERO
+    };
+    timeout.min(MAX_RENDER_TIMEOUT) * 2 + RENDER_SLACK + actions
+}
+
+/// Whether the URL path ends in an extension of a file that is not a web page.
+fn non_html_extension(url: &Url) -> bool {
+    const NON_HTML: [&str; 11] = [
+        "pdf", "zip", "gz", "png", "jpg", "jpeg", "gif", "webp", "mp4", "mp3", "exe",
+    ];
+    let name = url.path().rsplit('/').next().unwrap_or("");
+    name.rsplit_once('.').is_some_and(|(_, ext)| {
+        let ext = ext.to_ascii_lowercase();
+        ext == "dmg" || NON_HTML.contains(&ext.as_str())
+    })
 }
 
 /// Keeps `item` while the page's action output stays under `MAX_ACTION_OUTPUT`.
@@ -468,4 +570,26 @@ fn has_script(html: &str) -> bool {
     html.as_bytes()
         .windows(7)
         .any(|w| w.eq_ignore_ascii_case(b"<script"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_budget_is_bounded() {
+        let huge = Duration::from_secs(3600);
+        assert_eq!(render_budget(huge, false), Duration::from_secs(90));
+        assert_eq!(render_budget(huge, true), Duration::from_secs(690));
+        assert!(render_budget(Duration::from_millis(100), false) < Duration::from_secs(31));
+    }
+
+    #[test]
+    fn non_html_extensions() {
+        let u = |s: &str| Url::parse(s).unwrap();
+        assert!(non_html_extension(&u("http://a.test/x/report.PDF?y=1")));
+        assert!(non_html_extension(&u("http://a.test/app.dmg")));
+        assert!(!non_html_extension(&u("http://a.test/page.html")));
+        assert!(!non_html_extension(&u("http://a.test/dir.pdf/")));
+    }
 }

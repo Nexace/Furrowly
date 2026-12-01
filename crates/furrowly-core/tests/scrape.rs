@@ -453,3 +453,147 @@ async fn actions_and_blocked_requests_surface() {
         out.notices
     );
 }
+
+#[tokio::test]
+async fn never_appearing_selector_times_out_and_closes_the_page() {
+    let Some(_gate) = require_browser().await else {
+        return;
+    };
+    let site = spa_site().await;
+    let (engine, _dir) = engine_for(&site, |_| {}).await;
+    let started = std::time::Instant::now();
+    let err = engine
+        .scrape(
+            &format!("{}/spa.html", site.uri()),
+            &ScrapeOptions {
+                render: RenderMode::Always,
+                timeout: Duration::from_millis(400),
+                wait_for: Some(WaitFor::Selector("#never".into())),
+                ..ScrapeOptions::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, EngineError::Browser(BrowserError::Timeout)),
+        "{err}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
+    // The page was closed before the error came back.
+    assert_eq!(engine.browser().status().sessions, 0);
+}
+
+#[tokio::test]
+async fn huge_timeout_request_is_clamped() {
+    let o = ScrapeOptions {
+        timeout: Duration::from_millis(3_600_000),
+        wait_for: Some(WaitFor::Ms(3_600_000)),
+        actions: vec![PageAction::Wait(WaitFor::Ms(99_000))],
+        ..ScrapeOptions::default()
+    };
+    let n = o.normalized();
+    assert_eq!(n.timeout, Duration::from_secs(30));
+    assert_eq!(n.wait_for, Some(WaitFor::Ms(30_000)));
+    assert_eq!(n.actions, [PageAction::Wait(WaitFor::Ms(30_000))]);
+    let parsed: ScrapeOptions = serde_json::from_str(r#"{"timeout": 3600000}"#).unwrap();
+    assert_eq!(parsed.timeout, Duration::from_secs(30));
+}
+
+#[tokio::test]
+async fn oversized_shape_input_degrades_instead_of_failing() {
+    let site = MockServer::start().await;
+    // Nesting deeper than the shaper accepts, but fine for the default extraction.
+    let deep = format!(
+        "<html><head><title>Deep</title></head><body>{}<p>{}</p>{}</body></html>",
+        "<div>".repeat(700),
+        "Some readable text that is long enough to be indexed. ".repeat(10),
+        "</div>".repeat(700)
+    );
+    serve(&site, "/deep", &deep).await;
+    let (engine, _dir) = engine_for(&site, |_| {}).await;
+    let out = engine
+        .scrape(
+            &format!("{}/deep", site.uri()),
+            &ScrapeOptions {
+                render: RenderMode::Never,
+                shape: furrowly_core::extract::Shape {
+                    exclude_tags: vec!["nav".into()],
+                    ..Default::default()
+                },
+                ..ScrapeOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.indexed, IndexOutcome::Indexed);
+    assert!(out.markdown.contains("readable text"));
+    assert!(
+        out.notices
+            .contains(&"page too large to shape; returned the default extraction".to_owned()),
+        "{:?}",
+        out.notices
+    );
+}
+
+#[tokio::test]
+async fn forced_render_refuses_non_html_urls() {
+    let site = MockServer::start().await;
+    // No browser needed: the refusal comes first (and not as NotFound).
+    let (engine, _dir) = engine_for(&site, no_browser).await;
+    let err = engine
+        .scrape(
+            &format!("{}/report.pdf", site.uri()),
+            &opts(RenderMode::Always),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("not an HTML page"), "{err}");
+    assert!(site.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn forced_render_refuses_non_html_content_type() {
+    let Some(_gate) = require_browser().await else {
+        return;
+    };
+    let site = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/data"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(b"{}".to_vec(), "application/json"))
+        .mount(&site)
+        .await;
+    let (engine, _dir) = engine_for(&site, |_| {}).await;
+    let err = engine
+        .scrape(&format!("{}/data", site.uri()), &opts(RenderMode::Always))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("not an HTML page"), "{err}");
+    assert_eq!(engine.browser().status().sessions, 0);
+}
+
+#[tokio::test]
+async fn auto_render_refused_by_robots_keeps_the_plain_page() {
+    let site = spa_site().await;
+    Mock::given(method("GET"))
+        .and(path("/robots.txt"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string("User-agent: *\nDisallow: /spa.html\n"),
+        )
+        .mount(&site)
+        .await;
+    let (engine, _dir) = engine_for(&site, |_| {}).await;
+    let out = engine
+        .scrape(&format!("{}/spa.html", site.uri()), &opts(RenderMode::Auto))
+        .await
+        .unwrap();
+    assert!(!out.rendered);
+    assert!(!out.markdown.contains("Rendered paragraph"));
+    assert!(
+        out.notices
+            .iter()
+            .any(|n| n.starts_with("render failed:") && n.contains("robots.txt")),
+        "{:?}",
+        out.notices
+    );
+    assert!(!engine.browser().status().running);
+}
