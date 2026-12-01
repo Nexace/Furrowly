@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use serde::Deserialize;
+use unicode_normalization::UnicodeNormalization;
 
 /// What `snapshot.js` reads off a form field (or `document.activeElement`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -58,7 +59,7 @@ impl Default for SessionLimits {
 
 /// `Some(reason)` when the field looks like a password, one-time code or payment field.
 pub fn sensitive_reason(f: &FieldInfo) -> Option<&'static str> {
-    const CONTAINS: [&str; 18] = [
+    const CONTAINS: [&str; 30] = [
         "password",
         "passwd",
         "passcode",
@@ -77,6 +78,18 @@ pub fn sensitive_reason(f: &FieldInfo) -> Option<&'static str> {
         "routingnumber",
         "ssn",
         "socialsecurity",
+        "cardnum",
+        "cardno",
+        "ccexp",
+        "ccv",
+        "cardcode",
+        "cardholder",
+        "expmonth",
+        "expyear",
+        "securitynumber",
+        "accountnumber",
+        "routingno",
+        "sortcode",
     ];
     const EQUALS: [&str; 3] = ["pin", "otp", "cc"];
     if f.input_type
@@ -98,8 +111,9 @@ pub fn sensitive_reason(f: &FieldInfo) -> Option<&'static str> {
     }
     let texts = [&f.name, &f.id, &f.aria_label, &f.placeholder, &f.label];
     for v in texts.into_iter().flatten() {
+        // NFKC first, so full-width and other compatibility letters match too.
         let n: String = v
-            .chars()
+            .nfkc()
             .filter(|c| c.is_alphanumeric())
             .flat_map(char::to_lowercase)
             .collect();
@@ -195,6 +209,41 @@ mod tests {
         ];
         for (f, want) in cases {
             assert_eq!(sensitive_reason(&f), Some(want), "{f:?}");
+        }
+    }
+
+    #[test]
+    fn wider_words_and_full_width_letters_count() {
+        for name in [
+            "cardNo",
+            "card_num",
+            "cc_exp",
+            "CCV",
+            "card-code",
+            "Cardholder name",
+            "exp_month",
+            "expYear",
+            "Security number",
+            "Account number",
+            "routing_no",
+            "Sort code",
+            "ｐａｓｓｗｏｒｄ",
+            "ＣＶＶ",
+            "Ｐｉｎ",
+            "\u{1D429}\u{1D41A}\u{1D42C}\u{1D42C}\u{1D430}\u{1D428}\u{1D42B}\u{1D41D}",
+        ] {
+            let f = field(|f| f.name = Some(name.into()));
+            assert_eq!(
+                sensitive_reason(&f),
+                Some("payment or secret field"),
+                "{name}"
+            );
+        }
+        for name in ["pinterest", "shipping", "spinner", "Ｓｈｉｐｐｉｎｇ"] {
+            assert_eq!(
+                sensitive_reason(&field(|f| f.name = Some(name.into()))),
+                None
+            );
         }
     }
 

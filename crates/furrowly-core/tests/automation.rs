@@ -438,7 +438,14 @@ async fn page_load_limit_enforced() {
     };
     let a = MockServer::start().await;
     serve(&a, "/form.html", fixture("form.html")).await;
-    serve(&a, "/docs", "<title>Docs</title>".into()).await;
+    serve(
+        &a,
+        "/docs",
+        "<title>Docs</title><form action=/form.html><input id=q name=q>\
+         <a id=back href=/form.html>Back</a></form>"
+            .into(),
+    )
+    .await;
     let e = env_with(
         &a,
         SessionLimits {
@@ -473,6 +480,31 @@ async fn page_load_limit_enforced() {
             .unwrap_err(),
         BrowserError::LimitReached("page loads")
     );
+    // At the limit, anything that could navigate is refused up front, not after the load.
+    let sel = |s: &str| Target::Selector(s.into());
+    for act in [
+        Action::Click(sel("#back")),
+        Action::Press("Enter".into()),
+        Action::Type {
+            target: sel("#q"),
+            text: "x".into(),
+            submit: true,
+        },
+    ] {
+        assert_eq!(
+            e.mgr.act(&s.id, act).await.unwrap_err(),
+            BrowserError::LimitReached("page loads")
+        );
+    }
+    e.mgr.act(&s.id, typ(sel("#q"), "fine")).await.unwrap();
+    let loads = a
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/form.html")
+        .count();
+    assert_eq!(loads, 1, "a navigation went past the limit");
 }
 
 #[tokio::test]
@@ -641,4 +673,149 @@ async fn run_actions_write_follows_type_rules() {
         .unwrap();
     assert_eq!(values, serde_json::json!(["a@b.example", ""]));
     page.close().await;
+}
+
+#[tokio::test]
+async fn shadow_dom_password_refused() {
+    let Some(_gate) = require_browser().await else {
+        return;
+    };
+    let a = MockServer::start().await;
+    serve(&a, "/shadow.html", fixture("shadow.html")).await;
+    let e = env(&a);
+    let s = e
+        .mgr
+        .open_session(&url(&a, "/shadow.html"), None)
+        .await
+        .unwrap();
+    let sel = |s: &str| Target::Selector(s.into());
+    // A contenteditable host whose closed shadow tree delegates focus to a password.
+    assert_eq!(
+        refused(e.mgr.act(&s.id, typ(sel("#notes"), "secret")).await),
+        "custom element (cannot verify the field)"
+    );
+    // A focus handler that moves focus into a closed shadow password.
+    refused(e.mgr.act(&s.id, typ(sel("#q"), "secret")).await);
+    // A web-component host clicked, then keys that would edit the hidden password.
+    e.mgr.act(&s.id, Action::Click(sel("#box"))).await.unwrap();
+    for k in ["Space", "Backspace", "Delete", "Enter"] {
+        assert_eq!(
+            refused(e.mgr.act(&s.id, Action::Press(k.into())).await),
+            "custom element (cannot verify the field)",
+            "{k}"
+        );
+    }
+    // An open shadow root is followed to the focused password inside it.
+    e.mgr.act(&s.id, Action::Click(sel("#open"))).await.unwrap();
+    let m = refused(e.mgr.act(&s.id, Action::Press("Backspace".into())).await);
+    assert!(m.starts_with("password field"), "{m}");
+    assert_eq!(title(&e, &s.id).await, "keys=0 inputs=0");
+    e.mgr.act(&s.id, Action::Press("Tab".into())).await.unwrap();
+}
+
+#[tokio::test]
+async fn overlay_appearing_on_hover_refuses_click() {
+    let Some(_gate) = require_browser().await else {
+        return;
+    };
+    let a = MockServer::start().await;
+    serve(&a, "/hover.html", fixture("hover-overlay.html")).await;
+    let e = env(&a);
+    let s = e
+        .mgr
+        .open_session(&url(&a, "/hover.html"), None)
+        .await
+        .unwrap();
+    let m = refused(
+        e.mgr
+            .act(&s.id, Action::Click(Target::Selector("#buy".into())))
+            .await,
+    );
+    assert_eq!(m, "element is covered by div \"Gotcha\"");
+    assert_eq!(title(&e, &s.id).await, "start");
+}
+
+#[tokio::test]
+async fn focus_stolen_during_input_is_reported() {
+    let Some(_gate) = require_browser().await else {
+        return;
+    };
+    let a = MockServer::start().await;
+    serve(&a, "/steal.html", fixture("steal.html")).await;
+    let e = env(&a);
+    let s = e
+        .mgr
+        .open_session(&url(&a, "/steal.html"), None)
+        .await
+        .unwrap();
+    let sel = |s: &str| Target::Selector(s.into());
+    let m = refused(e.mgr.act(&s.id, typ(sel("#a"), "hello")).await);
+    assert!(m.starts_with("focus moved while typing"), "{m}");
+    e.mgr.act(&s.id, Action::Click(sel("#k"))).await.unwrap();
+    let m = refused(e.mgr.act(&s.id, Action::Press("Backspace".into())).await);
+    assert!(
+        m.starts_with("focus moved during the key press") && m.contains("password field"),
+        "{m}"
+    );
+}
+
+#[tokio::test]
+async fn sensitive_words_past_4096_chars_still_count() {
+    let Some(_gate) = require_browser().await else {
+        return;
+    };
+    let a = MockServer::start().await;
+    let body = format!(
+        "<!doctype html><title>t</title><label>{}Password <input id=long></label>",
+        "x".repeat(5_000)
+    );
+    serve(&a, "/long.html", body).await;
+    let e = env(&a);
+    let s = e
+        .mgr
+        .open_session(&url(&a, "/long.html"), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        refused(
+            e.mgr
+                .act(&s.id, typ(Target::Selector("#long".into()), "x"))
+                .await
+        ),
+        "payment or secret field"
+    );
+}
+
+#[tokio::test]
+async fn forbidden_frame_commit_ends_session_and_actions() {
+    let Some(_gate) = require_browser().await else {
+        return;
+    };
+    let a = MockServer::start().await;
+    // The click handler adds a frame that commits to a non-web `about:` URL, later.
+    let body = "<!doctype html><title>t</title><button id=go onclick=\"setTimeout(() => { \
+        const f = document.createElement('iframe'); f.src = 'about:invalid'; \
+        document.body.append(f); }, 50)\">Go</button>";
+    serve(&a, "/b.html", body.into()).await;
+    let e = env(&a);
+    let go = || PageAction::Click(Target::Selector("#go".into()));
+    let page = e.mgr.open_page(None).await.unwrap();
+    page.navigate(&url(&a, "/b.html"), NAV).await.unwrap();
+    let r = e.mgr.run_actions(&page, &[go()]).await;
+    assert!(matches!(r, Err(BrowserError::Blocked(_))), "{r:?}");
+    page.close().await;
+    let s = e.mgr.open_session(&url(&a, "/b.html"), None).await.unwrap();
+    let r = e
+        .mgr
+        .act(&s.id, Action::Click(Target::Selector("#go".into())))
+        .await;
+    let r = match r {
+        Ok(_) => e.mgr.act(&s.id, Action::Wait(WaitFor::Ms(1_000))).await,
+        r => r,
+    };
+    assert!(matches!(r, Err(BrowserError::Blocked(_))), "{r:?}");
+    assert_eq!(
+        e.mgr.snapshot(&s.id).await.unwrap_err(),
+        BrowserError::SessionNotFound
+    );
 }

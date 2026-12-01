@@ -14,7 +14,12 @@
     'option', 'combobox', 'textbox', 'searchbox']);
   const collapse = (s) => String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
   const cap = (s, n) => collapse(s).slice(0, n);
-  const raw = (s) => (s == null ? null : String(s).slice(0, 4096));
+  // Head and tail, so a sensitive word cannot be hidden past a cut.
+  const raw = (s) => {
+    if (s == null) return null;
+    s = String(s);
+    return s.length > 4096 ? s.slice(0, 2048) + ' ' + s.slice(-2048) : s;
+  };
   const refOf = (el) => {
     let r = S.refs.get(el);
     if (!r) {
@@ -71,7 +76,17 @@
     }
     return el.isContentEditable;
   };
-  const isFrame = (el) => !!el && (el.tagName === 'IFRAME' || el.tagName === 'FRAME');
+  const isFrame = (el) => !!el && ['IFRAME', 'FRAME', 'OBJECT', 'EMBED'].includes(el.tagName);
+  // Elements that may carry an author shadow root (custom elements and this list).
+  const HOSTABLE = new Set(['ARTICLE', 'ASIDE', 'BLOCKQUOTE', 'BODY', 'DIV', 'FOOTER', 'H1', 'H2', 'H3',
+    'H4', 'H5', 'H6', 'HEADER', 'MAIN', 'NAV', 'P', 'SECTION', 'SPAN']);
+  // The focused element, followed into open shadow trees. A closed shadow tree still
+  // reports only its host.
+  const deep = () => {
+    let a = document.activeElement;
+    while (a && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement;
+    return a;
+  };
   const kind = (el) => {
     const tag = el.tagName;
     if (isFrame(el)) return 'iframe';
@@ -118,9 +133,23 @@
     }
     return { error: 'badtarget' };
   };
+  // `unknown`: the element could host a closed shadow tree holding the real focus;
+  // Rust asks CDP (`DOM.describeNode`, pierce) before trusting it.
   const active = () => {
-    const a = document.activeElement;
-    return { field: a ? field(a) : { tag: 'none' }, frame: isFrame(a), desc: desc(a) };
+    const a = deep();
+    return {
+      field: a ? field(a) : { tag: 'none' },
+      frame: isFrame(a),
+      unknown: !!a && !a.shadowRoot && (a.tagName.includes('-') || HOSTABLE.has(a.tagName)),
+      desc: desc(a),
+    };
+  };
+  const hitTest = (el, x, y) => {
+    const hit = document.elementFromPoint(x, y);
+    const lab = hit && hit.closest && hit.closest('label');
+    const ok = !!hit && !(isFrame(hit) && hit !== el)
+      && (hit === el || el.contains(hit) || (!!lab && lab.control === el));
+    return { ok, x, y, cover: desc(hit) };
   };
 
   const ops = {
@@ -164,23 +193,29 @@
       if (r.error) return r;
       S.typing = r.el;
       r.el.focus();
-      return { same: document.activeElement === r.el, ...active() };
+      return { same: deep() === r.el, ...active() };
     },
     // Write: aim at whatever has focus now.
     adopt() {
-      const a = document.activeElement;
+      const a = deep();
       S.typing = a && a !== document.body ? a : null;
-      return { editable: editable(S.typing), desc: desc(S.typing), ...active() };
+      return { editable: editable(S.typing), ...active() };
     },
     // Still aimed at the same, connected element?
     still() {
       const t = S.typing;
-      return { same: !!t && t.isConnected && document.activeElement === t, ...active() };
+      return { same: !!t && t.isConnected && deep() === t, ...active() };
     },
-    active,
+    // Press: remember what has focus, to notice a steal during the key press.
+    active() {
+      S.typing = deep();
+      return active();
+    },
+    // The focused element itself (by reference), for `DOM.describeNode`.
+    deepEl: () => deep(),
     select(a) {
       const t = S.typing;
-      if (!t || !t.isConnected || document.activeElement !== t || t.tagName !== 'SELECT') {
+      if (!t || !t.isConnected || deep() !== t || t.tagName !== 'SELECT') {
         return { error: 'focus' };
       }
       const o = [...t.options].find((o) => o.value === a.value || collapse(o.text) === a.value);
@@ -190,23 +225,32 @@
       t.dispatchEvent(new Event('change', { bubbles: true }));
       return { ok: true };
     },
-    point(a) {
+    // Scrolls the target to the centre, lets one frame render, then hit-tests its centre.
+    async point(a) {
       const r = resolve(a.target);
       if (r.error) return r;
       const el = r.el;
       if (isFrame(el)) return { error: 'frame' };
       if (el.tagName === 'INPUT' && el.type === 'file') return { error: 'file' };
       el.scrollIntoView({ block: 'center', inline: 'center' });
+      await new Promise((done) => {
+        requestAnimationFrame(() => done());
+        setTimeout(done, 100);
+      });
+      if (!el.isConnected) return { error: 'stale' };
       const b = el.getBoundingClientRect();
       const x = b.left + b.width / 2;
       const y = b.top + b.height / 2;
       if (!(b.width > 0 && b.height > 0) || x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) {
         return { error: 'offscreen', desc: desc(el) };
       }
-      const hit = document.elementFromPoint(x, y);
-      const lab = hit && hit.closest && hit.closest('label');
-      const ok = !!hit && (hit === el || el.contains(hit) || (!!lab && lab.control === el));
-      return { ok, x, y, cover: desc(hit) };
+      return hitTest(el, x, y);
+    },
+    // Re-run right before the button goes down, after the pointer has moved there.
+    hit(a) {
+      const r = resolve(a.target);
+      if (r.error) return r;
+      return hitTest(r.el, a.x, a.y);
     },
     scroll(a) {
       if (a.target) {
@@ -223,7 +267,8 @@
     },
   };
   try {
-    return ops[op](arg || {});
+    const r = ops[op](arg || {});
+    return r instanceof Promise ? r.catch(() => ({ error: 'script' })) : r;
   } catch (_) {
     return { error: 'script' };
   }

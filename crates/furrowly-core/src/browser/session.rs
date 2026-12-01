@@ -10,8 +10,18 @@
 //!   `Input.insertText`; a page timer that fires in the one CDP round trip between the
 //!   two can still move focus. A check right after the insert reports that as an error,
 //!   but the text may already be in the other field.
-//! - `Click`: `elementFromPoint` is checked, then the mouse events are sent; a page that
-//!   moves an overlay in between can take the click.
+//! - `Click`: the target is scrolled to the centre and given one animation frame, hit-tested
+//!   (`elementFromPoint`, frames/objects count as covering), the pointer is moved there,
+//!   and the hit test is run again (hover and scroll handlers have run by then) right
+//!   before `mousePressed`. A page timer firing in the one round trip between that last
+//!   check and the button press, or a `mousedown` handler that moves an overlay before
+//!   `mouseReleased`, can still redirect the click.
+//! - Shadow DOM: focus is followed through open shadow roots. A focused element that may
+//!   host a closed shadow root is asked about via CDP (`DOM.describeNode`, pierce); if it
+//!   hosts one, typing and keys other than Tab/Escape are refused. That CDP check adds a
+//!   round trip, so after it the focus is checked once more before the insert.
+//! - `Press`: a `keydown` handler can move focus before the key's default action; the
+//!   move is detected after `keyDown` and reported as an error, but not undone.
 //! - `Select`: identity of the focused `<select>` is checked atomically with the change;
 //!   its attributes were checked for sensitivity one round trip earlier.
 
@@ -97,6 +107,9 @@ struct Budget {
     started: Instant,
     actions: u32,
     base_loads: u32,
+    /// Main-frame loads that started but had not committed when their action ended;
+    /// counted now, so the limit holds even if the commit comes later (may count twice).
+    pending_loads: u32,
 }
 
 impl Budget {
@@ -105,6 +118,7 @@ impl Budget {
             started: Instant::now(),
             actions: 0,
             base_loads: page.page_loads(),
+            pending_loads: 0,
         }
     }
 
@@ -126,12 +140,19 @@ impl Budget {
             return Err(BrowserError::LimitReached("actions"));
         }
         self.alive(l)?;
-        let loads = page.page_loads().saturating_sub(self.base_loads);
+        let loads = page.page_loads().saturating_sub(self.base_loads) + self.pending_loads;
         if loads > l.max_page_loads || (navigating && loads >= l.max_page_loads) {
             return Err(BrowserError::LimitReached("page loads"));
         }
         self.actions += 1;
         Ok(())
+    }
+
+    /// After an action: a load that started but has not committed yet still counts.
+    fn loaded(&mut self, page: &PageHandle, started: bool, loads_before: u32) {
+        if started && page.page_loads() == loads_before {
+            self.pending_loads += 1;
+        }
     }
 }
 
@@ -257,6 +278,9 @@ async fn js(page: &PageHandle, op: &str, arg: Value) -> Result<Value, BrowserErr
     })
 }
 
+/// Refusal for a focused element whose closed shadow tree may hold the real field.
+const HOST_REFUSAL: &str = "custom element (cannot verify the field)";
+
 /// Fails closed: a field that cannot be read counts as sensitive.
 fn refuse_sensitive(v: &Value) -> Result<(), BrowserError> {
     let f: FieldInfo = serde_json::from_value(v.clone())
@@ -267,13 +291,19 @@ fn refuse_sensitive(v: &Value) -> Result<(), BrowserError> {
     }
 }
 
-/// The focused element (from `focus`/`still`) is the target, in the main frame and not
-/// sensitive.
-fn check_focus(v: &Value) -> Result<(), BrowserError> {
+/// The deepest focused element (from `active`/`focus`/`still`) is in the main frame and
+/// not sensitive.
+fn check_active(v: &Value) -> Result<(), BrowserError> {
     refuse_sensitive(&v["field"])?;
     if v["frame"] == true {
         return Err(BrowserError::Refused("focus is inside a frame".into()));
     }
+    Ok(())
+}
+
+/// As `check_active`, and focus is still on the element being typed into.
+fn check_focus(v: &Value) -> Result<(), BrowserError> {
+    check_active(v)?;
     if v["same"] != true {
         return Err(BrowserError::Refused(format!(
             "focus moved away from the target to {}",
@@ -283,16 +313,61 @@ fn check_focus(v: &Value) -> Result<(), BrowserError> {
     Ok(())
 }
 
+/// ` (password field)` when the focused element in `v` is sensitive, for steal reports.
+fn why(v: &Value) -> String {
+    match check_active(v) {
+        Err(BrowserError::Refused(m)) => format!(" ({m})"),
+        _ => String::new(),
+    }
+}
+
+/// True when the focused element hosts an author shadow tree that the isolated world
+/// cannot see into (closed): only CDP, piercing, can tell. Fails closed.
+async fn hides_focus(page: &PageHandle, v: &Value) -> Result<bool, BrowserError> {
+    if v["unknown"] != true {
+        return Ok(false);
+    }
+    let p = page.p();
+    page.eval("0", false).await?; // makes sure the isolated world exists
+    let world = p
+        .state
+        .world()
+        .ok_or_else(|| BrowserError::Cdp("no isolated world".into()))?;
+    let r = p
+        .call(
+            "Runtime.evaluate",
+            json!({"expression": format!("({SCRIPT})(\"deepEl\", {{}})"),
+                   "contextId": world, "returnByValue": false}),
+        )
+        .await?;
+    let Some(obj) = r["result"]["objectId"].as_str() else {
+        return Ok(true);
+    };
+    let d = p
+        .call(
+            "DOM.describeNode",
+            json!({"objectId": obj, "depth": 1, "pierce": true}),
+        )
+        .await;
+    let _ = p
+        .call("Runtime.releaseObject", json!({"objectId": obj}))
+        .await;
+    Ok(d?["node"]["shadowRoots"]
+        .as_array()
+        .is_some_and(|rs| rs.iter().any(|s| s["shadowRootType"] != "user-agent")))
+}
+
 async fn type_text(
     page: &PageHandle,
     target: Option<&Target>,
     text: &str,
     submit: bool,
     l: &SessionLimits,
-) -> Result<(), BrowserError> {
+) -> Result<bool, BrowserError> {
     if text.chars().count() > l.max_type_chars {
         return Err(BrowserError::LimitReached("typed text"));
     }
+    let host = || BrowserError::Refused(HOST_REFUSAL.into());
     match target {
         Some(t) => {
             let info = js(page, "info", json!({"target": t})).await?;
@@ -306,35 +381,50 @@ async fn type_text(
                     desc(&info["desc"])
                 )));
             }
-            check_focus(&js(page, "focus", json!({"target": t})).await?)?;
+            let f = js(page, "focus", json!({"target": t})).await?;
+            check_focus(&f)?;
+            if hides_focus(page, &f).await? {
+                return Err(host());
+            }
         }
         None => {
             let a = js(page, "adopt", json!({})).await?;
-            refuse_sensitive(&a["field"])?;
-            if a["frame"] == true {
-                return Err(BrowserError::Refused("focus is inside a frame".into()));
-            }
+            check_active(&a)?;
             if a["editable"] != true {
                 return Err(BrowserError::Refused("no text field has focus".into()));
+            }
+            if hides_focus(page, &a).await? {
+                return Err(host());
             }
         }
     }
     if !text.is_empty() {
         // Re-checked immediately before the insert (see the module docs for the window).
-        check_focus(&js(page, "still", json!({})).await?)?;
+        let v = js(page, "still", json!({})).await?;
+        check_focus(&v)?;
+        if hides_focus(page, &v).await? {
+            return Err(host());
+        }
+        if v["unknown"] == true {
+            // The CDP round trip above came after the last check: check once more.
+            check_focus(&js(page, "still", json!({})).await?)?;
+        }
         page.p()
             .call("Input.insertText", json!({"text": text}))
             .await?;
-        if check_focus(&js(page, "still", json!({})).await?).is_err() {
-            return Err(BrowserError::Refused(
-                "focus moved while typing; the text may have gone to another field".into(),
-            ));
+        let v = js(page, "still", json!({})).await?;
+        if check_focus(&v).is_err() || hides_focus(page, &v).await.unwrap_or(true) {
+            return Err(BrowserError::Refused(format!(
+                "focus moved while typing to {}{}; the text may have gone there",
+                desc(&v["desc"]),
+                why(&v)
+            )));
         }
     }
     if submit {
-        press(page, "Enter").await?;
+        return press(page, "Enter").await;
     }
-    Ok(())
+    Ok(false)
 }
 
 /// `(key, code, keyCode, text)` for CDP key events.
@@ -357,7 +447,8 @@ fn key_def(k: &str) -> (&'static str, &'static str, i64, &'static str) {
     }
 }
 
-async fn press(page: &PageHandle, key: &str) -> Result<(), BrowserError> {
+/// `Ok(true)` when the main frame started loading afterwards.
+async fn press(page: &PageHandle, key: &str) -> Result<bool, BrowserError> {
     if !ALLOWED_KEYS.contains(&key) {
         return Err(BrowserError::Refused(format!(
             "key {:?} is not allowed",
@@ -365,17 +456,17 @@ async fn press(page: &PageHandle, key: &str) -> Result<(), BrowserError> {
         )));
     }
     let a = js(page, "active", json!({})).await?;
-    if !matches!(key, "Tab" | "Escape") {
-        refuse_sensitive(&a["field"]).map_err(|e| match e {
+    // Tab and Escape only move focus away, so they stay allowed everywhere.
+    let guarded = !matches!(key, "Tab" | "Escape");
+    if guarded {
+        check_active(&a).map_err(|e| match e {
             BrowserError::Refused(m) => {
                 BrowserError::Refused(format!("{m}: only Tab and Escape may be pressed"))
             }
             e => e,
         })?;
-        if a["frame"] == true {
-            return Err(BrowserError::Refused(
-                "focus is inside a frame: only Tab and Escape may be pressed".into(),
-            ));
+        if hides_focus(page, &a).await? {
+            return Err(BrowserError::Refused(HOST_REFUSAL.into()));
         }
     }
     let (key, code, vk, text) = key_def(key);
@@ -390,54 +481,76 @@ async fn press(page: &PageHandle, key: &str) -> Result<(), BrowserError> {
         down["unmodifiedText"] = text.into();
     }
     p.call("Input.dispatchKeyEvent", down).await?;
+    // A `keydown` handler may have moved focus; the key cannot be taken back, but a move
+    // to a field we would have refused is reported. (An eval error here means the page
+    // is navigating away, which is no steal.)
+    let moved = match guarded {
+        true => js(page, "still", json!({}))
+            .await
+            .ok()
+            .filter(|v| v["same"] != true),
+        false => None,
+    };
     p.call(
         "Input.dispatchKeyEvent",
         json!({"type": "keyUp", "key": key, "code": code,
                "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk}),
     )
     .await?;
-    settle(page, events).await;
-    Ok(())
+    if let Some(v) = moved
+        && (check_active(&v).is_err() || hides_focus(page, &v).await.unwrap_or(true))
+    {
+        return Err(BrowserError::Refused(format!(
+            "focus moved during the key press to {}{}",
+            desc(&v["desc"]),
+            why(&v)
+        )));
+    }
+    Ok(settle(page, events).await)
 }
 
-async fn click(page: &PageHandle, t: &Target) -> Result<(), BrowserError> {
+/// `Ok(true)` when the main frame started loading afterwards.
+async fn click(page: &PageHandle, t: &Target) -> Result<bool, BrowserError> {
+    let covered =
+        |v: &Value| BrowserError::Refused(format!("element is covered by {}", desc(&v["cover"])));
     let pt = js(page, "point", json!({"target": t})).await?;
     if pt["ok"] != true {
-        return Err(BrowserError::Refused(format!(
-            "element is covered by {}",
-            desc(&pt["cover"])
-        )));
+        return Err(covered(&pt));
     }
     let (x, y) = (
         pt["x"].as_f64().unwrap_or(0.0),
         pt["y"].as_f64().unwrap_or(0.0),
     );
     let p = page.p();
-    let events = p.proc.conn.events();
-    for (ty, button, buttons) in [
-        ("mouseMoved", "none", 0),
-        ("mousePressed", "left", 1),
-        ("mouseReleased", "left", 0),
-    ] {
-        p.call(
-            "Input.dispatchMouseEvent",
-            json!({"type": ty, "x": x, "y": y, "button": button, "buttons": buttons, "clickCount": 1}),
-        )
+    let mouse = |ty: &str, button: &str, buttons: u8| json!({"type": ty, "x": x, "y": y, "button": button, "buttons": buttons, "clickCount": 1});
+    p.call("Input.dispatchMouseEvent", mouse("mouseMoved", "none", 0))
         .await?;
+    // Hover handlers have run by now: hit-test again right before the button goes down.
+    let hit = js(page, "hit", json!({"target": t, "x": x, "y": y})).await?;
+    if hit["ok"] != true {
+        return Err(covered(&hit));
     }
-    settle(page, events).await;
-    Ok(())
+    let events = p.proc.conn.events();
+    p.call("Input.dispatchMouseEvent", mouse("mousePressed", "left", 1))
+        .await?;
+    p.call(
+        "Input.dispatchMouseEvent",
+        mouse("mouseReleased", "left", 0),
+    )
+    .await?;
+    Ok(settle(page, events).await)
 }
 
 /// After input: if the main frame starts loading within a second, wait for it to finish.
-async fn settle(page: &PageHandle, mut events: broadcast::Receiver<CdpEvent>) {
+/// Returns whether it started.
+async fn settle(page: &PageHandle, mut events: broadcast::Receiver<CdpEvent>) -> bool {
     let p = page.p();
     let start = tokio::time::Instant::now();
     let mut deadline = start + NAV_START;
     let mut loading = false;
     loop {
         let ev = match tokio::time::timeout_at(deadline, events.recv()).await {
-            Err(_) | Ok(Err(broadcast::error::RecvError::Closed)) => return,
+            Err(_) | Ok(Err(broadcast::error::RecvError::Closed)) => return loading,
             Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
             Ok(Ok(ev)) => ev,
         };
@@ -450,14 +563,25 @@ async fn settle(page: &PageHandle, mut events: broadcast::Receiver<CdpEvent>) {
                 loading = true;
                 deadline = start + INNER_TIMEOUT;
             }
-            "Page.loadEventFired" if loading => return,
-            "Page.frameStoppedLoading" if main && loading => return,
+            "Page.loadEventFired" if loading => return true,
+            "Page.frameStoppedLoading" if main && loading => return true,
             _ => {}
         }
     }
 }
 
-async fn perform(page: &PageHandle, a: &Action, l: &SessionLimits) -> Result<(), BrowserError> {
+/// Could this action load a page? Conservative: every click and Enter/Space press.
+fn may_navigate(a: &Action) -> bool {
+    match a {
+        Action::Navigate(_) | Action::Click(_) => true,
+        Action::Type { submit, .. } => *submit,
+        Action::Press(k) => matches!(k.as_str(), "Enter" | "Space"),
+        _ => false,
+    }
+}
+
+/// `Ok(true)` when the main frame started loading.
+async fn perform(page: &PageHandle, a: &Action, l: &SessionLimits) -> Result<bool, BrowserError> {
     match a {
         Action::Click(t) => click(page, t).await,
         Action::Type {
@@ -475,16 +599,18 @@ async fn perform(page: &PageHandle, a: &Action, l: &SessionLimits) -> Result<(),
                 )));
             }
             check_focus(&js(page, "focus", json!({"target": target})).await?)?;
-            js(page, "select", json!({"value": value})).await.map(drop)
+            js(page, "select", json!({"value": value}))
+                .await
+                .map(|_| false)
         }
         Action::Scroll { down, target } => {
             js(page, "scroll", json!({"down": down, "target": target}))
                 .await
-                .map(drop)
+                .map(|_| false)
         }
         Action::Press(k) => press(page, k).await,
-        Action::Wait(w) => page.wait(w, INNER_TIMEOUT).await,
-        Action::Navigate(u) => page.navigate(u, INNER_TIMEOUT).await.map(drop),
+        Action::Wait(w) => page.wait(w, INNER_TIMEOUT).await.map(|()| false),
+        Action::Navigate(u) => page.navigate(u, INNER_TIMEOUT).await.map(|_| true),
     }
 }
 
@@ -609,9 +735,10 @@ impl BrowserManager {
         r: Result<T, BrowserError>,
     ) -> Result<T, BrowserError> {
         s.touch();
-        if g.as_ref().is_some_and(|p| p.p().state.blocked().is_some()) {
+        if let Some(why) = g.as_ref().and_then(|p| p.p().state.blocked()) {
             drop(g);
             let _ = self.sessions.close(id).await;
+            return Err(BrowserError::Blocked(why));
         }
         r
     }
@@ -680,15 +807,17 @@ impl BrowserManager {
     pub async fn act(&self, id: &str, a: Action) -> Result<ActionOutcome, BrowserError> {
         let held = self.enter(id).await?;
         let page = held.1.as_ref().expect("checked in enter");
-        let charged =
-            lock(&held.0.budget).charge(page, &self.limits, matches!(a, Action::Navigate(_)));
+        let charged = lock(&held.0.budget).charge(page, &self.limits, may_navigate(&a));
         let r = match charged {
+            // One 15 s deadline for the action and reading its outcome.
             Ok(()) => {
-                let before = page.page_loads();
-                match timed(perform(page, &a, &self.limits)).await {
-                    Ok(()) => timed(outcome(page, before)).await,
-                    Err(e) => Err(e),
-                }
+                timed(async {
+                    let before = page.page_loads();
+                    let started = perform(page, &a, &self.limits).await?;
+                    lock(&held.0.budget).loaded(page, started, before);
+                    outcome(page, before).await
+                })
+                .await
             }
             Err(e) => Err(e),
         };
@@ -752,40 +881,37 @@ impl BrowserManager {
         let mut budget = Budget::new(page);
         let mut out = Vec::with_capacity(actions.len());
         for a in actions {
-            budget.charge(page, l, false)?;
-            let r = timed(async {
-                Ok(match a {
-                    PageAction::Screenshot { full_page } => {
-                        ActionResult::Screenshot(page.screenshot(*full_page).await?)
-                    }
-                    PageAction::Scrape => ActionResult::Scrape(page.html().await?),
-                    PageAction::Write(text) => {
-                        type_text(page, None, text, false, l).await?;
-                        ActionResult::Done
-                    }
-                    PageAction::Wait(w) => {
-                        perform(page, &Action::Wait(w.clone()), l).await?;
-                        ActionResult::Done
-                    }
-                    PageAction::Click(t) => {
-                        click(page, t).await?;
-                        ActionResult::Done
-                    }
-                    PageAction::Press(k) => {
-                        press(page, k).await?;
-                        ActionResult::Done
-                    }
-                    PageAction::Scroll { down, target } => {
-                        let s = Action::Scroll {
-                            down: *down,
-                            target: target.clone(),
-                        };
-                        perform(page, &s, l).await?;
-                        ActionResult::Done
-                    }
+            let act = match a {
+                PageAction::Wait(w) => Some(Action::Wait(w.clone())),
+                PageAction::Click(t) => Some(Action::Click(t.clone())),
+                PageAction::Press(k) => Some(Action::Press(k.clone())),
+                PageAction::Scroll { down, target } => Some(Action::Scroll {
+                    down: *down,
+                    target: target.clone(),
+                }),
+                PageAction::Write(_) | PageAction::Screenshot { .. } | PageAction::Scrape => None,
+            };
+            budget.charge(page, l, act.as_ref().is_some_and(may_navigate))?;
+            let before = page.page_loads();
+            let res = timed(async {
+                Ok(match (a, &act) {
+                    (_, Some(act)) => (ActionResult::Done, perform(page, act, l).await?),
+                    (PageAction::Write(text), _) => (
+                        ActionResult::Done,
+                        type_text(page, None, text, false, l).await?,
+                    ),
+                    (PageAction::Screenshot { full_page }, _) => (
+                        ActionResult::Screenshot(page.screenshot(*full_page).await?),
+                        false,
+                    ),
+                    _ => (ActionResult::Scrape(page.html().await?), false),
                 })
             })
-            .await?;
+            .await;
+            // A frame that reached a forbidden scheme ends the run, whatever the action said.
+            page.p().check()?;
+            let (r, started) = res?;
+            budget.loaded(page, started, before);
             out.push(r);
         }
         Ok(out)
