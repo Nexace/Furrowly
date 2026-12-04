@@ -604,7 +604,19 @@ impl Inner {
             let _ = child.kill().await;
             task.abort();
             flag.store(false, Ordering::SeqCst);
-            drop(temp);
+            if let Some((t, owner)) = temp {
+                // Windows keeps files of exiting browser helper processes locked for a moment,
+                // and TempDir's own drop tries once: retry for up to 10 s.
+                let path = t.path().to_path_buf();
+                drop(owner);
+                for _ in 0..40 {
+                    if std::fs::remove_dir_all(&path).is_ok() || !path.exists() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                drop(t);
+            }
         });
         Ok(Proc {
             conn,
