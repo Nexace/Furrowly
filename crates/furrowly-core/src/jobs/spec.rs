@@ -322,7 +322,7 @@ impl Engine {
 
     /// Bytes of results all jobs hold now.
     pub(crate) async fn job_bytes_used(&self) -> Result<u64, JobsError> {
-        Ok(self.status().await?.job_bytes)
+        Ok(self.with_store(|s| s.job_result_bytes()).await?)
     }
 
     /// Deletes finished jobs past their retention and fails stale queued ones.

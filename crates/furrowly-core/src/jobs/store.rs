@@ -514,6 +514,11 @@ impl Store {
         Ok(u32::try_from(deleted + failed).unwrap_or(u32::MAX))
     }
 
+    /// Bytes of results all jobs hold (the sum of their `result_bytes`).
+    pub fn job_result_bytes(&self) -> Result<u64, StoreError> {
+        crate::store::job_bytes(self.conn())
+    }
+
     /// Number of queued and running jobs.
     pub fn active_job_count(&self) -> Result<u32, StoreError> {
         let count: i64 = self.conn().query_row(
