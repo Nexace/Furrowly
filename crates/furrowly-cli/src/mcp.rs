@@ -18,8 +18,21 @@ use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 use serde_json::Value;
 
 pub async fn serve(engine: Engine) -> anyhow::Result<()> {
-    let service = Server::new(engine).serve(stdio()).await?;
-    service.waiting().await?;
+    let engine = Arc::new(engine);
+    let service = Server::new(Arc::clone(&engine)).serve(stdio()).await?;
+    let signalled = tokio::select! {
+        done = service.waiting() => {
+            done?;
+            false
+        }
+        () = crate::signal::shutdown() => true,
+    };
+    // Killed by a signal, the process would leave its headless browsers running.
+    engine.browser().shutdown().await;
+    if signalled {
+        // The stdin reader is a blocking read that would hold the runtime open.
+        std::process::exit(0);
+    }
     Ok(())
 }
 
@@ -29,10 +42,8 @@ struct Server {
 }
 
 impl Server {
-    fn new(engine: Engine) -> Self {
-        Self {
-            engine: Arc::new(engine),
-        }
+    fn new(engine: Arc<Engine>) -> Self {
+        Self { engine }
     }
 }
 

@@ -10,6 +10,7 @@ pub mod session;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
+use std::fs::{File, OpenOptions};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -146,12 +147,19 @@ struct Proc {
     alive: Arc<AtomicBool>,
     pages: AtomicUsize,
     idle_gen: AtomicU64,
-    _kill: oneshot::Sender<()>,
+    /// Fires the waiter task's kill; dropping it does too.
+    kill: Mutex<Option<oneshot::Sender<()>>>,
 }
 
 impl Proc {
     fn alive(&self) -> bool {
         self.alive.load(Ordering::SeqCst) && !self.conn.is_closed()
+    }
+
+    fn kill(&self) {
+        if let Some(kill) = lock(&self.kill).take() {
+            let _ = kill.send(());
+        }
     }
 }
 
@@ -181,6 +189,8 @@ pub struct BrowserManager {
 impl BrowserManager {
     /// Nothing is launched until the first `open_page`.
     pub fn new(cfg: BrowserConfig, data_dir: PathBuf, policy: EgressPolicy) -> Self {
+        // A process killed by a signal or SIGKILL leaves its throwaway profile behind.
+        sweep_stale_tmp(&data_dir.join("browser").join("tmp"), STALE_TMP_AGE);
         BrowserManager {
             inner: Arc::new(Inner {
                 cfg,
@@ -192,6 +202,25 @@ impl BrowserManager {
             }),
             sessions: Arc::default(),
             limits: safety::SessionLimits::default(),
+        }
+    }
+
+    /// Kills every browser process and waits (up to 3 s) until each has exited, so a process
+    /// that stops on a signal leaves none behind. Pages still open fail from then on.
+    pub async fn shutdown(&self) {
+        let procs: Vec<Arc<Proc>> = {
+            let mut procs = lock(&self.inner.procs);
+            let named: Vec<_> = procs.named.drain().map(|(_, p)| p).collect();
+            procs.throwaway.take().into_iter().chain(named).collect()
+        };
+        for proc in &procs {
+            proc.kill();
+        }
+        for _ in 0..120 {
+            if procs.iter().all(|p| !p.alive.load(Ordering::SeqCst)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
     }
 
@@ -476,7 +505,8 @@ impl Inner {
                     .prefix("p")
                     .tempdir_in(&tmp)
                     .map_err(io_launch)?;
-                (t.path().to_path_buf(), Some(t))
+                let owner = hold_owner_lock(t.path()).map_err(io_launch)?;
+                (t.path().to_path_buf(), Some((t, owner)))
             }
         };
         let mut child = Command::new(&found.path)
@@ -584,8 +614,50 @@ impl Inner {
             alive,
             pages: AtomicUsize::new(0),
             idle_gen: AtomicU64::new(0),
-            _kill: kill,
+            kill: Mutex::new(Some(kill)),
         })
+    }
+}
+
+/// Marks a throwaway profile dir as in use: the lock lives as long as the browser's waiter task
+/// and the OS drops it when the process dies, however it dies.
+const OWNER_LOCK: &str = ".furrowly-owner";
+/// A throwaway dir with no owner lock file counts as stale after this long.
+const STALE_TMP_AGE: Duration = Duration::from_secs(300);
+
+fn hold_owner_lock(dir: &Path) -> std::io::Result<File> {
+    let file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.join(OWNER_LOCK))?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// Deletes the throwaway profile dirs under `tmp` that no browser owns: one whose owner lock
+/// is free (its process is gone), or, with no lock file, one at least `max_age` old.
+fn sweep_stale_tmp(tmp: &Path, max_age: Duration) {
+    let Ok(entries) = std::fs::read_dir(tmp) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let dir = entry.path();
+        let stale = match OpenOptions::new().write(true).open(dir.join(OWNER_LOCK)) {
+            Ok(lock) => lock.try_lock().is_ok(),
+            Err(_) => entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age >= max_age),
+        };
+        if stale {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
 
@@ -1043,6 +1115,50 @@ mod tests {
         ] {
             assert!(!valid_profile_name(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn sweep_removes_dirs_no_browser_owns() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = |name: &str| {
+            let d = root.path().join(name);
+            std::fs::create_dir_all(d.join("Default")).unwrap();
+            d
+        };
+        // Owner lock free: the process that held it is gone.
+        let dead = dir("dead");
+        drop(hold_owner_lock(&dead).unwrap());
+        // Owner lock held: a live browser.
+        let live = dir("live");
+        let _held = hold_owner_lock(&live).unwrap();
+        // No lock file: only age decides.
+        let bare = dir("bare");
+        let file = root.path().join("not-a-dir");
+        std::fs::write(&file, "x").unwrap();
+
+        sweep_stale_tmp(root.path(), Duration::from_secs(300));
+        assert!(!dead.exists());
+        assert!(live.exists());
+        assert!(bare.exists(), "a recent dir without a lock is kept");
+        assert!(file.exists());
+
+        sweep_stale_tmp(root.path(), Duration::ZERO);
+        assert!(!bare.exists(), "an old dir without a lock goes");
+        assert!(live.exists(), "a held lock outlasts any age");
+    }
+
+    #[test]
+    fn manager_start_sweeps_stale_throwaway_profiles() {
+        let data = tempfile::tempdir().unwrap();
+        let stale = data.path().join("browser/tmp/pstale");
+        std::fs::create_dir_all(&stale).unwrap();
+        drop(hold_owner_lock(&stale).unwrap());
+        let _ = BrowserManager::new(
+            BrowserConfig::default(),
+            data.path().to_path_buf(),
+            EgressPolicy::default(),
+        );
+        assert!(!stale.exists());
     }
 
     #[test]

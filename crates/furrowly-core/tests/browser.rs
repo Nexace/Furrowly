@@ -469,6 +469,49 @@ async fn not_found_message_when_no_browser() {
     );
 }
 
+/// A second manager on the same data dir (another furrowly process) sweeps stale throwaway
+/// profiles, but never the one a live browser owns; `shutdown` stops that browser.
+#[tokio::test]
+async fn sweep_spares_a_live_browser_and_shutdown_stops_it() {
+    let Some(_gate) = require_browser().await else {
+        return;
+    };
+    let a = MockServer::start().await;
+    let e = env(&a);
+    let stale = e.dir.path().join("browser/tmp/pstale");
+    std::fs::create_dir_all(&stale).unwrap();
+    let page = e.mgr.open_page(None).await.unwrap();
+    let live: Vec<_> = std::fs::read_dir(e.dir.path().join("browser/tmp"))
+        .unwrap()
+        .flatten()
+        .map(|d| d.path())
+        .filter(|p| *p != stale)
+        .collect();
+    assert_eq!(live.len(), 1, "{live:?}");
+
+    let second = BrowserManager::new(
+        BrowserConfig::default(),
+        e.dir.path().to_path_buf(),
+        EgressPolicy::default(),
+    );
+    assert!(live[0].is_dir(), "the live browser's dir survives");
+    // The stale dir had no lock and is brand new, so only age could remove it: it stays.
+    assert!(stale.is_dir());
+    drop(second);
+
+    drop(page);
+    e.mgr.shutdown().await;
+    assert!(!e.mgr.status().running);
+    // The waiter task deletes the throwaway dir once the browser has exited.
+    for _ in 0..100 {
+        if !live[0].exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!live[0].exists());
+}
+
 #[tokio::test]
 async fn named_profile_single_use_and_bad_names() {
     let a = MockServer::start().await;

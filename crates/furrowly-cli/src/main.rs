@@ -6,6 +6,7 @@ mod imports;
 mod manage;
 mod mcp;
 mod service;
+mod signal;
 mod web_cmd;
 
 use std::path::PathBuf;

@@ -41,7 +41,9 @@ pub fn token(rotate: bool) -> Result<()> {
         if std::env::var_os("FURROWLY_API_TOKEN").is_some() {
             eprintln!("warning: FURROWLY_API_TOKEN is set and still overrides the rotated token");
         }
-        rotate_token(&path)?
+        let token = rotate_token(&path)?;
+        eprintln!("note: a running \"furrowly api\" keeps the old token until it is restarted");
+        token
     } else {
         load_or_create_token(&path)?
     };
@@ -73,7 +75,7 @@ pub async fn api(engine: Engine, config: &Config, port: Option<u16>) -> Result<(
     let runner = start_runner(&engine, &notify, &shutdown)?;
     println!("Furrowly API on http://127.0.0.1:{port} (run \"furrowly api token\" for the key)");
     let state = ApiState {
-        engine,
+        engine: Arc::clone(&engine),
         token: Arc::new(RwLock::new(token)),
         port,
         jobs_notify: notify,
@@ -82,7 +84,7 @@ pub async fn api(engine: Engine, config: &Config, port: Option<u16>) -> Result<(
     tokio::pin!(server);
     let outcome = tokio::select! {
         result = &mut server => result,
-        _ = tokio::signal::ctrl_c() => {
+        () = crate::signal::shutdown() => {
             shutdown.cancel();
             server.await
         }
@@ -91,6 +93,7 @@ pub async fn api(engine: Engine, config: &Config, port: Option<u16>) -> Result<(
     if let Some(runner) = runner {
         runner.join().await;
     }
+    engine.browser().shutdown().await;
     match outcome {
         Ok(()) => Ok(()),
         Err(HttpError::PortInUse(_)) => {

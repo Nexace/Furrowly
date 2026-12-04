@@ -159,12 +159,13 @@ fn api_token_prints_43_chars_and_rotates() {
     let again = stdout(&cmd(&dir).args(["api", "token"]).assert().success());
     assert_eq!(again.trim(), first);
 
-    let rotated = stdout(
-        &cmd(&dir)
-            .args(["api", "token", "--rotate"])
-            .assert()
-            .success(),
-    );
+    let rotate = cmd(&dir)
+        .args(["api", "token", "--rotate"])
+        .assert()
+        .success();
+    // A running server keeps the old key: say so, on stderr (stdout is only the key).
+    assert!(stderr(&rotate).contains("restart"), "{}", stderr(&rotate));
+    let rotated = stdout(&rotate);
     assert_eq!(rotated.lines().count(), 1, "{rotated:?}");
     let rotated = rotated.trim().to_owned();
     assert_eq!(rotated.len(), 43, "{rotated:?}");
@@ -188,6 +189,86 @@ fn api_serves_ping() {
     assert!(out.is_empty(), "{out}");
     // A second runner notice may appear, but nothing else.
     assert!(err.is_empty() || err.contains("notice"), "{err}");
+}
+
+/// Waits up to 10 s for `child` to exit; kills it and fails when it does not.
+#[cfg(unix)]
+fn exit_within_10s(child: &mut Child) -> std::process::ExitStatus {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            child.kill().ok();
+            child.wait().ok();
+            panic!("the process did not exit within 10 s of the signal");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(unix)]
+fn send_signal(child: &Child, signal: &str) {
+    let status = Command::new("kill")
+        .arg(format!("-{signal}"))
+        .arg(child.id().to_string())
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+/// A signal-killed process never runs the drop that stops its headless browsers, so SIGTERM and
+/// SIGHUP must end `furrowly api` through its normal shutdown (exit code 0), like Ctrl-C.
+#[cfg(unix)]
+#[test]
+fn api_shuts_down_cleanly_on_sigterm_and_sighup() {
+    for signal in ["TERM", "HUP"] {
+        let dir = tempfile::tempdir().unwrap();
+        let port = free_port();
+        let mut api = start_api(&dir, &dir.path().join("absent.toml"), port);
+        wait_ping(port);
+        send_signal(&api.child, signal);
+        let status = exit_within_10s(&mut api.child);
+        assert!(status.success(), "SIG{signal}: {status:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_shuts_down_cleanly_on_sigterm() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_furrowly"))
+        .env("FURROWLY_DATA_DIR", dir.path())
+        .env("FURROWLY_CONFIG_DIR", dir.path().join("cfg"))
+        .env("HOME", dir.path().join("home"))
+        .arg("--config")
+        .arg(dir.path().join("absent.toml"))
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn furrowly mcp");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut send = |line: &str| writeln!(stdin, "{line}").unwrap();
+    send(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#,
+    );
+    let mut reply = String::new();
+    stdout.read_line(&mut reply).unwrap();
+    assert!(reply.contains("\"result\""), "{reply}");
+    send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+    send(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#);
+    reply.clear();
+    stdout.read_line(&mut reply).unwrap();
+    assert!(reply.contains("\"tools\""), "{reply}");
+    // The server is idle with stdin still open: only the signal can stop it.
+    std::thread::sleep(Duration::from_millis(300));
+    send_signal(&child, "TERM");
+    let status = exit_within_10s(&mut child);
+    assert!(status.success(), "{status:?}");
 }
 
 #[test]
