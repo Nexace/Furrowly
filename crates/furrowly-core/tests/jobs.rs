@@ -664,6 +664,37 @@ async fn expire_jobs_drops_finished_jobs_past_retention() {
     assert!(engine.job("old").await.unwrap().is_none());
 }
 
+#[tokio::test]
+async fn browser_busy_items_are_retried_before_they_fail() {
+    let site = MockServer::start().await;
+    serve(&site, "/a", page("A", &[])).await;
+    let dir = TempDir::new().unwrap();
+    let mut c = config(&dir, 0);
+    // A browser that "exists" but never has a free session: no process is ever started.
+    c.browser.executable = Some(std::env::current_exe().unwrap());
+    c.browser.max_sessions = 0;
+    let engine = engine_with(&dir, c).await;
+    let mut spec = batch(vec![url(&site, "/a")]);
+    spec.scrape.render = RenderMode::Always;
+    let id = engine.start_batch(spec, None).await.unwrap();
+    let tries = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&tries);
+    let options = RunnerOptions::with_item_hook(Arc::new(move |_| {
+        counter.fetch_add(1, Ordering::SeqCst);
+    }))
+    .busy_backoff(Duration::from_millis(5));
+    let running = Running::start_with(&engine, options);
+    running.notify.notify_one();
+    let row = wait_for(&engine, &id, finished).await;
+    assert_eq!(row.status, JobStatus::Failed);
+    assert_eq!(row.counts.failed, 1);
+    // Twenty tries, not one: a busy browser is not a permanent failure.
+    assert_eq!(tries.load(Ordering::SeqCst), 20);
+    let errors = engine.job_errors(&id).await.unwrap();
+    assert_eq!(errors[0].error.as_deref(), Some("browser busy"));
+    running.shutdown().await;
+}
+
 /// Records when each request arrives.
 struct Stamp(Arc<Mutex<Vec<Instant>>>);
 

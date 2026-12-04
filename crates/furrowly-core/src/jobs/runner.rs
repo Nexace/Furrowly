@@ -21,7 +21,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use base64::Engine as _;
 use serde_json::{Map, Value, json};
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::{Id, JoinHandle, JoinSet};
@@ -31,7 +30,8 @@ use tokio_util::sync::CancellationToken;
 use super::spec::{CrawlSpec, JobsError, Scope, sitemap_options};
 use super::webhook::{WebhookEvent, WebhookQueue, WebhookSender, WebhookTarget};
 use super::{BatchSpec, ExtractJobSpec, ItemStatus, JobItem, JobKind, JobRow, JobStatus};
-use crate::engine::Engine;
+use crate::browser::BrowserError;
+use crate::engine::{Engine, EngineError};
 use crate::map::SitemapMode;
 use crate::robots::MAX_CRAWL_DELAY;
 use crate::schedule::host_delay;
@@ -49,6 +49,11 @@ const EXPIRE_EVERY_SECS: i64 = 60;
 /// Results kept per job.
 const RESULT_CAP: u64 = 50_000_000;
 const CAP_ERROR: &str = "result size cap reached";
+/// Pause before an item that found every browser session taken goes back to the queue.
+const BUSY_BACKOFF: Duration = Duration::from_secs(2);
+/// Tries an item gets while the browser is busy before it fails with [`BUSY_ERROR`].
+const BUSY_ATTEMPTS: u32 = 20;
+const BUSY_ERROR: &str = "browser busy";
 /// Time one scrape or extraction may take, counted from when it starts.
 const ITEM_TIMEOUT: Duration = Duration::from_secs(180);
 /// Longest an item waits for its host and a slot; past it the lease goes back to the queue.
@@ -76,6 +81,7 @@ pub struct RunnerOptions {
     item_hook: Option<ItemHook>,
     step_hook: Option<StepHook>,
     item_timeout: Option<Duration>,
+    busy_backoff: Option<Duration>,
 }
 
 impl RunnerOptions {
@@ -90,6 +96,13 @@ impl RunnerOptions {
     #[doc(hidden)]
     pub fn step_hook(mut self, hook: StepHook) -> Self {
         self.step_hook = Some(hook);
+        self
+    }
+
+    /// Replaces the pause before a browser-busy item is retried (tests).
+    #[doc(hidden)]
+    pub fn busy_backoff(mut self, pause: Duration) -> Self {
+        self.busy_backoff = Some(pause);
         self
     }
 
@@ -228,6 +241,7 @@ struct Ctx {
     hook: Option<ItemHook>,
     step_hook: Option<StepHook>,
     item_timeout: Duration,
+    busy_backoff: Duration,
     /// Wakes the main loop when a job task ends, so the next queued job starts at once.
     wake: Arc<Notify>,
     /// Ids of the jobs with a live task; a task removes its id just before it wakes the loop.
@@ -331,6 +345,7 @@ impl JobRunner {
             hook: options.item_hook,
             step_hook: options.step_hook,
             item_timeout: options.item_timeout.unwrap_or(ITEM_TIMEOUT),
+            busy_backoff: options.busy_backoff.unwrap_or(BUSY_BACKOFF),
             wake: Arc::clone(&notify),
             active: Mutex::new(HashSet::new()),
         });
@@ -539,6 +554,15 @@ impl Emitter {
     }
 }
 
+impl Progress {
+    /// Counts one more busy-browser try of item `seq` and returns the total.
+    fn busy_attempts(&mut self, seq: i64) -> u32 {
+        let tries = self.busy.entry(seq).or_insert(0);
+        *tries += 1;
+        *tries
+    }
+}
+
 /// The per-job state that outlives one pass of the loop.
 struct Progress {
     emitter: Emitter,
@@ -546,6 +570,8 @@ struct Progress {
     leased: HashMap<Id, i64>,
     used: u64,
     cap_hit: bool,
+    /// Item `seq` -> times it found the browser busy.
+    busy: HashMap<i64, u32>,
 }
 
 async fn run_job(ctx: Arc<Ctx>, row: JobRow) -> Result<(), JobsError> {
@@ -575,6 +601,7 @@ async fn run_job(ctx: Arc<Ctx>, row: JobRow) -> Result<(), JobsError> {
         },
         leased: HashMap::new(),
         used: row.result_bytes,
+        busy: HashMap::new(),
         cap_hit: row.result_bytes >= RESULT_CAP
             || ctx.engine.job_bytes_used().await? >= ctx.engine.job_bytes_cap(),
     };
@@ -783,6 +810,8 @@ enum Res {
     Skipped(String),
     /// Never started; the lease goes back to pending.
     Requeue,
+    /// Every browser session was taken: back to pending after a pause, up to [`BUSY_ATTEMPTS`].
+    Busy,
 }
 
 /// Records one finished item, enforces the result cap and enqueues crawl links.
@@ -847,7 +876,12 @@ async fn apply(
                 .await?;
             p.emitter.resolve(o.seq, None);
         }
-        Res::Requeue => {
+        Res::Busy if p.busy_attempts(o.seq) >= BUSY_ATTEMPTS => {
+            ctx.finish(id, o.seq, ItemStatus::Failed, None, Some(BUSY_ERROR.into()))
+                .await?;
+            p.emitter.resolve(o.seq, None);
+        }
+        Res::Requeue | Res::Busy => {
             let (id, seq) = (id.to_owned(), o.seq);
             ctx.engine
                 .with_store(move |s| set_items(s, &id, Some(seq), "running", "pending", None))
@@ -909,6 +943,13 @@ fn set_items(
 /// One item, start to finish. Never returns an error: failures are the item's result.
 async fn process(ctx: Arc<Ctx>, plan: Arc<Plan>, item: JobItem) -> Outcome {
     let res = run_item(&ctx, &plan, &item).await;
+    if matches!(res, Res::Busy) {
+        // The host turn and slot are free again; only this task waits.
+        tokio::select! {
+            () = ctx.shutdown.cancelled() => {}
+            () = tokio::time::sleep(ctx.busy_backoff) => {}
+        }
+    }
     Outcome {
         seq: item.seq,
         depth: item.depth,
@@ -984,6 +1025,9 @@ async fn scrape_item(engine: &Engine, url: &Url, opts: &ScrapeOptions) -> Res {
                 url: url.clone(),
             }
         }
+        Err(EngineError::Browser(BrowserError::LimitReached("browser sessions" | "sessions"))) => {
+            Res::Busy
+        }
         Err(e) => Res::Failed(e.public_message()),
     }
 }
@@ -1031,17 +1075,12 @@ fn document(out: &ScrapeOutput, formats: &Formats, links: &[Url]) -> Value {
             json!(links.iter().map(Url::as_str).collect::<Vec<_>>()),
         );
     }
-    if formats.screenshot.is_some()
-        && let Some(shot) = out.screenshots.first()
-    {
-        let data = base64::engine::general_purpose::STANDARD.encode(&shot.bytes);
-        doc.insert(
-            "screenshot".into(),
-            json!(format!("data:{};base64,{data}", shot.mime)),
-        );
+    let (shot, actions) = out.screenshot_and_actions(formats.screenshot.is_some());
+    if let Some(shot) = shot {
+        doc.insert("screenshot".into(), json!(shot));
     }
-    if !out.action_scrapes.is_empty() {
-        doc.insert("actions".into(), json!({ "scrapes": out.action_scrapes }));
+    if let Some(actions) = actions {
+        doc.insert("actions".into(), actions);
     }
     let mut meta = Map::new();
     meta.insert("title".into(), json!(out.title));
@@ -1060,4 +1099,29 @@ fn document(out: &ScrapeOutput, formats: &Formats, links: &[Url]) -> Value {
         doc.insert("warning".into(), json!(out.notices.join("; ")));
     }
     Value::Object(doc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scrape::test_output;
+
+    #[test]
+    fn document_maps_screenshots_like_a_sync_scrape() {
+        let out = test_output(2, 0);
+        let formats = Formats {
+            screenshot: Some(Default::default()),
+            ..Formats::default()
+        };
+        let doc = document(&out, &formats, &[]);
+        // The format's own capture is the last one; the first belongs to the actions.
+        assert_eq!(doc["screenshot"], "data:image/jpeg;base64,AQ==");
+        assert_eq!(
+            doc["actions"]["screenshots"],
+            json!(["data:image/jpeg;base64,AA=="])
+        );
+        let doc = document(&out, &Formats::default(), &[]);
+        assert!(doc.get("screenshot").is_none());
+        assert_eq!(doc["actions"]["screenshots"].as_array().unwrap().len(), 2);
+    }
 }

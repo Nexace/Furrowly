@@ -485,9 +485,17 @@ async fn named_profile_single_use_and_bad_names() {
             "{bad}"
         );
     }
+    // Naming a profile never creates it: only `login` does.
+    assert_eq!(
+        e.mgr.open_page(Some("made-by-api")).await.err(),
+        Some(BrowserError::UnknownProfile)
+    );
+    assert!(!e.dir.path().join("browser/profiles/made-by-api").exists());
+    assert!(e.mgr.profiles().is_empty());
     let Some(_gate) = require_browser().await else {
         return;
     };
+    std::fs::create_dir_all(e.dir.path().join("browser/profiles/work")).unwrap();
     let page = e.mgr.open_page(Some("work")).await.unwrap();
     assert_eq!(
         e.mgr.open_page(Some("work")).await.err(),
@@ -847,6 +855,7 @@ fn dropping_a_page_without_a_runtime_frees_its_profile() {
         dir.path().to_path_buf(),
         EgressPolicy::default(),
     );
+    std::fs::create_dir_all(dir.path().join("browser/profiles/work")).unwrap();
     let page = rt.block_on(mgr.open_page(Some("work"))).unwrap();
     drop(page); // outside any runtime context
     assert_eq!(mgr.status().sessions, 0);

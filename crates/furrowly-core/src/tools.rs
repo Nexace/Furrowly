@@ -423,7 +423,9 @@ fn credentialed(url: &str) -> bool {
 struct NoArgs {}
 
 fn spec<T: JsonSchema>(name: &'static str, description: &'static str) -> ToolSpec {
-    let mut input_schema = serde_json::to_value(schemars::schema_for!(T)).expect("schema is JSON");
+    // A schema schemars cannot serialize degrades to an empty object, not a panic.
+    let mut input_schema =
+        serde_json::to_value(schemars::schema_for!(T)).unwrap_or_else(|_| json!({}));
     // The root title is the Rust type name; it tells a client nothing.
     if let Value::Object(map) = &mut input_schema {
         map.remove("title");

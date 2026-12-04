@@ -297,12 +297,38 @@ async fn max_age_serves_from_index() {
 }
 
 #[tokio::test]
-async fn named_profile_writes_nothing() {
+async fn pages_changed_by_actions_are_not_indexed() {
     let Some(_gate) = require_browser().await else {
         return;
     };
     let site = spa_site().await;
     let (engine, _dir) = engine_for(&site, |_| {}).await;
+    let before = engine.status().await.unwrap().documents;
+    let out = engine
+        .scrape(
+            &format!("{}/spa.html", site.uri()),
+            &ScrapeOptions {
+                actions: vec![PageAction::Wait(WaitFor::Ms(50))],
+                index: true,
+                ..ScrapeOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(out.rendered, "{:?}", out.notices);
+    // The caller's clicks and typing changed the page; it must not be stored under the real URL.
+    assert_eq!(out.indexed, IndexOutcome::Disabled);
+    assert_eq!(engine.status().await.unwrap().documents, before);
+}
+
+#[tokio::test]
+async fn named_profile_writes_nothing() {
+    let Some(_gate) = require_browser().await else {
+        return;
+    };
+    let site = spa_site().await;
+    let (engine, dir) = engine_for(&site, |_| {}).await;
+    std::fs::create_dir_all(dir.path().join("browser/profiles/p")).unwrap();
     let before = engine.status().await.unwrap().documents;
     let out = engine
         .scrape(
@@ -396,8 +422,10 @@ async fn fetch_page_contract_unchanged() {
     );
 }
 
+/// robots.txt gates indexing only: an indexed render of a forbidden page neither renders nor
+/// stores it, while a render that will not be indexed goes ahead.
 #[tokio::test]
-async fn render_respects_robots() {
+async fn robots_gates_indexing_not_rendering() {
     let site = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/robots.txt"))
@@ -409,16 +437,45 @@ async fn render_respects_robots() {
     Mock::given(method("GET"))
         .and(path("/secret"))
         .respond_with(html(ARTICLE))
-        .expect(0)
         .mount(&site)
         .await;
     let (engine, _dir) = engine_for(&site, |_| {}).await;
+    let target = format!("{}/secret", site.uri());
     let err = engine
-        .scrape(&format!("{}/secret", site.uri()), &opts(RenderMode::Always))
+        .scrape(&target, &opts(RenderMode::Always))
         .await
         .unwrap_err();
     assert!(matches!(err, EngineError::Refused(_)), "{err}");
     assert!(!engine.browser().status().running);
+    assert_eq!(engine.status().await.unwrap().documents, 0);
+    let secret_hits = || async {
+        site.received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == "/secret")
+            .count()
+    };
+    assert_eq!(secret_hits().await, 0);
+
+    let Some(_gate) = require_browser().await else {
+        return;
+    };
+    let out = engine
+        .scrape(
+            &target,
+            &ScrapeOptions {
+                index: false,
+                ..opts(RenderMode::Always)
+            },
+        )
+        .await
+        .unwrap();
+    assert!(out.rendered, "{:?}", out.notices);
+    assert!(out.markdown.contains("Ownership is the central idea"));
+    assert_eq!(out.indexed, IndexOutcome::Disabled);
+    assert_eq!(engine.status().await.unwrap().documents, 0);
+    assert_eq!(secret_hits().await, 1);
 }
 
 #[tokio::test]

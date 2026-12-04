@@ -92,6 +92,7 @@ fn engine_error(e: &EngineError) -> Error {
         | EngineError::Fetch(FetchError::Blocked(_))
         | EngineError::Browser(
             BrowserError::BadProfileName
+            | BrowserError::UnknownProfile
             | BrowserError::Blocked(_)
             | BrowserError::Refused(_)
             | BrowserError::ProfileInUse(_),

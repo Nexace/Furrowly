@@ -3,7 +3,9 @@
 
 use std::time::Duration;
 
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use crate::browser::discover::NOT_FOUND_MESSAGE;
 use crate::browser::{ActionResult, BrowserError, PageAction, Screenshot, WaitFor};
@@ -169,6 +171,37 @@ pub struct ScrapeOutput {
     pub notices: Vec<String>,
 }
 
+impl ScrapeOutput {
+    /// Firecrawl's `screenshot` and `actions` for this page, shared by sync scrapes and jobs.
+    /// The format's own capture comes last, after the action screenshots, so `wants_screenshot`
+    /// takes the last one as the page screenshot and leaves the rest to `actions`; `actions` is
+    /// `None` when no action produced anything.
+    pub fn screenshot_and_actions(
+        &self,
+        wants_screenshot: bool,
+    ) -> (Option<String>, Option<Value>) {
+        let (page_shot, action_shots) = match self.screenshots.split_last() {
+            Some((last, rest)) if wants_screenshot => (Some(last), rest),
+            _ if wants_screenshot => (None, &[][..]),
+            _ => (None, &self.screenshots[..]),
+        };
+        let actions = (!action_shots.is_empty() || !self.action_scrapes.is_empty()).then(|| {
+            json!({
+                "screenshots": action_shots.iter().map(data_url).collect::<Vec<_>>(),
+                "scrapes": self.action_scrapes.iter()
+                    .map(|html| json!({"url": self.final_url.as_str(), "html": html}))
+                    .collect::<Vec<_>>(),
+            })
+        });
+        (page_shot.map(data_url), actions)
+    }
+}
+
+fn data_url(s: &Screenshot) -> String {
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&s.bytes);
+    format!("data:{};base64,{b64}", s.mime)
+}
+
 /// What the browser produced for one page.
 struct Rendered {
     final_url: Url,
@@ -200,8 +233,9 @@ impl Engine {
         opts: &ScrapeOptions,
     ) -> Result<ScrapeOutput, EngineError> {
         let opts = &opts.normalized();
-        // A named profile holds logged-in content: nothing of it is ever stored.
-        let index = opts.index && opts.profile.is_none();
+        // A named profile holds logged-in content, and caller actions change what the page
+        // shows: nothing of either is ever stored under the real URL.
+        let index = opts.index && opts.profile.is_none() && opts.actions.is_empty();
         let url = if index {
             indexable(url)?
         } else {
@@ -235,8 +269,8 @@ impl Engine {
         let mut allowed = false;
         let mut final_ok = true;
         let mut page = if forced {
-            // Nothing is fetched here: `render` runs the robots and URL gate first.
-            let r = self.render(&url, opts).await?;
+            // Nothing is fetched here: `render` runs the URL gate (and robots, when indexing) first.
+            let r = self.render(&url, opts, index).await?;
             self.page_from_render(r, keep_html).await?
         } else {
             allowed = index && self.robots.allowed(&self.fetcher, &url).await;
@@ -267,7 +301,7 @@ impl Engine {
             if thin && opts.render == RenderMode::Never {
                 notices.push(THIN_NOTICE.to_owned());
             } else if thin && scripted && opts.render == RenderMode::Auto {
-                match self.render(&page.final_url, opts).await {
+                match self.render(&page.final_url, opts, index).await {
                     Ok(r) => page = self.page_from_render(r, keep_html).await?,
                     Err(EngineError::Browser(BrowserError::NotFound)) => {
                         notices.push(NOT_FOUND_MESSAGE.to_owned());
@@ -438,25 +472,32 @@ impl Engine {
         })
     }
 
-    /// Opens the page in the browser. robots.txt and the URL rules are checked first (the
-    /// browser's own requests are proxied by the egress policy), and again for the URL the
-    /// browser ends on; a page robots forbids is never returned. The whole browser session
-    /// runs under one deadline ([`render_budget`]) and the page is closed on every exit.
-    async fn render(&self, url: &Url, opts: &ScrapeOptions) -> Result<Rendered, EngineError> {
+    /// Opens the page in the browser. The URL rules are checked first (the browser's own
+    /// requests are proxied by the egress policy), and again for the URL the browser ends on.
+    /// robots.txt gates indexing only: when `index` is set, a page robots forbids is neither
+    /// rendered nor stored; otherwise it is rendered like any page the caller asked for. The
+    /// whole browser session runs under one deadline ([`render_budget`]) and the page is closed
+    /// on every exit.
+    async fn render(
+        &self,
+        url: &Url,
+        opts: &ScrapeOptions,
+        index: bool,
+    ) -> Result<Rendered, EngineError> {
         if non_html_extension(url) {
             return Err(EngineError::Refused(NOT_HTML.into()));
         }
         if !final_url_indexable(url) {
             return Err(EngineError::Refused("the URL cannot be rendered".into()));
         }
-        if !self.robots.allowed(&self.fetcher, url).await {
+        if index && !self.robots.allowed(&self.fetcher, url).await {
             return Err(EngineError::Refused(
                 "robots.txt disallows rendering this URL".into(),
             ));
         }
         let timeout = opts.timeout.min(MAX_RENDER_TIMEOUT);
         let page = self.browser().open_page(opts.profile.as_deref()).await?;
-        let work = self.render_page(&page, url, opts, timeout);
+        let work = self.render_page(&page, url, opts, timeout, index);
         let result = tokio::time::timeout(render_budget(timeout, !opts.actions.is_empty()), work)
             .await
             .unwrap_or(Err(EngineError::Browser(BrowserError::Timeout)));
@@ -470,12 +511,13 @@ impl Engine {
         url: &Url,
         opts: &ScrapeOptions,
         timeout: Duration,
+        index: bool,
     ) -> Result<Rendered, EngineError> {
         let nav = page.navigate(url, timeout).await?;
         let final_url = canonicalize(nav.final_url.as_str())?;
         if final_url != *url
             && !(final_url_indexable(&final_url)
-                && self.robots.allowed(&self.fetcher, &final_url).await)
+                && (!index || self.robots.allowed(&self.fetcher, &final_url).await))
         {
             return Err(EngineError::Refused(
                 "the page redirected to a URL that cannot be rendered".into(),
@@ -572,9 +614,62 @@ fn has_script(html: &str) -> bool {
         .any(|w| w.eq_ignore_ascii_case(b"<script"))
 }
 
+/// A scrape result with `screenshots` captures and `scrapes` action scrapes (tests).
+#[cfg(test)]
+pub(crate) fn test_output(screenshots: usize, scrapes: usize) -> ScrapeOutput {
+    let url = Url::parse("http://a.test/p").unwrap();
+    ScrapeOutput {
+        url: url.clone(),
+        final_url: url,
+        status: 200,
+        content_type: "text/html".into(),
+        title: String::new(),
+        description: None,
+        language: None,
+        markdown: String::new(),
+        html: None,
+        raw_html: None,
+        links: Vec::new(),
+        screenshots: (0..screenshots)
+            .map(|n| Screenshot {
+                mime: "image/jpeg",
+                bytes: vec![n as u8],
+            })
+            .collect(),
+        action_scrapes: vec!["<p>x</p>".into(); scrapes],
+        fetched_at: 0,
+        rendered: true,
+        from_cache: false,
+        indexed: IndexOutcome::Disabled,
+        notices: Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_screenshot_is_the_last_and_actions_keep_the_rest() {
+        let out = test_output(3, 1);
+        let (shot, actions) = out.screenshot_and_actions(true);
+        // The capture of the `screenshot` format comes after the two action screenshots.
+        assert_eq!(shot.as_deref(), Some("data:image/jpeg;base64,Ag=="));
+        let actions = actions.unwrap();
+        assert_eq!(
+            actions["screenshots"],
+            json!(["data:image/jpeg;base64,AA==", "data:image/jpeg;base64,AQ=="])
+        );
+        assert_eq!(
+            actions["scrapes"],
+            json!([{"url": "http://a.test/p", "html": "<p>x</p>"}])
+        );
+
+        let (shot, actions) = out.screenshot_and_actions(false);
+        assert!(shot.is_none());
+        assert_eq!(actions.unwrap()["screenshots"].as_array().unwrap().len(), 3);
+        assert_eq!(test_output(0, 0).screenshot_and_actions(true), (None, None));
+    }
 
     #[test]
     fn render_budget_is_bounded() {

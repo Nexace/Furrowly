@@ -11,7 +11,6 @@ use axum::extract::rejection::BytesRejection;
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::post;
-use base64::Engine as _;
 use furrowly_core::browser::discover::NOT_FOUND_MESSAGE;
 use furrowly_core::browser::{BrowserError, PageAction, Target, WaitFor};
 use furrowly_core::engine::{Engine, EngineError};
@@ -21,7 +20,7 @@ use furrowly_core::scrape::{Formats, RenderMode, ScrapeOptions, ScrapeOutput, Sc
 use furrowly_core::structured::extract::{ExtractRequest, ExtractTargets};
 use furrowly_core::structured::jschema::ExtractSchema;
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::dto::{
     ActionSpec, DocumentDto, FormatSpec, MapLinkDto, MapRequestDto, MapResponseDto, MetadataDto,
@@ -66,10 +65,13 @@ pub(crate) fn engine_fail(e: &EngineError) -> Fail {
         | EngineError::Fetch(FetchError::Blocked(_))
         | EngineError::Browser(
             BrowserError::BadProfileName
+            | BrowserError::UnknownProfile
             | BrowserError::Blocked(_)
             | BrowserError::Refused(_)
             | BrowserError::ProfileInUse(_),
         ) => StatusCode::BAD_REQUEST,
+        // Every browser session is taken: the caller may retry.
+        EngineError::Browser(BrowserError::LimitReached(_)) => StatusCode::SERVICE_UNAVAILABLE,
         EngineError::Fetch(_) => StatusCode::BAD_GATEWAY,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
@@ -197,11 +199,6 @@ fn to_action(a: &ActionSpec) -> Result<PageAction, String> {
     })
 }
 
-fn data_url(s: &furrowly_core::browser::Screenshot) -> String {
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&s.bytes);
-    format!("data:{};base64,{b64}", s.mime)
-}
-
 pub(crate) fn to_document(
     out: &ScrapeOutput,
     formats: &[FormatSpec],
@@ -209,23 +206,9 @@ pub(crate) fn to_document(
     warning: Option<String>,
 ) -> DocumentDto {
     let has = |f: fn(&FormatSpec) -> bool| formats.iter().any(f);
-    // The engine appends the format screenshot after the action screenshots.
-    let (page_shot, action_shots) = if has(|f| matches!(f, FormatSpec::Screenshot { .. })) {
-        match out.screenshots.split_last() {
-            Some((last, rest)) => (Some(last), rest),
-            None => (None, &[][..]),
-        }
-    } else {
-        (None, &out.screenshots[..])
-    };
-    let actions = (!action_shots.is_empty() || !out.action_scrapes.is_empty()).then(|| {
-        json!({
-            "screenshots": action_shots.iter().map(data_url).collect::<Vec<_>>(),
-            "scrapes": out.action_scrapes.iter()
-                .map(|html| json!({"url": out.final_url.as_str(), "html": html}))
-                .collect::<Vec<_>>(),
-        })
-    });
+    // The same mapping as a job's documents.
+    let (screenshot, actions) =
+        out.screenshot_and_actions(has(|f| matches!(f, FormatSpec::Screenshot { .. })));
     let non_empty = |s: &str| (!s.is_empty()).then(|| s.to_owned());
     DocumentDto {
         markdown: (formats.is_empty() || has(|f| matches!(f, FormatSpec::Markdown)))
@@ -238,7 +221,7 @@ pub(crate) fn to_document(
             .flatten(),
         links: has(|f| matches!(f, FormatSpec::Links))
             .then(|| out.links.iter().map(ToString::to_string).collect()),
-        screenshot: page_shot.map(data_url),
+        screenshot,
         json,
         actions,
         warning,

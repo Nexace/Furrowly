@@ -62,6 +62,9 @@ pub enum BrowserError {
         "profile names are 1-32 characters of a-z, 0-9, '_' and '-', starting with a letter or digit"
     )]
     BadProfileName,
+    /// Only `login` creates a profile; a scrape or session must name one that exists.
+    #[error("browser profile does not exist (create it with \"furrowly browser login\")")]
+    UnknownProfile,
     #[error("browser protocol error: {0}")]
     Cdp(String),
 }
@@ -197,6 +200,10 @@ impl BrowserManager {
         let inner = &self.inner;
         if profile.is_some_and(|n| !valid_profile_name(n)) {
             return Err(BrowserError::BadProfileName);
+        }
+        // A caller must not create profile directories: only `login` does.
+        if profile.is_some_and(|n| !inner.profiles_root().join(n).is_dir()) {
+            return Err(BrowserError::UnknownProfile);
         }
         inner.found()?;
         if inner.sessions.fetch_add(1, Ordering::SeqCst) >= inner.cfg.max_sessions {
@@ -482,7 +489,10 @@ impl Inner {
             .map_err(|e| {
                 BrowserError::Launch(format!("could not start the browser: {}", e.kind()))
             })?;
-        let mut lines = BufReader::new(child.stderr.take().expect("piped stderr")).lines();
+        let Some(stderr) = child.stderr.take() else {
+            return Err(BrowserError::Launch("the browser has no stderr".into()));
+        };
+        let mut lines = BufReader::new(stderr).lines();
         let ws = tokio::time::timeout(LAUNCH_TIMEOUT, async {
             while let Ok(Some(line)) = lines.next_line().await {
                 if let Some((_, url)) = line.split_once("DevTools listening on ") {

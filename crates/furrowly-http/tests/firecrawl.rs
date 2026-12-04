@@ -128,6 +128,43 @@ async fn ok(env: &Env, path: &str, body: Value) -> Value {
 }
 
 #[tokio::test]
+async fn unknown_browser_profile_is_a_400_and_creates_nothing() {
+    let env = env().await;
+    let (status, resp) = call(
+        &env.app,
+        "/v2/scrape",
+        json!({"url": format!("{}/a", env.site.uri()), "profile": {"name": "made-by-api"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let v = body_json(resp).await;
+    assert_eq!(v["success"], false);
+    assert!(
+        v["error"].as_str().unwrap().contains("does not exist"),
+        "{v}"
+    );
+    assert!(!env._dir.path().join("browser/profiles").exists());
+}
+
+#[tokio::test]
+async fn busy_browser_is_a_503_not_a_500() {
+    let env = env_with(|c| {
+        // A browser that "exists" but never has a free session.
+        c.browser.executable = Some(std::env::current_exe().unwrap());
+        c.browser.max_sessions = 0;
+    })
+    .await;
+    let (status, resp) = call(
+        &env.app,
+        "/v2/scrape",
+        json!({"url": format!("{}/a", env.site.uri()), "formats": ["screenshot"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body_json(resp).await["success"], false);
+}
+
+#[tokio::test]
 async fn scrape_markdown_default() {
     let e = env().await;
     let url = format!("{}/a", e.site.uri());
