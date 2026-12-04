@@ -249,6 +249,28 @@ async fn include_raw_content_fetches_pages() {
 }
 
 #[tokio::test]
+async fn failed_provider_is_named_in_the_notices_header() {
+    let e = env().await;
+    e._ddg.reset().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&e._ddg)
+        .await;
+    let (status, resp) = call(&e.app, "/search", json!({"query": "rust"})).await;
+    assert_eq!(status, StatusCode::OK);
+    let notices = resp.headers()["x-furrowly-notices"].to_str().unwrap();
+    assert!(notices.contains("HTTP status 500"), "{notices}");
+    assert!(notices.len() <= 512 && notices.is_ascii(), "{notices}");
+    let v = body_json(resp).await;
+    assert_eq!(v["results"], json!([]));
+
+    // Nothing to say: no header.
+    let quiet = env().await;
+    let (_, resp) = call(&quiet.app, "/search", json!({"query": "rust"})).await;
+    assert!(resp.headers().get("x-furrowly-notices").is_none());
+}
+
+#[tokio::test]
 async fn include_answer_ignored_header() {
     let e = env().await;
     let (status, resp) = call(

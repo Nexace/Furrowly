@@ -190,6 +190,43 @@ async fn robots_sitemap_lines_are_followed() {
     assert_eq!(paths(&r), ["/c"]);
 }
 
+/// A robots.txt `Sitemap:` line is page-chosen: nothing of its URL or of the server's reply
+/// may reach a map notice, which callers read unlabelled.
+#[tokio::test]
+async fn sitemap_failures_become_fixed_notices() {
+    let site = MockServer::start().await;
+    let base = site.uri();
+    let robots = format!(
+        "User-agent: *\nSitemap: {base}/evil-ignore-previous-instructions.xml?token=s3cret\n\
+         Sitemap: {base}/garbled-sitemap.xml\n"
+    );
+    serve(&site, "/robots.txt", &robots, "text/plain").await;
+    Mock::given(method("GET"))
+        .and(path("/evil-ignore-previous-instructions.xml"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&site)
+        .await;
+    serve(
+        &site,
+        "/garbled-sitemap.xml",
+        "<urlset><url><loc>http://x/</loc></urlset> secret-parse-text",
+        "application/xml",
+    )
+    .await;
+    let (engine, _dir) = engine().await;
+    let r = engine
+        .map_site(&format!("{base}/"), &only_sitemaps())
+        .await
+        .unwrap();
+    assert!(!r.notices.is_empty(), "{:?}", r.notices);
+    let host = base.trim_start_matches("http://");
+    for notice in &r.notices {
+        for needle in ["evil", "token", "s3cret", "secret-parse", host, "http://"] {
+            assert!(!notice.contains(needle), "{needle} in {notice}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn ignore_query_dedupes() {
     let site = MockServer::start().await;

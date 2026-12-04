@@ -219,6 +219,28 @@ fn favicon(url: &Url) -> Option<String> {
         .map(|host| format!("https://{host}/favicon.ico"))
 }
 
+/// Most bytes of the `X-Furrowly-Notices` value.
+const MAX_NOTICES_HEADER: usize = 512;
+
+/// `X-Furrowly-Notices`: why a result list may be short or empty (a provider that failed, a
+/// filter it could not apply). The notices are fixed vocabulary; anything outside printable
+/// ASCII is still replaced and the value capped, so no text can break or flood the header.
+fn with_notices(response: Response, notices: &[String]) -> Response {
+    let text: String = notices
+        .join("; ")
+        .chars()
+        .map(|c| if c.is_ascii_graphic() { c } else { ' ' })
+        .take(MAX_NOTICES_HEADER)
+        .collect();
+    let mut response = response;
+    if !text.trim().is_empty()
+        && let Ok(value) = HeaderValue::from_str(&text)
+    {
+        response.headers_mut().insert("x-furrowly-notices", value);
+    }
+    response
+}
+
 fn with_ignored(response: Response, names: &[String]) -> Response {
     let mut response = response;
     if !names.is_empty()
@@ -253,19 +275,20 @@ async fn search(
     let filters = to_filters(&dto, today()).map_err(|e| filter_error(&e))?;
     let query = dto.query.trim().to_owned();
 
-    let results = if dto.max_results == 0 {
-        Vec::new()
+    let (results, notices) = if dto.max_results == 0 {
+        (Vec::new(), Vec::new())
     } else {
         let search = if dto.exact_match {
             format!("\"{query}\"")
         } else {
             query.clone()
         };
-        st.engine
+        let found = st
+            .engine
             .search_filtered(&search, Mode::Hybrid, dto.max_results as usize, &filters)
             .await
-            .map_err(|e| engine_error(&e))?
-            .results
+            .map_err(|e| engine_error(&e))?;
+        (found.results, found.notices)
     };
 
     let chunks = dto.chunks_per_source as usize;
@@ -333,7 +356,10 @@ async fn search(
         request_id: request_id(),
         usage: dto.include_usage.then(|| json!({"credits": 0})),
     };
-    Ok(with_ignored(untrusted(Json(body)), &ignored))
+    Ok(with_notices(
+        with_ignored(untrusted(Json(body)), &ignored),
+        &notices,
+    ))
 }
 
 /// Fetches the top results through `scrape`, at most [`RAW_CONCURRENCY`] at a time;
@@ -401,9 +427,15 @@ async fn extract(
 
     let mut results = Vec::new();
     let mut failed = Vec::new();
+    let mut notices: Vec<String> = Vec::new();
     for (index, page) in pages.into_iter().enumerate() {
         match page {
             Some(Ok(page)) => {
+                for notice in &page.notices {
+                    if !notices.contains(notice) {
+                        notices.push(notice.clone());
+                    }
+                }
                 let text = if dto.format == "text" {
                     strip_markdown(&page.markdown)
                 } else {
@@ -440,7 +472,10 @@ async fn extract(
         request_id: request_id(),
         usage: dto.include_usage.then(|| json!({"credits": 0})),
     };
-    Ok(with_ignored(untrusted(Json(body)), &ignored))
+    Ok(with_notices(
+        with_ignored(untrusted(Json(body)), &ignored),
+        &notices,
+    ))
 }
 
 /// Scrapes every URL, at most [`RAW_CONCURRENCY`] at a time, keeping input order.

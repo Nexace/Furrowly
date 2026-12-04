@@ -200,6 +200,21 @@ async fn native_errors_map_to_status_codes() {
 }
 
 #[tokio::test]
+async fn native_results_with_page_derived_metadata_are_untrusted_too() {
+    let e = env().await;
+    // No labelled block, but the domain list comes from pages.
+    let (status, resp) = send(
+        &e.app,
+        "POST",
+        "/api/v1/tools/index_inspect",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(resp.headers()["x-furrowly-content"], "untrusted");
+}
+
+#[tokio::test]
 async fn native_page_text_sets_untrusted_header() {
     let e = env().await;
     let url = format!("{}/page", e.site.uri());

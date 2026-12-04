@@ -120,8 +120,8 @@ impl EngineError {
     pub fn public_message(&self) -> String {
         use crate::browser::BrowserError as B;
         let message = match self {
+            EngineError::Fetch(error) => format!("fetch error: {}", error.public_message()),
             EngineError::Url(_)
-            | EngineError::Fetch(_)
             | EngineError::Refused(_)
             | EngineError::Unsupported(_)
             | EngineError::InvalidFilter(_)
@@ -516,18 +516,15 @@ impl Engine {
         let (local, live) = tokio::join!(local, live);
         let mut notices = Vec::new();
         let local = local.unwrap_or_else(|err| {
-            notices.push(format!("local index: {err}"));
+            notices.push(format!("local index: {}", err.public_message()));
             Vec::new()
         });
         let mut offline = false;
         let (web, provider) = match live {
             Some(chain) => {
-                notices.extend(
-                    chain
-                        .errors
-                        .iter()
-                        .map(|(name, err)| format!("{}: {err}", display_name(name))),
-                );
+                notices.extend(chain.errors.iter().map(|(name, err)| {
+                    format!("{}: {}", display_name(name), err.public_message())
+                }));
                 offline = chain.provider.is_none()
                     && !chain.errors.is_empty()
                     && chain
@@ -552,7 +549,7 @@ impl Engine {
             && mode != Mode::Local
             && let Err(err) = self.discover(&web, &prefs, now).await
         {
-            notices.push(format!("discovery: {err}"));
+            notices.push(format!("discovery: {}", err.public_message()));
         }
         let merged = rrf_merge(&local, &web, provider, wide);
         let country_tld = f.country.as_deref().map(|cc| match cc {
@@ -576,7 +573,7 @@ impl Engine {
             .coverage(query, &results, now)
             .await
             .unwrap_or_else(|err| {
-                notices.push(format!("coverage: {err}"));
+                notices.push(format!("coverage: {}", err.public_message()));
                 Coverage::default()
             });
         Ok(SearchResponse {
@@ -1790,5 +1787,23 @@ mod tests {
             matches!(out.indexed, IndexOutcome::Skipped(ref m) if m.starts_with("index error"))
         );
         assert!(out.markdown.contains("ownership"));
+    }
+
+    #[test]
+    fn public_message_never_carries_a_request_url() {
+        let url = "error sending request for url (http://h.test/p?token=s3cret)";
+        let network = EngineError::Fetch(FetchError::Network(url.into()));
+        assert_eq!(network.public_message(), "fetch error: network error");
+        let cut = EngineError::Fetch(FetchError::Interrupted {
+            bytes_read: 7,
+            cause: Box::new(FetchError::Network(url.into())),
+        });
+        assert_eq!(
+            cut.public_message(),
+            "fetch error: network error after 7 bytes"
+        );
+        // Status and policy phrases stay, as callers act on them.
+        let status = EngineError::Fetch(FetchError::Http(404));
+        assert_eq!(status.public_message(), "fetch error: HTTP status 404");
     }
 }

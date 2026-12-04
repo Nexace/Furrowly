@@ -3,6 +3,11 @@
 //! Request structs keep every field Furrowly does not understand in `extra` and
 //! methods that cannot be honored in dedicated `Value` fields, so the routes can
 //! name them in the `X-Furrowly-Ignored` header instead of rejecting the body.
+//!
+//! `X-Furrowly-Notices` (on `/search` and `/extract`, when there is anything to say) lists, in
+//! at most 512 printable ASCII characters joined by `; `, why a result list may be short or
+//! empty: a provider that failed or ignored a filter, a page that rendered badly. The Tavily
+//! response has no field for this, so SDK users read the header.
 
 use chrono::{Days, NaiveDate};
 use furrowly_core::filters::{Category, FilterError, SearchFilters};

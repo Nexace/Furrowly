@@ -223,8 +223,7 @@ impl Engine {
         match self.fetcher.fetch_with(url, &opts).await {
             Ok(FetchOutcome::Fetched(page)) => Ok(page),
             Ok(FetchOutcome::NotModified { .. }) => Err("unexpected 304".into()),
-            Err(FetchError::Interrupted { cause, .. }) => Err(cause.to_string()),
-            Err(err) => Err(err.to_string()),
+            Err(err) => Err(fetch_failure(&err)),
         }
     }
 
@@ -261,7 +260,7 @@ impl Engine {
                 // A site without a sitemap at the default place is normal.
                 Err(err) if err == "HTTP status 404" => continue,
                 Err(err) => {
-                    notices.push(format!("sitemap {} failed: {err}", shown(&sitemap)));
+                    notices.push(format!("a sitemap could not be fetched: {err}"));
                     continue;
                 }
             };
@@ -287,7 +286,7 @@ impl Engine {
                         }
                     }
                 }
-                Err(err) => notices.push(format!("sitemap {} unusable: {err}", shown(&sitemap))),
+                Err(_) => notices.push("a sitemap could not be parsed".to_owned()),
             }
         }
     }
@@ -325,7 +324,7 @@ impl Engine {
         let first = match self.map_walk_page(seed).await {
             Ok(page) => page,
             Err(err) => {
-                notices.push(format!("page {} failed: {err}", shown(seed)));
+                notices.push(format!("the page could not be read: {err}"));
                 return;
             }
         };
@@ -351,7 +350,7 @@ impl Engine {
             pace.wait(&target).await;
             match self.map_walk_page(&target).await {
                 Ok(page) => push_walked(page, found),
-                Err(err) => notices.push(format!("page {} failed: {err}", shown(&target))),
+                Err(err) => notices.push(format!("a linked page could not be read: {err}")),
             }
         }
     }
@@ -386,7 +385,7 @@ impl Engine {
                     .collect(),
             }),
             Ok(JobOutput::Pdf { .. }) => Err("unexpected PDF result".into()),
-            Err(err) => Err(err.to_string()),
+            Err(_) => Err("could not parse the page".into()),
         }
     }
 }
@@ -403,13 +402,19 @@ fn push_walked(page: Walked, found: &mut Vec<Found>) {
     found.extend(page.links.into_iter().map(|u| Found::bare(u, Source::Walk)));
 }
 
-/// URL without its query, for messages.
-fn shown(url: &Url) -> String {
-    let mut url = url.clone();
-    url.set_query(None);
-    let _ = url.set_username("");
-    let _ = url.set_password(None);
-    url.to_string()
+/// Fixed words for a failed fetch: a notice never carries a URL, a host or text a server chose.
+fn fetch_failure(err: &FetchError) -> String {
+    match err {
+        FetchError::Interrupted { cause, .. } => fetch_failure(cause),
+        FetchError::Blocked(_) => "blocked".to_owned(),
+        FetchError::Http(status) => format!("HTTP status {status}"),
+        FetchError::Network(_) => "network error".to_owned(),
+        FetchError::Timeout => "timed out".to_owned(),
+        FetchError::TooLarge { .. } => "too large".to_owned(),
+        FetchError::RateLimited { .. } => "rate limited".to_owned(),
+        FetchError::UnsupportedType(_) => "unsupported content type".to_owned(),
+        FetchError::AllowanceExhausted { .. } => "bandwidth allowance exhausted".to_owned(),
+    }
 }
 
 /// Same host and port as the seed, or (when allowed) a subdomain of it on the same port.

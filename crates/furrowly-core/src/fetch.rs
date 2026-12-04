@@ -185,6 +185,18 @@ pub enum FetchError {
 }
 
 impl FetchError {
+    /// The text that may leave the process: `Display`, except that a network failure is a fixed
+    /// phrase, because reqwest's text carries the full request URL with its query string.
+    pub fn public_message(&self) -> String {
+        match self {
+            FetchError::Network(_) => "network error".to_owned(),
+            FetchError::Interrupted { bytes_read, cause } => {
+                format!("{} after {bytes_read} bytes", cause.public_message())
+            }
+            other => other.to_string(),
+        }
+    }
+
     /// Body bytes downloaded before this error (0 when none were, or none are known).
     pub fn bytes_read(&self) -> u64 {
         match self {

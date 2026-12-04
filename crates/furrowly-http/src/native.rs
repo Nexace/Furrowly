@@ -3,8 +3,8 @@
 //! These routes are merged by `router` into the `Router` passed to `router_with`, so the
 //! guard (Host, Origin, token) covers them. Unknown tools are 404, bad arguments 400 and
 //! failed tool runs 502, always with a `{"error": …}` body built from fixed or
-//! `EngineError::public_message` text. A result carrying page text also sets
-//! `X-Furrowly-Content: untrusted`.
+//! `EngineError::public_message` text. Every result except a page-free one (counts, a closed
+//! session) also sets `X-Furrowly-Content: untrusted`.
 
 use axum::Router;
 use axum::body::Bytes;
@@ -17,6 +17,9 @@ use furrowly_core::tools::{ToolContent, ToolError, call_tool, tool_specs};
 use serde_json::{Value, json};
 
 use crate::{ApiState, Family, error_response};
+
+/// Tools whose whole result is counts or a closed flag, never text from a page.
+const PAGE_FREE_TOOLS: [&str; 2] = ["index_status", "browser_close"];
 
 pub fn routes() -> Router<ApiState> {
     Router::new()
@@ -65,8 +68,9 @@ async fn call(
     };
     match call_tool(&st.engine, &name, args).await {
         Ok(output) => {
-            // Every content item but the last (the page-free metadata) is page-derived.
-            let untrusted = output.content.len() > 1;
+            // Page text sits in labelled blocks, but the metadata of most tools carries
+            // page-derived text too (titles, domains, notices): only these two never do.
+            let untrusted = output.content.len() > 1 || !PAGE_FREE_TOOLS.contains(&name.as_str());
             let content: Vec<Value> = output
                 .content
                 .into_iter()

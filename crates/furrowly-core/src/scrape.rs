@@ -357,7 +357,9 @@ impl Engine {
                 false,
             )
             .await
-            .unwrap_or_else(|err| IndexOutcome::Skipped(format!("index error: {err}")))
+            .unwrap_or_else(|err| {
+                IndexOutcome::Skipped(format!("index error: {}", err.public_message()))
+            })
         };
 
         let mut title = std::mem::take(&mut page.parsed.extracted.title);
