@@ -469,6 +469,25 @@ async fn errors_endpoint_lists_failures_and_robots() {
     let errs = v["errors"].as_array().unwrap();
     assert_eq!(errs.len(), 1, "{v}");
     assert_eq!(errs[0]["url"], dead);
+    // firecrawl-py's CrawlError model requires `id` (a string) and reads `timestamp`.
+    let mut keys: Vec<&str> = errs[0]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["error", "id", "timestamp", "url"]);
+    assert!(
+        errs[0]["id"]
+            .as_str()
+            .is_some_and(|id| id.parse::<u32>().is_ok())
+    );
+    let stamp = errs[0]["timestamp"].as_str().unwrap();
+    assert!(
+        chrono::DateTime::parse_from_rfc3339(stamp).is_ok(),
+        "{stamp}"
+    );
     let text = errs[0]["error"].as_str().unwrap();
     assert!(!text.is_empty() && text.len() <= 300, "{text}");
     let dir = e.dir.path().to_string_lossy().into_owned();

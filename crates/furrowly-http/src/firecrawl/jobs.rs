@@ -454,9 +454,13 @@ async fn errors(st: ApiState, id: String, which: Which) -> Result<Response, Fail
             }
             // A cancelled job skips its pending items without an error.
             (ItemStatus::Skipped, None) => {}
+            // `id` and `timestamp` are required by the official SDK's error model; the failure
+            // time is not stored per item, so the job's last update stands in.
             (_, error) => failed.push(json!({
+                "id": item.seq.to_string(),
                 "url": item.url.as_str(),
                 "error": cap(error.unwrap_or("failed")),
+                "timestamp": iso(row.updated_at),
             })),
         }
     }
