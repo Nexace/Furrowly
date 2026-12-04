@@ -97,7 +97,8 @@ fn jobs_fail(e: JobsError) -> Fail {
         ),
         JobsError::OverBudget => Fail(
             StatusCode::INSUFFICIENT_STORAGE,
-            "the index is over its storage budget; jobs are refused".into(),
+            "the index or the stored job results are over their storage budget; jobs are refused"
+                .into(),
         ),
         JobsError::Invalid(message) => bad(cap(&message)),
         JobsError::NotFound => not_found(),

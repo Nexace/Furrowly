@@ -5,7 +5,9 @@ use rusqlite::params;
 use crate::config::{RetentionConfig, SnapshotConfig};
 use crate::prefs::{Prefs, Topic};
 use crate::snapshots::prune_snapshots;
-use crate::store::{DocSource, EvictionReport, Store, StoreError, compact_fts, db_bytes};
+use crate::store::{
+    DocSource, EvictionReport, Store, StoreError, compact_fts, db_bytes, index_bytes, job_bytes,
+};
 
 const DAY: i64 = 86_400;
 const SNAPSHOT_BATCH: i64 = 100;
@@ -91,7 +93,7 @@ impl Store {
             0
         };
 
-        while db_bytes(self.conn())? > budget {
+        while index_bytes(self.conn())? > budget {
             let n = self.conn().execute(
                 "DELETE FROM snapshots WHERE id IN
                    (SELECT id FROM snapshots ORDER BY fetched_at, id LIMIT ?1)",
@@ -103,7 +105,7 @@ impl Store {
             snapshots_evicted += n as u64;
         }
 
-        if db_bytes(self.conn())? > budget {
+        if index_bytes(self.conn())? > budget {
             let dead = self.ids(
                 "SELECT id FROM documents WHERE pinned = 0 AND crawl_status IN ('gone', 'dead')
                  ORDER BY last_accessed, id",
@@ -111,7 +113,7 @@ impl Store {
             )?;
             evicted += self.evict_in_order(&dead, budget)?;
         }
-        if db_bytes(self.conn())? > budget {
+        if index_bytes(self.conn())? > budget {
             let prefs = Prefs {
                 rules: Vec::new(),
                 topics: policy.topics.clone(),
@@ -147,7 +149,8 @@ impl Store {
             compact_fts(self.conn())?;
         }
         let db_bytes = db_bytes(self.conn())?;
-        let over_budget = db_bytes > budget;
+        let job_bytes = job_bytes(self.conn())?;
+        let over_budget = db_bytes.saturating_sub(job_bytes) > budget;
         let pinned_bytes = if over_budget {
             let sum: i64 = self.conn().query_row(
                 "SELECT coalesce(sum(length(CAST(markdown AS BLOB))), 0)
@@ -165,6 +168,7 @@ impl Store {
             expired,
             pinned_bytes,
             db_bytes,
+            job_bytes,
             over_budget,
             compacted,
         })
@@ -186,12 +190,12 @@ impl Store {
             for &id in batch {
                 self.delete_doc(id)?;
                 deleted += 1;
-                if db_bytes(self.conn())? <= budget {
+                if index_bytes(self.conn())? <= budget {
                     return Ok(deleted);
                 }
             }
             compact_fts(self.conn())?;
-            if db_bytes(self.conn())? <= budget {
+            if index_bytes(self.conn())? <= budget {
                 break;
             }
         }
@@ -445,5 +449,49 @@ mod tests {
         assert_eq!(report.expired, 1);
         assert!(!exists(&store, old_history));
         assert!(exists(&store, new_history) && exists(&store, old_fetch));
+    }
+
+    #[test]
+    fn job_results_do_not_trigger_eviction() {
+        let (_dir, mut store) = open_store();
+        let ids: Vec<i64> = (0..3)
+            .map(|i| add(&mut store, &format!("keep{i}"), "k", DocSource::AgentFetch))
+            .collect();
+        // A finished job holding results far larger than the index itself.
+        let blob = noise(7, 400_000);
+        store
+            .conn()
+            .execute(
+                "INSERT INTO jobs (id, kind, status, request, max_items, result_bytes, created_at,
+                 updated_at) VALUES ('j', 'batch_scrape', 'completed', '{}', 1, ?1, 1, 1)",
+                [blob.len() as i64],
+            )
+            .unwrap();
+        store
+            .conn()
+            .execute(
+                "INSERT INTO job_items (job_id, seq, url, status, result, bytes)
+                 VALUES ('j', 0, 'https://a.test/', 'done', ?1, ?2)",
+                params![blob, blob.len() as i64],
+            )
+            .unwrap();
+        let index = size(&store) - blob.len() as u64;
+        let budget = index + 100_000;
+        assert!(
+            size(&store) > budget,
+            "the job rows alone exceed the budget"
+        );
+
+        let report = store
+            .enforce_budget_with(budget, &EvictPolicy::default(), NOW)
+            .unwrap();
+
+        assert_eq!(report.evicted, 0);
+        assert_eq!(report.snapshots_evicted, 0);
+        assert!(!report.over_budget);
+        assert!(report.job_bytes >= blob.len() as u64);
+        assert!(ids.iter().all(|id| exists(&store, *id)));
+        let status = store.status(budget).unwrap();
+        assert!(status.db_bytes > budget && status.index_bytes() <= budget);
     }
 }

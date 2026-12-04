@@ -598,6 +598,72 @@ async fn over_budget_refuses_jobs() {
     assert!(matches!(err, JobsError::OverBudget));
 }
 
+/// A finished job row that claims `bytes` of stored results.
+fn fake_finished_job(dir: &TempDir, id: &str, bytes: u64) {
+    rusqlite::Connection::open(dir.path().join("furrowly.db"))
+        .unwrap()
+        .execute(
+            "INSERT INTO jobs (id, kind, status, request, max_items, result_bytes, created_at,
+             updated_at, finished_at, expires_at)
+             VALUES (?1, 'batch_scrape', 'completed', '{}', 1, ?2, 1, 1, 1, 9999999999)",
+            rusqlite::params![id, bytes as i64],
+        )
+        .unwrap();
+}
+
+/// The smallest budget: stored job results are capped at the 50 MB floor.
+async fn small_budget_engine() -> (Arc<Engine>, TempDir) {
+    let dir = TempDir::new().unwrap();
+    let mut c = config(&dir, 0);
+    c.storage_budget_bytes = 50_000_000;
+    let e = engine_with(&dir, c).await;
+    (e, dir)
+}
+
+#[tokio::test]
+async fn stored_job_results_at_the_cap_refuse_new_jobs() {
+    let site = MockServer::start().await;
+    let (engine, dir) = small_budget_engine().await;
+    fake_finished_job(&dir, "big", 50_000_000);
+    let err = engine
+        .start_batch(batch(vec![url(&site, "/a")]), None)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, JobsError::OverBudget));
+}
+
+#[tokio::test]
+async fn running_job_stops_adding_results_at_the_total_cap() {
+    let site = MockServer::start().await;
+    serve(&site, "/a", page("A", &[])).await;
+    let (engine, dir) = small_budget_engine().await;
+    let id = engine
+        .start_batch(batch(vec![url(&site, "/a")]), None)
+        .await
+        .unwrap();
+    // Just under the cap: no page fits beside what other jobs already hold.
+    fake_finished_job(&dir, "other", 49_999_900);
+    let running = Running::start(&engine);
+    running.notify.notify_one();
+    let row = wait_for(&engine, &id, finished).await;
+    assert_eq!(row.counts.done, 0);
+    assert_eq!(row.counts.skipped, 1);
+    assert_eq!(row.error.as_deref(), Some("result size cap reached"));
+    running.shutdown().await;
+}
+
+#[tokio::test]
+async fn expire_jobs_drops_finished_jobs_past_retention() {
+    let (engine, dir) = engine(0).await;
+    fake_finished_job(&dir, "old", 10);
+    rusqlite::Connection::open(dir.path().join("furrowly.db"))
+        .unwrap()
+        .execute("UPDATE jobs SET expires_at = 1 WHERE id = 'old'", [])
+        .unwrap();
+    assert_eq!(engine.expire_jobs().await.unwrap(), 1);
+    assert!(engine.job("old").await.unwrap().is_none());
+}
+
 /// Records when each request arrives.
 struct Stamp(Arc<Mutex<Vec<Instant>>>);
 

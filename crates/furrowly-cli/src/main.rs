@@ -534,9 +534,12 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 println!("{} passages", status.passages);
                 println!(
                     "{} MB used, {} MB budget",
-                    mb(status.db_bytes),
+                    mb(status.index_bytes()),
                     mb(status.budget_bytes)
                 );
+                if status.job_bytes > 0 {
+                    println!("{} MB of job results (not counted)", mb(status.job_bytes));
+                }
                 manage::print_crawl_status(&crawl);
             }
         }

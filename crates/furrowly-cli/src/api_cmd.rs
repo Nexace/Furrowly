@@ -56,6 +56,8 @@ pub async fn api(engine: Engine, config: &Config, port: Option<u16>) -> Result<(
     }
     let token = load_or_create_token(&secrets_path(&config_dir()))?;
     let engine = Arc::new(engine);
+    // Expired job rows can hold hundreds of MB; drop them before serving, not a minute later.
+    engine.expire_jobs().await?;
     // Fail on a busy port before printing an address that would never answer.
     if let Err(error) = furrowly_http::bind(port).await {
         return match error {

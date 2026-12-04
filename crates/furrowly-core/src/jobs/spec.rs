@@ -39,13 +39,15 @@ const REGEX_SIZE_LIMIT: usize = 1 << 20;
 const SITEMAP_SLACK: usize = 4;
 const NEEDS_INPUT: &str = "pass a schema, or instructions with an LLM configured (llm.base_url)";
 const GLOB_MAP_LIMIT: usize = 200;
+/// Smallest cap on stored job results, whatever the storage budget.
+const MIN_JOB_BYTES_CAP: u64 = 50_000_000;
 
 /// Messages are safe to show API callers.
 #[derive(Debug, thiserror::Error)]
 pub enum JobsError {
     #[error("too many active jobs (at most {MAX_ACTIVE_JOBS} queued or running)")]
     TooManyActive,
-    #[error("the index is over its storage budget; jobs are refused")]
+    #[error("the index or the stored job results are over their storage budget; jobs are refused")]
     OverBudget,
     #[error("{0}")]
     Invalid(String),
@@ -312,11 +314,28 @@ impl Engine {
             .or_else(|_| invalid("webhook is not serializable"))
     }
 
-    /// Refuses when over budget or at the active-job cap, then stores the job and its first
-    /// items under one store lock.
+    /// Most bytes of job results the store holds at once: a quarter of the storage budget, at
+    /// least 50 MB. Results are outside the budget eviction enforces, so this bounds them.
+    pub(crate) fn job_bytes_cap(&self) -> u64 {
+        (self.config.storage_budget_bytes / 4).max(MIN_JOB_BYTES_CAP)
+    }
+
+    /// Bytes of results all jobs hold now.
+    pub(crate) async fn job_bytes_used(&self) -> Result<u64, JobsError> {
+        Ok(self.status().await?.job_bytes)
+    }
+
+    /// Deletes finished jobs past their retention and fails stale queued ones.
+    pub async fn expire_jobs(&self) -> Result<u32, JobsError> {
+        let now = self.clock.now();
+        Ok(self.with_store(move |s| s.expire_jobs(now)).await?)
+    }
+
+    /// Refuses when over budget, when stored job results reach their cap, or at the active-job
+    /// cap, then stores the job and its first items under one store lock.
     async fn create_job(&self, job: NewJob, items: Vec<(Url, u8)>) -> Result<String, JobsError> {
         let status = self.status().await?;
-        if status.db_bytes > status.budget_bytes {
+        if status.index_bytes() > status.budget_bytes || status.job_bytes >= self.job_bytes_cap() {
             return Err(JobsError::OverBudget);
         }
         let now = self.clock.now();

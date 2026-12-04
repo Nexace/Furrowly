@@ -223,8 +223,19 @@ fn doc_record(row: &Row<'_>) -> rusqlite::Result<DocRecord> {
 pub struct IndexStatus {
     pub documents: u64,
     pub passages: u64,
+    /// Everything in the database file, job results included.
     pub db_bytes: u64,
+    /// Stored job results, which the storage budget does not govern.
+    pub job_bytes: u64,
     pub budget_bytes: u64,
+}
+
+impl IndexStatus {
+    /// The part of `db_bytes` the storage budget governs.
+    #[must_use]
+    pub fn index_bytes(&self) -> u64 {
+        self.db_bytes.saturating_sub(self.job_bytes)
+    }
 }
 
 /// Result of enforcing the storage budget.
@@ -239,6 +250,8 @@ pub struct EvictionReport {
     /// Bytes of pinned markdown; set only when still over budget.
     pub pinned_bytes: u64,
     pub db_bytes: u64,
+    /// Stored job results, which eviction cannot free and the budget ignores.
+    pub job_bytes: u64,
     pub over_budget: bool,
     /// Whether FTS compaction ran (only after evicting something).
     pub compacted: bool,
@@ -535,6 +548,7 @@ impl Store {
             documents: documents as u64,
             passages: passages as u64,
             db_bytes: db_bytes(self.conn())?,
+            job_bytes: job_bytes(self.conn())?,
             budget_bytes: budget,
         })
     }
@@ -568,6 +582,22 @@ pub(crate) fn db_bytes(conn: &Connection) -> Result<u64, StoreError> {
     let freelist: i64 = conn.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
     let page_size: i64 = conn.query_row("PRAGMA page_size", [], |row| row.get(0))?;
     Ok(page_count.saturating_sub(freelist) as u64 * page_size as u64)
+}
+
+/// Bytes of stored job results (the `jobs.result_bytes` ledger).
+pub(crate) fn job_bytes(conn: &Connection) -> Result<u64, StoreError> {
+    let sum: i64 = conn.query_row(
+        "SELECT coalesce(sum(result_bytes), 0) FROM jobs",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(u64::try_from(sum).unwrap_or(0))
+}
+
+/// What the storage budget governs: the database minus job results. Job rows expire on their
+/// own and eviction cannot free them, so counting them would wipe the index for nothing.
+pub(crate) fn index_bytes(conn: &Connection) -> Result<u64, StoreError> {
+    Ok(db_bytes(conn)?.saturating_sub(job_bytes(conn)?))
 }
 
 /// Contentless FTS5 keeps deleted rows allocated until its segments are merged.

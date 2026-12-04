@@ -258,7 +258,7 @@ fn import(
     let (manifest, pack_id) = read_manifest(path)?;
 
     let needed = estimated_db_bytes(&manifest);
-    let db_bytes = lock(store)?.status(budget)?.db_bytes;
+    let db_bytes = lock(store)?.status(budget)?.index_bytes();
     if db_bytes.saturating_add(needed) > budget {
         return Err(PackError::OverBudget {
             needed,

@@ -1355,6 +1355,7 @@ async fn index_status(engine: &Engine, _args: NoArgs) -> Result<ToolOutput, Tool
             "documents": status.documents,
             "passages": status.passages,
             "db_bytes": status.db_bytes,
+            "job_bytes": status.job_bytes,
             "budget_bytes": status.budget_bytes,
         }),
     ))

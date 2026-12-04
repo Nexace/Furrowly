@@ -575,7 +575,8 @@ async fn run_job(ctx: Arc<Ctx>, row: JobRow) -> Result<(), JobsError> {
         },
         leased: HashMap::new(),
         used: row.result_bytes,
-        cap_hit: row.result_bytes >= RESULT_CAP,
+        cap_hit: row.result_bytes >= RESULT_CAP
+            || ctx.engine.job_bytes_used().await? >= ctx.engine.job_bytes_cap(),
     };
     if progress.emitter.queue.is_some() {
         if row.webhook_seq < 0 {
@@ -795,7 +796,10 @@ async fn apply(
     match o.res {
         Res::Done { doc, links, url } => {
             let size = serde_json::to_string(&doc).map_or(0, |t| t.len() as u64);
-            if p.used.saturating_add(size) > RESULT_CAP {
+            if p.used.saturating_add(size) > RESULT_CAP
+                || ctx.engine.job_bytes_used().await?.saturating_add(size)
+                    > ctx.engine.job_bytes_cap()
+            {
                 p.cap_hit = true;
                 ctx.finish(id, o.seq, ItemStatus::Skipped, None, Some(CAP_ERROR.into()))
                     .await?;
