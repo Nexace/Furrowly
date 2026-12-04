@@ -236,6 +236,8 @@ pub struct Fetcher {
     /// For [`Fetcher::fetch_bytes`]: same guards, but no transport decoding and a longer
     /// total timeout.
     bytes_client: reqwest::Client,
+    /// The same guard as `client`, but a redirect is returned, not followed.
+    no_redirect_client: reqwest::Client,
     limits: FetchLimits,
 }
 
@@ -264,9 +266,15 @@ impl Fetcher {
                 .timeout(limits.timeout.max(BYTES_TOTAL_TIMEOUT))
                 .read_timeout(limits.timeout),
         )?;
+        let no_redirect_client = build(
+            guarded_builder(&limits)
+                .redirect(redirect::Policy::none())
+                .timeout(limits.timeout),
+        )?;
         Ok(Fetcher {
             client,
             bytes_client,
+            no_redirect_client,
             limits,
         })
     }
@@ -280,6 +288,13 @@ impl Fetcher {
     /// through [`Fetcher::fetch`].
     pub fn client(&self) -> &reqwest::Client {
         &self.client
+    }
+
+    /// A client with the guard of [`Fetcher::client`] (same resolver, same literal-IP caveat)
+    /// that follows no redirects, for requests that carry a body or secret headers: a
+    /// 307/308 would send them on to another host.
+    pub fn no_redirect_client(&self) -> &reqwest::Client {
+        &self.no_redirect_client
     }
 
     /// HTML, XHTML or plain text. PDFs and feeds are rejected as `UnsupportedType`.

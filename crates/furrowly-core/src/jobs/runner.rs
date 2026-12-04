@@ -54,6 +54,8 @@ const BUSY_BACKOFF: Duration = Duration::from_secs(2);
 /// Tries an item gets while the browser is busy before it fails with [`BUSY_ERROR`].
 const BUSY_ATTEMPTS: u32 = 20;
 const BUSY_ERROR: &str = "browser busy";
+/// Most time a shutdown spends delivering webhook events that are still queued.
+const WEBHOOK_DRAIN: Duration = Duration::from_secs(10);
 /// Time one scrape or extraction may take, counted from when it starts.
 const ITEM_TIMEOUT: Duration = Duration::from_secs(180);
 /// Longest an item waits for its host and a slot; past it the lease goes back to the queue.
@@ -329,7 +331,7 @@ impl JobRunner {
         let lock = take_lock(&engine)?;
         // The guarded client is the only SSRF protection for webhook targets.
         let sender = WebhookSender::new(
-            engine.fetcher.client().clone(),
+            engine.fetcher.no_redirect_client().clone(),
             engine.config.api.webhook_allow_local.clone(),
         )
         .map_err(|_| JobsError::Invalid("webhook setup failed".into()))?;
@@ -415,6 +417,8 @@ async fn main_loop(ctx: Arc<Ctx>, notify: Arc<Notify>, _lock: File) {
     for handle in tasks {
         let _ = handle.await;
     }
+    // The jobs are done; give the webhook deliveries still queued a moment to go out.
+    ctx.sender.drain(WEBHOOK_DRAIN).await;
 }
 
 /// Runs one job in its own task so that a panic, or a store error, fails only that job. A

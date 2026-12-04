@@ -1,18 +1,21 @@
 //! Webhook delivery for jobs: Firecrawl-shaped payloads, retried, ordered, SSRF-guarded.
 //!
-//! Targets are user or agent supplied. Every delivery goes through the guarded fetch client,
-//! except to an origin listed in `api.webhook_allow_local`, which uses a separate client that
-//! never follows redirects. Error strings never carry the URL or header values.
+//! Targets are user or agent supplied. Every delivery goes through the guarded fetch client
+//! built without redirects, except to an origin listed in `api.webhook_allow_local`, which uses
+//! a separate client that never follows redirects either: a 3xx is a failed attempt, so the
+//! body and custom headers never go to another host. Error strings never carry the URL or
+//! header values.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
 use crate::fetch::is_allowed_target;
 use crate::store::Store;
@@ -158,10 +161,13 @@ impl WebhookTarget {
     }
 }
 
-/// Sends job events. `guarded` must be the production client from `Fetcher::client()` built with
-/// `allow_private = false`: it is the only SSRF protection for targets outside the allow-list.
+/// Sends job events. `guarded` must be the production client from `Fetcher::no_redirect_client()`
+/// built with `allow_private = false`: it is the only SSRF protection for targets outside the
+/// allow-list, and it must not follow redirects.
 pub struct WebhookSender {
     guarded: reqwest::Client,
+    /// Delivery tasks of the queues started by `spawn_queue`, for `drain`.
+    tasks: Mutex<Vec<JoinHandle<()>>>,
     /// Used only for allow-listed origins; follows no redirects.
     local: reqwest::Client,
     allow: Vec<Url>,
@@ -182,6 +188,7 @@ impl WebhookSender {
             .map_err(|_| WebhookError::Delivery("client setup failed".into()))?;
         Ok(WebhookSender {
             guarded,
+            tasks: Mutex::new(Vec::new()),
             local,
             allow,
             waits: WAITS,
@@ -259,9 +266,9 @@ impl WebhookSender {
                 .await;
             // The response is dropped unread: the body is never needed and may be hostile.
             last = match sent {
-                // The guarded client follows redirects; reqwest turns a redirected POST into a
-                // body-less GET, so a 200 from the new URL is not a delivery.
-                Ok(response) if redirected(&t.url, response.url()) => {
+                // Neither client follows redirects: a 3xx would otherwise carry the body and
+                // custom headers to another host.
+                Ok(response) if response.status().is_redirection() => {
                     WebhookError::Delivery("redirect refused".into())
                 }
                 Ok(response) if response.status().is_success() => return Ok(()),
@@ -301,7 +308,8 @@ impl WebhookSender {
             bytes: AtomicUsize::new(0),
         });
         let task_state = Arc::clone(&state);
-        tokio::spawn(async move {
+        let sender = Arc::clone(&self);
+        let task = tokio::spawn(async move {
             while let Some(q) = rx.recv().await {
                 let sent = self
                     .send_inner(
@@ -335,7 +343,24 @@ impl WebhookSender {
                 .await;
             }
         });
+        let mut tasks = sender.tasks.lock().unwrap_or_else(PoisonError::into_inner);
+        tasks.retain(|t| !t.is_finished());
+        tasks.push(task);
         WebhookQueue { tx, state }
+    }
+
+    /// Waits up to `limit` for the delivery tasks to finish what is queued. A task ends once its
+    /// queue handle is dropped and its events are sent or given up on, so call this after the
+    /// jobs stopped. Returns false when the limit ran out first (the rest is lost).
+    pub async fn drain(&self, limit: Duration) -> bool {
+        let tasks = std::mem::take(&mut *self.tasks.lock().unwrap_or_else(PoisonError::into_inner));
+        tokio::time::timeout(limit, async {
+            for task in tasks {
+                let _ = task.await;
+            }
+        })
+        .await
+        .is_ok()
     }
 }
 
@@ -343,11 +368,6 @@ impl WebhookSender {
 struct Failure {
     error: WebhookError,
     gave_up: bool,
-}
-
-/// True when the response came from a different URL than the one posted to.
-fn redirected(sent: &Url, landed: &Url) -> bool {
-    sent != landed
 }
 
 fn describe(e: &reqwest::Error) -> &'static str {
@@ -437,7 +457,7 @@ mod tests {
     fn guarded() -> reqwest::Client {
         Fetcher::new(FetchLimits::default())
             .unwrap()
-            .client()
+            .no_redirect_client()
             .clone()
     }
 
@@ -908,24 +928,69 @@ mod tests {
         assert!(queue.push(9, WebhookEvent::Page, vec![json!({})], None));
     }
 
-    #[test]
-    fn any_redirect_counts_as_failure() {
-        let u = |s: &str| Url::parse(s).unwrap();
-        assert!(!redirected(
-            &u("https://h.example/a?x=1"),
-            &u("https://h.example/a?x=1")
+    #[tokio::test]
+    async fn guarded_client_returns_a_redirect_instead_of_resending_the_body() {
+        let (first, second) = (MockServer::start().await, MockServer::start().await);
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(307).insert_header("location", second.uri().as_str()),
+            )
+            .mount(&first)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&second)
+            .await;
+        let limits = FetchLimits {
+            allow_private: true,
+            ..FetchLimits::default()
+        };
+        let fetcher = Fetcher::new(limits).unwrap();
+        let post = |client: &reqwest::Client| {
+            client
+                .post(first.uri())
+                .header("x-api-key", "secret")
+                .body("payload")
+                .send()
+        };
+        // The ordinary client follows a 307 and re-posts the body with the custom header.
+        assert!(post(fetcher.client()).await.unwrap().status().is_success());
+        assert_eq!(requests(&second).await, 1);
+        let before = requests(&second).await;
+        let response = post(fetcher.no_redirect_client()).await.unwrap();
+        assert_eq!(response.status().as_u16(), 307);
+        assert_eq!(requests(&second).await, before);
+    }
+
+    #[tokio::test]
+    async fn drain_waits_for_queued_events_up_to_the_limit() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(200)))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(
+            Store::open(&dir.path().join("db.sqlite")).unwrap(),
         ));
-        assert!(redirected(
-            &u("https://h.example/a"),
-            &u("https://h.example/b")
-        ));
-        assert!(redirected(
-            &u("https://h.example/a"),
-            &u("https://other.example/a")
-        ));
-        assert!(redirected(
-            &u("https://h.example/a"),
-            &u("http://h.example/a")
-        ));
+        let s = Arc::new(sender(&[&server.uri()]));
+        let start = |s: &Arc<WebhookSender>| {
+            let queue = Arc::clone(s).spawn_queue(
+                target(&server.uri()),
+                "crawl".into(),
+                "no-such-job".into(),
+                Arc::clone(&store),
+            );
+            for n in 0..3 {
+                assert!(queue.push(n, WebhookEvent::Page, vec![], None));
+            }
+        };
+        // The queue handle is dropped; the task still owes three deliveries.
+        start(&s);
+        assert!(s.drain(Duration::from_secs(5)).await);
+        assert_eq!(requests(&server).await, 3);
+        // Too little time: gives up and says so.
+        start(&s);
+        assert!(!s.drain(Duration::from_millis(50)).await);
     }
 }
