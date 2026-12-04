@@ -480,6 +480,8 @@ pub struct JobStartedDto {
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct JobStatusDto {
+    /// The official SDKs treat a status body without `success: true` as an error.
+    pub success: bool,
     pub status: String,
     pub total: u64,
     pub completed: u64,
@@ -801,6 +803,7 @@ mod tests {
         assert!(started.get("url").is_none());
 
         let status = serde_json::to_value(JobStatusDto {
+            success: true,
             status: "completed".into(),
             credits_used: 3,
             expires_at: Some("2026-01-01T00:00:00Z".into()),

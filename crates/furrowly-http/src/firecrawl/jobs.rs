@@ -371,6 +371,7 @@ pub(crate) async fn status_json(
         .map_err(jobs_fail)?;
     let c = row.counts;
     let dto = JobStatusDto {
+        success: true,
         status: status_word(row.status).into(),
         // Failed items are not part of the job's answer; they are listed under /errors.
         total: u64::from(c.pending + c.running + c.done + c.skipped),

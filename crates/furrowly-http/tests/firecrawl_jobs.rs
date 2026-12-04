@@ -726,3 +726,52 @@ async fn crawl_limits_are_validated() {
         assert_eq!(s, StatusCode::BAD_REQUEST, "{body}: {v}");
     }
 }
+
+/// firecrawl-py 4.59.0 reads `success` from every crawl and batch status body and raises
+/// "Unknown error occurred" when it is missing or false, so a running, a finished and a
+/// cancelled job all carry it. It also needs `status`, numeric `total`, `completed` and
+/// `creditsUsed`, an ISO `expiresAt`, a null or string `next` and a `data` list.
+#[tokio::test]
+async fn crawl_and_batch_status_carry_the_keys_the_official_sdk_reads() {
+    let e = env(true).await;
+    Mock::given(method("GET"))
+        .and(path("/ok"))
+        .respond_with(html(page("Ok", &[])))
+        .mount(&e.site)
+        .await;
+    let (_, crawl) = post(
+        &e,
+        "/v2/crawl",
+        json!({"url": e.url("/ok"), "limit": 1, "sitemap": "skip"}),
+    )
+    .await;
+    let (_, batch) = post(&e, "/v2/batch/scrape", json!({"urls": [e.url("/ok")]})).await;
+    for (family, started) in [("crawl", crawl), ("batch/scrape", batch)] {
+        let uri = format!("/v2/{family}/{}", started["id"].as_str().unwrap());
+        // The very first poll may still be running: the SDK sees this body too.
+        let (_, _, first) = get(&e, &uri).await;
+        assert_eq!(first["success"], true, "{family} running: {first}");
+        let done = wait_status(&e, &uri, "completed").await;
+        assert_eq!(done["success"], true, "{family} completed: {done}");
+        assert!(
+            done["total"].is_u64() && done["completed"].is_u64(),
+            "{done}"
+        );
+        assert!(done["creditsUsed"].is_u64(), "{done}");
+        assert!(done["expiresAt"].as_str().unwrap().ends_with('Z'), "{done}");
+        assert!(done["next"].is_null(), "{done}");
+        assert!(done["data"].is_array(), "{done}");
+    }
+}
+
+#[tokio::test]
+async fn cancelled_job_status_still_carries_success() {
+    let e = env(false).await;
+    let (_, started) = post(&e, "/v2/batch/scrape", json!({"urls": [e.url("/never")]})).await;
+    let uri = format!("/v2/batch/scrape/{}", started["id"].as_str().unwrap());
+    let (s, _, v) = send(&e, "DELETE", &uri, None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (_, _, v) = get(&e, &uri).await;
+    assert_eq!(v["status"], "cancelled", "{v}");
+    assert_eq!(v["success"], true, "{v}");
+}
