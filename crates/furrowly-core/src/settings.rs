@@ -1,0 +1,515 @@
+//! Settings patches applied to a loaded [`Config`], and atomic config save.
+
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+use url::Url;
+
+use crate::config::{CONFIG_FILE, Config, ConfigError, ProviderConfig, config_dir};
+
+/// Storage budget presets offered by the settings UI.
+pub const BUDGET_OPTIONS: [u64; 4] = [500_000_000, 1_000_000_000, 5_000_000_000, 10_000_000_000];
+
+/// A partial settings update; `None` leaves the current value alone.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct SettingsPatch {
+    pub providers: Option<Vec<ProviderPatch>>,
+    pub storage_budget_bytes: Option<u64>,
+    pub crawl_allowlist: Option<Vec<String>>,
+    pub record_history: Option<bool>,
+    pub browsing_integration: Option<bool>,
+    pub http_enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum ProviderPatch {
+    DuckDuckGo,
+    Searxng { base_url: String },
+    Brave { api_key: Option<String> },
+    Tavily { api_key: Option<String> },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SettingsError {
+    #[error("storage budget must be at least 50000000 bytes, got {0}")]
+    InvalidBudget(u64),
+    #[error("provider URL {0:?} must be http or https")]
+    InvalidUrl(String),
+    #[error("at least one search provider is required")]
+    NoProviders,
+    #[error("{0} needs an API key")]
+    MissingKey(&'static str),
+    #[error("invalid domain {0:?}")]
+    InvalidDomain(String),
+}
+
+/// Trim and lowercase a hostname; schemes, paths and empty input are rejected.
+pub fn normalize_domain(s: &str) -> Result<String, SettingsError> {
+    let domain = s.trim().to_ascii_lowercase();
+    if domain.is_empty()
+        || !domain
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        return Err(SettingsError::InvalidDomain(s.to_owned()));
+    }
+    Ok(domain)
+}
+
+impl Config {
+    /// The config file `Config::load(None)` reads.
+    pub fn default_path() -> PathBuf {
+        config_dir().join(CONFIG_FILE)
+    }
+
+    /// Apply a patch to a copy; `crawl_allowlist` is validated, not stored.
+    pub fn apply(&self, patch: &SettingsPatch) -> Result<Config, SettingsError> {
+        let mut config = self.clone();
+        if let Some(providers) = &patch.providers {
+            if providers.is_empty() {
+                return Err(SettingsError::NoProviders);
+            }
+            let mut stored = Vec::with_capacity(providers.len());
+            for provider in providers {
+                stored.push(match provider {
+                    ProviderPatch::DuckDuckGo => ProviderConfig::DuckDuckGo,
+                    ProviderPatch::Searxng { base_url } => {
+                        let url = Url::parse(base_url)
+                            .map_err(|_| SettingsError::InvalidUrl(base_url.clone()))?;
+                        if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+                            return Err(SettingsError::InvalidUrl(base_url.clone()));
+                        }
+                        ProviderConfig::Searxng {
+                            base_url: base_url.clone(),
+                        }
+                    }
+                    ProviderPatch::Brave { api_key } => ProviderConfig::Brave {
+                        api_key: match api_key {
+                            Some(key) => key.clone(),
+                            None => self
+                                .providers
+                                .iter()
+                                .find_map(|provider| match provider {
+                                    ProviderConfig::Brave { api_key } => Some(api_key.clone()),
+                                    _ => None,
+                                })
+                                .ok_or(SettingsError::MissingKey("brave"))?,
+                        },
+                    },
+                    ProviderPatch::Tavily { api_key } => ProviderConfig::Tavily {
+                        api_key: match api_key {
+                            Some(key) => key.clone(),
+                            None => self
+                                .providers
+                                .iter()
+                                .find_map(|provider| match provider {
+                                    ProviderConfig::Tavily { api_key } => Some(api_key.clone()),
+                                    _ => None,
+                                })
+                                .ok_or(SettingsError::MissingKey("tavily"))?,
+                        },
+                    },
+                });
+            }
+            stored.sort_by_key(provider_rank);
+            stored.dedup_by(|a, b| provider_rank(a) == provider_rank(b));
+            config.providers = stored;
+        }
+        if let Some(bytes) = patch.storage_budget_bytes {
+            if bytes < 50_000_000 {
+                return Err(SettingsError::InvalidBudget(bytes));
+            }
+            config.storage_budget_bytes = bytes;
+        }
+        if let Some(allowlist) = &patch.crawl_allowlist {
+            for domain in allowlist {
+                normalize_domain(domain)?;
+            }
+        }
+        if let Some(record_history) = patch.record_history {
+            config.record_history = record_history;
+        }
+        if let Some(browsing_integration) = patch.browsing_integration {
+            config.browsing_integration = browsing_integration;
+        }
+        if let Some(http_enabled) = patch.http_enabled {
+            config.http_enabled = http_enabled;
+        }
+        Ok(config)
+    }
+
+    /// Persist only the settings-managed top-level keys; every other key in
+    /// the existing file is kept.
+    pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
+        let mut table = match std::fs::read_to_string(path) {
+            Ok(text) => {
+                toml::from_str::<toml::Table>(&text).map_err(|source| ConfigError::Parse {
+                    path: path.to_path_buf(),
+                    source,
+                })?
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => toml::Table::new(),
+            Err(source) => {
+                return Err(ConfigError::Read {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        };
+        let providers = self.providers.iter().map(provider_value).collect();
+        let _ = table.insert("providers".to_owned(), toml::Value::Array(providers));
+        let budget = i64::try_from(self.storage_budget_bytes).map_err(|_| {
+            ConfigError::Invalid(format!(
+                "storage_budget_bytes {} is too large to save",
+                self.storage_budget_bytes
+            ))
+        })?;
+        let _ = table.insert(
+            "storage_budget_bytes".to_owned(),
+            toml::Value::Integer(budget),
+        );
+        let _ = table.insert(
+            "record_history".to_owned(),
+            toml::Value::Boolean(self.record_history),
+        );
+        let _ = table.insert(
+            "browsing_integration".to_owned(),
+            toml::Value::Boolean(self.browsing_integration),
+        );
+        let _ = table.insert(
+            "http_enabled".to_owned(),
+            toml::Value::Boolean(self.http_enabled),
+        );
+        let text = toml::to_string_pretty(&table)
+            .map_err(|error| ConfigError::Invalid(format!("failed to encode config: {error}")))?;
+        write_atomic(path, text.as_bytes())
+    }
+}
+
+fn provider_rank(provider: &ProviderConfig) -> u8 {
+    match provider {
+        ProviderConfig::Searxng { .. } => 0,
+        ProviderConfig::Brave { .. } => 1,
+        ProviderConfig::Tavily { .. } => 2,
+        ProviderConfig::DuckDuckGo => 3,
+    }
+}
+
+fn provider_value(provider: &ProviderConfig) -> toml::Value {
+    let text = |s: &str| toml::Value::String(s.to_owned());
+    let mut table = toml::Table::new();
+    match provider {
+        ProviderConfig::DuckDuckGo => {
+            let _ = table.insert("type".to_owned(), text("duckduckgo"));
+        }
+        ProviderConfig::Searxng { base_url } => {
+            let _ = table.insert("type".to_owned(), text("searxng"));
+            let _ = table.insert("base_url".to_owned(), text(base_url));
+        }
+        ProviderConfig::Brave { api_key } => {
+            let _ = table.insert("type".to_owned(), text("brave"));
+            let _ = table.insert("api_key".to_owned(), text(api_key));
+        }
+        ProviderConfig::Tavily { api_key } => {
+            let _ = table.insert("type".to_owned(), text("tavily"));
+            let _ = table.insert("api_key".to_owned(), text(api_key));
+        }
+    }
+    toml::Value::Table(table)
+}
+
+/// Write `bytes` to `<path>.tmp`, fsync, then rename over `path`.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent).map_err(|source| ConfigError::Write {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let outcome = (|| {
+        write_tmp(&tmp, bytes)?;
+        #[cfg(windows)]
+        if path.exists() {
+            std::fs::remove_file(path)?;
+        }
+        std::fs::rename(&tmp, path)
+    })();
+    if outcome.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    outcome.map_err(|source| ConfigError::Write {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+fn write_tmp(tmp: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(tmp)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Config, ProviderConfig};
+    use std::path::PathBuf;
+
+    fn write_config(path: &std::path::Path, contents: &str) {
+        std::fs::write(path, contents).unwrap();
+    }
+
+    #[test]
+    fn new_defaults() {
+        let c = Config::default();
+        assert!(c.record_history);
+        assert!(!c.browsing_integration);
+        assert!(c.http_enabled);
+    }
+
+    #[test]
+    fn providers_are_ordered_searxng_brave_tavily_ddg() {
+        let patch = SettingsPatch {
+            providers: Some(vec![
+                ProviderPatch::DuckDuckGo,
+                ProviderPatch::Tavily {
+                    api_key: Some("t".into()),
+                },
+                ProviderPatch::Brave {
+                    api_key: Some("b".into()),
+                },
+                ProviderPatch::Searxng {
+                    base_url: "http://localhost:8888".into(),
+                },
+            ]),
+            ..SettingsPatch::default()
+        };
+        let got = Config::default().apply(&patch).unwrap();
+        assert_eq!(
+            got.providers,
+            vec![
+                ProviderConfig::Searxng {
+                    base_url: "http://localhost:8888".into()
+                },
+                ProviderConfig::Brave {
+                    api_key: "b".into()
+                },
+                ProviderConfig::Tavily {
+                    api_key: "t".into()
+                },
+                ProviderConfig::DuckDuckGo,
+            ]
+        );
+    }
+
+    #[test]
+    fn brave_without_key_keeps_existing_key() {
+        let base = Config {
+            providers: vec![ProviderConfig::Brave {
+                api_key: "k1".into(),
+            }],
+            ..Config::default()
+        };
+        let patch = SettingsPatch {
+            providers: Some(vec![ProviderPatch::Brave { api_key: None }]),
+            ..SettingsPatch::default()
+        };
+        assert_eq!(
+            base.apply(&patch).unwrap().providers,
+            vec![ProviderConfig::Brave {
+                api_key: "k1".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn brave_without_any_key_errors() {
+        let patch = SettingsPatch {
+            providers: Some(vec![ProviderPatch::Brave { api_key: None }]),
+            ..SettingsPatch::default()
+        };
+        assert!(matches!(
+            Config::default().apply(&patch),
+            Err(SettingsError::MissingKey("brave"))
+        ));
+    }
+
+    #[test]
+    fn budget_below_50mb_rejected() {
+        let patch = SettingsPatch {
+            storage_budget_bytes: Some(49_999_999),
+            ..SettingsPatch::default()
+        };
+        assert!(matches!(
+            Config::default().apply(&patch),
+            Err(SettingsError::InvalidBudget(49_999_999))
+        ));
+        let ok = SettingsPatch {
+            storage_budget_bytes: Some(50_000_000),
+            ..SettingsPatch::default()
+        };
+        assert_eq!(
+            Config::default().apply(&ok).unwrap().storage_budget_bytes,
+            50_000_000
+        );
+    }
+
+    #[test]
+    fn searxng_url_must_be_http() {
+        let patch = SettingsPatch {
+            providers: Some(vec![ProviderPatch::Searxng {
+                base_url: "ftp://x".into(),
+            }]),
+            ..SettingsPatch::default()
+        };
+        assert!(matches!(
+            Config::default().apply(&patch),
+            Err(SettingsError::InvalidUrl(_))
+        ));
+        let ok = SettingsPatch {
+            providers: Some(vec![ProviderPatch::Searxng {
+                base_url: "https://search.example".into(),
+            }]),
+            ..SettingsPatch::default()
+        };
+        assert!(Config::default().apply(&ok).is_ok());
+    }
+
+    #[test]
+    fn empty_providers_rejected() {
+        let patch = SettingsPatch {
+            providers: Some(Vec::new()),
+            ..SettingsPatch::default()
+        };
+        assert!(matches!(
+            Config::default().apply(&patch),
+            Err(SettingsError::NoProviders)
+        ));
+    }
+
+    #[test]
+    fn allowlist_normalized() {
+        assert_eq!(normalize_domain(" Docs.RS ").unwrap(), "docs.rs");
+        assert!(matches!(
+            normalize_domain("https://a.com/x"),
+            Err(SettingsError::InvalidDomain(_))
+        ));
+        assert!(matches!(
+            normalize_domain(""),
+            Err(SettingsError::InvalidDomain(_))
+        ));
+        assert!(matches!(
+            normalize_domain("a.com/path"),
+            Err(SettingsError::InvalidDomain(_))
+        ));
+    }
+
+    #[test]
+    fn save_then_load_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("furrowly.toml");
+        let config = Config {
+            providers: vec![
+                ProviderConfig::Searxng {
+                    base_url: "http://localhost:8888".into(),
+                },
+                ProviderConfig::Brave {
+                    api_key: "b".into(),
+                },
+                ProviderConfig::Tavily {
+                    api_key: "t".into(),
+                },
+                ProviderConfig::DuckDuckGo,
+            ],
+            storage_budget_bytes: 5_000_000_000,
+            record_history: false,
+            browsing_integration: true,
+            http_enabled: false,
+            ..Config::default()
+        };
+        config.save(&path).unwrap();
+        let loaded = Config::load(Some(&path)).unwrap();
+        assert_eq!(loaded.providers, config.providers);
+        assert_eq!(loaded.storage_budget_bytes, config.storage_budget_bytes);
+        assert_eq!(loaded.record_history, config.record_history);
+        assert_eq!(loaded.browsing_integration, config.browsing_integration);
+        assert_eq!(loaded.http_enabled, config.http_enabled);
+    }
+
+    #[test]
+    fn save_keeps_unmanaged_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path: PathBuf = dir.path().join("furrowly.toml");
+        write_config(
+            &path,
+            "[crawl]\nconcurrency = 2\n\n[api]\nport = 8080\n\nunknown_setting = \"keep\"\n",
+        );
+        let config = Config {
+            http_enabled: false,
+            ..Config::default()
+        };
+        config.save(&path).unwrap();
+        let loaded = Config::load(Some(&path)).unwrap();
+        assert_eq!(loaded.crawl.concurrency, 2);
+        assert_eq!(loaded.api.port, 8080);
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("unknown_setting")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_file_is_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("furrowly.toml");
+        Config::default().save(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn save_is_atomic() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("furrowly.toml");
+        write_config(
+            &path,
+            "storage_budget_bytes = 500000000\n[crawl]\nconcurrency = 2\n",
+        );
+        let config = Config {
+            storage_budget_bytes: 1_000_000_000,
+            ..Config::default()
+        };
+        config.save(&path).unwrap();
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let name = entry.unwrap().file_name();
+            assert!(!name.to_string_lossy().ends_with(".tmp"), "{name:?}");
+        }
+        let loaded = Config::load(Some(&path)).unwrap();
+        assert_eq!(loaded.storage_budget_bytes, 1_000_000_000);
+        assert_eq!(loaded.crawl.concurrency, 2);
+    }
+}

@@ -14,7 +14,7 @@ const ORGANIZATION: &str = "furrowly";
 const APPLICATION: &str = "furrowly";
 const DATA_DIR_ENV: &str = "FURROWLY_DATA_DIR";
 const CONFIG_DIR_ENV: &str = "FURROWLY_CONFIG_DIR";
-const CONFIG_FILE: &str = "furrowly.toml";
+pub(crate) const CONFIG_FILE: &str = "furrowly.toml";
 
 /// A search provider the chain may use, in configured order.
 #[derive(Clone, PartialEq, Deserialize)]
@@ -56,6 +56,12 @@ pub struct Config {
     pub storage_budget_bytes: u64,
     pub providers: Vec<ProviderConfig>,
     pub ddg_min_interval_secs: u64,
+    #[serde(default = "default_true")]
+    pub record_history: bool,
+    #[serde(default)]
+    pub browsing_integration: bool,
+    #[serde(default = "default_true")]
+    pub http_enabled: bool,
     pub crawl: CrawlConfig,
     pub resources: ResourceConfig,
     pub imports: ImportConfig,
@@ -74,6 +80,9 @@ impl Default for Config {
             storage_budget_bytes: 500_000_000,
             providers: vec![ProviderConfig::DuckDuckGo],
             ddg_min_interval_secs: 2,
+            record_history: true,
+            browsing_integration: false,
+            http_enabled: true,
             crawl: CrawlConfig::default(),
             resources: ResourceConfig::default(),
             imports: ImportConfig::default(),
@@ -389,6 +398,12 @@ pub enum ConfigError {
         #[source]
         source: toml::de::Error,
     },
+    #[error("failed to write config file {path}: {source}")]
+    Write {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("invalid size {0:?}: expected bytes or a number with KB, MB or GB")]
     InvalidSize(String),
     #[error("invalid configuration: {0}")]
@@ -430,6 +445,10 @@ where
         SizeValue::Bytes(bytes) => Ok(bytes),
         SizeValue::Text(text) => parse_size(&text).map_err(serde::de::Error::custom),
     }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn project_dirs() -> Option<ProjectDirs> {

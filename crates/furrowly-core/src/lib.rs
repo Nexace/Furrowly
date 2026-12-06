@@ -32,6 +32,7 @@ pub mod schedule;
 mod schema;
 pub mod scrape;
 pub mod secrets;
+pub mod settings;
 pub mod snapshots;
 pub mod store;
 pub mod structured;
