@@ -1,0 +1,66 @@
+name: Furrowly
+options:
+  deploymentTarget:
+    macOS: "14.0"
+packages:
+  FurrowlyKit:
+    path: FurrowlyKit
+targets:
+  Furrowly:
+    type: application
+    platform: macOS
+    sources:
+      - path: Furrowly
+        excludes:
+          - Info.plist
+          - LaunchAgents/**
+      - path: Furrowly/LaunchAgents
+        buildPhase: none
+    dependencies:
+      - package: FurrowlyKit
+        product: FurrowlyKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.furrowly.app
+        PRODUCT_NAME: Furrowly
+        # The core is Contents/MacOS/furrowly; a case-insensitive volume would collide with a
+        # main executable named Furrowly, so the app's executable gets its own name.
+        EXECUTABLE_NAME: FurrowlyApp
+        INFOPLIST_FILE: Furrowly/Info.plist
+        GENERATE_INFOPLIST_FILE: "NO"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ENABLE_HARDENED_RUNTIME: "YES"
+        ENABLE_APP_SANDBOX: "NO"
+        SWIFT_VERSION: "6.0"
+        SWIFT_STRICT_CONCURRENCY: complete
+        MACOSX_DEPLOYMENT_TARGET: "14.0"
+    preBuildScripts:
+      - name: Build core
+        basedOnDependencyAnalysis: false
+        script: /bin/bash "$SRCROOT/scripts/build-core.sh"
+    postBuildScripts:
+      - name: Bundle core and LaunchAgent
+        basedOnDependencyAnalysis: false
+        script: |
+          set -euo pipefail
+          if [ -n "${FURROWLY_CORE_BINARY:-}" ]; then
+            core="$FURROWLY_CORE_BINARY"
+          else
+            repo="$(git -C "$SRCROOT" rev-parse --show-toplevel 2>/dev/null)" || repo="$(cd "$SRCROOT/../.." && pwd)"
+            profile=debug
+            if [ "${CONFIGURATION:-Debug}" = "Release" ]; then profile=release; fi
+            core="$repo/target/$profile/furrowly"
+          fi
+          [ -x "$core" ] || { echo "error: core binary not found at $core (set FURROWLY_CORE_BINARY)" >&2; exit 1; }
+          mkdir -p "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Library/LaunchAgents"
+          cp "$core" "$TARGET_BUILD_DIR/$EXECUTABLE_FOLDER_PATH/furrowly"
+          cp "$SRCROOT/Furrowly/LaunchAgents/dev.furrowly.core.plist" "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Library/LaunchAgents/"
+schemes:
+  Furrowly:
+    build:
+      targets:
+        Furrowly: all
+    run:
+      config: Debug
+    archive:
+      config: Release
