@@ -386,3 +386,88 @@ fn http_disabled_binds_nothing() {
     wait_ready(&mut core);
     assert_eq!(http_get(port, "/api/v1/ping", None), None);
 }
+
+/// A site on loopback whose pages answer after `delay` (robots.txt at once, 404).
+fn slow_site(delay: Duration) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            std::thread::spawn(move || {
+                let mut head = [0u8; 2048];
+                let n = stream.read(&mut head).unwrap_or(0);
+                let head = String::from_utf8_lossy(&head[..n]);
+                let reply = if head.starts_with("GET /robots.txt") {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_owned()
+                } else {
+                    sleep(delay);
+                    let body = "<html><head><title>Slow</title></head><body><p>A slow page.</p></body></html>";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                stream.write_all(reply.as_bytes()).ok();
+            });
+        }
+    });
+    port
+}
+
+fn http_post(port: u16, path: &str, token: &str, body: &Value) -> String {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let body = body.to_string();
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+    reply
+}
+
+#[test]
+fn a_running_job_keeps_the_core_up() {
+    let site = slow_site(Duration::from_secs(3));
+    let dir = tempfile::tempdir().unwrap();
+    let child = command(&dir)
+        .env("FURROWLY_SERVE_IDLE_SECS", "1")
+        .env("FURROWLY_TEST_ALLOW_PRIVATE", "1")
+        .arg("serve")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn furrowly serve");
+    let mut core = Core { child, dir };
+    wait_ready(&mut core);
+    let port = http_port(&core.dir);
+    let token = {
+        let mut client = hello(&core.sock()).expect("hello");
+        rpc(&mut client, 2, "http.token", json!({}))["result"]["token"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let reply = http_post(
+        port,
+        "/v2/batch/scrape",
+        &token,
+        &json!({"urls": [format!("http://127.0.0.1:{site}/slow")]}),
+    );
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    sleep(Duration::from_millis(2500));
+    assert!(
+        core.child.try_wait().unwrap().is_none(),
+        "a running job keeps the core up past the idle timeout"
+    );
+    let status = core
+        .wait_exit(Duration::from_secs(20))
+        .expect("idle exit once the job is done");
+    assert!(status.success(), "{status}");
+}

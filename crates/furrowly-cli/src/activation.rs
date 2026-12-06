@@ -21,6 +21,10 @@ pub fn take() -> Option<TcpListener> {
         pid.as_deref(),
         fds.as_deref(),
         unix::adopt,
+        // SAFETY: systemd passed these descriptors to this process; nothing else uses them.
+        |fd| unsafe {
+            libc::close(fd);
+        },
     )
 }
 
@@ -34,23 +38,33 @@ pub fn take() -> Option<TcpListener> {
     None
 }
 
-/// systemd's protocol: when `LISTEN_PID` is this process and `LISTEN_FDS` is at least 1, the
-/// first passed descriptor is 3. `adopt` inspects it and returns the listener if usable.
+/// systemd's protocol: when `LISTEN_PID` is this process, `LISTEN_FDS` descriptors start at 3.
+/// `adopt` inspects 3 and returns the listener if usable; `close` gets every passed descriptor
+/// not adopted (3 itself when refused), so none leaks into children.
 #[cfg(any(target_os = "linux", test))]
 fn systemd_listener<T>(
     pid: u32,
     listen_pid: Option<&str>,
     listen_fds: Option<&str>,
     adopt: impl FnOnce(i32) -> Option<T>,
+    mut close: impl FnMut(i32),
 ) -> Option<T> {
     const FIRST_FD: i32 = 3;
+    // A bogus count must not make us close unrelated descriptors forever.
+    const MAX_FDS: i32 = 64;
     let for_us = listen_pid?.trim().parse::<u32>().ok()? == pid;
-    let count = listen_fds?.trim().parse::<u32>().ok()?;
-    if for_us && count >= 1 {
-        adopt(FIRST_FD)
-    } else {
-        None
+    let count = listen_fds?.trim().parse::<i32>().ok()?.min(MAX_FDS);
+    if !for_us || count < 1 {
+        return None;
     }
+    let taken = adopt(FIRST_FD);
+    let first_unused = if taken.is_some() {
+        FIRST_FD + 1
+    } else {
+        FIRST_FD
+    };
+    (first_unused..FIRST_FD + count).for_each(&mut close);
+    taken
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -155,19 +169,58 @@ mod tests {
     #[test]
     fn systemd_fd_needs_our_pid_and_a_count() {
         let take = |fd: i32| Some(fd);
-        assert_eq!(systemd_listener(42, Some("42"), Some("1"), take), Some(3));
-        assert_eq!(systemd_listener(42, Some(" 42 "), Some("2"), take), Some(3));
-        assert_eq!(systemd_listener(42, Some("41"), Some("1"), take), None);
-        assert_eq!(systemd_listener(42, Some("42"), Some("0"), take), None);
-        assert_eq!(systemd_listener(42, None, Some("1"), take), None);
-        assert_eq!(systemd_listener(42, Some("42"), None, take), None);
-        assert_eq!(systemd_listener(42, Some("x"), Some("1"), take), None);
-        assert_eq!(systemd_listener(42, Some("42"), Some("-1"), take), None);
-        // The inspector refuses the descriptor (not a loopback TCP listener).
+        let keep = |fd: i32| panic!("closed {fd}");
         assert_eq!(
-            systemd_listener(42, Some("42"), Some("1"), |_| None::<i32>),
-            None
+            systemd_listener(42, Some("42"), Some("1"), take, keep),
+            Some(3)
         );
+        assert_eq!(
+            systemd_listener(42, Some(" 42 "), Some("1"), take, keep),
+            Some(3)
+        );
+        for (pid, fds) in [
+            (Some("41"), Some("1")),
+            (Some("42"), Some("0")),
+            (None, Some("1")),
+            (Some("42"), None),
+            (Some("x"), Some("1")),
+            (Some("42"), Some("-1")),
+        ] {
+            assert_eq!(
+                systemd_listener(42, pid, fds, take, keep),
+                None,
+                "{pid:?} {fds:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn systemd_closes_every_descriptor_it_does_not_serve() {
+        let mut closed = Vec::new();
+        let got = systemd_listener(7, Some("7"), Some("3"), Some, |fd| closed.push(fd));
+        assert_eq!(got, Some(3));
+        assert_eq!(closed, [4, 5]);
+
+        let mut closed = Vec::new();
+        let got = systemd_listener(
+            7,
+            Some("7"),
+            Some("2"),
+            |_| None::<i32>,
+            |fd| closed.push(fd),
+        );
+        assert_eq!(got, None);
+        assert_eq!(closed, [3, 4], "a refused listener is closed too");
+
+        let mut closed = Vec::new();
+        systemd_listener(
+            7,
+            Some("7"),
+            Some("100000"),
+            |_| None::<i32>,
+            |fd| closed.push(fd),
+        );
+        assert_eq!(closed.len(), 64, "the count is capped");
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -176,8 +229,15 @@ mod tests {
         use std::os::fd::{AsRawFd, IntoRawFd};
         let good = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = good.local_addr().unwrap();
-        let taken = super::unix::adopt(good.into_raw_fd()).expect("a loopback listener");
+        let fd = good.into_raw_fd();
+        // As inherited: a passed descriptor has no close-on-exec flag.
+        // SAFETY: plain fcntl on a descriptor this test owns.
+        unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
+        let taken = super::unix::adopt(fd).expect("a loopback listener");
         assert_eq!(taken.local_addr().unwrap(), addr);
+        // SAFETY: as above.
+        let flags = unsafe { libc::fcntl(taken.as_raw_fd(), libc::F_GETFD) };
+        assert_ne!(flags & libc::FD_CLOEXEC, 0, "close-on-exec set");
 
         let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         assert!(super::unix::adopt(udp.as_raw_fd()).is_none());
@@ -185,6 +245,11 @@ mod tests {
         assert!(
             super::unix::adopt(stream.as_raw_fd()).is_none(),
             "connected, not listening"
+        );
+        let wildcard = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        assert!(
+            super::unix::adopt(wildcard.as_raw_fd()).is_none(),
+            "0.0.0.0 refused"
         );
         if let Ok(v6) = std::net::TcpListener::bind("[::1]:0") {
             assert!(super::unix::adopt(v6.as_raw_fd()).is_none());

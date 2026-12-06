@@ -90,6 +90,7 @@ async fn json(resp: Response<Body>) -> serde_json::Value {
 
 fn assert_security_headers(resp: &Response<Body>) {
     let h = resp.headers();
+    assert_eq!(h["content-security-policy"], furrowly_http::CSP);
     assert_eq!(h["x-content-type-options"], "nosniff");
     assert_eq!(h["cache-control"], "no-store");
     assert_eq!(h["referrer-policy"], "no-referrer");

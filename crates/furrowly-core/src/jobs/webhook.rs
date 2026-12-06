@@ -349,6 +349,15 @@ impl WebhookSender {
         WebhookQueue { tx, state }
     }
 
+    /// True while a delivery task still runs (events queued or being retried).
+    pub fn delivering(&self) -> bool {
+        self.tasks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|t| !t.is_finished())
+    }
+
     /// Waits up to `limit` for the delivery tasks to finish what is queued. A task ends once its
     /// queue handle is dropped and its events are sent or given up on, so call this after the
     /// jobs stopped. Returns false when the limit ran out first (the rest is lost).

@@ -21,7 +21,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const PORT: u16 = 47615;
@@ -453,24 +453,59 @@ async fn security_headers_present() {
     assert_eq!(h["referrer-policy"], "no-referrer");
     assert_eq!(h["cache-control"], "no-store");
     assert_eq!(h["x-frame-options"], "DENY");
+    // Not only HTML: JSON, XML and plain-text errors carry the CSP too.
+    for r in [
+        empty(req("GET", "/api/v1/tools")),
+        empty(authed("GET", "/api/v1/ping")),
+        empty(req("GET", "/read")),
+    ] {
+        let resp = send(&app, r).await;
+        assert_eq!(resp.headers()["content-security-policy"], CSP);
+        assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
+    }
 }
 
+/// Cache and settings management stays on the local IPC: no tool, so no HTTP route, does it.
 #[tokio::test]
 async fn management_actions_are_not_served() {
+    const MANAGEMENT: [&str; 6] = ["settings", "clear", "reset", "rotate", "token", "history"];
+    let names: Vec<String> = furrowly_core::tools::tool_specs()
+        .into_iter()
+        .map(|spec| spec.name.to_string())
+        .collect();
+    assert!(!names.is_empty());
+    for name in &names {
+        assert!(
+            !MANAGEMENT.iter().any(|word| name.contains(word)),
+            "management tool exposed: {name}"
+        );
+    }
     let (st, _d) = state_with(PORT, true, false).await;
     let app = router(st);
-    for (m, p) in [
-        ("POST", "/api/v1/index/clear"),
-        ("POST", "/api/v1/settings"),
-        ("POST", "/api/v1/feedback/reset"),
-        ("POST", "/api/v1/history/clear"),
-        ("POST", "/api/v1/token/rotate"),
-        ("POST", "/api/v1/tools/settings_update"),
+    let listed = json(send(&app, empty(authed("GET", "/api/v1/tools"))).await).await;
+    let listed: Vec<&str> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed, names.iter().map(String::as_str).collect::<Vec<_>>());
+    for name in [
+        "settings_update",
+        "index_clear",
+        "feedback_reset",
+        "history_clear",
+        "token_rotate",
+        "http_rotate_token",
     ] {
+        let r = json_body(
+            authed("POST", &format!("/api/v1/tools/{name}")),
+            serde_json::json!({}),
+        );
         assert_eq!(
-            send(&app, empty(authed(m, p))).await.status(),
+            send(&app, r).await.status(),
             StatusCode::NOT_FOUND,
-            "{p}"
+            "{name}"
         );
     }
 }
@@ -538,6 +573,15 @@ async fn refuses_a_listener_off_loopback_or_port() {
             .await
             .is_err()
     );
+    let wildcard = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let port = wildcard.local_addr().unwrap().port();
+    let (st, _d) = state_with(port, false, false).await;
+    assert!(
+        serve_listener(st, wildcard, CancellationToken::new())
+            .await
+            .is_err(),
+        "0.0.0.0 refused"
+    );
     if let Ok(v6) = std::net::TcpListener::bind("[::1]:0") {
         let port = v6.local_addr().unwrap().port();
         let (st, _d) = state_with(port, false, false).await;
@@ -546,5 +590,138 @@ async fn refuses_a_listener_off_loopback_or_port() {
                 .await
                 .is_err()
         );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn hook_finishes_on_timeout_and_on_drop() {
+    let (mut st, _d) = state_with(PORT, false, false).await;
+    let counter = Arc::new(Counter::default());
+    st.hook = Some(counter.clone());
+    let slow = Router::new().route(
+        "/slow",
+        get(|| async {
+            tokio::time::sleep(Duration::from_secs(200)).await;
+            "late"
+        }),
+    );
+    let app = router_with(st, slow);
+    let resp = send(&app, empty(authed("GET", "/slow"))).await;
+    assert_eq!(resp.status(), StatusCode::REQUEST_TIMEOUT);
+    assert_eq!(counter.finished.load(Ordering::SeqCst), 1, "timed out");
+    let dropped = tokio::time::timeout(
+        Duration::from_secs(1),
+        send(&app, empty(authed("GET", "/slow"))),
+    )
+    .await;
+    assert!(dropped.is_err());
+    assert_eq!(counter.started.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        counter.finished.load(Ordering::SeqCst),
+        2,
+        "dropped mid-request"
+    );
+}
+
+/// A site whose `/p…` pages answer after 10 s.
+async fn slow_site() -> MockServer {
+    let site = MockServer::start().await;
+    // robots.txt matches nothing: an immediate 404 (allowed).
+    Mock::given(method("GET"))
+        .and(path_regex("^/p"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_secs(10))
+                .set_body_raw(
+                    b"<html><head><title>S</title></head><body><p>Slow.</p></body></html>".to_vec(),
+                    "text/html",
+                ),
+        )
+        .mount(&site)
+        .await;
+    site
+}
+
+async fn page_hits(site: &MockServer) -> usize {
+    site.received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| r.url.path().starts_with("/p"))
+        .count()
+}
+
+fn visit_req(url: String) -> Request<Body> {
+    json_body(
+        authed("POST", "/api/v1/visit"),
+        serde_json::json!({"url": url}),
+    )
+}
+
+#[tokio::test]
+async fn visits_are_bounded() {
+    let site = slow_site().await;
+    let (st, _d) = state_with(PORT, true, true).await;
+    let app = router(st);
+    let mut codes = Vec::new();
+    for i in 0..10 {
+        codes.push(
+            send(&app, visit_req(format!("{}/p{i}", site.uri())))
+                .await
+                .status(),
+        );
+    }
+    let accepted = codes.iter().filter(|c| **c == StatusCode::ACCEPTED).count();
+    let refused = codes
+        .iter()
+        .filter(|c| **c == StatusCode::TOO_MANY_REQUESTS)
+        .count();
+    assert_eq!((accepted, refused), (4, 6), "{codes:?}");
+    let resp = send(&app, visit_req(format!("{}/p99", site.uri()))).await;
+    assert_eq!(
+        json(resp).await,
+        serde_json::json!({"error": "too many pending visits"})
+    );
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        page_hits(&site).await,
+        4,
+        "exactly the 4 accepted visits fetch"
+    );
+}
+
+#[tokio::test]
+async fn a_pending_visit_is_coalesced() {
+    let site = slow_site().await;
+    let (st, _d) = state_with(PORT, true, true).await;
+    let app = router(st);
+    for _ in 0..6 {
+        let resp = send(&app, visit_req(format!("{}/p1", site.uri()))).await;
+        assert_eq!(resp.status(), StatusCode::ACCEPTED, "no 429 for one URL");
+    }
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(page_hits(&site).await, 1, "fetched once");
+}
+
+#[tokio::test]
+async fn shutdown_cancels_pending_visits() {
+    let site = slow_site().await;
+    let (mut st, _d) = state_with(PORT, true, true).await;
+    let counter = Arc::new(Counter::default());
+    st.hook = Some(counter.clone());
+    let app = router(st);
+    let resp = send(&app, visit_req(format!("{}/p1", site.uri()))).await;
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    // The request is done; the visit task still counts as busy.
+    assert_eq!(counter.started.load(Ordering::SeqCst), 2);
+    assert_eq!(counter.finished.load(Ordering::SeqCst), 1);
+    drop(app); // what the server does once it has shut down
+    let end = tokio::time::Instant::now() + Duration::from_secs(3);
+    while counter.finished.load(Ordering::SeqCst) < 2 {
+        assert!(
+            tokio::time::Instant::now() < end,
+            "the visit was not cancelled"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }

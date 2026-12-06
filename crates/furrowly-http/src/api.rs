@@ -4,6 +4,9 @@
 //! body limit. Errors are `{"error": …}` with fixed or `EngineError::public_message` text.
 //! Nothing here changes settings or clears data: cache management stays on the local IPC.
 
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, PoisonError};
+
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
@@ -16,17 +19,62 @@ use furrowly_core::engine::IndexOutcome as CoreOutcome;
 use furrowly_core::urlnorm::canonicalize;
 use serde::Deserialize;
 use serde_json::json;
+use tokio::sync::Semaphore;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::firecrawl::v2::{Fail, engine_fail};
-use crate::{ApiState, Family, SMALL_BODY_LIMIT, error_response};
+use crate::{ApiState, Busy, Family, SMALL_BODY_LIMIT, error_response};
 
 /// Longest skip reason passed back.
 const MAX_REASON: usize = 200;
+/// Visits indexed at once; more are refused with 429 until one finishes.
+pub const MAX_PENDING_VISITS: usize = 4;
+
+/// Background visit indexing for one router: a bounded number of tasks, one per URL, all
+/// cancelled once the router (every clone the server holds) is dropped, i.e. on shutdown.
+struct Visits {
+    permits: Arc<Semaphore>,
+    pending: Arc<Mutex<HashSet<String>>>,
+    stop: CancellationToken,
+    _cancel_on_drop: DropGuard,
+}
+
+impl Visits {
+    fn new() -> Visits {
+        let stop = CancellationToken::new();
+        Visits {
+            permits: Arc::new(Semaphore::new(MAX_PENDING_VISITS)),
+            pending: Arc::new(Mutex::new(HashSet::new())),
+            _cancel_on_drop: stop.clone().drop_guard(),
+            stop,
+        }
+    }
+}
+
+/// Removes a URL from the pending set when its task ends, however it ends.
+struct Pending(Arc<Mutex<HashSet<String>>>, String);
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.1);
+    }
+}
 
 pub fn routes() -> Router<ApiState> {
+    let visits = Arc::new(Visits::new());
     Router::new()
         .route("/api/v1/index", post(index))
-        .route("/api/v1/visit", post(visit))
+        .route(
+            "/api/v1/visit",
+            post(
+                move |st: State<ApiState>, body: Result<Bytes, BytesRejection>| {
+                    visit(st, Arc::clone(&visits), body)
+                },
+            ),
+        )
         .layer(DefaultBodyLimit::max(SMALL_BODY_LIMIT))
 }
 
@@ -71,7 +119,12 @@ async fn index(State(st): State<ApiState>, body: Result<Bytes, BytesRejection>) 
 
 /// A page the user opened in the browser: indexed in the background, answered at once.
 /// The engine's URL and fetch policy (no private or loopback targets) applies as for any index.
-async fn visit(State(st): State<ApiState>, body: Result<Bytes, BytesRejection>) -> Response {
+/// A URL already pending is not fetched twice; with [`MAX_PENDING_VISITS`] pending, 429.
+async fn visit(
+    State(st): State<ApiState>,
+    visits: Arc<Visits>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
     if !st.engine.settings().browsing_integration {
         return fail(StatusCode::FORBIDDEN, "browsing integration is off");
     }
@@ -79,21 +132,42 @@ async fn visit(State(st): State<ApiState>, body: Result<Bytes, BytesRejection>) 
         Ok(url) => url,
         Err((status, msg)) => return fail(status, msg),
     };
-    match canonicalize(&url) {
-        Ok(u) if matches!(u.scheme(), "http" | "https") => {}
+    let key = match canonicalize(&url) {
+        Ok(u) if matches!(u.scheme(), "http" | "https") => u.to_string(),
         _ => {
             return fail(
                 StatusCode::BAD_REQUEST,
                 "only http and https URLs are indexed",
             );
         }
-    }
-    let engine = st.engine.clone();
+    };
+    let accepted = (StatusCode::ACCEPTED, Json(json!({"accepted": true})));
+    let pending = {
+        let mut set = visits
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if set.contains(&key) {
+            return accepted.into_response();
+        }
+        let Ok(permit) = Arc::clone(&visits.permits).try_acquire_owned() else {
+            return fail(StatusCode::TOO_MANY_REQUESTS, "too many pending visits");
+        };
+        set.insert(key.clone());
+        (permit, Pending(Arc::clone(&visits.pending), key))
+    };
+    // The task counts as a request in flight, so an idle-exiting host waits for it.
+    let busy = st.hook.clone().map(Busy::start);
+    let (engine, stop) = (st.engine.clone(), visits.stop.clone());
     tokio::spawn(async move {
-        // The caller is gone; a refusal or fetch failure is not worth reporting anywhere.
-        let _ = engine.index_url(&url).await;
+        let _held = (pending, busy);
+        tokio::select! {
+            () = stop.cancelled() => {}
+            // The caller is gone; a refusal or fetch failure is not worth reporting anywhere.
+            _ = engine.index_url(&url) => {}
+        }
     });
-    (StatusCode::ACCEPTED, Json(json!({"accepted": true}))).into_response()
+    accepted.into_response()
 }
 
 fn dto(outcome: &CoreOutcome) -> IndexOutcomeDto {

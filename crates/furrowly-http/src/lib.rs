@@ -31,7 +31,7 @@ const MAX_IN_FLIGHT: usize = 16;
 const TIMEOUT: Duration = Duration::from_secs(120);
 /// Body limit of the extension endpoints and the browser page routes.
 pub const SMALL_BODY_LIMIT: usize = 16 * 1024;
-/// Sent with every `text/html` response.
+/// Sent with every response.
 pub const CSP: &str = "default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 
 /// Lets an embedding process see HTTP use (`furrowly serve` keeps itself up while requests
@@ -43,10 +43,10 @@ pub trait RequestHook: Send + Sync {
 }
 
 /// One request in flight for a [`RequestHook`]; dropping it calls `finished`.
-struct Busy(Arc<dyn RequestHook>);
+pub(crate) struct Busy(Arc<dyn RequestHook>);
 
 impl Busy {
-    fn start(hook: Arc<dyn RequestHook>) -> Busy {
+    pub(crate) fn start(hook: Arc<dyn RequestHook>) -> Busy {
         hook.started();
         Busy(hook)
     }
@@ -200,7 +200,8 @@ impl FromRequestParts<ApiState> for SameOrigin {
     }
 }
 
-/// Outermost: in-flight cap (503, never queued), timeout, security headers on every response.
+/// Outermost: in-flight cap (503, never queued), timeout, security headers (CSP included) on
+/// every response.
 async fn outer(State(in_flight): State<Arc<Semaphore>>, req: Request, next: Next) -> Response {
     let fam = family_of(req.method(), req.uri().path());
     let mut resp = match in_flight.try_acquire_owned() {
@@ -229,18 +230,10 @@ async fn outer(State(in_flight): State<Arc<Semaphore>>, req: Request, next: Next
         (header::CACHE_CONTROL, "no-store"),
         (header::REFERRER_POLICY, "no-referrer"),
         (header::X_FRAME_OPTIONS, "DENY"),
+        // Every response, not only HTML: XML and SVG can run script too.
+        (header::CONTENT_SECURITY_POLICY, CSP),
     ] {
         h.insert(k, HeaderValue::from_static(v));
-    }
-    let html = h
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.trim_start().to_ascii_lowercase().starts_with("text/html"));
-    if html {
-        h.insert(
-            header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static(CSP),
-        );
     }
     resp
 }

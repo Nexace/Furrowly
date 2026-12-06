@@ -10,7 +10,7 @@ use furrowly_core::config::{Config, config_dir};
 use furrowly_core::engine::Engine;
 use furrowly_core::jobs::JobRow;
 use furrowly_core::jobs::JobsError;
-use furrowly_core::jobs::runner::JobRunner;
+use furrowly_core::jobs::runner::{JobRunner, RunnerActivity};
 use furrowly_core::secrets::secrets_path;
 use furrowly_core::urlnorm::canonicalize;
 use furrowly_http::token::{load_or_create_token, rotate_token};
@@ -75,7 +75,7 @@ pub async fn api(engine: Engine, config: &Config, port: Option<u16>) -> Result<(
         jobs_notify: Arc::new(tokio::sync::Notify::new()),
         hook: None,
     };
-    let server = run_http(state, listener, shutdown.clone(), || {
+    let server = run_http(state, listener, shutdown.clone(), |_| {
         println!(
             "Furrowly API on http://127.0.0.1:{port} (run \"furrowly api token\" for the key)"
         );
@@ -101,18 +101,19 @@ pub(crate) async fn bind_loopback(port: u16) -> Result<std::net::TcpListener, Ht
 }
 
 /// The HTTP side `furrowly api` and `furrowly serve` share once the port is bound: expired
-/// jobs dropped, the job runner started, `ready` called, then the API served until `shutdown`
+/// jobs dropped, the job runner started, `ready` called (with the runner's activity probe when
+/// one started), then the API served until `shutdown`
 /// (or a server error), after which the runner is stopped and joined.
 pub(crate) async fn run_http(
     state: ApiState,
     listener: std::net::TcpListener,
     shutdown: CancellationToken,
-    ready: impl FnOnce(),
+    ready: impl FnOnce(Option<RunnerActivity>),
 ) -> Result<()> {
     // Expired job rows can hold hundreds of MB; drop them before serving, not a minute later.
     state.engine.expire_jobs().await?;
     let runner = start_runner(&state.engine, &state.jobs_notify, &shutdown)?;
-    ready();
+    ready(runner.as_ref().map(JobRunner::activity));
     let outcome = furrowly_http::serve_listener(state, listener, shutdown.clone()).await;
     shutdown.cancel();
     if let Some(runner) = runner {

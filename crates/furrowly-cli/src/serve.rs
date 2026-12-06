@@ -12,7 +12,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -25,6 +25,7 @@ use furrowly_core::config::{Config, config_dir};
 use furrowly_core::crawler::RunMode;
 use furrowly_core::engine::Engine;
 use furrowly_core::governor::ProcessSampler;
+use furrowly_core::jobs::runner::RunnerActivity;
 use furrowly_core::secrets::secrets_path;
 use furrowly_http::token::{load_or_create_token, rotate_token};
 use furrowly_http::{ApiState, RequestHook};
@@ -115,14 +116,24 @@ pub async fn serve(
         activity: Arc::new(Activity::default()),
         sampler: Arc::new(Mutex::new(ProcessSampler::new())),
     };
+    // Before the HTTP port and job runner: a second core must not grab them, even briefly.
+    // (Two cores starting at once still race; the IPC listener below settles that.)
+    if answers(&config.data_dir).await {
+        println!("furrowly core already running");
+        return Ok(());
+    }
     let shutdown = CancellationToken::new();
     let http_busy = Arc::new(AtomicUsize::new(0));
+    let jobs: Arc<OnceLock<RunnerActivity>> = Arc::default();
     let http = if config.http_enabled {
         start_http(
             &ctx,
             live_token,
             inherited,
-            http_busy.clone(),
+            HttpWork {
+                busy: http_busy.clone(),
+                jobs: jobs.clone(),
+            },
             shutdown.clone(),
         )
         .await
@@ -151,7 +162,11 @@ pub async fn serve(
     tokio::pin!(listener);
     let ended = tokio::select! {
         result = &mut listener => Some(result),
-        () = idle(&ctx.activity, &ticking, &http_busy, idle_timeout()) => None,
+        () = idle(&ctx.activity, || {
+            ticking.load(Ordering::SeqCst)
+                || http_busy.load(Ordering::SeqCst) > 0
+                || jobs.get().is_some_and(RunnerActivity::busy)
+        }, idle_timeout()) => None,
         () = crate::signal::shutdown() => None,
     };
     let result = match ended {
@@ -186,7 +201,7 @@ async fn start_http(
     ctx: &ServerContext,
     token: Arc<RwLock<String>>,
     inherited: Option<std::net::TcpListener>,
-    busy: Arc<AtomicUsize>,
+    work: HttpWork,
     shutdown: CancellationToken,
 ) -> Option<JoinHandle<()>> {
     let status = ctx.http_status.clone();
@@ -224,11 +239,16 @@ async fn start_http(
         jobs_notify: Arc::new(tokio::sync::Notify::new()),
         hook: Some(Arc::new(HttpActivity {
             activity: ctx.activity.clone(),
-            busy,
+            busy: work.busy,
         })),
     };
     Some(tokio::spawn(async move {
-        match crate::api_cmd::run_http(state, listener, shutdown, || {}).await {
+        let ready = |runner: Option<RunnerActivity>| {
+            if let Some(runner) = runner {
+                let _ = work.jobs.set(runner);
+            }
+        };
+        match crate::api_cmd::run_http(state, listener, shutdown, ready).await {
             Ok(()) => set(false, port, None),
             Err(error) => {
                 eprintln!("furrowly serve: HTTP API stopped: {error:#}");
@@ -236,6 +256,13 @@ async fn start_http(
             }
         }
     }))
+}
+
+/// What keeps the core up on the HTTP side: requests in flight, and the job runner once
+/// `run_http` started one.
+struct HttpWork {
+    busy: Arc<AtomicUsize>,
+    jobs: Arc<OnceLock<RunnerActivity>>,
 }
 
 /// HTTP requests are use of the core: each touches `activity`, and `busy` keeps `idle` from
@@ -259,23 +286,26 @@ impl RequestHook for HttpActivity {
     }
 }
 
-/// Resolves once there has been no open connection, request (IPC, or HTTP counted in
-/// `http_busy`) or crawl tick for `after`.
-async fn idle(activity: &Activity, ticking: &AtomicBool, http_busy: &AtomicUsize, after: Duration) {
-    let started = Instant::now();
+/// Resolves once there has been no open connection, request or other work (`busy`: a crawl
+/// tick, an HTTP request or visit, a running job or webhook delivery) for `after`. Work that
+/// just ended counts as activity, so a queued job that starts right after another keeps the
+/// core up.
+async fn idle(activity: &Activity, busy: impl Fn() -> bool, after: Duration) {
+    let mut last_busy = Instant::now();
     let step = (after / 4).clamp(Duration::from_millis(100), Duration::from_secs(1));
     loop {
         sleep(step).await;
         // Connections first: a closing connection stamps the time before it frees its slot, so
         // seeing the slot free means the stamp is visible too.
-        let busy = activity.open_connections.load(Ordering::SeqCst) > 0
-            || http_busy.load(Ordering::SeqCst) > 0
-            || ticking.load(Ordering::SeqCst);
-        let since_start = started.elapsed();
+        if activity.open_connections.load(Ordering::SeqCst) > 0 || busy() {
+            last_busy = Instant::now();
+            continue;
+        }
+        let since_busy = last_busy.elapsed();
         let quiet = activity
             .since_last()
-            .map_or(since_start, |last| last.min(since_start));
-        if !busy && quiet >= after {
+            .map_or(since_busy, |last| last.min(since_busy));
+        if quiet >= after {
             return;
         }
     }
@@ -630,7 +660,11 @@ mod tests {
         activity.open_connections.store(1, Ordering::SeqCst);
         let held = timeout(
             Duration::from_millis(600),
-            idle(&activity, &ticking, &http, Duration::from_millis(200)),
+            idle(
+                &activity,
+                || ticking.load(Ordering::SeqCst) || http.load(Ordering::SeqCst) > 0,
+                Duration::from_millis(200),
+            ),
         )
         .await;
         assert!(held.is_err(), "an open connection is not idle");
@@ -638,7 +672,11 @@ mod tests {
         ticking.store(true, Ordering::SeqCst);
         let held = timeout(
             Duration::from_millis(600),
-            idle(&activity, &ticking, &http, Duration::from_millis(200)),
+            idle(
+                &activity,
+                || ticking.load(Ordering::SeqCst) || http.load(Ordering::SeqCst) > 0,
+                Duration::from_millis(200),
+            ),
         )
         .await;
         assert!(held.is_err(), "a crawl tick in flight is not idle");
@@ -646,14 +684,22 @@ mod tests {
         http.store(1, Ordering::SeqCst);
         let held = timeout(
             Duration::from_millis(600),
-            idle(&activity, &ticking, &http, Duration::from_millis(200)),
+            idle(
+                &activity,
+                || ticking.load(Ordering::SeqCst) || http.load(Ordering::SeqCst) > 0,
+                Duration::from_millis(200),
+            ),
         )
         .await;
         assert!(held.is_err(), "an HTTP request in flight is not idle");
         http.store(0, Ordering::SeqCst);
         timeout(
             Duration::from_secs(3),
-            idle(&activity, &ticking, &http, Duration::from_millis(200)),
+            idle(
+                &activity,
+                || ticking.load(Ordering::SeqCst) || http.load(Ordering::SeqCst) > 0,
+                Duration::from_millis(200),
+            ),
         )
         .await
         .expect("idle once nothing is busy");

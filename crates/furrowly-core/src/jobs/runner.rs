@@ -309,6 +309,18 @@ impl Ctx {
 /// Runs queued jobs until `shutdown` fires. Dropping it does not stop the runner.
 pub struct JobRunner {
     task: JoinHandle<()>,
+    ctx: Arc<Ctx>,
+}
+
+/// A cheap probe of a runner's work, for a process that exits when idle.
+#[derive(Clone)]
+pub struct RunnerActivity(Arc<Ctx>);
+
+impl RunnerActivity {
+    /// True while a job runs here or a webhook delivery is still queued.
+    pub fn busy(&self) -> bool {
+        self.0.active_count() > 0 || self.0.sender.delivering()
+    }
 }
 
 impl JobRunner {
@@ -352,8 +364,13 @@ impl JobRunner {
             active: Mutex::new(HashSet::new()),
         });
         Ok(JobRunner {
-            task: tokio::spawn(main_loop(ctx, notify, lock)),
+            task: tokio::spawn(main_loop(Arc::clone(&ctx), notify, lock)),
+            ctx,
         })
+    }
+
+    pub fn activity(&self) -> RunnerActivity {
+        RunnerActivity(Arc::clone(&self.ctx))
     }
 
     /// Waits until the runner has stopped and released its lock.

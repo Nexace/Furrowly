@@ -1196,3 +1196,44 @@ async fn creation_errors_keep_their_public_text() {
         "{err}"
     );
 }
+
+#[tokio::test]
+async fn runner_activity_is_busy_while_a_job_runs() {
+    let site = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/slow"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(800))
+                .set_body_raw(page("Slow", &[]).into_bytes(), "text/html"),
+        )
+        .mount(&site)
+        .await;
+    let (engine, _dir) = engine(0).await;
+    let running = Running::start(&engine);
+    let activity = running.runner.activity();
+    assert!(!activity.busy(), "nothing queued");
+    let id = engine
+        .start_batch(batch(vec![url(&site, "/slow")]), None)
+        .await
+        .unwrap();
+    running.notify.notify_one();
+    let mut seen = false;
+    for _ in 0..200 {
+        if activity.busy() {
+            seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(seen, "a running job is activity");
+    wait_for(&engine, &id, finished).await;
+    for _ in 0..200 {
+        if !activity.busy() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!activity.busy(), "idle again once the job is done");
+    running.shutdown().await;
+}
