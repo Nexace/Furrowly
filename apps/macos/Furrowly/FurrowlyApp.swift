@@ -1,3 +1,4 @@
+import Foundation
 import FurrowlyKit
 import SwiftUI
 
@@ -5,25 +6,32 @@ import SwiftUI
 struct FurrowlyApp: App {
     @Environment(\.openWindow) private var openWindow
     @State private var model: AppModel
+    @State private var search: SearchViewModel
     @State private var launcher: LauncherStatus
 
     init() {
         _launcher = State(initialValue: CoreLauncher.ensureRegistered())
-        _model = State(initialValue: AppModel(core: CoreClient(
+        let model = AppModel(core: CoreClient(
             clientName: CoreClient.defaultClientName,
             starter: { await CoreLauncher.start() }
-        )))
+        ))
+        _model = State(initialValue: model)
+        _search = State(initialValue: SearchViewModel(core: model.core))
     }
 
     var body: some Scene {
         WindowGroup(id: "search") {
-            SearchPlaceholderView(launcher: launcher)
-                .environment(model)
+            VStack(spacing: 0) {
+                LauncherNoticeView(launcher: launcher)
+                SearchView(model: search)
+            }
+            .environment(model)
         }
         .commands {
             CommandGroup(after: .newItem) {
                 Button("Search") {
                     openWindow(id: "search")
+                    NotificationCenter.default.post(name: .furrowlyFocusSearch, object: nil)
                 }
                 .keyboardShortcut("l", modifiers: .command)
                 Button("Index") {

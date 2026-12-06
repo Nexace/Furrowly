@@ -23,4 +23,9 @@ final class AppModel {
             }
         }
     }
+
+    /// The banner's Retry: asks the launcher to start the core again.
+    func retry() {
+        Task { await CoreLauncher.start() }
+    }
 }

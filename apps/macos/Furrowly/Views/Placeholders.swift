@@ -1,44 +1,20 @@
-import FurrowlyKit
 import SwiftUI
 
-struct SearchPlaceholderView: View {
-    @Environment(AppModel.self) private var model
-    var launcher: LauncherStatus = .enabled
-    @State private var query = ""
-    @FocusState private var focused: Bool
+struct LauncherNoticeView: View {
+    let launcher: LauncherStatus
 
     var body: some View {
-        VStack {
-            TextField("Search", text: $query)
-                .textFieldStyle(.roundedBorder)
-                .focused($focused)
-                .frame(maxWidth: 480)
-                .onAppear {
-                    focused = true
-                    StartupProbe.reportOnceAndExit()
-                }
-            Text(connectionText)
-            if launcher == .requiresApproval {
+        if launcher == .requiresApproval {
+            HStack(spacing: 8) {
                 Text("Allow Furrowly in System Settings › General › Login Items")
                 Button("Open Login Items") {
                     CoreLauncher.openLoginItemsSettings()
                 }
             }
-        }
-        .frame(minWidth: 520, minHeight: 280)
-        .padding()
-    }
-
-    private var connectionText: String {
-        switch model.connection {
-        case .connecting:
-            return "Connecting to Furrowly core…"
-        case .connected:
-            return "Connected to Furrowly core."
-        case .unavailable:
-            return "Furrowly core isn't running."
-        case .incompatible:
-            return "This app needs a different Furrowly core version."
+            .font(.callout)
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.quaternary)
         }
     }
 }
