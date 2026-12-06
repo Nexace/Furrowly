@@ -180,26 +180,23 @@ fn stays_up_while_a_client_is_connected() {
 }
 
 #[test]
-fn serve_holds_crawl_lock() {
+fn serve_leaves_crawl_lock_free_between_ticks() {
+    // The core takes crawl.lock only for the length of a tick (the unit tests in serve.rs
+    // watch the lock during one); with a core up and idle, other crawls still run.
     let mut core = start("600");
     wait_ready(&mut core);
-    let out = core.cmd().args(["crawl", "--background"]).output().unwrap();
-    assert!(out.status.success(), "{}", text(&out.stderr));
+    for args in [&["crawl", "--background"][..], &["crawl"][..]] {
+        let out = core.cmd().args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", text(&out.stderr));
+        assert!(
+            !text(&out.stderr).contains("already running"),
+            "{args:?}: {}",
+            text(&out.stderr)
+        );
+    }
     assert!(
-        text(&out.stderr).contains("already running"),
-        "{}",
-        text(&out.stderr)
-    );
-
-    // Stopping the core releases the lock again.
-    core.child.kill().unwrap();
-    core.child.wait().unwrap();
-    let out = core.cmd().args(["crawl", "--background"]).output().unwrap();
-    assert!(out.status.success(), "{}", text(&out.stderr));
-    assert!(
-        !text(&out.stderr).contains("already running"),
-        "{}",
-        text(&out.stderr)
+        core.child.try_wait().unwrap().is_none(),
+        "the core is still up"
     );
 }
 

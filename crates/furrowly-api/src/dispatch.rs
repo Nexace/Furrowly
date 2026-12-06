@@ -19,6 +19,7 @@ use furrowly_core::merge::{Origin, SearchResult};
 use furrowly_core::render::markdown_to_safe_html;
 use furrowly_core::settings::{BUDGET_OPTIONS, SettingsPatch};
 use furrowly_core::store::{ClearScope, DocRecord};
+use furrowly_core::urlnorm::Url;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -37,6 +38,9 @@ use crate::transport::Activity;
 
 /// Largest page markdown sent in one response; a longer page is cut and flagged `truncated`.
 pub const MAX_PAGE_MARKDOWN: usize = 2 * 1024 * 1024;
+/// The most a `page.get` result may take as JSON text (markdown plus html, escapes counted),
+/// well under the 8 MiB response frame so a hostile page cannot turn into `-32603`.
+const PAGE_JSON_BUDGET: usize = 7 * 1024 * 1024;
 /// Pins listed by `pins.list`.
 const PINS_LIMIT: usize = 200;
 /// Longest error or skip text relayed from the engine or from the HTTP listener.
@@ -304,7 +308,7 @@ impl SettingsDto {
             .map(|p| match p {
                 ProviderConfig::DuckDuckGo => ProviderDto::DuckDuckGo,
                 ProviderConfig::Searxng { base_url } => ProviderDto::Searxng {
-                    base_url: base_url.clone(),
+                    base_url: redact_url(base_url),
                 },
                 ProviderConfig::Brave { api_key } => ProviderDto::Brave {
                     key_set: !api_key.is_empty(),
@@ -325,6 +329,19 @@ impl SettingsDto {
             http_port: config.api.port,
         }
     }
+}
+
+/// A provider URL without userinfo, query and fragment, which can carry credentials; empty
+/// when it does not parse.
+fn redact_url(raw: &str) -> String {
+    let Ok(mut url) = Url::parse(raw) else {
+        return String::new();
+    };
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    url.to_string()
 }
 
 fn outcome(outcome: &CoreOutcome) -> IndexOutcomeDto {
@@ -355,6 +372,28 @@ fn truncate_at(text: &mut String, max: usize) -> bool {
     }
     text.truncate(cut);
     true
+}
+
+/// Bytes `text` takes inside a JSON string.
+fn json_len(text: &str) -> usize {
+    text.chars()
+        .map(|c| match c {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+            c if c < ' ' => 6,
+            c => c.len_utf8(),
+        })
+        .sum()
+}
+
+/// Keeps `markdown` and `html` inside [`PAGE_JSON_BUDGET`]: markdown is cut further when its
+/// escapes alone are too big (`truncated` is set), html is dropped when both together are.
+fn fit_page(markdown: &mut String, truncated: &mut bool, html: Option<String>) -> Option<String> {
+    while json_len(markdown) > PAGE_JSON_BUDGET {
+        truncate_at(markdown, markdown.len() / 4 * 3);
+        *truncated = true;
+    }
+    let room = PAGE_JSON_BUDGET - json_len(markdown);
+    html.filter(|html| json_len(html) <= room)
 }
 
 /// A `documents.host` value: `host` or `host:port`, as `index.domains` lists it.
@@ -556,8 +595,21 @@ async fn page_get(engine: &Engine, p: PageParams) -> Result<PageDto, RpcError> {
         ),
     };
     let mut markdown = page.markdown;
-    let truncated = truncate_at(&mut markdown, MAX_PAGE_MARKDOWN);
-    let html = (p.format == PageFormat::Html).then(|| markdown_to_safe_html(&markdown));
+    let mut truncated = truncate_at(&mut markdown, MAX_PAGE_MARKDOWN);
+    let html = if p.format == PageFormat::Html {
+        // Rendering a page-sized document is CPU work, off the async threads.
+        let (rendered, html) = tokio::task::spawn_blocking(move || {
+            let html = markdown_to_safe_html(&markdown);
+            (markdown, html)
+        })
+        .await
+        .map_err(|_| internal())?;
+        markdown = rendered;
+        Some(html)
+    } else {
+        None
+    };
+    let html = fit_page(&mut markdown, &mut truncated, html);
     Ok(PageDto {
         url: page.url.to_string(),
         title: page.title,
@@ -724,6 +776,70 @@ mod tests {
         );
         assert_eq!(dto.http_port, config.api.port);
         assert_eq!(dto.crawl_allowlist, vec!["docs.rs".to_owned()]);
+    }
+
+    #[test]
+    fn provider_urls_lose_credentials_query_and_fragment() {
+        assert_eq!(
+            redact_url("https://u:p@searx.example:8443/base/?token=x#frag"),
+            "https://searx.example:8443/base/"
+        );
+        assert_eq!(redact_url("http://user@host"), "http://host/");
+        assert_eq!(redact_url("not a url"), "");
+        let config = Config {
+            providers: vec![ProviderConfig::Searxng {
+                base_url: "https://u:p@host/?token=x".into(),
+            }],
+            ..Config::default()
+        };
+        let dto = SettingsDto::from_config(&config, Vec::new());
+        assert_eq!(
+            dto.providers,
+            vec![ProviderDto::Searxng {
+                base_url: "https://host/".into()
+            }]
+        );
+        let json = serde_json::to_string(&dto).unwrap();
+        assert!(!json.contains("u:p") && !json.contains("token"), "{json}");
+    }
+
+    #[test]
+    fn json_len_counts_escapes() {
+        assert_eq!(json_len("abc"), 3);
+        assert_eq!(json_len("é"), 2);
+        assert_eq!(json_len("\"\\\n\t"), 8);
+        assert_eq!(json_len("\u{1}"), 6);
+        let text = "a\"b\u{1}\n\u{1f600}";
+        assert_eq!(
+            json_len(text),
+            serde_json::to_string(text).unwrap().len() - 2
+        );
+    }
+
+    #[test]
+    fn fit_page_drops_html_that_would_not_fit_and_cuts_escape_heavy_markdown() {
+        // Ampersands render to five bytes each: 2 MiB of them is a 10 MiB document.
+        let mut markdown = "&".repeat(MAX_PAGE_MARKDOWN);
+        let mut truncated = false;
+        let html = "&amp;".repeat(MAX_PAGE_MARKDOWN);
+        assert_eq!(fit_page(&mut markdown, &mut truncated, Some(html)), None);
+        assert!(!truncated, "plain markdown is kept whole");
+        assert_eq!(markdown.len(), MAX_PAGE_MARKDOWN);
+
+        // A page that fits keeps its html.
+        let kept = fit_page(&mut markdown, &mut truncated, Some("<p>x</p>".into()));
+        assert_eq!(kept.as_deref(), Some("<p>x</p>"));
+
+        // Control characters take six bytes in JSON: 2 MiB of them cannot go out whole.
+        let mut hostile = "\u{1}".repeat(MAX_PAGE_MARKDOWN);
+        let mut truncated = false;
+        fit_page(&mut hostile, &mut truncated, None);
+        assert!(truncated);
+        assert!(json_len(&hostile) <= PAGE_JSON_BUDGET);
+        assert!(
+            hostile.len() > PAGE_JSON_BUDGET / 7,
+            "cut only as far as needed"
+        );
     }
 
     #[test]

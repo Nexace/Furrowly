@@ -15,7 +15,8 @@ use furrowly_core::config::Config;
 use furrowly_core::engine::Engine;
 use furrowly_core::fetch::FetchLimits;
 use furrowly_core::governor::ProcessSampler;
-use furrowly_core::urlnorm::Url;
+use furrowly_core::store::{DocSource, NewDocument, Store};
+use furrowly_core::urlnorm::{Url, canonicalize};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::DuplexStream;
@@ -386,6 +387,38 @@ async fn page_get_truncates_large_markdown() {
 }
 
 #[tokio::test]
+async fn page_get_escape_heavy_page_still_fits_the_response_cap() {
+    let mut env = Env::new().await;
+    // A control character is one byte in markdown and six in JSON, so 2 MiB of them cannot
+    // be sent whole. The document goes straight into the index: the parser is not what is
+    // tested here.
+    let url = "https://escapes.example/big";
+    let mut store = Store::open(&env._dir.path().join("furrowly.db")).unwrap();
+    store
+        .upsert(&NewDocument {
+            url: canonicalize(url).unwrap(),
+            title: "Escapes".into(),
+            markdown: "\u{1}".repeat(MAX_PAGE_MARKDOWN + 1000),
+            text: "escapes".into(),
+            passages: vec!["escapes".into()],
+            fetched_at: 1_700_000_000,
+            source: DocSource::Explicit,
+        })
+        .unwrap();
+    drop(store);
+    let page = env
+        .ok(
+            method::PAGE_GET,
+            json!({"url": url, "cache_only": true, "format": "html"}),
+        )
+        .await;
+    assert_eq!(page["truncated"], true);
+    let markdown = page["markdown"].as_str().unwrap();
+    assert!(markdown.len() < MAX_PAGE_MARKDOWN, "cut below the byte cap");
+    assert!(page.to_string().len() < MAX_RESPONSE_FRAME);
+}
+
+#[tokio::test]
 async fn bad_url_is_invalid_params() {
     let mut env = Env::new().await;
     for call in [
@@ -461,6 +494,28 @@ async fn settings_get_never_returns_keys() {
     );
     assert_eq!(got["http_port"], 47615);
     assert_eq!(got["budget_options"][0], 500_000_000);
+
+    // A provider URL never comes back with its credentials, query or fragment.
+    let with_secrets = json!({"providers": [
+        {"type": "searxng", "base_url": "https://u:p@searx.example/?token=x#f"},
+        {"type": "duckduckgo"}
+    ]});
+    let updated = env.ok(method::SETTINGS_UPDATE, with_secrets).await;
+    let got = env.ok(method::SETTINGS_GET, json!({})).await;
+    for result in [&updated, &got] {
+        let text = result.to_string();
+        assert!(!text.contains("u:p") && !text.contains("token=x"), "{text}");
+        assert_eq!(
+            result["providers"][0],
+            json!({"type": "searxng", "base_url": "https://searx.example/"})
+        );
+    }
+    // Restore a key-less setup for the next check.
+    env.ok(
+        method::SETTINGS_UPDATE,
+        json!({"providers": [{"type": "brave", "api_key": "secret-k"}, {"type": "duckduckgo"}]}),
+    )
+    .await;
 
     // A key-less patch for a provider keeps the stored key and still reports it set.
     let again = env

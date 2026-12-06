@@ -1,15 +1,18 @@
 //! `furrowly serve`: the per-user core. It answers the local API on the IPC socket (or pipe),
-//! holds `crawl.lock` for its lifetime, runs a background crawl every
-//! `crawl.background_interval_mins`, and exits when nothing has used it for
-//! [`SERVE_IDLE_TIMEOUT`]. `furrowly serve --detach` starts one in the background.
+//! runs a background crawl every `crawl.background_interval_mins`, and exits when nothing has
+//! used it for [`SERVE_IDLE_TIMEOUT`]. `furrowly serve --detach` starts one in the background.
+//!
+//! `crawl.lock` is taken per crawl tick (by `Engine::crawl`), never held between ticks, so
+//! `furrowly crawl`, `furrowly docs add`, the scheduled one-shot and in-process callers still
+//! run while a core is up. The crawl stays single-writer: the lock is exclusive during a tick.
 
-use std::fs::File;
+use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use furrowly_api::proto::{Request, Response};
@@ -18,7 +21,7 @@ use furrowly_api::{
     TokenProvider, connect, listen, read_frame, write_frame,
 };
 use furrowly_core::config::{Config, config_dir};
-use furrowly_core::crawler::{RunMode, acquire_crawl_lock};
+use furrowly_core::crawler::RunMode;
 use furrowly_core::engine::Engine;
 use furrowly_core::governor::ProcessSampler;
 use furrowly_core::secrets::secrets_path;
@@ -35,8 +38,6 @@ pub const SERVE_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 const IDLE_ENV: &str = "FURROWLY_SERVE_IDLE_SECS";
 /// How long a stopping core waits for its listener and crawl task to finish.
 const STOP_GRACE: Duration = Duration::from_secs(2);
-/// How often a core that could not take `crawl.lock` tries again.
-const LOCK_RETRY: Duration = Duration::from_secs(60);
 /// How long `--detach` waits for the core to answer.
 const DETACH_WAIT: Duration = Duration::from_secs(3);
 
@@ -46,12 +47,6 @@ fn idle_timeout() -> Duration {
         .and_then(|secs| secs.trim().parse::<u64>().ok())
         .filter(|secs| *secs > 0)
         .map_or(SERVE_IDLE_TIMEOUT, Duration::from_secs)
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
 /// The API token in `credentials.toml`, shared with the HTTP listener through `live`.
@@ -115,14 +110,10 @@ pub async fn serve(config: Config, config_path: PathBuf) -> Result<()> {
 
     let shutdown = CancellationToken::new();
     let ticking = Arc::new(AtomicBool::new(false));
-    // `None` when a one-shot crawl holds the lock; the loop tries again later.
-    let lock = acquire_crawl_lock(&config.data_dir).ok().flatten();
     let interval = Duration::from_secs(u64::from(config.crawl.background_interval_mins) * 60);
     let max_runtime = Duration::from_secs(u64::from(config.crawl.background_max_runtime_mins) * 60);
     let crawl = tokio::spawn(crawl_loop(CrawlLoop {
         engine: engine.clone(),
-        data_dir: config.data_dir.clone(),
-        lock,
         interval,
         max_runtime,
         ticking: ticking.clone(),
@@ -176,18 +167,19 @@ fn start_http(ctx: &ServerContext) {
 
 /// Resolves once there has been no open connection, request or crawl tick for `after`.
 async fn idle(activity: &Activity, ticking: &AtomicBool, after: Duration) {
-    let started = now_ms();
-    let limit = i64::try_from(after.as_millis()).unwrap_or(i64::MAX);
+    let started = Instant::now();
     let step = (after / 4).clamp(Duration::from_millis(100), Duration::from_secs(1));
     loop {
         sleep(step).await;
+        // Connections first: a closing connection stamps the time before it frees its slot, so
+        // seeing the slot free means the stamp is visible too.
         let busy =
             activity.open_connections.load(Ordering::SeqCst) > 0 || ticking.load(Ordering::SeqCst);
-        let last = activity
-            .last_request_ms
-            .load(Ordering::Relaxed)
-            .max(started);
-        if !busy && now_ms().saturating_sub(last) >= limit {
+        let since_start = started.elapsed();
+        let quiet = activity
+            .since_last()
+            .map_or(since_start, |last| last.min(since_start));
+        if !busy && quiet >= after {
             return;
         }
     }
@@ -195,8 +187,6 @@ async fn idle(activity: &Activity, ticking: &AtomicBool, after: Duration) {
 
 struct CrawlLoop {
     engine: Arc<Engine>,
-    data_dir: PathBuf,
-    lock: Option<File>,
     interval: Duration,
     max_runtime: Duration,
     ticking: Arc<AtomicBool>,
@@ -204,65 +194,95 @@ struct CrawlLoop {
     shutdown: CancellationToken,
 }
 
-/// Holds `crawl.lock` (taking it as soon as a one-shot crawl lets go) and runs one background
-/// crawl per interval, the first one a full interval after start. The crawler itself honours
-/// the power and resource policy, so a paused tick ends at once.
-async fn crawl_loop(mut c: CrawlLoop) {
-    let mut due = Instant::now() + c.interval;
+/// Runs one background crawl per interval, the first a full interval after start (there is no
+/// record of the last crawl to date it from, and an on-demand core must not start a long
+/// crawl just because a client connected). `Engine::crawl` takes `crawl.lock` for the run
+/// and releases it after; a tick that finds another crawler running does nothing. The crawler
+/// itself honours the power and resource policy, so a paused tick ends at once.
+async fn crawl_loop(c: CrawlLoop) {
     loop {
-        let wake = if c.lock.is_some() {
-            due
-        } else {
-            (Instant::now() + LOCK_RETRY.min(c.interval)).min(due)
-        };
         tokio::select! {
             () = c.shutdown.cancelled() => return,
-            () = tokio::time::sleep_until(wake.into()) => {}
+            () = sleep(c.interval) => {}
         }
-        if c.lock.is_none() {
-            c.lock = acquire_crawl_lock(&c.data_dir).ok().flatten();
-        }
-        if Instant::now() < due {
-            continue;
-        }
-        if c.lock.is_some() {
-            c.ticking.store(true, Ordering::SeqCst);
-            let run = c.engine.crawl_locked(RunMode::Background {
-                max_runtime: c.max_runtime,
-            });
-            tokio::select! {
-                () = c.shutdown.cancelled() => return,
-                done = run => {
-                    if let Err(error) = done {
-                        eprintln!("furrowly serve: crawl failed: {}", error.public_message());
-                    }
+        c.ticking.store(true, Ordering::SeqCst);
+        let run = c.engine.crawl(RunMode::Background {
+            max_runtime: c.max_runtime,
+        });
+        tokio::select! {
+            () = c.shutdown.cancelled() => return,
+            done = run => match done {
+                Ok(report) if report.another_crawler_active => {}
+                Ok(_) => c.activity.touch(),
+                Err(error) => {
+                    eprintln!("furrowly serve: crawl failed: {}", error.public_message());
+                    c.activity.touch();
                 }
             }
-            c.ticking.store(false, Ordering::SeqCst);
-            c.activity.touch();
         }
-        // A full interval after the tick ends, so a long tick never runs back to back.
-        due = Instant::now() + c.interval;
+        c.ticking.store(false, Ordering::SeqCst);
     }
 }
 
 /// `furrowly serve --detach`: start a core if none answers, and return once it does.
 pub async fn detach(config: &Config, config_arg: Option<&Path>) -> Result<()> {
-    if answers(&config.data_dir).await {
+    let data_dir = &config.data_dir;
+    if answers(data_dir).await {
         return Ok(());
     }
-    if !start_with_service_manager() {
-        spawn_detached(config_arg)?;
-    }
-    let end = Instant::now() + DETACH_WAIT;
-    while Instant::now() < end {
-        if answers(&config.data_dir).await {
-            return Ok(());
-        }
-        sleep(Duration::from_millis(50)).await;
+    // The service manager is a blocking command.
+    let managed = tokio::task::spawn_blocking(start_with_service_manager)
+        .await
+        .unwrap_or(false);
+    let up = start_core(
+        || answers(data_dir),
+        managed,
+        || spawn_detached(config_arg),
+        DETACH_WAIT,
+    )
+    .await?;
+    if up {
+        return Ok(());
     }
     eprintln!("furrowly: the core did not answer within 3 seconds");
     Err(ExitWith(1).into())
+}
+
+/// Waits up to `window` for `probe` to see a core. When the service manager `managed` to start
+/// one, it gets the first half of the window; if nothing answers by then (or nothing was
+/// started) `spawn` starts a core directly, once.
+async fn start_core<P, F>(
+    probe: P,
+    managed: bool,
+    spawn: impl FnOnce() -> Result<()>,
+    window: Duration,
+) -> Result<bool>
+where
+    P: Fn() -> F,
+    F: Future<Output = bool>,
+{
+    let end = Instant::now() + window;
+    if managed && answers_before(&probe, Instant::now() + window / 2).await {
+        return Ok(true);
+    }
+    spawn()?;
+    Ok(answers_before(&probe, end).await)
+}
+
+async fn answers_before<P, F>(probe: &P, end: Instant) -> bool
+where
+    P: Fn() -> F,
+    F: Future<Output = bool>,
+{
+    loop {
+        if probe().await {
+            return true;
+        }
+        if Instant::now() >= end {
+            return false;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// True when a core answers `hello` on this user's endpoint.
@@ -354,25 +374,29 @@ fn spawn_detached(config_arg: Option<&Path>) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use furrowly_core::fetch::FetchLimits;
+    use furrowly_core::imports::{ImportItem, ImportKind};
+    use wiremock::matchers::{method as wm_method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
     use super::*;
 
-    async fn loop_state(
-        dir: &Path,
-        lock: Option<File>,
-        interval: Duration,
-    ) -> (CrawlLoop, Arc<Activity>) {
+    async fn engine_in(dir: &Path) -> Arc<Engine> {
         let config = Config {
             data_dir: dir.to_path_buf(),
             ..Config::default()
         };
-        let engine = Engine::open_with(config, Default::default(), None)
-            .await
-            .unwrap();
+        let limits = FetchLimits {
+            allow_private: true,
+            ..FetchLimits::default()
+        };
+        Arc::new(Engine::open_with(config, limits, None).await.unwrap())
+    }
+
+    fn loop_state(engine: Arc<Engine>, interval: Duration) -> (CrawlLoop, Arc<Activity>) {
         let activity = Arc::new(Activity::default());
         let state = CrawlLoop {
-            engine: Arc::new(engine),
-            data_dir: dir.to_path_buf(),
-            lock,
+            engine,
             interval,
             max_runtime: Duration::from_secs(5),
             ticking: Arc::new(AtomicBool::new(false)),
@@ -382,10 +406,10 @@ mod tests {
         (state, activity)
     }
 
-    async fn wait_for(activity: &Activity, within: Duration) -> bool {
+    async fn wait_until(within: Duration, mut done: impl FnMut() -> bool) -> bool {
         let end = Instant::now() + within;
         while Instant::now() < end {
-            if activity.last_request_ms.load(Ordering::Relaxed) != 0 {
+            if done() {
                 return true;
             }
             sleep(Duration::from_millis(20)).await;
@@ -393,38 +417,113 @@ mod tests {
         false
     }
 
+    /// True when nobody holds `crawl.lock` (the probe lock is released at once).
+    fn lock_free(dir: &Path) -> bool {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("crawl.lock"))
+            .unwrap();
+        file.try_lock().is_ok()
+    }
+
     #[tokio::test]
-    async fn crawl_loop_ticks_when_it_holds_the_lock() {
+    async fn a_finished_tick_counts_as_activity() {
         let dir = tempfile::tempdir().unwrap();
-        let lock = acquire_crawl_lock(dir.path()).unwrap();
-        assert!(lock.is_some());
-        let (state, activity) = loop_state(dir.path(), lock, Duration::from_millis(100)).await;
+        let (state, activity) = loop_state(engine_in(dir.path()).await, Duration::from_millis(100));
         let stop = state.shutdown.clone();
         let task = tokio::spawn(crawl_loop(state));
-        // A finished tick counts as activity.
-        assert!(wait_for(&activity, Duration::from_secs(5)).await);
+        assert!(wait_until(Duration::from_secs(5), || activity.since_last().is_some()).await);
         stop.cancel();
         task.await.unwrap();
     }
 
     #[tokio::test]
-    async fn crawl_loop_skips_ticks_until_the_lock_is_free() {
+    async fn crawl_lock_is_held_only_while_a_tick_runs() {
         let dir = tempfile::tempdir().unwrap();
-        let one_shot = acquire_crawl_lock(dir.path()).unwrap().unwrap();
-        let (state, activity) = loop_state(dir.path(), None, Duration::from_millis(100)).await;
+        let site = MockServer::start().await;
+        Mock::given(wm_method("GET"))
+            .and(path("/slow"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(1500))
+                    .set_body_raw(
+                        b"<html><head><title>Slow</title></head><body><p>Slow page.</p></body></html>"
+                            .to_vec(),
+                        "text/html",
+                    ),
+            )
+            .mount(&site)
+            .await;
+        let engine = engine_in(dir.path()).await;
+        engine
+            .import(vec![ImportItem {
+                url: format!("{}/slow", site.uri()),
+                title: None,
+                tags: Vec::new(),
+                added_at: None,
+                kind: ImportKind::Bookmark,
+            }])
+            .await
+            .unwrap();
+        assert!(lock_free(dir.path()), "free before the first tick");
+
+        let (state, _activity) = loop_state(engine, Duration::from_millis(100));
+        let (ticking, stop) = (state.ticking.clone(), state.shutdown.clone());
+        let task = tokio::spawn(crawl_loop(state));
+
+        // The crawler is mid-fetch of the slow page: the lock is exclusively its.
+        let mut fetching = false;
+        for _ in 0..500 {
+            let seen = site.received_requests().await.unwrap_or_default();
+            if seen.iter().any(|r| r.url.path() == "/slow") {
+                fetching = true;
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        assert!(fetching, "the tick fetched the queued page");
+        assert!(
+            ticking.load(Ordering::SeqCst),
+            "a tick in flight is activity"
+        );
+        assert!(!lock_free(dir.path()), "held during a tick");
+
+        // Between ticks it is free again, so other commands can crawl or ingest.
+        assert!(wait_until(Duration::from_secs(10), || lock_free(dir.path())).await);
+        stop.cancel();
+        task.await.unwrap();
+        assert!(lock_free(dir.path()), "released on shutdown");
+    }
+
+    #[tokio::test]
+    async fn crawl_loop_skips_a_tick_while_another_process_crawls() {
+        let dir = tempfile::tempdir().unwrap();
+        let one_shot = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.path().join("crawl.lock"))
+            .unwrap();
+        one_shot.try_lock().unwrap();
+        let (state, activity) = loop_state(engine_in(dir.path()).await, Duration::from_millis(100));
         let stop = state.shutdown.clone();
         let task = tokio::spawn(crawl_loop(state));
         assert!(
-            !wait_for(&activity, Duration::from_millis(600)).await,
-            "no tick while a one-shot holds the lock"
+            !wait_until(Duration::from_millis(600), || activity
+                .since_last()
+                .is_some())
+            .await,
+            "no tick runs while a one-shot holds the lock"
         );
         drop(one_shot);
-        assert!(wait_for(&activity, Duration::from_secs(5)).await);
-        // The loop now holds the lock itself.
-        assert!(acquire_crawl_lock(dir.path()).unwrap().is_none());
+        assert!(
+            wait_until(Duration::from_secs(5), || activity.since_last().is_some()).await,
+            "ticks resume once it lets go"
+        );
         stop.cancel();
         task.await.unwrap();
-        assert!(acquire_crawl_lock(dir.path()).unwrap().is_some());
     }
 
     #[tokio::test]
@@ -453,6 +552,48 @@ mod tests {
         )
         .await
         .expect("idle once nothing is busy");
+    }
+
+    #[tokio::test]
+    async fn start_core_falls_back_to_a_direct_spawn_once() {
+        use std::sync::atomic::AtomicUsize;
+        let spawned = AtomicUsize::new(0);
+        let spawn = || {
+            spawned.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        };
+        // The service manager "started" a core that never answers: spawn directly, once.
+        let none = || async { false };
+        let up = start_core(none, true, spawn, Duration::from_millis(400)).await;
+        assert!(!up.unwrap());
+        assert_eq!(spawned.load(Ordering::SeqCst), 1);
+
+        // No service manager: spawn at once; the core answers after the spawn.
+        let spawned = AtomicUsize::new(0);
+        let answers_now = || async { spawned.load(Ordering::SeqCst) > 0 };
+        let up = start_core(
+            answers_now,
+            false,
+            || {
+                spawned.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(up.unwrap());
+
+        // The service manager's core answers in time: nothing is spawned.
+        let probes = AtomicUsize::new(0);
+        let third_probe = || async { probes.fetch_add(1, Ordering::SeqCst) >= 2 };
+        let up = start_core(
+            third_probe,
+            true,
+            || panic!("the service manager's core answered"),
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(up.unwrap());
     }
 
     #[test]

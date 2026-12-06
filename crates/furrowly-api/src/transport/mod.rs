@@ -4,8 +4,9 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::task::JoinSet;
@@ -34,16 +35,33 @@ pub(crate) const FRAME_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Debug, Default)]
 pub struct Activity {
     pub open_connections: AtomicUsize,
-    /// Unix epoch milliseconds of the last request (or disconnect); 0 if none yet.
+    /// Monotonic milliseconds (arbitrary origin, never 0 once set) of the last request or
+    /// disconnect; 0 if none yet. Read it through [`Activity::since_last`].
     pub last_request_ms: AtomicI64,
+}
+
+/// Milliseconds on a clock that a wall-clock change cannot move; at least 1.
+fn mono_ms() -> i64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    let elapsed = START.get_or_init(Instant::now).elapsed();
+    i64::try_from(elapsed.as_millis())
+        .unwrap_or(i64::MAX - 1)
+        .saturating_add(1)
 }
 
 impl Activity {
     pub fn touch(&self) {
-        let ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
-        self.last_request_ms.store(ms, Ordering::Relaxed);
+        self.last_request_ms.store(mono_ms(), Ordering::Relaxed);
+    }
+
+    /// Time since the last request or disconnect; `None` if there has been none.
+    pub fn since_last(&self) -> Option<Duration> {
+        match self.last_request_ms.load(Ordering::Relaxed) {
+            0 => None,
+            last => Some(Duration::from_millis(
+                u64::try_from(mono_ms().saturating_sub(last)).unwrap_or(0),
+            )),
+        }
     }
 }
 
@@ -63,9 +81,9 @@ impl Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        self.0.open_connections.fetch_sub(1, Ordering::SeqCst);
-        // Idle time counts from the last disconnect, not from a request long before it.
+        // Touch first: a reader that sees the slot free must also see the fresh time.
         self.0.touch();
+        self.0.open_connections.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -189,3 +207,18 @@ impl fmt::Display for ConnectError {
 }
 
 impl std::error::Error for ConnectError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn since_last_is_none_until_touched_then_counts_up() {
+        let activity = Activity::default();
+        assert_eq!(activity.since_last(), None);
+        activity.touch();
+        assert!(activity.last_request_ms.load(Ordering::Relaxed) > 0);
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(activity.since_last().unwrap() >= Duration::from_millis(30));
+    }
+}

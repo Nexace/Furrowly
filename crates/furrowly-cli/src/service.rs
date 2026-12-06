@@ -111,6 +111,20 @@ pub fn systemd_core_units(exe: &Path, http_port: u16) -> (String, String) {
     (socket, service)
 }
 
+/// The part of the install message about the core socket. A socket that could not be enabled
+/// is a one-line warning, not an error: the crawl timer is already installed and enabled.
+fn core_socket_summary(enabled: Result<()>, http_port: u16) -> String {
+    match enabled {
+        Ok(()) => format!(" and core socket {CORE_SOCKET} on 127.0.0.1:{http_port}"),
+        Err(error) => {
+            let reason = error.to_string();
+            let reason = reason.lines().next().unwrap_or_default();
+            eprintln!("warning: the core socket {CORE_SOCKET} was not enabled: {reason}");
+            String::new()
+        }
+    }
+}
+
 /// Writes the core's socket and service units into `unit_dir`.
 fn write_core_units(unit_dir: &Path, exe: &Path, http_port: u16) -> Result<()> {
     let (socket, service) = systemd_core_units(exe, http_port);
@@ -214,7 +228,7 @@ fn xml_escape(text: &str) -> String {
     escaped
 }
 
-/// systemd ExecStart argument: double-quoted, with `\`, `"` and `%` escaped.
+/// systemd ExecStart argument: double-quoted, with `\`, `"`, `%` and `$` escaped.
 fn systemd_exec(exe: &Path) -> String {
     let text = path_text(exe);
     let mut quoted = String::with_capacity(text.len() + 2);
@@ -224,6 +238,7 @@ fn systemd_exec(exe: &Path) -> String {
             '\\' => quoted.push_str("\\\\"),
             '"' => quoted.push_str("\\\""),
             '%' => quoted.push_str("%%"),
+            '$' => quoted.push_str("$$"),
             other => quoted.push(other),
         }
     }
@@ -360,14 +375,21 @@ fn platform_install(exe: &Path, interval_mins: u32, _data_dir: &Path) -> Result<
         std::fs::write(&path, contents)
             .with_context(|| format!("cannot write {}", path.display()))?;
     }
-    let http_port = furrowly_core::config::Config::load(None)?.api.port;
-    write_core_units(&unit_dir, exe, http_port)?;
     run(Command::new("systemctl").args(["--user", "daemon-reload"]))?;
     run(Command::new("systemctl").args(["--user", "enable", "--now", UNIT_TIMER]))?;
-    run(Command::new("systemctl").args(["--user", "enable", "--now", CORE_SOCKET]))?;
+    // The core socket comes after the timer and is optional. Note that `furrowly serve` takes
+    // the listener systemd hands it (`LISTEN_FDS`) only once the HTTP listener exists
+    // (Task 9); until then a connection to the socket is accepted by nobody.
+    // The default port when the default config does not load: the timer is installed already.
+    let http_port = furrowly_core::config::Config::load(None).map_or(47615, |c| c.api.port);
+    let socket = write_core_units(&unit_dir, exe, http_port)
+        .and_then(|()| run(Command::new("systemctl").args(["--user", "daemon-reload"])))
+        .and_then(|()| {
+            run(Command::new("systemctl").args(["--user", "enable", "--now", CORE_SOCKET]))
+        });
+    let core = core_socket_summary(socket, http_port);
     Ok(format!(
-        "installed systemd timer {UNIT_TIMER} every {interval_mins} min and core socket \
-         {CORE_SOCKET} on 127.0.0.1:{http_port}: {}",
+        "installed systemd timer {UNIT_TIMER} every {interval_mins} min{core}: {}",
         unit_dir.display()
     ))
 }
@@ -541,6 +563,25 @@ mod tests {
 
         let (service, _timer) = systemd_units(Path::new("/opt/a\\b/furrowly"), 15);
         assert!(service.contains(r#"ExecStart="/opt/a\\b/furrowly" crawl --background"#));
+    }
+
+    #[test]
+    fn systemd_exec_escapes_dollar() {
+        let (service, _timer) = systemd_units(Path::new("/opt/a$b/furrowly"), 15);
+        assert!(service.contains(r#"ExecStart="/opt/a$$b/furrowly" crawl --background"#));
+        let (_socket, core) = systemd_core_units(Path::new("/opt/$HOME/furrowly"), 47615);
+        assert!(core.contains(r#"ExecStart="/opt/$$HOME/furrowly" serve"#));
+    }
+
+    #[test]
+    fn a_core_socket_that_fails_to_enable_is_a_warning() {
+        let ok = core_socket_summary(Ok(()), 47615);
+        assert_eq!(
+            ok,
+            " and core socket furrowly-core.socket on 127.0.0.1:47615"
+        );
+        let failed = core_socket_summary(Err(anyhow::anyhow!("boom\nsecond line")), 47615);
+        assert_eq!(failed, "");
     }
 
     #[test]
