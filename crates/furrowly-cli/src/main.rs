@@ -1,5 +1,6 @@
 //! Furrowly command-line interface.
 
+mod activation;
 mod api_cmd;
 mod docs_pack;
 mod imports;
@@ -326,7 +327,11 @@ fn main() -> ExitCode {
             }
         };
     }
-    run_main(cli)
+    // Before the runtime starts: taking it unsets systemd's `LISTEN_*` variables.
+    let inherited = matches!(cli.command, Command::Serve { detach: false })
+        .then(activation::take)
+        .flatten();
+    run_main(cli, inherited)
 }
 
 /// A misuse of the command line or a refused request: exit code 2.
@@ -354,8 +359,8 @@ impl std::fmt::Display for ExitWith {
 impl std::error::Error for ExitWith {}
 
 #[tokio::main]
-async fn run_main(cli: Cli) -> ExitCode {
-    match run(cli).await {
+async fn run_main(cli: Cli, inherited: Option<std::net::TcpListener>) -> ExitCode {
+    match run(cli, inherited).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             if let Some(ExitWith(code)) = error.downcast_ref::<ExitWith>() {
@@ -392,7 +397,7 @@ async fn run_main(cli: Cli) -> ExitCode {
     }
 }
 
-async fn run(cli: Cli) -> anyhow::Result<()> {
+async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Result<()> {
     // Commands that must not open the database (or need no config at all) run first.
     if let Command::Secret { action } = &cli.command {
         return manage::secret(action);
@@ -412,7 +417,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         } else {
             // update_settings saves to the file this config came from.
             let path = cli.config.clone().unwrap_or_else(Config::default_path);
-            serve::serve(config, path).await
+            serve::serve(config, path, inherited).await
         };
     }
     match &cli.command {

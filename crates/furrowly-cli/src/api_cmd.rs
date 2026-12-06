@@ -58,29 +58,28 @@ pub async fn api(engine: Engine, config: &Config, port: Option<u16>) -> Result<(
     }
     let token = load_or_create_token(&secrets_path(&config_dir()))?;
     let engine = Arc::new(engine);
-    // Expired job rows can hold hundreds of MB; drop them before serving, not a minute later.
-    engine.expire_jobs().await?;
     // Fail on a busy port before printing an address that would never answer.
-    if let Err(error) = furrowly_http::bind(port).await {
-        return match error {
-            HttpError::PortInUse(_) => {
-                eprintln!("port {port} is in use");
-                Err(ExitWith(1).into())
-            }
-            other => Err(other.into()),
-        };
-    }
+    let listener = match bind_loopback(port).await {
+        Ok(listener) => listener,
+        Err(HttpError::PortInUse(_)) => {
+            eprintln!("port {port} is in use");
+            return Err(ExitWith(1).into());
+        }
+        Err(error) => return Err(error.into()),
+    };
     let shutdown = CancellationToken::new();
-    let notify = Arc::new(tokio::sync::Notify::new());
-    let runner = start_runner(&engine, &notify, &shutdown)?;
-    println!("Furrowly API on http://127.0.0.1:{port} (run \"furrowly api token\" for the key)");
     let state = ApiState {
         engine: Arc::clone(&engine),
         token: Arc::new(RwLock::new(token)),
         port,
-        jobs_notify: notify,
+        jobs_notify: Arc::new(tokio::sync::Notify::new()),
+        hook: None,
     };
-    let server = furrowly_http::serve(state, shutdown.clone());
+    let server = run_http(state, listener, shutdown.clone(), || {
+        println!(
+            "Furrowly API on http://127.0.0.1:{port} (run \"furrowly api token\" for the key)"
+        );
+    });
     tokio::pin!(server);
     let outcome = tokio::select! {
         result = &mut server => result,
@@ -89,19 +88,37 @@ pub async fn api(engine: Engine, config: &Config, port: Option<u16>) -> Result<(
             server.await
         }
     };
+    engine.browser().shutdown().await;
+    outcome
+}
+
+/// `127.0.0.1:<port>` as a std listener, ready for [`run_http`].
+pub(crate) async fn bind_loopback(port: u16) -> Result<std::net::TcpListener, HttpError> {
+    furrowly_http::bind(port)
+        .await?
+        .into_std()
+        .map_err(|e| HttpError::Io(e.kind().to_string()))
+}
+
+/// The HTTP side `furrowly api` and `furrowly serve` share once the port is bound: expired
+/// jobs dropped, the job runner started, `ready` called, then the API served until `shutdown`
+/// (or a server error), after which the runner is stopped and joined.
+pub(crate) async fn run_http(
+    state: ApiState,
+    listener: std::net::TcpListener,
+    shutdown: CancellationToken,
+    ready: impl FnOnce(),
+) -> Result<()> {
+    // Expired job rows can hold hundreds of MB; drop them before serving, not a minute later.
+    state.engine.expire_jobs().await?;
+    let runner = start_runner(&state.engine, &state.jobs_notify, &shutdown)?;
+    ready();
+    let outcome = furrowly_http::serve_listener(state, listener, shutdown.clone()).await;
     shutdown.cancel();
     if let Some(runner) = runner {
         runner.join().await;
     }
-    engine.browser().shutdown().await;
-    match outcome {
-        Ok(()) => Ok(()),
-        Err(HttpError::PortInUse(_)) => {
-            eprintln!("port {port} is in use");
-            Err(ExitWith(1).into())
-        }
-        Err(error) => Err(error.into()),
-    }
+    Ok(outcome?)
 }
 
 /// A runner held by another process (its lock) is not an error: the API still serves.

@@ -140,6 +140,7 @@ async fn env() -> Env {
         token: Arc::new(RwLock::new(TOK.to_string())),
         port: PORT,
         jobs_notify: Arc::new(tokio::sync::Notify::new()),
+        hook: None,
     };
     Env {
         app: router(state),

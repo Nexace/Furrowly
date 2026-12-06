@@ -1,4 +1,5 @@
 //! `furrowly serve`: the per-user core. It answers the local API on the IPC socket (or pipe),
+//! serves the loopback HTTP API with its job runner when `http_enabled` (see [`start_http`]),
 //! runs a background crawl every `crawl.background_interval_mins`, and exits when nothing has
 //! used it for [`SERVE_IDLE_TIMEOUT`]. `furrowly serve --detach` starts one in the background.
 //!
@@ -10,7 +11,7 @@ use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -26,7 +27,9 @@ use furrowly_core::engine::Engine;
 use furrowly_core::governor::ProcessSampler;
 use furrowly_core::secrets::secrets_path;
 use furrowly_http::token::{load_or_create_token, rotate_token};
+use furrowly_http::{ApiState, RequestHook};
 use serde_json::json;
+use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
@@ -86,14 +89,20 @@ impl TokenProvider for FileToken {
     }
 }
 
-/// Runs the core until it is idle, signalled, or its listener fails.
-pub async fn serve(config: Config, config_path: PathBuf) -> Result<()> {
+/// Runs the core until it is idle, signalled, or its listener fails. `inherited` is the HTTP
+/// listener a service manager handed over (`crate::activation`), if any.
+pub async fn serve(
+    config: Config,
+    config_path: PathBuf,
+    inherited: Option<std::net::TcpListener>,
+) -> Result<()> {
     let engine = Arc::new(
         crate::open_engine(config.clone())
             .await?
             .with_config_path(config_path),
     );
     let token = Arc::new(FileToken::open(secrets_path(&config_dir()))?);
+    let live_token = token.live.clone();
     let ctx = ServerContext {
         engine: engine.clone(),
         data_dir: config.data_dir.clone(),
@@ -106,9 +115,21 @@ pub async fn serve(config: Config, config_path: PathBuf) -> Result<()> {
         activity: Arc::new(Activity::default()),
         sampler: Arc::new(Mutex::new(ProcessSampler::new())),
     };
-    start_http(&ctx);
-
     let shutdown = CancellationToken::new();
+    let http_busy = Arc::new(AtomicUsize::new(0));
+    let http = if config.http_enabled {
+        start_http(
+            &ctx,
+            live_token,
+            inherited,
+            http_busy.clone(),
+            shutdown.clone(),
+        )
+        .await
+    } else {
+        None
+    };
+
     let ticking = Arc::new(AtomicBool::new(false));
     let interval = Duration::from_secs(u64::from(config.crawl.background_interval_mins) * 60);
     let max_runtime = Duration::from_secs(u64::from(config.crawl.background_max_runtime_mins) * 60);
@@ -130,7 +151,7 @@ pub async fn serve(config: Config, config_path: PathBuf) -> Result<()> {
     tokio::pin!(listener);
     let ended = tokio::select! {
         result = &mut listener => Some(result),
-        () = idle(&ctx.activity, &ticking, idle_timeout()) => None,
+        () = idle(&ctx.activity, &ticking, &http_busy, idle_timeout()) => None,
         () = crate::signal::shutdown() => None,
     };
     let result = match ended {
@@ -142,6 +163,9 @@ pub async fn serve(config: Config, config_path: PathBuf) -> Result<()> {
     };
     shutdown.cancel();
     let _ = timeout(STOP_GRACE, crawl).await;
+    if let Some(http) = http {
+        let _ = timeout(STOP_GRACE, http).await;
+    }
     engine.browser().shutdown().await;
     match result {
         Ok(()) => Ok(()),
@@ -153,28 +177,100 @@ pub async fn serve(config: Config, config_path: PathBuf) -> Result<()> {
     }
 }
 
-/// The seam where the loopback HTTP listener and the job runner join this process: they will
-/// bind `ctx.http_status` port, fill in `listening` and `error`, and touch `ctx.activity` for
-/// every request. Until then the endpoint reports that nothing listens.
-fn start_http(ctx: &ServerContext) {
-    let mut status = ctx
+/// Starts the loopback HTTP API and the Phase 6 job runner in this process (the same
+/// `api_cmd::run_http` as `furrowly api`), sharing the engine, the token lock and `activity`.
+/// It serves `inherited` when given, else binds `127.0.0.1:<api.port>`. A port that cannot be
+/// bound (another `furrowly api` holds it) is logged and reported in `ctx.http_status`; IPC
+/// keeps running either way.
+async fn start_http(
+    ctx: &ServerContext,
+    token: Arc<RwLock<String>>,
+    inherited: Option<std::net::TcpListener>,
+    busy: Arc<AtomicUsize>,
+    shutdown: CancellationToken,
+) -> Option<JoinHandle<()>> {
+    let status = ctx.http_status.clone();
+    let set = move |listening: bool, port: u16, error: Option<String>| {
+        *status.write().unwrap_or_else(PoisonError::into_inner) = HttpStatus {
+            listening,
+            port,
+            error,
+        };
+    };
+    let port = ctx
         .http_status
-        .write()
-        .unwrap_or_else(PoisonError::into_inner);
-    status.listening = false;
-    status.error = None;
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .port;
+    let bound = match inherited {
+        Some(listener) => Ok(listener),
+        None => crate::api_cmd::bind_loopback(port).await,
+    };
+    let listener = match bound {
+        Ok(listener) => listener,
+        Err(error) => {
+            // HttpError's text is fixed (the port and an I/O error kind), safe to show.
+            eprintln!("furrowly serve: HTTP API not started: {error}");
+            set(false, port, Some(error.to_string()));
+            return None;
+        }
+    };
+    let port = listener.local_addr().map_or(port, |addr| addr.port());
+    set(true, port, None);
+    let state = ApiState {
+        engine: ctx.engine.clone(),
+        token,
+        port,
+        jobs_notify: Arc::new(tokio::sync::Notify::new()),
+        hook: Some(Arc::new(HttpActivity {
+            activity: ctx.activity.clone(),
+            busy,
+        })),
+    };
+    Some(tokio::spawn(async move {
+        match crate::api_cmd::run_http(state, listener, shutdown, || {}).await {
+            Ok(()) => set(false, port, None),
+            Err(error) => {
+                eprintln!("furrowly serve: HTTP API stopped: {error:#}");
+                set(false, port, Some("the HTTP API stopped".to_owned()));
+            }
+        }
+    }))
 }
 
-/// Resolves once there has been no open connection, request or crawl tick for `after`.
-async fn idle(activity: &Activity, ticking: &AtomicBool, after: Duration) {
+/// HTTP requests are use of the core: each touches `activity`, and `busy` keeps `idle` from
+/// firing while one runs. A count of its own rather than `open_connections`, whose IPC
+/// connection cap HTTP requests must not use up.
+struct HttpActivity {
+    activity: Arc<Activity>,
+    busy: Arc<AtomicUsize>,
+}
+
+impl RequestHook for HttpActivity {
+    fn started(&self) {
+        self.busy.fetch_add(1, Ordering::SeqCst);
+        self.activity.touch();
+    }
+
+    fn finished(&self) {
+        // Stamp before freeing the slot, as an IPC connection does.
+        self.activity.touch();
+        self.busy.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Resolves once there has been no open connection, request (IPC, or HTTP counted in
+/// `http_busy`) or crawl tick for `after`.
+async fn idle(activity: &Activity, ticking: &AtomicBool, http_busy: &AtomicUsize, after: Duration) {
     let started = Instant::now();
     let step = (after / 4).clamp(Duration::from_millis(100), Duration::from_secs(1));
     loop {
         sleep(step).await;
         // Connections first: a closing connection stamps the time before it frees its slot, so
         // seeing the slot free means the stamp is visible too.
-        let busy =
-            activity.open_connections.load(Ordering::SeqCst) > 0 || ticking.load(Ordering::SeqCst);
+        let busy = activity.open_connections.load(Ordering::SeqCst) > 0
+            || http_busy.load(Ordering::SeqCst) > 0
+            || ticking.load(Ordering::SeqCst);
         let since_start = started.elapsed();
         let quiet = activity
             .since_last()
@@ -530,10 +626,11 @@ mod tests {
     async fn idle_waits_for_connections_and_ticks() {
         let activity = Arc::new(Activity::default());
         let ticking = AtomicBool::new(false);
+        let http = AtomicUsize::new(0);
         activity.open_connections.store(1, Ordering::SeqCst);
         let held = timeout(
             Duration::from_millis(600),
-            idle(&activity, &ticking, Duration::from_millis(200)),
+            idle(&activity, &ticking, &http, Duration::from_millis(200)),
         )
         .await;
         assert!(held.is_err(), "an open connection is not idle");
@@ -541,14 +638,22 @@ mod tests {
         ticking.store(true, Ordering::SeqCst);
         let held = timeout(
             Duration::from_millis(600),
-            idle(&activity, &ticking, Duration::from_millis(200)),
+            idle(&activity, &ticking, &http, Duration::from_millis(200)),
         )
         .await;
         assert!(held.is_err(), "a crawl tick in flight is not idle");
         ticking.store(false, Ordering::SeqCst);
+        http.store(1, Ordering::SeqCst);
+        let held = timeout(
+            Duration::from_millis(600),
+            idle(&activity, &ticking, &http, Duration::from_millis(200)),
+        )
+        .await;
+        assert!(held.is_err(), "an HTTP request in flight is not idle");
+        http.store(0, Ordering::SeqCst);
         timeout(
             Duration::from_secs(3),
-            idle(&activity, &ticking, Duration::from_millis(200)),
+            idle(&activity, &ticking, &http, Duration::from_millis(200)),
         )
         .await
         .expect("idle once nothing is busy");

@@ -115,6 +115,7 @@ async fn open() -> Bench {
         token: Arc::new(RwLock::new(TOKEN.to_owned())),
         port: PORT,
         jobs_notify: notify.clone(),
+        hook: None,
     };
     Bench {
         app: router(state),

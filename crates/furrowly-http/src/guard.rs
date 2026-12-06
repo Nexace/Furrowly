@@ -2,7 +2,7 @@
 //! Pure checks here; the middleware wiring lives in `lib.rs`.
 
 use axum::http::header::{AUTHORIZATION, HOST, ORIGIN};
-use axum::http::{HeaderMap, Uri};
+use axum::http::{HeaderMap, Method, Uri};
 use subtle::ConstantTimeEq;
 
 /// `Host` (and an absolute-form request target, if any) must be exactly
@@ -28,25 +28,77 @@ fn is_extension(origin: &str) -> bool {
         })
 }
 
+/// `Some(true)` for a browser-extension Origin, `Some(false)` for none or this server's own,
+/// `None` for anything else (a web page, `null`, several headers).
+fn origin_kind(headers: &HeaderMap, port: u16) -> Option<bool> {
+    let mut origins = headers.get_all(ORIGIN).iter();
+    match (origins.next(), origins.next()) {
+        (None, _) => Some(false),
+        (Some(o), None) => match o.to_str() {
+            Ok(o) if is_extension(o) => Some(true),
+            Ok(o) if o == format!("http://127.0.0.1:{port}") => Some(false),
+            Ok(o) if o == format!("http://localhost:{port}") => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// An `Origin`, if present, must be this server or a browser extension (`null` refused);
 /// `Sec-Fetch-Site: cross-site|same-site` is refused unless the origin is an extension.
 pub fn origin_ok(headers: &HeaderMap, port: u16) -> bool {
-    let mut origins = headers.get_all(ORIGIN).iter();
-    let extension = match (origins.next(), origins.next()) {
-        (None, _) => false,
-        (Some(o), None) => match o.to_str() {
-            Ok(o) if is_extension(o) => true,
-            Ok(o) if o == format!("http://127.0.0.1:{port}") => false,
-            Ok(o) if o == format!("http://localhost:{port}") => false,
-            _ => return false,
-        },
-        _ => return false,
+    let Some(extension) = origin_kind(headers, port) else {
+        return false;
     };
     let cross = headers.get_all("sec-fetch-site").iter().any(|v| {
         v.as_bytes().eq_ignore_ascii_case(b"cross-site")
             || v.as_bytes().eq_ignore_ascii_case(b"same-site")
     });
     extension || !cross
+}
+
+/// Page routes: a foreign `Origin` is refused, a missing one is fine, and `Sec-Fetch-Site` is
+/// left to the handler (`UserInitiated`), since a link from another site is a navigation.
+pub fn page_origin_ok(headers: &HeaderMap, port: u16) -> bool {
+    origin_kind(headers, port).is_some()
+}
+
+/// The pages a browser address bar opens: exactly these paths, GET only. They skip the bearer
+/// check (a typed URL cannot carry one); every other method and path keeps it.
+pub fn is_page_route(method: &Method, path: &str) -> bool {
+    method == Method::GET
+        && matches!(
+            path,
+            "/" | "/search" | "/read" | "/suggest" | "/opensearch.xml" | "/static/style.css"
+        )
+}
+
+/// True when the request came from the user (typed URL, bookmark, this server's own pages):
+/// `Sec-Fetch-Site` is absent, `none` or `same-origin`. Cross-site, same-site, unknown or
+/// repeated values are false.
+pub fn user_initiated(headers: &HeaderMap) -> bool {
+    let mut sites = headers.get_all("sec-fetch-site").iter();
+    match (sites.next(), sites.next()) {
+        (None, _) => true,
+        (Some(v), None) => {
+            v.as_bytes().eq_ignore_ascii_case(b"none")
+                || v.as_bytes().eq_ignore_ascii_case(b"same-origin")
+        }
+        _ => false,
+    }
+}
+
+/// True when the single `Origin` is exactly `http://<Host>` and `Host` is this server.
+pub fn same_origin(headers: &HeaderMap, uri: &Uri, port: u16) -> bool {
+    if !host_ok(headers, uri, port) {
+        return false;
+    }
+    let mut origins = headers.get_all(ORIGIN).iter();
+    let (Some(origin), None) = (origins.next(), origins.next()) else {
+        return false;
+    };
+    let host = headers.get(HOST).and_then(|h| h.to_str().ok());
+    host.is_some_and(|h| origin.as_bytes() == format!("http://{h}").as_bytes())
 }
 
 /// The credential from the single `Authorization: Bearer <token>` header, if any.
@@ -121,6 +173,40 @@ mod tests {
             ("sec-fetch-site", "cross-site"),
         ]);
         assert!(origin_ok(&ext, 9));
+    }
+
+    #[test]
+    fn page_route_rules() {
+        for p in [
+            "/",
+            "/search",
+            "/read",
+            "/suggest",
+            "/opensearch.xml",
+            "/static/style.css",
+        ] {
+            assert!(is_page_route(&Method::GET, p), "{p}");
+            for m in [Method::HEAD, Method::POST, Method::OPTIONS, Method::PUT] {
+                assert!(!is_page_route(&m, p), "{m} {p}");
+            }
+        }
+        for p in [
+            "/search/",
+            "/extract",
+            "/api/v1/tools",
+            "/static/x.css",
+            "//search",
+            "",
+        ] {
+            assert!(!is_page_route(&Method::GET, p), "{p}");
+        }
+        assert!(page_origin_ok(&h(&[("sec-fetch-site", "cross-site")]), 9));
+        assert!(page_origin_ok(&h(&[("origin", "http://127.0.0.1:9")]), 9));
+        assert!(!page_origin_ok(
+            &h(&[("origin", "https://evil.example")]),
+            9
+        ));
+        assert!(!page_origin_ok(&h(&[("origin", "null")]), 9));
     }
 
     #[test]

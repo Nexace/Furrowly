@@ -35,6 +35,7 @@ async fn state_on(port: u16) -> (ApiState, TempDir) {
         token: Arc::new(RwLock::new(TOK.to_string())),
         port,
         jobs_notify: Arc::new(tokio::sync::Notify::new()),
+        hook: None,
     };
     (state, dir)
 }
@@ -488,7 +489,7 @@ async fn binds_loopback_only() {
 }
 
 #[tokio::test]
-async fn port_in_use_is_error_not_panic() {
+async fn port_in_use_reports_error_not_panic() {
     let l = bind(0).await.unwrap();
     let port = l.local_addr().unwrap().port();
     match bind(port).await {
@@ -503,7 +504,7 @@ async fn port_in_use_is_error_not_panic() {
 }
 
 #[tokio::test]
-async fn rotation_takes_effect_immediately() {
+async fn token_rotation_takes_effect_immediately() {
     let (st, _d) = state_on(PORT).await;
     let token = st.token.clone();
     let app = router(st);

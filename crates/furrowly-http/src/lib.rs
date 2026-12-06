@@ -1,3 +1,4 @@
+pub mod api;
 pub mod firecrawl;
 pub mod native;
 pub mod tavily;
@@ -5,15 +6,17 @@ pub mod tavily;
 pub mod guard;
 pub mod token;
 
+use std::convert::Infallible;
 use std::fmt;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
-use axum::extract::{DefaultBodyLimit, FromRequest, Request, State};
-use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Request, State};
+use axum::http::request::Parts;
+use axum::http::{HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::get;
@@ -26,6 +29,34 @@ use tokio_util::sync::CancellationToken;
 const BODY_LIMIT: usize = 1_048_576;
 const MAX_IN_FLIGHT: usize = 16;
 const TIMEOUT: Duration = Duration::from_secs(120);
+/// Body limit of the extension endpoints and the browser page routes.
+pub const SMALL_BODY_LIMIT: usize = 16 * 1024;
+/// Sent with every `text/html` response.
+pub const CSP: &str = "default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+
+/// Lets an embedding process see HTTP use (`furrowly serve` keeps itself up while requests
+/// run). `started` is called for every request that passes the Host check and `finished`
+/// once its response is built, or when it is dropped (timeout, cancelled connection).
+pub trait RequestHook: Send + Sync {
+    fn started(&self);
+    fn finished(&self);
+}
+
+/// One request in flight for a [`RequestHook`]; dropping it calls `finished`.
+struct Busy(Arc<dyn RequestHook>);
+
+impl Busy {
+    fn start(hook: Arc<dyn RequestHook>) -> Busy {
+        hook.started();
+        Busy(hook)
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.finished();
+    }
+}
 
 /// Shared server state. Deliberately not `Debug`: it holds the API token.
 #[derive(Clone)]
@@ -34,6 +65,8 @@ pub struct ApiState {
     pub token: Arc<RwLock<String>>,
     pub port: u16,
     pub jobs_notify: Arc<tokio::sync::Notify>,
+    /// Activity reporting for an embedding process; `None` for `furrowly api` and tests.
+    pub hook: Option<Arc<dyn RequestHook>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +74,8 @@ pub enum Family {
     Firecrawl,
     Tavily,
     Native,
+    /// Browser page routes (`guard::is_page_route`): errors are plain text.
+    Page,
 }
 
 pub fn family(path: &str) -> Family {
@@ -53,8 +88,21 @@ pub fn family(path: &str) -> Family {
     }
 }
 
+/// `family` for a request: a page route is `Page` whatever its path's API family.
+fn family_of(method: &Method, path: &str) -> Family {
+    if guard::is_page_route(method, path) {
+        Family::Page
+    } else {
+        family(path)
+    }
+}
+
 pub fn error_response(f: Family, status: StatusCode, msg: &str) -> Response {
     let body = match f {
+        Family::Page => {
+            let plain = HeaderValue::from_static("text/plain; charset=utf-8");
+            return (status, [(header::CONTENT_TYPE, plain)], msg.to_owned()).into_response();
+        }
         Family::Firecrawl => json!({ "success": false, "error": msg }),
         Family::Tavily => json!({ "detail": { "error": msg } }),
         Family::Native => json!({ "error": msg }),
@@ -86,11 +134,13 @@ pub fn router(state: ApiState) -> Router {
             .merge(firecrawl::jobs::routes())
             .merge(firecrawl::v1::routes())
             .merge(tavily::routes::routes())
-            .merge(native::routes()),
+            .merge(native::routes())
+            .merge(api::routes()),
     )
 }
 
 /// `router` plus extra routes that sit behind the same guard (tests, Phase 4 mounting).
+/// Routes must be mounted here, never merged onto a finished `router()`: that skips the guard.
 pub fn router_with(state: ApiState, routes: Router<ApiState>) -> Router {
     let in_flight = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
     Router::new()
@@ -111,15 +161,48 @@ async fn ping() -> Json<serde_json::Value> {
     }))
 }
 
-async fn not_found(uri: axum::http::Uri) -> Response {
+async fn not_found(method: Method, uri: Uri) -> Response {
     let path = uri.path();
     let msg = format!("Not supported by Furrowly: {path}");
-    error_response(family(path), StatusCode::NOT_FOUND, &msg)
+    error_response(family_of(&method, path), StatusCode::NOT_FOUND, &msg)
+}
+
+/// `Sec-Fetch-Site` says the user started this request (typed, bookmarked, or from this
+/// server's own pages): absent, `none` or `same-origin`. A page handler that would act on a
+/// cross-site navigation shows a confirmation instead when this is false.
+pub struct UserInitiated(pub bool);
+
+impl<S: Send + Sync> FromRequestParts<S> for UserInitiated {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Infallible> {
+        Ok(UserInitiated(guard::user_initiated(&parts.headers)))
+    }
+}
+
+/// Rejects with 403 unless `Origin` is exactly `http://<Host>` for this server: the check for
+/// form POSTs from Furrowly's own pages.
+pub struct SameOrigin;
+
+impl FromRequestParts<ApiState> for SameOrigin {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, st: &ApiState) -> Result<Self, Response> {
+        if guard::same_origin(&parts.headers, &parts.uri, st.port) {
+            Ok(SameOrigin)
+        } else {
+            Err(error_response(
+                Family::Page,
+                StatusCode::FORBIDDEN,
+                "cross-origin form posts are not allowed",
+            ))
+        }
+    }
 }
 
 /// Outermost: in-flight cap (503, never queued), timeout, security headers on every response.
 async fn outer(State(in_flight): State<Arc<Semaphore>>, req: Request, next: Next) -> Response {
-    let fam = family(req.uri().path());
+    let fam = family_of(req.method(), req.uri().path());
     let mut resp = match in_flight.try_acquire_owned() {
         Ok(_permit) => tokio::time::timeout(TIMEOUT, next.run(req))
             .await
@@ -149,15 +232,47 @@ async fn outer(State(in_flight): State<Arc<Semaphore>>, req: Request, next: Next
     ] {
         h.insert(k, HeaderValue::from_static(v));
     }
+    let html = h
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim_start().to_ascii_lowercase().starts_with("text/html"));
+    if html {
+        h.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(CSP),
+        );
+    }
     resp
 }
 
 /// Host (421) → Origin / Sec-Fetch-Site (403) → OPTIONS (405) → token (401).
+/// Page routes (`guard::is_page_route`) stop after Host and Origin: no token, and
+/// `Sec-Fetch-Site` is the handler's call through `UserInitiated`.
 async fn guard(State(st): State<ApiState>, req: Request, next: Next) -> Response {
     let path = req.uri().path().to_owned();
-    let fam = family(&path);
+    let page = guard::is_page_route(req.method(), &path);
+    let fam = family_of(req.method(), &path);
     if !guard::host_ok(req.headers(), req.uri(), st.port) {
         return error_response(fam, StatusCode::MISDIRECTED_REQUEST, "Host not allowed");
+    }
+    let _busy = st.hook.clone().map(Busy::start);
+    if page {
+        if !guard::page_origin_ok(req.headers(), st.port) {
+            return error_response(
+                fam,
+                StatusCode::FORBIDDEN,
+                "cross-origin requests are not allowed",
+            );
+        }
+        // GET handlers never read a body; refuse a declared big one anyway.
+        let declared = req
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+        if declared.is_some_and(|n| n > SMALL_BODY_LIMIT as u64) {
+            return error_response(fam, StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+        }
+        return next.run(req).await;
     }
     if !guard::origin_ok(req.headers(), st.port) {
         return error_response(
@@ -216,7 +331,29 @@ pub async fn bind(port: u16) -> Result<TcpListener, HttpError> {
 }
 
 pub async fn serve(state: ApiState, shutdown: CancellationToken) -> Result<(), HttpError> {
-    let listener = bind(state.port).await?;
+    let listener = bind(state.port)
+        .await?
+        .into_std()
+        .map_err(|e| HttpError::Io(e.kind().to_string()))?;
+    serve_listener(state, listener, shutdown).await
+}
+
+/// Serves on an already-bound listener (one `bind` made, or one a service manager handed
+/// over). It must be bound to exactly `127.0.0.1:<state.port>`; anything else is refused.
+pub async fn serve_listener(
+    state: ApiState,
+    listener: std::net::TcpListener,
+    shutdown: CancellationToken,
+) -> Result<(), HttpError> {
+    let io = |e: std::io::Error| HttpError::Io(e.kind().to_string());
+    if listener.local_addr().map_err(io)? != SocketAddr::from((Ipv4Addr::LOCALHOST, state.port)) {
+        return Err(HttpError::Io(format!(
+            "the listener is not 127.0.0.1:{}",
+            state.port
+        )));
+    }
+    listener.set_nonblocking(true).map_err(io)?;
+    let listener = TcpListener::from_std(listener).map_err(io)?;
     axum::serve(listener, router(state))
         .with_graceful_shutdown(shutdown.cancelled_owned())
         .await

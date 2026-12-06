@@ -115,6 +115,7 @@ async fn env(run: bool) -> Env {
         token: Arc::new(RwLock::new(TOK.to_string())),
         port: PORT,
         jobs_notify: notify.clone(),
+        hook: None,
     };
     let e = Env {
         app: router(state),

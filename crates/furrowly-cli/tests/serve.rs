@@ -3,6 +3,7 @@
 #![cfg(unix)]
 
 use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -55,8 +56,28 @@ fn sock_in(dir: &TempDir) -> PathBuf {
     dir.path().join("run").join("core.sock")
 }
 
-/// `furrowly` isolated from the user's config, data, home and service manager.
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// The HTTP port in the test's config file (written with a free port on first use).
+fn http_port(dir: &TempDir) -> u16 {
+    let path = dir.path().join("furrowly.toml");
+    if !path.exists() {
+        std::fs::write(&path, format!("[api]\nport = {}\n", free_port())).unwrap();
+    }
+    let text = std::fs::read_to_string(&path).unwrap();
+    let line = text.lines().find(|l| l.starts_with("port = ")).unwrap();
+    line["port = ".len()..].trim().parse().unwrap()
+}
+
+/// `furrowly` isolated from the user's config, data, home, service manager and HTTP port.
 fn command(dir: &TempDir) -> Command {
+    http_port(dir);
     let mut command = Command::new(env!("CARGO_BIN_EXE_furrowly"));
     command
         .env("FURROWLY_DATA_DIR", dir.path())
@@ -138,6 +159,19 @@ fn wait_ready(core: &mut Core) {
         sleep(Duration::from_millis(50));
     }
     panic!("serve never answered hello");
+}
+
+/// Status code of `GET <path>` on the core's HTTP port, with an optional bearer token.
+fn http_get(port: u16, path: &str, token: Option<&str>) -> Option<u16> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    let auth = token.map_or(String::new(), |t| format!("Authorization: Bearer {t}\r\n"));
+    let request =
+        format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth}Connection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).ok()?;
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).ok()?;
+    reply.get(9..12)?.parse().ok()
 }
 
 fn text(out: &[u8]) -> String {
@@ -272,4 +306,83 @@ fn answers_requests_with_the_cli_token_and_saves_settings() {
     assert_eq!(updated["result"]["record_history"], false, "{updated}");
     let saved = std::fs::read_to_string(core.config()).unwrap();
     assert!(saved.contains("record_history = false"), "{saved}");
+}
+
+#[test]
+fn serves_http_with_the_shared_token() {
+    let mut core = start("600");
+    wait_ready(&mut core);
+    let port = http_port(&core.dir);
+    let mut client = hello(&core.sock()).expect("hello");
+    let token = rpc(&mut client, 2, "http.token", json!({}))["result"]["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    assert_eq!(http_get(port, "/api/v1/ping", None), Some(200));
+    assert_eq!(http_get(port, "/api/v1/tools", None), Some(401));
+    assert_eq!(http_get(port, "/api/v1/tools", Some(&token)), Some(200));
+    let resources = rpc(&mut client, 3, "resources.get", json!({}));
+    assert_eq!(
+        resources["result"]["http"]["listening"], true,
+        "{resources}"
+    );
+    assert_eq!(resources["result"]["http"]["port"], port);
+
+    // Rotating over IPC swaps the token HTTP checks, with no restart.
+    let rotated = rpc(&mut client, 4, "http.rotate_token", json!({}))["result"]["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(http_get(port, "/api/v1/tools", Some(&token)), Some(401));
+    assert_eq!(http_get(port, "/api/v1/tools", Some(&rotated)), Some(200));
+}
+
+#[test]
+fn port_in_use_is_reported_and_ipc_keeps_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let held = TcpListener::bind(("127.0.0.1", http_port(&dir))).unwrap();
+    let child = command(&dir)
+        .env("FURROWLY_SERVE_IDLE_SECS", "600")
+        .arg("serve")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn furrowly serve");
+    let mut core = Core { child, dir };
+    wait_ready(&mut core);
+    let mut client = hello(&core.sock()).expect("hello");
+    let resources = rpc(&mut client, 2, "resources.get", json!({}));
+    let http = &resources["result"]["http"];
+    assert_eq!(http["listening"], false, "{resources}");
+    assert!(
+        http["error"].as_str().is_some_and(|e| e.contains("in use")),
+        "{resources}"
+    );
+    assert!(
+        core.child.try_wait().unwrap().is_none(),
+        "the core is still up"
+    );
+    drop(held);
+}
+
+#[test]
+fn http_disabled_binds_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    std::fs::write(
+        dir.path().join("furrowly.toml"),
+        format!("http_enabled = false\n[api]\nport = {port}\n"),
+    )
+    .unwrap();
+    let child = command(&dir)
+        .env("FURROWLY_SERVE_IDLE_SECS", "600")
+        .arg("serve")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn furrowly serve");
+    let mut core = Core { child, dir };
+    wait_ready(&mut core);
+    assert_eq!(http_get(port, "/api/v1/ping", None), None);
 }

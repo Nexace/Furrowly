@@ -212,6 +212,7 @@ async fn local_api(site: &MockServer, provider: Option<Url>) -> Local {
         token: Arc::new(RwLock::new(TOK.to_owned())),
         port,
         jobs_notify: Arc::new(tokio::sync::Notify::new()),
+        hook: None,
     };
     let stop = CancellationToken::new();
     tokio::spawn(furrowly_http::serve(state, stop.clone()));

@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+furrowly-api = { path = "../furrowly-api" }
 furrowly-core = { path = "../furrowly-core" }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
 base64 = "0.23"
