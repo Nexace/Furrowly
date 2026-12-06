@@ -21,6 +21,7 @@ pub fn routes() -> Router<ApiState> {
         .route("/v1/map", post(map))
         .route("/v1/crawl", post(start_crawl))
         .route("/v1/crawl/{id}", get(crawl_status).delete(crawl_cancel))
+        .route("/v1/crawl/{id}/errors", get(crawl_errors))
 }
 
 /// v1 `jsonOptions`: the schema and prompt of the `extract`/`json` format.
@@ -143,4 +144,12 @@ async fn crawl_cancel(
 ) -> Result<Response, Fail> {
     let resp = jobs::cancel(&st, &id, Which::Crawl).await?;
     Ok(untrusted(resp))
+}
+
+/// The same body as v2's: `{errors: [{id, timestamp, url, error}], robotsBlocked}`.
+async fn crawl_errors(
+    State(st): State<ApiState>,
+    Path(id): Path<String>,
+) -> Result<Response, Fail> {
+    jobs::errors(st, id, Which::Crawl).await
 }

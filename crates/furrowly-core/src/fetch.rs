@@ -667,8 +667,8 @@ fn check_target(url: &Url, allow_private: bool) -> Result<(), Blocked> {
         return Err(Blocked("credentials in URL".into()));
     }
     if !allow_private && !is_allowed_target(url) {
-        let host = url.host_str().unwrap_or("");
-        return Err(Blocked(format!("{host} is a private or reserved address")));
+        // A redirect hop's host is page-chosen, and this text reaches callers: never quote it.
+        return Err(Blocked("the host is a private or reserved address".into()));
     }
     Ok(())
 }
@@ -751,7 +751,7 @@ impl Resolve for GuardedResolver {
                 .filter(|addr| !is_blocked_ip(addr.ip()))
                 .collect();
             if addrs.is_empty() {
-                let blocked = Blocked(format!("{host} resolves only to blocked addresses"));
+                let blocked = Blocked("the host resolves only to blocked addresses".into());
                 return Err(Box::new(blocked) as Box<dyn StdError + Send + Sync>);
             }
             Ok(Box::new(addrs.into_iter()) as Addrs)

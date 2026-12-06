@@ -74,8 +74,11 @@ pub(crate) fn engine_fail(e: &EngineError) -> Fail {
             | BrowserError::Refused(_)
             | BrowserError::ProfileInUse(_),
         ) => StatusCode::BAD_REQUEST,
-        // Every browser session is taken: the caller may retry.
-        EngineError::Browser(BrowserError::LimitReached(_)) => StatusCode::SERVICE_UNAVAILABLE,
+        // Every browser session is taken: the caller may retry. Other limits (actions, page
+        // loads, screenshot size) are not transient.
+        EngineError::Browser(BrowserError::LimitReached("browser sessions" | "sessions")) => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
         EngineError::Fetch(_) => StatusCode::BAD_GATEWAY,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
@@ -377,4 +380,21 @@ pub(crate) async fn map_links(st: &ApiState, v: Value) -> Result<Vec<MapLinkDto>
             description: l.description,
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_full_browser_pool_is_503() {
+        let status = |what| engine_fail(&EngineError::Browser(BrowserError::LimitReached(what))).0;
+        assert_eq!(status("browser sessions"), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(status("sessions"), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(status("actions"), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            status("screenshot larger than 5 MiB"),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
 }
