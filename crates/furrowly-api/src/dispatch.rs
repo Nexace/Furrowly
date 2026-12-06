@@ -19,7 +19,6 @@ use furrowly_core::merge::{Origin, SearchResult};
 use furrowly_core::render::markdown_to_safe_html;
 use furrowly_core::settings::{BUDGET_OPTIONS, SettingsPatch};
 use furrowly_core::store::{ClearScope, DocRecord};
-use furrowly_core::urlnorm::Url;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -308,7 +307,7 @@ impl SettingsDto {
             .map(|p| match p {
                 ProviderConfig::DuckDuckGo => ProviderDto::DuckDuckGo,
                 ProviderConfig::Searxng { base_url } => ProviderDto::Searxng {
-                    base_url: redact_url(base_url),
+                    base_url: furrowly_core::settings::redact_url(base_url),
                 },
                 ProviderConfig::Brave { api_key } => ProviderDto::Brave {
                     key_set: !api_key.is_empty(),
@@ -329,19 +328,6 @@ impl SettingsDto {
             http_port: config.api.port,
         }
     }
-}
-
-/// A provider URL without userinfo, query and fragment, which can carry credentials; empty
-/// when it does not parse.
-fn redact_url(raw: &str) -> String {
-    let Ok(mut url) = Url::parse(raw) else {
-        return String::new();
-    };
-    let _ = url.set_username("");
-    let _ = url.set_password(None);
-    url.set_query(None);
-    url.set_fragment(None);
-    url.to_string()
 }
 
 fn outcome(outcome: &CoreOutcome) -> IndexOutcomeDto {
@@ -781,11 +767,16 @@ mod tests {
     #[test]
     fn provider_urls_lose_credentials_query_and_fragment() {
         assert_eq!(
-            redact_url("https://u:p@searx.example:8443/base/?token=x#frag"),
+            furrowly_core::settings::redact_url(
+                "https://u:p@searx.example:8443/base/?token=x#frag"
+            ),
             "https://searx.example:8443/base/"
         );
-        assert_eq!(redact_url("http://user@host"), "http://host/");
-        assert_eq!(redact_url("not a url"), "");
+        assert_eq!(
+            furrowly_core::settings::redact_url("http://user@host"),
+            "http://host/"
+        );
+        assert_eq!(furrowly_core::settings::redact_url("not a url"), "");
         let config = Config {
             providers: vec![ProviderConfig::Searxng {
                 base_url: "https://u:p@host/?token=x".into(),

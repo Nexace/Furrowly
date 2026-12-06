@@ -23,6 +23,8 @@ pub struct SettingsPatch {
     pub http_enabled: Option<bool>,
 }
 
+/// A provider update. A client may echo the displayed (redacted) SearXNG URL back unchanged;
+/// `Config::apply` then keeps the stored URL, credentials and query included.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ProviderPatch {
@@ -44,6 +46,19 @@ pub enum SettingsError {
     MissingKey(&'static str),
     #[error("invalid domain {0:?}")]
     InvalidDomain(String),
+}
+
+/// A provider URL without userinfo, query and fragment, which can carry credentials; empty
+/// when it does not parse.
+pub fn redact_url(raw: &str) -> String {
+    let Ok(mut url) = Url::parse(raw) else {
+        return String::new();
+    };
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    url.to_string()
 }
 
 /// Trim and lowercase a hostname; schemes, paths and empty input are rejected.
@@ -82,8 +97,17 @@ impl Config {
                         if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
                             return Err(SettingsError::InvalidUrl(base_url.clone()));
                         }
+                        // The client may echo the redacted URL; keep the stored one then.
+                        let kept = self.providers.iter().find_map(|p| match p {
+                            ProviderConfig::Searxng { base_url: old }
+                                if *base_url == redact_url(old) =>
+                            {
+                                Some(old.clone())
+                            }
+                            _ => None,
+                        });
                         ProviderConfig::Searxng {
-                            base_url: base_url.clone(),
+                            base_url: kept.unwrap_or_else(|| base_url.clone()),
                         }
                     }
                     ProviderPatch::Brave { api_key } => ProviderConfig::Brave {
@@ -394,6 +418,46 @@ mod tests {
             ..SettingsPatch::default()
         };
         assert!(Config::default().apply(&ok).is_ok());
+    }
+
+    fn searxng_patch(config: &Config, url: &str) -> Config {
+        let patch = SettingsPatch {
+            providers: Some(vec![ProviderPatch::Searxng {
+                base_url: url.into(),
+            }]),
+            ..SettingsPatch::default()
+        };
+        config.apply(&patch).unwrap()
+    }
+
+    fn searxng_config(url: &str) -> Config {
+        Config {
+            providers: vec![ProviderConfig::Searxng {
+                base_url: url.into(),
+            }],
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn echoed_redacted_searxng_url_keeps_stored() {
+        let stored = searxng_config("https://u:p@host/?token=x");
+        assert_eq!(
+            searxng_patch(&stored, "https://host/").providers,
+            stored.providers
+        );
+        let other = searxng_patch(&stored, "https://other/");
+        assert_eq!(
+            other.providers,
+            vec![ProviderConfig::Searxng {
+                base_url: "https://other/".into()
+            }]
+        );
+        let plain = searxng_config("https://host/");
+        assert_eq!(
+            searxng_patch(&plain, "https://host/").providers,
+            plain.providers
+        );
     }
 
     #[test]

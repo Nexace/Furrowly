@@ -510,6 +510,18 @@ async fn settings_get_never_returns_keys() {
             json!({"type": "searxng", "base_url": "https://searx.example/"})
         );
     }
+    // Echoing the displayed (redacted) URL keeps the stored credentials; a new URL replaces it.
+    let echoed = json!({"providers": [
+        {"type": "searxng", "base_url": "https://searx.example/"},
+        {"type": "duckduckgo"}
+    ]});
+    let after = env.ok(method::SETTINGS_UPDATE, echoed).await;
+    assert_eq!(after["providers"][0]["base_url"], "https://searx.example/");
+    let cfg = std::fs::read_to_string(env._dir.path().join("furrowly.toml")).unwrap();
+    assert!(
+        cfg.contains("u:p@searx.example") && cfg.contains("token=x"),
+        "{cfg}"
+    );
     // Restore a key-less setup for the next check.
     env.ok(
         method::SETTINGS_UPDATE,
