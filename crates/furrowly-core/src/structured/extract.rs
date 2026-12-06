@@ -251,8 +251,9 @@ impl Engine {
         for p in &pages {
             llm_used |= p.provenance.iter().any(|x| x.layer == Layer::Llm);
             for n in &p.notices {
-                if !notices.contains(n) {
-                    notices.push(n.clone());
+                let n = crate::engine::public_notice(n);
+                if !notices.contains(&n) {
+                    notices.push(n);
                 }
             }
         }

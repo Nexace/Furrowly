@@ -225,6 +225,8 @@ const MAX_NOTICES_HEADER: usize = 512;
 /// `X-Furrowly-Notices`: why a result list may be short or empty (a provider that failed, a
 /// filter it could not apply). The notices are fixed vocabulary; anything outside printable
 /// ASCII is still replaced and the value capped, so no text can break or flood the header.
+/// A browser notice quotes the URL a page asked for; a header is unlabelled, so it says only
+/// that something was blocked. Any other URL a notice holds is redacted too.
 fn with_notices(response: Response, notices: &[String]) -> Response {
     let mut public: Vec<String> = Vec::new();
     for notice in notices {
@@ -248,8 +250,6 @@ fn with_notices(response: Response, notices: &[String]) -> Response {
     response
 }
 
-/// A browser notice quotes the URL a page asked for; a header is unlabelled, so it says only
-/// that something was blocked. Any other URL a notice holds is redacted too.
 fn with_ignored(response: Response, names: &[String]) -> Response {
     let mut response = response;
     if !names.is_empty()

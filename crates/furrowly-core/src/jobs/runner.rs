@@ -550,8 +550,13 @@ impl Emitter {
         }
         self.held.insert(seq, doc);
         while let Some(held) = self.held.remove(&self.next) {
-            if let Some(doc) = held {
-                queue.push(self.next + 1, WebhookEvent::Page, vec![doc], None);
+            if let Some(doc) = held
+                && !queue.push(self.next + 1, WebhookEvent::Page, vec![doc.clone()], None)
+            {
+                // Queue full: keep the event held. Moving past it would record a webhook
+                // number that was never sent; a later resolve or the next start retries it.
+                self.held.insert(self.next, Some(doc));
+                break;
             }
             self.next += 1;
         }
@@ -919,6 +924,11 @@ async fn replay_final(ctx: &Ctx, row: &JobRow) -> Result<(), JobsError> {
         return Ok(());
     }
     preload(ctx, &row.id, &mut emitter).await?;
+    if !emitter.held.is_empty() {
+        // A page event did not fit the queue; the closing event must not outrun it. The next
+        // start resumes from the last delivered number.
+        return Ok(());
+    }
     emitter.send(i64::from(row.max_items) + 1, event, row.error.clone());
     Ok(())
 }

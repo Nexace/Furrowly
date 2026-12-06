@@ -190,6 +190,7 @@ impl FetchError {
     pub fn public_message(&self) -> String {
         match self {
             FetchError::Network(_) => "network error".to_owned(),
+            FetchError::UnsupportedType(_) => "unsupported content type".to_owned(),
             FetchError::Interrupted { bytes_read, cause } => {
                 format!("{} after {bytes_read} bytes", cause.public_message())
             }
