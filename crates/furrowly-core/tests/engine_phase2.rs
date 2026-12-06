@@ -1113,3 +1113,35 @@ async fn domain_errors_do_not_echo_secrets() {
         "{shown}"
     );
 }
+
+#[tokio::test]
+async fn crawl_locked_runs_for_a_caller_that_holds_the_lock() {
+    let env = Env::new().await;
+    let site = MockServer::start().await;
+    serve(&site, "/held", &page("Held", "Quolls hold the lock.")).await;
+    env.engine
+        .import(parse_netscape_html(&format!(
+            "<DL><DT><A HREF=\"{}/held\">H</A></DL>",
+            site.uri()
+        )))
+        .await
+        .unwrap();
+    let lock = furrowly_core::crawler::acquire_crawl_lock(env.dir.path())
+        .unwrap()
+        .expect("lock is free");
+    // A second handle in the same process is refused, so the plain crawl backs off.
+    assert!(env.crawl().await.another_crawler_active);
+    let mode = || RunMode::Foreground {
+        wait_for_due: false,
+        max_pages: None,
+    };
+    let report = env.engine.crawl_locked(mode()).await.unwrap();
+    assert!(!report.another_crawler_active);
+    assert_eq!(report.indexed, 1, "{report:?}");
+    drop(lock);
+    assert!(
+        furrowly_core::crawler::acquire_crawl_lock(env.dir.path())
+            .unwrap()
+            .is_some()
+    );
+}

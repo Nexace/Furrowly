@@ -980,6 +980,16 @@ impl Engine {
 
     /// Runs the crawler with this engine's fetcher, robots cache, worker pool and store.
     pub async fn crawl(&self, mode: RunMode) -> Result<CrawlReport, EngineError> {
+        self.crawler().run(mode).await
+    }
+
+    /// [`Engine::crawl`] for a caller that holds `crawl.lock` itself (see
+    /// [`crate::crawler::acquire_crawl_lock`]), as `furrowly serve` does for its lifetime.
+    pub async fn crawl_locked(&self, mode: RunMode) -> Result<CrawlReport, EngineError> {
+        self.crawler().run_locked(mode).await
+    }
+
+    fn crawler(&self) -> Crawler {
         Crawler::new(CrawlDeps {
             store: Arc::clone(&self.store),
             fetcher: Arc::clone(&self.fetcher),
@@ -990,8 +1000,6 @@ impl Engine {
             config: Arc::new(self.settings()),
             allow_in_process_pdf: self.allow_in_process_pdf,
         })
-        .run(mode)
-        .await
     }
 
     pub async fn crawl_status(&self) -> Result<CrawlSummary, EngineError> {

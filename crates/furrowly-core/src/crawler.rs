@@ -4,7 +4,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -185,6 +185,22 @@ pub fn worker_isolation(config: &Config, program: PathBuf) -> Isolation {
 
 type Sampler = Box<dyn FnMut() -> (f64, u64) + Send>;
 
+/// Takes `crawl.lock` in `data_dir`. `Ok(None)` when another crawler holds it; dropping the
+/// file releases it.
+pub fn acquire_crawl_lock(data_dir: &Path) -> Result<Option<File>, EngineError> {
+    fs::create_dir_all(data_dir)?;
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(data_dir.join(LOCK_FILE))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
 pub struct Crawler {
     deps: CrawlDeps,
     sampler: Mutex<Sampler>,
@@ -285,12 +301,18 @@ impl Crawler {
     }
 
     pub async fn run(&self, mode: RunMode) -> Result<CrawlReport, EngineError> {
-        let Some(_lock) = self.lock()? else {
+        let Some(_lock) = acquire_crawl_lock(&self.deps.config.data_dir)? else {
             return Ok(CrawlReport {
                 another_crawler_active: true,
                 ..CrawlReport::default()
             });
         };
+        self.run_locked(mode).await
+    }
+
+    /// [`Crawler::run`] for a caller that already holds `crawl.lock` (see
+    /// [`acquire_crawl_lock`]): a second handle in the same process would be refused.
+    pub async fn run_locked(&self, mode: RunMode) -> Result<CrawlReport, EngineError> {
         let deps = &self.deps;
         let config = &deps.config;
         let mut report = CrawlReport::default();
@@ -322,22 +344,6 @@ impl Crawler {
         }
         report.eviction = enforce(&ctx, &mut report).await?;
         Ok(report)
-    }
-
-    /// `Ok(None)` when another crawler holds the lock; dropping the file releases it.
-    fn lock(&self) -> Result<Option<File>, EngineError> {
-        let dir = &self.deps.config.data_dir;
-        fs::create_dir_all(dir)?;
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(dir.join(LOCK_FILE))?;
-        match file.try_lock() {
-            Ok(()) => Ok(Some(file)),
-            Err(TryLockError::WouldBlock) => Ok(None),
-            Err(TryLockError::Error(error)) => Err(error.into()),
-        }
     }
 
     fn sample(&self) -> (f64, u64) {
