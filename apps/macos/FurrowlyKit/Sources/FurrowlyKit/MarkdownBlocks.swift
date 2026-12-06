@@ -21,35 +21,91 @@ public enum MarkdownBlocks {
     static let maxInputBytes = 2_500_000
     /// Parsing costs about 10 µs per line-sized block, so this bounds it to well under a second.
     static let maxInputLines = 50_000
+    /// Longest text of one block, in unicode scalars; the rest is cut and the block ends in "…".
+    static let maxBlockChars = 20_000
+    static let maxCodeChars = 100_000
+    /// Pieces handed to the system parser: about `pieceBytes`, never more than `maxPieceBytes`.
+    static let pieceBytes = 64_000
+    static let maxPieceBytes = 100_000
+    /// Budgets for the whole page: runs walked and text kept across all blocks.
+    static let maxRuns = 50_000
+    static let maxTotalChars = 1_000_000
     private static let allowedSchemes: Set<String> = ["http", "https", "mailto"]
 
     public static func parse(_ markdown: String) -> [MDBlock] {
         let (input, cut) = clip(markdown)
+        var blocks: [MDBlock] = []
+        var overflow = cut
+        var runs = 0
+        var total = 0
+
+        // Foundation's parser costs 10 to 25 µs per block or inline run and cannot be interrupted, so the page
+        // goes in pieces and parsing stops as soon as a budget is spent.
+        var start = input.startIndex
+        pieces: while start < input.endIndex {
+            let (end, hardCut) = pieceEnd(input, from: start)
+            let piece = String(input[start..<end])
+            start = end
+            guard let parsed = parseChunk(piece) else {
+                // Plain-text fallback: the piece as one capped paragraph.
+                let plain = String(piece.unicodeScalars.prefix(maxBlockChars))
+                if !plain.isEmpty { blocks.append(.paragraph(AttributedString(plain))) }
+                overflow = true
+                break
+            }
+
+            var open: Group?
+            func flush() { if let group = open { blocks.append(group.block) }; open = nil }
+            for run in parsed.runs {
+                // A superseded load cancels its task; stop walking and let the caller drop the result.
+                if Task.isCancelled { return blocks }
+                runs += 1
+                if runs > maxRuns || total > maxTotalChars { overflow = true; flush(); break pieces }
+                let (key, kind) = classify(run.presentationIntent)
+                if open == nil || open!.key != key {
+                    flush()
+                    if blocks.count == maxBlocks { overflow = true; break pieces }
+                    open = Group(key: key, kind: kind)
+                }
+                total += open!.append(sanitized(run, in: parsed), cell: cellID(run.presentationIntent))
+            }
+            flush()
+            if hardCut { overflow = true; break }
+        }
+        if overflow { blocks.append(.paragraph(AttributedString("…"))) }
+        return blocks
+    }
+
+    private static func parseChunk(_ text: String) -> AttributedString? {
         let options = AttributedString.MarkdownParsingOptions(
             interpretedSyntax: .full,
             failurePolicy: .returnPartiallyParsedIfPossible
         )
-        guard let parsed = try? AttributedString(markdown: input, options: options) else {
-            return cut ? [.paragraph(AttributedString("…"))] : []
-        }
+        return try? AttributedString(markdown: text, options: options)
+    }
 
-        var blocks: [MDBlock] = []
-        var open: Group?
-        var overflow = cut
-        func flush() { if let group = open { blocks.append(group.block) }; open = nil }
-
-        for run in parsed.runs {
-            let (key, kind) = classify(run.presentationIntent)
-            if open == nil || open!.key != key {
-                flush()
-                if blocks.count == maxBlocks { overflow = true; break }
-                open = Group(key: key, kind: kind)
+    /// Where the piece starting at `start` ends: after the first blank line outside a code fence once it holds
+    /// `pieceBytes`. With no such break within `maxPieceBytes` it is cut there and `hardCut` is true.
+    private static func pieceEnd(_ text: String, from start: String.Index) -> (String.Index, hardCut: Bool) {
+        let utf8 = text.utf8
+        var i = start
+        var lineStart = start
+        var inFence = false
+        while i < utf8.endIndex {
+            let byte = utf8[i]
+            i = utf8.index(after: i)
+            if byte == 0x0A {
+                let line = utf8[lineStart..<i].drop(while: { $0 == 0x20 }).prefix(3)
+                if line.elementsEqual("```".utf8) || line.elementsEqual("~~~".utf8) { inFence.toggle() }
+                let blank = utf8[lineStart..<i].allSatisfy { $0 == 0x20 || $0 == 0x09 || $0 == 0x0A || $0 == 0x0D }
+                lineStart = i
+                if blank, !inFence, utf8.distance(from: start, to: i) >= pieceBytes { return (i, false) }
             }
-            open!.append(sanitized(run, in: parsed), cell: cellID(run.presentationIntent))
+            if utf8.distance(from: start, to: i) >= maxPieceBytes {
+                return (i, true) // slicing a String rounds down to a scalar boundary
+            }
         }
-        flush()
-        if overflow { blocks.append(.paragraph(AttributedString("…"))) }
-        return blocks
+        return (text.endIndex, false)
     }
 
     // MARK: - Input cap
@@ -83,34 +139,51 @@ public enum MarkdownBlocks {
         let kind: Kind
         var text = AttributedString()
         var lastCell: Int?
+        var size = 0
+        var clipped = false
+        let cap: Int
 
         init(key: Int?, kind: Kind) {
             self.key = key
             self.kind = kind
+            if case .code = kind { cap = MarkdownBlocks.maxCodeChars } else { cap = MarkdownBlocks.maxBlockChars }
         }
 
-        mutating func append(_ piece: AttributedString, cell: Int?) {
+        /// Adds a run's text, cut at the block cap. Returns the scalars kept.
+        mutating func append(_ piece: AttributedString, cell: Int?) -> Int {
+            var piece = piece
             if case .row = kind, let last = lastCell, let cell, last != cell {
-                text.append(AttributedString(" | "))
+                piece = AttributedString(" | ") + piece
             }
             lastCell = cell
+            let room = cap - size
+            guard room > 0 else { clipped = true; return 0 }
+            let scalars = piece.unicodeScalars
+            if scalars.count > room {
+                let end = scalars.index(scalars.startIndex, offsetBy: room)
+                piece = AttributedString(piece[piece.startIndex..<end])
+                clipped = true
+            }
+            let kept = min(scalars.count, room)
+            size += kept
             text.append(piece)
+            return kept
         }
 
         var block: MDBlock {
             switch kind {
-            case .heading(let level): return .heading(level: level, text)
+            case .heading(let level): return .heading(level: level, clipped ? text + AttributedString("…") : text)
             case .paragraph, .row:
                 // Raw HTML blocks arrive without a block intent and end in a newline.
                 var trimmed = text
                 while trimmed.characters.last == "\n" { trimmed.characters.removeLast() }
-                return .paragraph(trimmed)
+                return .paragraph(clipped ? trimmed + AttributedString("…") : trimmed)
             case .code:
                 var code = String(text.characters)
                 if code.hasSuffix("\n") { code.removeLast() }
-                return .code(code)
-            case .listItem(let depth, let ordinal): return .listItem(depth: depth, ordinal: ordinal, text)
-            case .quote: return .quote(text)
+                return .code(clipped ? code + "…" : code)
+            case .listItem(let depth, let ordinal): return .listItem(depth: depth, ordinal: ordinal, clipped ? text + AttributedString("…") : text)
+            case .quote: return .quote(clipped ? text + AttributedString("…") : text)
             case .rule: return .rule
             }
         }

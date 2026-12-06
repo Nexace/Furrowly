@@ -107,11 +107,40 @@ final class ReaderViewModelTests: XCTestCase {
         (vm, _) = await loaded(page(title: ""))
         XCTAssertEqual(vm.suggestedFilename, "a.com.md")
         (vm, _) = await loaded(page(title: "  ..hidden\u{0}\n  "))
-        XCTAssertEqual(vm.suggestedFilename, "hidden-.md")
+        XCTAssertEqual(vm.suggestedFilename, "hidden--.md")
         (vm, _) = await loaded(page(title: String(repeating: "x", count: 200)))
         XCTAssertEqual(vm.suggestedFilename, String(repeating: "x", count: 80) + ".md")
         (vm, _) = await loaded(page(title: "..."))
         XCTAssertEqual(vm.suggestedFilename, "a.com.md")
+    }
+
+    func testFormatCharactersAreStrippedFromTitleAndFilename() async {
+        let (vm, _) = await loaded(page(title: "A\u{202E}B\u{200B}C\u{2066}D"))
+        XCTAssertEqual(vm.suggestedFilename, "ABCD.md")
+        XCTAssertTrue(vm.exportText().hasPrefix("# ABCD\n\n"))
+    }
+
+    func testFilenameTrimsAfterCapAndCapsBytes() async {
+        var (vm, _) = await loaded(page(title: String(repeating: "x", count: 79) + " . tail"))
+        XCTAssertEqual(vm.suggestedFilename, String(repeating: "x", count: 79) + ".md")
+        (vm, _) = await loaded(page(title: String(repeating: "😀", count: 80)))
+        XCTAssertLessThanOrEqual(vm.suggestedFilename.utf8.count, 200 + 3)
+        XCTAssertTrue(vm.suggestedFilename.hasSuffix("😀.md"))
+        (vm, _) = await loaded(page(title: String(repeating: "é\u{0301}\u{0302}\u{0303}\u{0304}", count: 80)))
+        XCTAssertLessThanOrEqual(vm.suggestedFilename.utf8.count, 200 + 3)
+    }
+
+    func testCancelledLoadClearsIsLoading() async throws {
+        let core = FakeCore()
+        core.enqueue("page.get", page(), delay: .seconds(5))
+        let vm = ReaderViewModel(core: core, url: url, offline: false)
+        let task = Task { await vm.load() }
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(vm.isLoading)
+        task.cancel()
+        await task.value
+        XCTAssertFalse(vm.isLoading)
+        XCTAssertNil(vm.errorMessage)
     }
 
     func testSuggestedFilenameBeforeLoadUsesHost() {

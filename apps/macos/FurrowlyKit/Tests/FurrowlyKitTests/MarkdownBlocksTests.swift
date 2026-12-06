@@ -130,6 +130,109 @@ final class MarkdownBlocksTests: XCTestCase {
         XCTAssertFalse(blocks.map(text).joined().contains("\u{FFFD}"))
     }
 
+    // MARK: - Size bounds
+
+    func testSingleHugeParagraphIsClippedAndFast() {
+        let start = Date()
+        let blocks = MarkdownBlocks.parse(String(repeating: "word ", count: 500_000)) // 2.5 MB
+        XCTAssertEqual(blocks.count, 2) // the clipped paragraph, then the "…" for the cut-off rest
+        guard case .paragraph(let text) = blocks[0] else { return XCTFail("not a paragraph") }
+        XCTAssertEqual(text.unicodeScalars.count, MarkdownBlocks.maxBlockChars + 1)
+        XCTAssertTrue(String(text.characters).hasSuffix("…"))
+        XCTAssertLessThan(Date().timeIntervalSince(start), 2)
+    }
+
+    func testHugeCodeBlockIsClippedAndFast() {
+        let start = Date()
+        let blocks = MarkdownBlocks.parse("```\n" + String(repeating: "x", count: 2_400_000) + "\n```")
+        guard case .code(let code)? = blocks.first else { return XCTFail("not code") }
+        XCTAssertLessThanOrEqual(code.unicodeScalars.count, MarkdownBlocks.maxCodeChars + 1)
+        XCTAssertGreaterThan(code.unicodeScalars.count, MarkdownBlocks.maxCodeChars / 2)
+        XCTAssertEqual(blocks.last, .paragraph(AttributedString("…")))
+        XCTAssertLessThan(Date().timeIntervalSince(start), 2)
+    }
+
+    func testManyInlineRunsAreBounded() {
+        let start = Date()
+        let blocks = MarkdownBlocks.parse(String(repeating: "*a* ", count: 600_000))
+        guard case .paragraph(let first) = blocks[0] else { return XCTFail("not a paragraph") }
+        XCTAssertLessThanOrEqual(first.unicodeScalars.count, MarkdownBlocks.maxBlockChars + 1)
+        XCTAssertLessThanOrEqual(blocks.count, 3)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 2)
+    }
+
+    func testTotalCharacterBudget() {
+        // 2000 blocks of 20,000 chars would be 40 MB without the page budget.
+        let md = (0..<2000).map { _ in String(repeating: "a", count: 20_000) }.joined(separator: "\n\n")
+        let blocks = MarkdownBlocks.parse(String(md.prefix(MarkdownBlocks.maxInputBytes)))
+        let total = blocks.map(text).reduce(0) { $0 + $1.unicodeScalars.count }
+        XCTAssertLessThanOrEqual(total, MarkdownBlocks.maxTotalChars + MarkdownBlocks.maxBlockChars + 10)
+        XCTAssertEqual(blocks.last, .paragraph(AttributedString("…")))
+    }
+
+    func testPagesLargerThanOnePieceKeepEveryBlockInOrder() {
+        let paragraphs = (0..<800).map { "p\($0) " + String(repeating: "x", count: 1100) }
+        let md = paragraphs.joined(separator: "\n\n") // about 0.9 MB, parsed in many pieces
+        let blocks = MarkdownBlocks.parse(md)
+        XCTAssertTrue(blocks.map(text) == paragraphs, "\(blocks.count) blocks")
+    }
+
+    func testCodeFenceIsNotSplitAtItsBlankLines() {
+        let code = (0..<5000).map { i in i % 2 == 0 ? "line \(i)" : "" }.joined(separator: "\n") // blank lines inside
+        let blocks = MarkdownBlocks.parse("```\n" + code + "\n```\n\nafter")
+        XCTAssertEqual(blocks.count, 2)
+        XCTAssertEqual(blocks.last, .paragraph(AttributedString("after")))
+    }
+
+    func testCancelledParseStopsEarly() async {
+        let md = (0..<3000).map { "p\($0)" }.joined(separator: "\n\n")
+        let task = Task.detached {
+            while !Task.isCancelled { await Task.yield() }
+            return MarkdownBlocks.parse(md)
+        }
+        task.cancel()
+        let blocks = await task.value
+        XCTAssertTrue(blocks.isEmpty, "\(blocks.count)")
+    }
+
+    // MARK: - Link edge cases
+
+    func testAutolinkJavascriptIsDropped() {
+        let blocks = MarkdownBlocks.parse("<javascript:x> and <https://ok.com/a> and <me@a.com>")
+        XCTAssertEqual(links(blocks).map(\.scheme), ["https", "mailto"])
+    }
+
+    func testReferenceStyleJavascriptIsDropped() {
+        let blocks = MarkdownBlocks.parse("see [x][r] and [ok][s]\n\n[r]: javascript:alert(1)\n[s]: https://ok.com/")
+        XCTAssertEqual(blocks.map(text).first, "see x and ok")
+        XCTAssertEqual(links(blocks).map(\.absoluteString), ["https://ok.com/"])
+    }
+
+    func testLinksInsideOtherStructuresAreFiltered() {
+        let bad = "[x](javascript:1)", good = "[y](https://ok.com/)"
+        let md = "**\(bad)** *\(good)*\n\n# \(bad) \(good)\n\n- \(bad) \(good)\n\n> \(bad) \(good)\n\n| a |\n|---|\n| \(bad) \(good) |"
+        let blocks = MarkdownBlocks.parse(md)
+        XCTAssertEqual(blocks.count, 6)
+        XCTAssertEqual(links(blocks).map(\.absoluteString), Array(repeating: "https://ok.com/", count: 5))
+        XCTAssertEqual(blocks.map(text).last, "x y")
+    }
+
+    func testLinkedImageKeepsAltAndLink() {
+        let blocks = MarkdownBlocks.parse("[![a pic](i.png)](https://x.com/) [![b](j.png)](javascript:1)")
+        XCTAssertEqual(blocks.map(text), ["a pic b"])
+        XCTAssertEqual(links(blocks).map(\.absoluteString), ["https://x.com/"])
+        XCTAssertTrue(runs(blocks).allSatisfy { $0.imageURL == nil })
+    }
+
+    func testSoftAndHardBreaksSurvive() {
+        let blocks = MarkdownBlocks.parse("one\ntwo  \nthree\\\nfour")
+        XCTAssertEqual(blocks.count, 1)
+        let intents = runs(blocks).compactMap(\.inlinePresentationIntent)
+        XCTAssertTrue(intents.contains(.softBreak))
+        XCTAssertTrue(intents.contains(.lineBreak))
+        XCTAssertTrue(text(blocks[0]).contains("one") && text(blocks[0]).contains("four"))
+    }
+
     func testEmptyInput() {
         XCTAssertEqual(MarkdownBlocks.parse(""), [])
     }

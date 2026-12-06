@@ -20,6 +20,7 @@ public final class ReaderViewModel {
     @ObservationIgnored private let url: URL
     @ObservationIgnored private let offline: Bool
     @ObservationIgnored private var loadToken = 0
+    @ObservationIgnored private var loadTask: Task<Void, Never>?
 
     /// Core error code for "the page is not in the index".
     private static let notCachedCode = -32003
@@ -33,23 +34,36 @@ public final class ReaderViewModel {
     /// True when the core cut the page at its size limit, so the view can say so.
     public var isTruncated: Bool { page?.truncated ?? false }
 
-    /// Fetches the page (cache only when offline) and indexes it. A newer call supersedes an older one.
+    /// Fetches the page (cache only when offline) and indexes it. A newer call cancels and supersedes an older one.
     public func load() async {
         loadToken += 1
         let token = loadToken
+        loadTask?.cancel()
         isLoading = true
         errorMessage = nil
+        let task = Task { await self.run(token: token) }
+        loadTask = task
+        await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+    }
+
+    private func run(token: Int) async {
         let params = PageParams(url: url.absoluteString, cacheOnly: offline, index: true, format: .markdown)
         do {
             let result: PageDTO = try await core.call("page.get", params)
-            // Parsing costs real time on a big page; keep it off the main actor.
+            // Parsing costs real time on a big page; keep it off the main actor, and stop it when superseded.
             let markdown = result.markdown
-            let parsed = await Task.detached { MarkdownBlocks.parse(markdown) }.value
+            let parse = Task.detached { MarkdownBlocks.parse(markdown) }
+            let parsed = await withTaskCancellationHandler { await parse.value } onCancel: { parse.cancel() }
             guard token == loadToken else { return }
+            if Task.isCancelled { isLoading = false; return }
             page = result
             blocks = parsed
         } catch {
-            guard token == loadToken, !(error is CancellationError) else { return }
+            guard token == loadToken else { return }
+            if error is CancellationError {
+                isLoading = false
+                return
+            }
             if offline, case CoreError.rpc(let code, _) = error, code == Self.notCachedCode {
                 errorMessage = "This page isn't in your index. Turn off Offline to fetch it."
             } else {
@@ -84,19 +98,36 @@ public final class ReaderViewModel {
     }
     #endif
 
-    /// Newlines and other control characters would break the export header, so they become spaces.
+    /// Control characters would break the export header, so they become spaces; format characters
+    /// (bidi overrides, zero-width) are removed.
     private static func oneLine(_ text: String) -> String {
-        String(text.unicodeScalars.map { $0.properties.generalCategory == .control ? " " : Character($0) })
-            .trimmingCharacters(in: .whitespaces)
+        var out = String.UnicodeScalarView()
+        for scalar in text.unicodeScalars {
+            switch scalar.properties.generalCategory {
+            case .control: out.append(" ")
+            case .format: continue
+            default: out.append(scalar)
+            }
+        }
+        return String(out).trimmingCharacters(in: .whitespaces)
     }
+
+    /// Longest file name, before ".md", in UTF-8 bytes.
+    private static let maxNameBytes = 200
 
     private static func safeName(_ text: String) -> String {
         let hostile: Set<Character> = ["/", "\\", ":", "?", "*", "\"", "<", ">", "|"]
-        let mapped = text.trimmingCharacters(in: .whitespacesAndNewlines).map { c -> Character in
-            hostile.contains(c) || c.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) ? "-" : c
+        var mapped = ""
+        for c in text {
+            let cats = c.unicodeScalars.map(\.properties.generalCategory)
+            if hostile.contains(c) || cats.contains(.control) { mapped.append("-") }
+            else if cats.allSatisfy({ $0 == .format }) { continue }
+            else { mapped.append(c) }
         }
-        // No leading dots: a hidden file or "..".
-        let trimmed = String(mapped).drop(while: { $0 == "." }).prefix(80)
-        return String(trimmed)
+        // No leading space or dot (hidden file, ".."); trim again after the caps so no trailing space or dot is left.
+        var name = Substring(mapped.drop(while: { $0 == "." || $0.isWhitespace }).prefix(80))
+        while name.utf8.count > maxNameBytes { name = name.dropLast() }
+        while let last = name.last, last == "." || last.isWhitespace { name = name.dropLast() }
+        return String(name)
     }
 }
