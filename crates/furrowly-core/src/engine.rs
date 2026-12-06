@@ -144,6 +144,8 @@ impl EngineError {
             EngineError::Browser(B::Launch(_) | B::Cdp(_)) => {
                 "the browser could not be driven".to_owned()
             }
+            // A blocked navigation quotes the (possibly page-chosen) URL.
+            EngineError::Browser(B::Blocked(_)) => redact_urls(&self.to_string()),
             EngineError::Browser(_) => self.to_string(),
             EngineError::Worker(_) => "the page content could not be processed".to_owned(),
             // The I/O, store and exists variants carry local paths and OS messages.
@@ -165,6 +167,15 @@ impl EngineError {
             .take(300)
             .collect()
     }
+}
+
+/// Replaces every whitespace-separated word holding `://` with `[url]`, so text that quotes
+/// a page-chosen URL (and its host, path and query) can leave the process.
+pub fn redact_urls(text: &str) -> String {
+    text.split(' ')
+        .map(|word| if word.contains("://") { "[url]" } else { word })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1756,6 +1767,15 @@ mod tests {
         assert_eq!(e.public_message(), "index storage error");
         let e = EngineError::Browser(BrowserError::Blocked("http://10.0.0.1/".into()));
         assert!(e.public_message().starts_with("blocked: "));
+        let e = EngineError::Browser(BrowserError::Blocked(
+            "navigation to https://evil.example/x?q=1 was blocked (net::ERR_BLOCKED_BY_CLIENT)"
+                .into(),
+        ));
+        let text = e.public_message();
+        assert!(
+            !text.contains("evil.example") && text.contains("[url]"),
+            "{text}"
+        );
         let long = EngineError::Unsupported("a\nb".repeat(500)).public_message();
         assert!(long.chars().count() <= 300 && !long.contains('\n'));
     }

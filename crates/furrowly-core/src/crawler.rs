@@ -897,7 +897,7 @@ async fn fetch_and_index(ctx: &Ctx, t: &Target) -> Result<Processed, EngineError
             return Ok(out);
         }
         Err(error) => {
-            let reason = error.to_string();
+            let reason = error.public_message();
             let cause = match error {
                 FetchError::Interrupted { cause, .. } => *cause,
                 other => other,
