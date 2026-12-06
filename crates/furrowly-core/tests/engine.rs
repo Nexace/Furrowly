@@ -410,7 +410,8 @@ async fn same_canonical_url_is_stored_once() {
 #[tokio::test]
 async fn record_search_respects_setting() {
     let ddg = idle_ddg().await;
-    let (engine, _dir) = engine_with(&ddg, |_| {}).await;
+    let (engine, dir) = engine_with(&ddg, |_| {}).await;
+    let engine = engine.with_config_path(dir.path().join("config.toml"));
     engine.record_search("rust", Mode::Local).await.unwrap();
     assert_eq!(engine.history("", 10).await.unwrap().len(), 1);
     engine.clear_history().await.unwrap();
@@ -493,28 +494,44 @@ async fn approved(engine: &Engine) -> Vec<String> {
 
 #[tokio::test]
 async fn update_settings_allowlist_approves_and_removes_domains() {
-    let (_site, url) = site_with("/ownership", ARTICLE).await;
+    let (site, url) = site_with("/ownership", ARTICLE).await;
     let ddg = idle_ddg().await;
     let (engine, dir) = engine_with(&ddg, |_| {}).await;
     let engine = engine.with_config_path(dir.path().join("config.toml"));
+    // Approved through the mock site's host:port, with one of its pages indexed.
+    engine.index_domain(&site.uri(), None, None).await.unwrap();
     engine.index_url(&url).await.unwrap();
-    let allow = |domains: &[&str]| SettingsPatch {
-        crawl_allowlist: Some(domains.iter().map(|d| (*d).to_owned()).collect()),
-        ..SettingsPatch::default()
-    };
+    assert_eq!(approved(&engine).await.len(), 1);
 
+    // Listing only `localhost` drops the mock host's approval and approves `localhost`
+    // (its https seed fails fast on the loopback interface, never leaving the machine).
     engine
-        .update_settings(&allow(&["localhost"]))
+        .update_settings(&SettingsPatch {
+            crawl_allowlist: Some(vec!["LocalHost".to_owned()]),
+            ..SettingsPatch::default()
+        })
         .await
         .unwrap();
+
     assert_eq!(approved(&engine).await, ["localhost"]);
-
-    engine
-        .update_settings(&allow(&["127.0.0.1"]))
-        .await
-        .unwrap();
-    assert_eq!(approved(&engine).await, ["127.0.0.1"]);
     assert_eq!(engine.status().await.unwrap().documents, 1);
+}
+
+#[tokio::test]
+async fn update_settings_without_config_path_refuses_and_changes_nothing() {
+    let ddg = idle_ddg().await;
+    let (engine, _dir) = engine_with(&ddg, |_| {}).await;
+
+    let err = engine
+        .update_settings(&SettingsPatch {
+            record_history: Some(false),
+            ..SettingsPatch::default()
+        })
+        .await
+        .unwrap_err();
+
+    assert!(err.public_message().contains("no config file path"));
+    assert!(engine.settings().record_history);
 }
 
 #[tokio::test]
@@ -531,7 +548,8 @@ async fn votes_reorder_search_results() {
         )
         .mount(&searx)
         .await;
-    let (engine, _dir) = engine_with(&ddg, |_| {}).await;
+    let (engine, dir) = engine_with(&ddg, |_| {}).await;
+    let engine = engine.with_config_path(dir.path().join("config.toml"));
     engine
         .update_settings(&SettingsPatch {
             providers: Some(vec![ProviderPatch::Searxng {
@@ -542,8 +560,13 @@ async fn votes_reorder_search_results() {
         .await
         .unwrap();
 
+    // A tracking-parameter variant of the URL is the same page.
     engine
-        .set_vote("  Q ", "https://example.test/4", Some(Vote::Up))
+        .set_vote(
+            "  Q ",
+            "https://example.test/4?utm_source=x",
+            Some(Vote::Up),
+        )
         .await
         .unwrap();
     let found = engine.search("q", Mode::Live, 5).await.unwrap();

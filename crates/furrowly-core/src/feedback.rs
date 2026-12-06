@@ -166,6 +166,9 @@ impl Store {
 
     /// Distinct queries (case-insensitive), newest first, whose text starts with `prefix`.
     pub fn history(&self, prefix: &str, limit: usize) -> Result<Vec<HistoryEntry>, StoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let prefix = normalize_query(prefix);
         let mut stmt = self
             .conn()
@@ -300,6 +303,7 @@ mod tests {
         // A prefix is literal text, never a pattern.
         assert!(store.history("%", 10).unwrap().is_empty());
         assert!(store.history("r_st", 10).unwrap().is_empty());
+        assert!(store.history("ru", 0).unwrap().is_empty());
     }
 
     #[test]

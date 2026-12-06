@@ -317,7 +317,7 @@ impl Engine {
     /// Most bytes of job results the store holds at once: a quarter of the storage budget, at
     /// least 50 MB. Results are outside the budget eviction enforces, so this bounds them.
     pub(crate) fn job_bytes_cap(&self) -> u64 {
-        (self.config.storage_budget_bytes / 4).max(MIN_JOB_BYTES_CAP)
+        (self.storage_budget() / 4).max(MIN_JOB_BYTES_CAP)
     }
 
     /// Bytes of results all jobs hold now.

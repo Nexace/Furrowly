@@ -2,7 +2,7 @@
 
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use chrono::DateTime;
 use rusqlite::{OptionalExtension, params};
@@ -145,7 +145,9 @@ impl EngineError {
                 "the browser could not be driven".to_owned()
             }
             // The URL may carry credentials, so it is not echoed.
-            EngineError::Settings(_) => "provider URL must be http or https".to_owned(),
+            EngineError::Settings(SettingsError::InvalidUrl(_)) => {
+                "provider URL must be http or https".to_owned()
+            }
             EngineError::Browser(_) => self.to_string(),
             EngineError::Worker(_) => "the page content could not be processed".to_owned(),
             // The I/O, store and exists variants carry local paths and OS messages.
@@ -340,6 +342,8 @@ pub struct Engine {
     live: RwLock<Live>,
     provider_base_override: Option<Url>,
     config_path: Option<PathBuf>,
+    /// Serializes `update_settings` end to end.
+    settings_lock: tokio::sync::Mutex<()>,
     pub(crate) workers: Arc<WorkerPool>,
     power: Arc<dyn PowerProbe>,
     pub(crate) clock: Arc<dyn Clock>,
@@ -470,6 +474,7 @@ impl Engine {
             live: RwLock::new(live),
             provider_base_override,
             config_path: None,
+            settings_lock: tokio::sync::Mutex::new(()),
             workers: Arc::new(WorkerPool::new(isolation)),
             power,
             clock,
@@ -504,13 +509,15 @@ impl Engine {
             .map_err(|e| EngineError::Extract(e.to_string()))
     }
 
-    /// Reads API tokens from `path` instead of the default credentials file (tests).
-    /// The config file `update_settings` saves to; `Config::default_path()` when unset.
+    /// The config file `update_settings` saves to. Without it `update_settings` refuses, so a
+    /// test engine can never write the user's real config; production callers pass the path
+    /// the config was loaded from (usually `Config::default_path()`).
     pub fn with_config_path(mut self, path: PathBuf) -> Self {
         self.config_path = Some(path);
         self
     }
 
+    /// Reads API tokens from `path` instead of the default credentials file (tests).
     pub fn with_secrets_file(mut self, path: PathBuf) -> Self {
         self.secrets_file = path;
         self
@@ -1373,45 +1380,34 @@ impl Engine {
         })
     }
 
-    /// Validates and saves the patch, syncs the crawl allowlist when it is given, then
-    /// swaps the live providers and budget in and enforces the new budget. Nothing changes
-    /// when validation or saving fails.
+    /// Validates and saves the patch, swaps the live settings in, enforces the new budget and
+    /// finally syncs the crawl allowlist when it is given, so the file and the live state
+    /// agree even when the allowlist sync fails (its error is returned after). Calls run one
+    /// at a time. Needs [`Engine::with_config_path`]. The returned `Config` carries API keys:
+    /// callers must redact it before it leaves the process.
     pub async fn update_settings(&self, patch: &SettingsPatch) -> Result<Config, EngineError> {
+        let _serial = self.settings_lock.lock().await;
+        let path = self.config_path.clone().ok_or_else(|| {
+            EngineError::Unsupported("settings cannot be saved: no config file path is set".into())
+        })?;
         let next = self.settings().apply(patch)?;
-        let path = self
-            .config_path
-            .clone()
-            .unwrap_or_else(Config::default_path);
         let to_save = next.clone();
         join_blocking(move || to_save.save(&path)).await??;
-        if let Some(list) = &patch.crawl_allowlist {
-            let wanted = list
-                .iter()
-                .map(|d| normalize_domain(d))
-                .collect::<Result<Vec<_>, _>>()?;
-            let have: Vec<String> = self
-                .approved_domains()
-                .await?
-                .into_iter()
-                .map(|d| d.domain)
-                .collect();
-            for domain in have.iter().filter(|d| !wanted.contains(d)) {
-                self.remove_domain(domain).await?;
-            }
-            for domain in wanted.iter().filter(|d| !have.contains(d)) {
-                self.index_domain(domain, None, None).await?;
-            }
-        }
-        let providers = build_providers(
-            &next.providers,
-            &self.config,
-            self.fetcher.client(),
-            self.provider_base_override.as_ref(),
-        );
+        let chain = patch.providers.is_some().then(|| {
+            let providers = build_providers(
+                &next.providers,
+                &self.config,
+                self.fetcher.client(),
+                self.provider_base_override.as_ref(),
+            );
+            Arc::new(ProviderChain::new(providers))
+        });
         {
-            let mut live = self.live.write().map_err(|_| EngineError::Poisoned)?;
-            live.chain = Arc::new(ProviderChain::new(providers));
-            live.providers = next.providers.clone();
+            let mut live = self.live.write().unwrap_or_else(PoisonError::into_inner);
+            if let Some(chain) = chain {
+                live.chain = chain;
+                live.providers = next.providers.clone();
+            }
             live.storage_budget_bytes = next.storage_budget_bytes;
             live.record_history = next.record_history;
             live.browsing_integration = next.browsing_integration;
@@ -1424,7 +1420,31 @@ impl Engine {
         );
         self.with_store(move |store| enforce_configured(store, budget, policy, now).map(|_| ()))
             .await?;
+        if let Some(list) = &patch.crawl_allowlist {
+            self.sync_allowlist(list).await?;
+        }
         Ok(self.settings())
+    }
+
+    /// Approves newly listed domains and drops approvals no longer listed; documents stay.
+    async fn sync_allowlist(&self, list: &[String]) -> Result<(), EngineError> {
+        let wanted = list
+            .iter()
+            .map(|d| normalize_domain(d))
+            .collect::<Result<Vec<_>, _>>()?;
+        let have: Vec<String> = self
+            .approved_domains()
+            .await?
+            .into_iter()
+            .map(|d| d.domain)
+            .collect();
+        for domain in have.iter().filter(|d| !wanted.contains(d)) {
+            self.remove_domain(domain).await?;
+        }
+        for domain in wanted.iter().filter(|d| !have.contains(d)) {
+            self.index_domain(domain, None, None).await?;
+        }
+        Ok(())
     }
 
     /// The live storage budget; every budget check reads it here, not from `config`.
@@ -1438,10 +1458,7 @@ impl Engine {
 
     fn read_live<T>(&self, f: impl FnOnce(&Live) -> T) -> T {
         // A poisoned lock still holds a consistent value: writers only assign fields.
-        f(&self
-            .live
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner))
+        f(&self.live.read().unwrap_or_else(PoisonError::into_inner))
     }
 
     // ---- internals -----------------------------------------------------------------------
@@ -1986,6 +2003,63 @@ mod tests {
     use super::*;
     use wiremock::matchers::method;
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn invalid_provider_url_is_not_echoed() {
+        let e = EngineError::Settings(SettingsError::InvalidUrl("http://u:secret@x".into()));
+        assert_eq!(e.public_message(), "provider URL must be http or https");
+    }
+
+    #[tokio::test]
+    async fn update_settings_evicts_down_to_the_new_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            data_dir: dir.path().to_path_buf(),
+            storage_budget_bytes: 1_000_000_000,
+            ..Config::default()
+        };
+        let engine = Engine::open_with(config, FetchLimits::default(), None)
+            .await
+            .unwrap()
+            .with_config_path(dir.path().join("config.toml"));
+        // Four ~10 MB documents are well past the 50 MB minimum budget.
+        let text = "ownership borrowing lifetimes ".repeat(340_000);
+        engine
+            .with_store(move |store| {
+                for i in 0..4 {
+                    let url = Url::parse(&format!("https://big.test/{i}")).unwrap();
+                    store.upsert(&NewDocument {
+                        url,
+                        title: format!("Big {i}"),
+                        markdown: text.clone(),
+                        text: text.clone(),
+                        passages: chunk(&text),
+                        fetched_at: i,
+                        source: DocSource::AgentFetch,
+                    })?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let before = engine.status().await.unwrap();
+        assert!(before.db_bytes > 50_000_000, "{}", before.db_bytes);
+        assert_eq!(before.documents, 4);
+
+        engine
+            .update_settings(&SettingsPatch {
+                storage_budget_bytes: Some(50_000_000),
+                ..SettingsPatch::default()
+            })
+            .await
+            .unwrap();
+
+        let after = engine.status().await.unwrap();
+        assert_eq!(after.budget_bytes, 50_000_000);
+        assert!(after.documents < 4, "nothing was evicted");
+        assert!(after.db_bytes <= 50_000_000, "{}", after.db_bytes);
+        assert_eq!(engine.job_bytes_cap(), 50_000_000);
+    }
 
     #[tokio::test]
     async fn store_failure_still_returns_the_fetched_page() {
