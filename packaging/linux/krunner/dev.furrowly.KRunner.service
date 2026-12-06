@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=dev.furrowly.KRunner
+Exec=/usr/bin/furrowly-krunner

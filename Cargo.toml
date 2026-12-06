@@ -5,6 +5,7 @@ members = [
     "crates/furrowly-cli",
     "crates/furrowly-http",
     "crates/furrowly-api",
+    "crates/furrowly-krunner",
 ]
 
 [workspace.package]

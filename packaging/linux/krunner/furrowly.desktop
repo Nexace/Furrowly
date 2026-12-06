@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Furrowly
+Comment=Search your Furrowly index and history
+Icon=furrowly
+Type=Service
+X-Plasma-API=DBus
+X-Plasma-DBusRunner-Service=dev.furrowly.KRunner
+X-Plasma-DBusRunner-Path=/runner
+X-KDE-PluginInfo-Name=furrowly

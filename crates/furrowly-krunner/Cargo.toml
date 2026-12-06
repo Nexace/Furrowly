@@ -1,0 +1,19 @@
+[package]
+name = "furrowly-krunner"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "furrowly-krunner"
+path = "src/main.rs"
+
+[dependencies]
+directories = "6"
+furrowly-api = { path = "../furrowly-api" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process"] }
+url = "2"
+zbus = { version = "5", features = ["tokio"] }
+
+[dev-dependencies]
+serde_json = "1"
