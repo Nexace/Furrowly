@@ -7,6 +7,7 @@ struct FurrowlyApp: App {
     @Environment(\.openWindow) private var openWindow
     @State private var model: AppModel
     @State private var search: SearchViewModel
+    @State private var settings: SettingsViewModel
     @State private var launcher: LauncherStatus
 
     init() {
@@ -17,6 +18,7 @@ struct FurrowlyApp: App {
         ))
         _model = State(initialValue: model)
         _search = State(initialValue: SearchViewModel(core: model.core))
+        _settings = State(initialValue: SettingsViewModel(core: model.core))
     }
 
     var body: some Scene {
@@ -61,7 +63,7 @@ struct FurrowlyApp: App {
                 .environment(model)
         }
         Settings {
-            SettingsPlaceholderView()
+            SettingsView(model: settings)
         }
     }
 }

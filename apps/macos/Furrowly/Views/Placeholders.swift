@@ -45,11 +45,3 @@ struct DashboardPlaceholderView: View {
             .padding()
     }
 }
-
-struct SettingsPlaceholderView: View {
-    var body: some View {
-        Text("Settings")
-            .frame(minWidth: 400, minHeight: 240)
-            .padding()
-    }
-}
