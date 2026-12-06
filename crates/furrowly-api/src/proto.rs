@@ -291,6 +291,9 @@ pub struct PageParams {
 pub enum PageSource {
     Cache,
     Live,
+    /// A value from a newer core; clients keep the rest of the response.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -319,6 +322,9 @@ pub enum IndexOutcome {
     Indexed,
     Skipped,
     Disabled,
+    /// A value from a newer core; clients keep the rest of the response.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
