@@ -28,6 +28,12 @@ fn safe_href(dest: &str, kind: LinkType) -> Option<String> {
 /// Render untrusted Markdown to HTML that is safe to embed: raw HTML is escaped, images become
 /// alt text, only http, https and mailto links survive, and size and nesting are capped.
 pub fn markdown_to_safe_html(md: &str) -> String {
+    markdown_to_safe_html_with(md, &|_| true)
+}
+
+/// [`markdown_to_safe_html`] where a link is also dropped to its text unless `allow` accepts
+/// its address. `allow` sees only http, https and mailto addresses, never anything else.
+pub fn markdown_to_safe_html_with(md: &str, allow: &dyn Fn(&str) -> bool) -> String {
     let mut cut = md.len().min(MAX_RENDER_INPUT);
     while !md.is_char_boundary(cut) {
         cut -= 1;
@@ -71,7 +77,7 @@ pub fn markdown_to_safe_html(md: &str) -> String {
                 let url = if links.contains(&true) {
                     None
                 } else {
-                    safe_href(&dest_url, link_type)
+                    safe_href(&dest_url, link_type).filter(|url| allow(url))
                 };
                 links.push(url.is_some());
                 if let Some(url) = url {
@@ -394,6 +400,37 @@ mod tests {
             let _ = markdown_to_safe_html(&s);
         }
         assert!(t.elapsed().as_secs() < 20);
+    }
+
+    #[test]
+    fn link_filter_keeps_text_and_never_sees_unsafe_schemes() {
+        use std::cell::RefCell;
+        let seen = RefCell::new(Vec::new());
+        let allow = |url: &str| {
+            seen.borrow_mut().push(url.to_owned());
+            !url.contains("blocked.example")
+        };
+        let md = "[a](https://blocked.example/x) and [b](https://ok.example/) and \
+                  [c](javascript:alert(1)) and <mailto:m@ok.example>";
+        let h = markdown_to_safe_html_with(md, &allow);
+        assert!(!h.contains("blocked.example"), "{h}");
+        assert!(
+            h.contains(r#"<a href="https://ok.example/" rel="noopener noreferrer nofollow">b</a>"#),
+            "{h}"
+        );
+        assert!(h.contains("mailto:m@ok.example"), "{h}");
+        assert!(
+            h.contains("a and") && h.contains("c and"),
+            "link text survives: {h}"
+        );
+        assert_eq!(h.matches("<a ").count(), h.matches("</a>").count());
+        assert!(
+            !seen.borrow().iter().any(|u| u.starts_with("javascript")),
+            "{seen:?}"
+        );
+        // The default keeps every safe link.
+        let h = markdown_to_safe_html(md);
+        assert!(h.contains("https://blocked.example/x"), "{h}");
     }
 
     #[test]

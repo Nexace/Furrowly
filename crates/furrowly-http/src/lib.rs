@@ -220,6 +220,15 @@ async fn outer(State(in_flight): State<Arc<Semaphore>>, req: Request, next: Next
             "too many requests in flight",
         ),
     };
+    // The browser pages' own forms must send a real `Origin` (under `no-referrer` a browser
+    // sends `Origin: null` on a form post, which the guard refuses). Their links never leak a
+    // Referer to other sites under `same-origin` either. Everything else keeps `no-referrer`.
+    let own_page = fam == Family::Page
+        && resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.starts_with("text/html"));
     let h = resp.headers_mut();
     let cors: Vec<_> = h
         .keys()
@@ -232,7 +241,14 @@ async fn outer(State(in_flight): State<Arc<Semaphore>>, req: Request, next: Next
     for (k, v) in [
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         (header::CACHE_CONTROL, "no-store"),
-        (header::REFERRER_POLICY, "no-referrer"),
+        (
+            header::REFERRER_POLICY,
+            if own_page {
+                "same-origin"
+            } else {
+                "no-referrer"
+            },
+        ),
         (header::X_FRAME_OPTIONS, "DENY"),
         // Every response, not only HTML: XML and SVG can run script too.
         (header::CONTENT_SECURITY_POLICY, CSP),

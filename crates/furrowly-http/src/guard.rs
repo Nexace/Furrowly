@@ -124,6 +124,12 @@ pub fn form_post_check(
 /// True when the request came from the user (typed URL, bookmark, this server's own pages):
 /// `Sec-Fetch-Site` is absent, `none` or `same-origin`. Cross-site, same-site, unknown or
 /// repeated values are false.
+///
+/// Old browsers send no `Sec-Fetch-Site` at all (Chrome before 76, Firefox before 90, Safari
+/// before 16.4). Their requests count as user-initiated, so for them a link from another site
+/// still runs a search instead of showing the confirmation; the confirmation protects only
+/// browsers that send Fetch Metadata. Form posts are stricter and need the header's absence
+/// to be backed by an `Origin` equal to this server.
 pub fn user_initiated(headers: &HeaderMap) -> bool {
     let mut sites = headers.get_all("sec-fetch-site").iter();
     match (sites.next(), sites.next()) {

@@ -34,6 +34,14 @@ dropped when its owner goes out of scope. Borrowing lets other code read the val
 and dangling pointers without a garbage collector running in the background.</p>\
 </article></body></html>";
 
+const LINKS: &str = "<html><head><title>Links</title></head><body><article><h1>Links</h1>\
+<p>This paragraph about ownership and the borrow checker links to <a \
+href=\"http://localhost:47615/read?url=y\">own page</a>, to <a \
+href=\"http://127.0.0.1:47615/search?q=x\">own search</a> and to <a \
+href=\"https://external.example/z\">external page</a>, and is long enough for extraction to \
+keep it as the main content of the page. A second sentence makes the paragraph survive.</p>\
+</article></body></html>";
+
 const HOSTILE: &str = "<html><head><title>Hostile &lt;b&gt;title&lt;/b&gt;</title></head><body><article>\
 <h1>Hostile page</h1>\
 <p>The text &lt;script&gt;alert(1)&lt;/script&gt; sits in a long paragraph about the borrow checker \
@@ -186,7 +194,12 @@ async fn env() -> Env {
 
 async fn env_with(opts: Opts, links: &[Link]) -> Env {
     let site = MockServer::start().await;
-    for (p, body) in [("/doc", ARTICLE), ("/doc2", ARTICLE), ("/hostile", HOSTILE)] {
+    for (p, body) in [
+        ("/doc", ARTICLE),
+        ("/doc2", ARTICLE),
+        ("/hostile", HOSTILE),
+        ("/links", LINKS),
+    ] {
         Mock::given(method("GET"))
             .and(path(p))
             .respond_with(
@@ -857,11 +870,38 @@ async fn read_post_refuses_what_the_engine_refuses() {
     ] {
         let body = format!("url={}", urlencode(&url));
         let resp = e.send(with(form("/read", &body), &body)).await;
-        assert_eq!(resp.status(), StatusCode::OK, "{url}");
+        // The page is the not-cached one, and the status says the fetch failed.
+        assert!(
+            resp.status().is_client_error() || resp.status().is_server_error(),
+            "{url}"
+        );
+        let status = resp.status();
         let html = text(resp).await;
         assert!(html.contains("Not in your index"), "{url}: {html}");
         assert!(html.contains(r#"role="alert""#), "{url}: {html}");
+        if url.starts_with("javascript:") {
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "an address the engine cannot parse"
+            );
+        }
     }
+    let resp = e
+        .send(with(
+            form("/read", "url=not%20a%20url"),
+            "url=not%20a%20url",
+        ))
+        .await;
+    assert_eq!(
+        resp.status(),
+        e.get("/read?url=not%20a%20url").await.status()
+    );
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "same status as GET /read"
+    );
     assert_eq!(
         e.site_calls().await,
         0,
@@ -1318,4 +1358,162 @@ fn urlencode(s: &str) -> String {
         }
     }
     out
+}
+
+// ---- review fixes -------------------------------------------------------------------
+
+#[tokio::test]
+async fn results_never_link_into_this_server() {
+    let e = env_with(
+        Opts::default(),
+        &[
+            link("http://127.0.0.1:47615/search?q=x", "Own search", "s"),
+            link("http://localhost:47615/read?url=y", "Own reader", "s"),
+            link("http://[::1]:47615/", "Own v6", "s"),
+            link("https://external.example/page", "External", "s"),
+            link("http://127.0.0.1:47616/other", "Other port", "s"),
+        ],
+    )
+    .await;
+    let html = text(e.get("/search?q=x&mode=live").await).await;
+    let all = hrefs(&html);
+    for own in ["127.0.0.1:47615", "localhost:47615", "[::1]:47615"] {
+        assert!(
+            !all.iter()
+                .any(|h| h.contains(own) && !h.starts_with("/search")),
+            "{own}: {all:?}"
+        );
+        assert!(
+            !html.contains(&format!("value=\"http://{own}")),
+            "no vote form for {own}"
+        );
+    }
+    // The text is there; the link is not.
+    for title in ["Own search", "Own reader", "Own v6"] {
+        assert!(html.contains(title), "{title}");
+        assert!(
+            !html.contains(&format!(">{title}</a>")),
+            "{title} is not a link"
+        );
+    }
+    assert!(
+        html.contains("http://127.0.0.1:47615/search?q=x"),
+        "the address is shown"
+    );
+    assert!(html.contains(">External</a>") && html.contains(">Other port</a>"));
+    assert!(all.contains(&"https://external.example/page".to_owned()));
+}
+
+#[tokio::test]
+async fn reader_links_into_this_server_are_text() {
+    let e = env().await;
+    e.index("/links").await;
+    let md = e
+        .engine
+        .cached_page(&e.url("/links"))
+        .await
+        .unwrap()
+        .unwrap()
+        .markdown;
+    assert!(
+        md.contains("localhost:47615/read?url=y"),
+        "fixture keeps the link: {md}"
+    );
+    let html = text(
+        e.get(&format!("/read?url={}", urlencode(&e.url("/links"))))
+            .await,
+    )
+    .await;
+    let body = &html[html.find(r#"<div class="body">"#).unwrap()..];
+    let all = hrefs(body);
+    assert_eq!(all, ["https://external.example/z"], "{body}");
+    assert!(
+        body.contains("own page") && body.contains("own search"),
+        "text stays: {body}"
+    );
+    assert_eq!(body.matches("<a ").count(), 1);
+}
+
+#[tokio::test]
+async fn pages_send_a_same_origin_referrer_policy() {
+    let e = env_with(Opts::default(), &[link("https://a.example/", "A", "s")]).await;
+    e.index("/doc").await;
+    let cross = |uri: &str| {
+        get(uri)
+            .header("sec-fetch-site", "cross-site")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let doc = format!("/read?url={}", urlencode(&e.url("/doc")));
+    let missing = format!("/read?url={}", urlencode(&e.url("/nothing")));
+    for (what, resp) in [
+        ("home", e.get("/").await),
+        ("results", e.get("/search?q=x").await),
+        ("empty search", e.get("/search?q=").await),
+        (
+            "search 400",
+            e.get(&format!("/search?q={}", "a".repeat(600))).await,
+        ),
+        ("confirm", e.send(cross("/search?q=x")).await),
+        ("reader", e.get(&doc).await),
+        ("not cached", e.get(&missing).await),
+        ("read 400", e.get("/read").await),
+    ] {
+        assert!(
+            header(&resp, "content-type").starts_with("text/html"),
+            "{what}"
+        );
+        assert_eq!(header(&resp, "referrer-policy"), "same-origin", "{what}");
+    }
+    let body = format!("url={}", urlencode(&e.url("/doc")));
+    let refused = e
+        .send(with(
+            form("/read", "url=javascript%3Aalert(1)"),
+            "url=javascript%3Aalert(1)",
+        ))
+        .await;
+    assert_eq!(
+        header(&refused, "referrer-policy"),
+        "same-origin",
+        "POST /read error page"
+    );
+    // Everything that is not an HTML page keeps no-referrer.
+    let redirect = e.send(with(form("/read", &body), &body)).await;
+    assert_eq!(redirect.status(), StatusCode::SEE_OTHER);
+    let plain_error = e
+        .send(with(form("/read", &body).header("origin", "null"), &body))
+        .await;
+    for (what, resp) in [
+        ("css", e.get("/static/style.css").await),
+        ("opensearch", e.get("/opensearch.xml").await),
+        ("suggest", e.get("/suggest?q=x").await),
+        ("redirect", redirect),
+        ("plain error", plain_error),
+        ("ping", e.get("/api/v1/ping").await),
+        ("api 401", e.get("/api/v1/tools").await),
+        ("unknown route", e.get("/nothing").await),
+    ] {
+        assert_eq!(header(&resp, "referrer-policy"), "no-referrer", "{what}");
+    }
+}
+
+#[tokio::test]
+async fn read_confirmation_shows_the_address_in_full() {
+    let e = env().await;
+    let url = format!("https://a.example/{}", "p".repeat(400));
+    let uri = format!("/read?url={}", urlencode(&url));
+    let r = get(&uri)
+        .header("sec-fetch-site", "cross-site")
+        .body(Body::empty())
+        .unwrap();
+    let html = text(e.send(r).await).await;
+    assert!(html.contains(&url), "400 characters are shown whole");
+    let url = format!("https://a.example/{}", "p".repeat(600));
+    let r = get(&format!("/read?url={}", urlencode(&url)))
+        .header("sec-fetch-site", "cross-site")
+        .body(Body::empty())
+        .unwrap();
+    let html = text(e.send(r).await).await;
+    assert!(html.contains(&url[..512]) && !html.contains(&url[..513]));
+    assert!(html.contains('…'));
 }

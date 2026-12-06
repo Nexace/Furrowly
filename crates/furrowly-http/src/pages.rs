@@ -2,7 +2,8 @@
 //!
 //! Everything that came from the web (titles, snippets, URLs, Markdown, provider names) is
 //! untrusted. Templates escape every value; the reader body is the only `|safe` value and it
-//! comes from `markdown_to_safe_html`. Only http, https and mailto hrefs are ever emitted.
+//! comes from `markdown_to_safe_html_with`. Only http, https and mailto hrefs are ever
+//! emitted, and never one that points back at this server (`points_here`).
 //!
 //! A `GET /search` or `GET /read` acts only when `UserInitiated` is true (typed, bookmarked or
 //! reached from these pages); from another site it shows a confirmation and does nothing.
@@ -22,7 +23,7 @@ use axum::routing::{get, post};
 use furrowly_core::engine::{EngineError, IndexOutcome, Mode};
 use furrowly_core::feedback::Vote;
 use furrowly_core::merge::SearchResult;
-use furrowly_core::render::markdown_to_safe_html;
+use furrowly_core::render::markdown_to_safe_html_with;
 use furrowly_core::schedule::{Clock, SystemClock};
 use furrowly_core::urlnorm::Url;
 use serde_json::json;
@@ -37,6 +38,8 @@ const SUGGESTIONS: usize = 8;
 const TITLE_CHARS: usize = 200;
 const SNIPPET_CHARS: usize = 400;
 const SHOWN_URL_CHARS: usize = 120;
+/// How much of an address the confirmation and not-cached pages show: the user decides on it.
+const CONFIRM_URL_CHARS: usize = 512;
 const NOTICE_CHARS: usize = 300;
 
 const STYLE: &str = include_str!("../static/style.css");
@@ -255,20 +258,32 @@ fn web_url(raw: &str) -> Option<Url> {
         .then_some(url)
 }
 
-/// The href of a link to a page of the web: only http, https or mailto, of sane length.
-fn link_for(url: &Url) -> Option<String> {
-    (matches!(url.scheme(), "http" | "https" | "mailto") && url.as_str().len() <= MAX_URL_CHARS)
-        .then(|| url.as_str().to_owned())
+/// An http(s) URL on this machine's loopback name and this server's own port. Untrusted pages
+/// must not get a link into Furrowly's own pages (a click there would be a same-origin
+/// navigation, and so look user-initiated); the address is shown as text instead.
+fn points_here(url: &Url, port: u16) -> bool {
+    matches!(url.scheme(), "http" | "https")
+        && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+        && url.port_or_known_default() == Some(port)
 }
 
-fn result_view(r: &SearchResult, now: i64) -> ResultView {
+/// The href of a link to a page of the web: only http, https or mailto, of sane length, and
+/// not into this server.
+fn link_for(url: &Url, port: u16) -> Option<String> {
+    (matches!(url.scheme(), "http" | "https" | "mailto")
+        && url.as_str().len() <= MAX_URL_CHARS
+        && !points_here(url, port))
+    .then(|| url.as_str().to_owned())
+}
+
+fn result_view(r: &SearchResult, now: i64, port: u16) -> ResultView {
     let shown_url = clip(r.url.as_str(), SHOWN_URL_CHARS);
     let title = match clip(r.title.trim(), TITLE_CHARS) {
         t if t.is_empty() => shown_url.clone(),
         t => t,
     };
-    let href = link_for(&r.url);
-    let web = web_url(r.url.as_str());
+    let href = link_for(&r.url, port);
+    let web = web_url(r.url.as_str()).filter(|u| !points_here(u, port));
     let badge = labels::badge(&r.origin);
     ResultView {
         title,
@@ -345,7 +360,7 @@ async fn search(
             .results
             .iter()
             .take(RESULT_LIMIT)
-            .map(|r| result_view(r, now))
+            .map(|r| result_view(r, now, st.port))
             .collect(),
         notices: found
             .notices
@@ -379,7 +394,7 @@ async fn read_page(
             StatusCode::OK,
             &ConfirmPage {
                 lead: "Open the saved copy of",
-                subject: clip(url, SHOWN_URL_CHARS),
+                subject: clip(url, CONFIRM_URL_CHARS),
                 href: read_href(url),
                 button: "Open",
             },
@@ -388,10 +403,15 @@ async fn read_page(
     match st.engine.cached_page(url).await {
         Ok(Some(page)) => {
             let now = SystemClock.now();
-            let markdown = page.markdown;
-            // Up to 2 MiB of Markdown: keep it off the async workers.
-            let Ok(body) =
-                tokio::task::spawn_blocking(move || markdown_to_safe_html(&markdown)).await
+            let (markdown, port) = (page.markdown, st.port);
+            // Up to 2 MiB of Markdown: keep it off the async workers. Links back into this
+            // server stay text, like the ones of the results.
+            let Ok(body) = tokio::task::spawn_blocking(move || {
+                markdown_to_safe_html_with(&markdown, &|link| {
+                    Url::parse(link).is_ok_and(|u| !points_here(&u, port))
+                })
+            })
+            .await
             else {
                 return plain(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -403,7 +423,7 @@ async fn read_page(
                     t if t.is_empty() => clip(page.url.as_str(), SHOWN_URL_CHARS),
                     t => t,
                 },
-                href: link_for(&page.url),
+                href: link_for(&page.url, st.port),
                 shown_url: clip(page.url.as_str(), SHOWN_URL_CHARS),
                 fetched: labels::relative_date(page.fetched_at, now),
                 body,
@@ -421,7 +441,7 @@ async fn read_page(
 fn not_cached(url: &str, message: Option<String>) -> NotCachedPage {
     NotCachedPage {
         url: url.to_owned(),
-        shown_url: clip(url, SHOWN_URL_CHARS),
+        shown_url: clip(url, CONFIRM_URL_CHARS),
         message,
     }
 }
@@ -497,7 +517,8 @@ async fn read_fetch(
             let message = format!("The page was fetched but not saved to your index: {why}.");
             html(StatusCode::OK, &not_cached(url, Some(message)))
         }
-        Err(e) => html(StatusCode::OK, &not_cached(url, Some(e.public_message()))),
+        // The page body stays the not-cached one; the status says it failed, as for GET /read.
+        Err(e) => html(status_of(&e), &not_cached(url, Some(e.public_message()))),
     }
 }
 
@@ -532,6 +553,8 @@ async fn feedback(
         return plain(status_of(&e), &e.public_message());
     }
     let mode = params.get("mode").map(|m| labels::parse_mode(Some(m)));
+    // TODO(follow-up): this redirect re-runs the search (a live provider call in hybrid and
+    // web modes) and records history again; a vote should not cost a search.
     let location = match mode {
         Some(m) if m != Mode::Hybrid => search_href(q, m),
         _ => format!("/search?{}", encoded(&[("q", q)])),
@@ -543,6 +566,8 @@ async fn feedback(
 mod tests {
     use super::*;
     use furrowly_core::merge::Origin;
+
+    const PORT: u16 = 47615;
 
     fn result(url: &str) -> SearchResult {
         SearchResult {
@@ -565,7 +590,7 @@ mod tests {
             "http://a.example/",
             "mailto:a@b.example",
         ] {
-            let v = result_view(&result(ok), 0);
+            let v = result_view(&result(ok), 0, PORT);
             assert_eq!(
                 v.href.as_deref(),
                 Some(Url::parse(ok).unwrap().as_str()),
@@ -582,18 +607,50 @@ mod tests {
             "blob:https://a.example/uuid",
             "view-source:https://a.example/",
         ] {
-            let v = result_view(&result(bad), 0);
+            let v = result_view(&result(bad), 0, PORT);
             assert_eq!(v.href, None, "{bad}");
             assert_eq!(v.read_href, None, "{bad}");
             assert_eq!(v.vote_url, None, "{bad}");
         }
         let long = format!("https://a.example/{}", "x".repeat(MAX_URL_CHARS));
-        assert_eq!(result_view(&result(&long), 0).href, None);
+        assert_eq!(result_view(&result(&long), 0, PORT).href, None);
+    }
+
+    #[test]
+    fn links_into_this_server_are_text() {
+        for own in [
+            "http://127.0.0.1:47615/search?q=x",
+            "https://127.0.0.1:47615/",
+            "http://localhost:47615/read?url=y",
+            "http://LOCALHOST:47615/",
+            "http://[::1]:47615/",
+            "http://2130706433:47615/",
+        ] {
+            let v = result_view(&result(own), 0, PORT);
+            assert_eq!(
+                (&v.href, &v.read_href, &v.vote_url),
+                (&None, &None, &None),
+                "{own}"
+            );
+            assert!(!v.shown_url.is_empty(), "the address is still shown");
+        }
+        for other in [
+            "http://127.0.0.1:47616/",
+            "http://localhost:80/",
+            "http://localhost/",
+            "http://127.0.0.1.example:47615/",
+            "http://example.com:47615/",
+        ] {
+            assert!(
+                result_view(&result(other), 0, PORT).href.is_some(),
+                "{other}"
+            );
+        }
     }
 
     #[test]
     fn mailto_is_a_link_but_not_readable() {
-        let v = result_view(&result("mailto:a@b.example"), 0);
+        let v = result_view(&result("mailto:a@b.example"), 0, PORT);
         assert!(v.href.is_some());
         assert_eq!((v.read_href, v.vote_url), (None, None));
     }
@@ -603,7 +660,7 @@ mod tests {
         let mut r = result("https://a.example/");
         r.title = String::new();
         r.snippet = format!("{}\n\u{7}end", "ab".repeat(300));
-        let v = result_view(&r, 0);
+        let v = result_view(&r, 0, PORT);
         assert_eq!(
             v.title, "https://a.example/",
             "empty title falls back to the URL"
@@ -618,19 +675,19 @@ mod tests {
     #[test]
     fn vote_buttons_toggle() {
         let mut r = result("https://a.example/");
-        let v = result_view(&r, 0);
+        let v = result_view(&r, 0, PORT);
         assert_eq!(
             (v.up_value, v.down_value, v.up_on, v.down_on),
             ("up", "down", false, false)
         );
         r.vote = Some(Vote::Up);
-        let v = result_view(&r, 0);
+        let v = result_view(&r, 0, PORT);
         assert_eq!(
             (v.up_value, v.down_value, v.up_on, v.down_on),
             ("clear", "down", true, false)
         );
         r.vote = Some(Vote::Down);
-        let v = result_view(&r, 0);
+        let v = result_view(&r, 0, PORT);
         assert_eq!(
             (v.up_value, v.down_value, v.up_on, v.down_on),
             ("up", "clear", false, true)
