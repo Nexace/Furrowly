@@ -319,6 +319,7 @@ mod tests {
             origin: Origin::Local,
             fetched_at: None,
             published_at: None,
+            vote: None,
         }
     }
 

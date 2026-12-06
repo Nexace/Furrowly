@@ -96,7 +96,7 @@ impl Engine {
     /// document the index already holds from another source is never overwritten.
     pub async fn import_pack(&self, path: &Path) -> Result<ImportReport, EngineError> {
         let (store, path) = (Arc::clone(&self.store), path.to_owned());
-        let (budget, now) = (self.config.storage_budget_bytes, self.clock.now());
+        let (budget, now) = (self.storage_budget(), self.clock.now());
         let policy = self.evict_policy();
         blocking(move || import(&store, &path, budget, policy, now)).await
     }

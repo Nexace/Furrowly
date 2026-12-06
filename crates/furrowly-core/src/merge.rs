@@ -5,6 +5,7 @@ use std::collections::hash_map::Entry;
 
 use serde::Serialize;
 
+use crate::feedback::Vote;
 use crate::local::LocalHit;
 use crate::provider::WebResult;
 use crate::urlnorm::{Url, canonicalize};
@@ -31,6 +32,9 @@ pub struct SearchResult {
     /// Publication time (Unix seconds) when the page or provider says.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub published_at: Option<i64>,
+    /// The user's vote for this result under this query, set by `apply_feedback`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vote: Option<Vote>,
 }
 
 /// Fuses the two ranked lists by reciprocal rank, one result per canonical URL,
@@ -56,6 +60,7 @@ pub fn rrf_merge(
             origin: Origin::Local,
             fetched_at: Some(hit.fetched_at),
             published_at: hit.published_at,
+            vote: None,
         };
         match slots.entry(url) {
             Entry::Occupied(entry) => {
@@ -79,6 +84,7 @@ pub fn rrf_merge(
             origin: Origin::Live { provider },
             fetched_at: None,
             published_at: hit.published,
+            vote: None,
         };
         match slots.entry(url) {
             Entry::Occupied(entry) => {

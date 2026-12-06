@@ -2,8 +2,10 @@ use std::time::Duration;
 
 use furrowly_core::config::Config;
 use furrowly_core::engine::{Engine, IndexOutcome, Mode};
+use furrowly_core::feedback::Vote;
 use furrowly_core::fetch::FetchLimits;
 use furrowly_core::merge::Origin;
+use furrowly_core::settings::{ProviderPatch, SettingsPatch};
 use furrowly_core::store::ClearScope;
 use furrowly_core::urlnorm::Url;
 use tempfile::TempDir;
@@ -403,4 +405,152 @@ async fn same_canonical_url_is_stored_once() {
         .await
         .unwrap();
     assert_eq!(engine.status().await.unwrap().documents, 1);
+}
+
+#[tokio::test]
+async fn record_search_respects_setting() {
+    let ddg = idle_ddg().await;
+    let (engine, _dir) = engine_with(&ddg, |_| {}).await;
+    engine.record_search("rust", Mode::Local).await.unwrap();
+    assert_eq!(engine.history("", 10).await.unwrap().len(), 1);
+    engine.clear_history().await.unwrap();
+
+    engine
+        .update_settings(&SettingsPatch {
+            record_history: Some(false),
+            ..SettingsPatch::default()
+        })
+        .await
+        .unwrap();
+    engine.record_search("rust", Mode::Local).await.unwrap();
+    assert!(engine.history("", 10).await.unwrap().is_empty());
+    assert!(!engine.settings().record_history);
+}
+
+#[tokio::test]
+async fn update_settings_persists_and_rebuilds_providers() {
+    let ddg = idle_ddg().await;
+    let searx = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "results": [{"url": "https://example.test/x", "title": "Searx hit", "content": "c"}]
+        })))
+        .expect(1)
+        .mount(&searx)
+        .await;
+    let (engine, dir) = engine_with(&ddg, |_| {}).await;
+    let cfg_path = dir.path().join("config.toml");
+    let engine = engine.with_config_path(cfg_path.clone());
+
+    let updated = engine
+        .update_settings(&SettingsPatch {
+            providers: Some(vec![ProviderPatch::Searxng {
+                base_url: searx.uri(),
+            }]),
+            ..SettingsPatch::default()
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(updated.providers.len(), 1);
+    let found = engine.search("anything", Mode::Live, 5).await.unwrap();
+    assert_eq!(found.results.len(), 1);
+    assert_eq!(found.results[0].title, "Searx hit");
+    assert!(
+        std::fs::read_to_string(&cfg_path)
+            .unwrap()
+            .contains("searxng")
+    );
+}
+
+#[tokio::test]
+async fn update_settings_budget_enforces_immediately() {
+    let (_site, url) = site_with("/ownership", ARTICLE).await;
+    let ddg = idle_ddg().await;
+    let (engine, dir) = engine_with(&ddg, |c| c.storage_budget_bytes = 1_000_000_000).await;
+    let engine = engine.with_config_path(dir.path().join("config.toml"));
+    engine.index_url(&url).await.unwrap();
+
+    engine
+        .update_settings(&SettingsPatch {
+            storage_budget_bytes: Some(50_000_000),
+            ..SettingsPatch::default()
+        })
+        .await
+        .unwrap();
+
+    let status = engine.status().await.unwrap();
+    assert_eq!(status.budget_bytes, 50_000_000);
+    assert_eq!(engine.settings().storage_budget_bytes, 50_000_000);
+    assert!(status.db_bytes <= status.budget_bytes);
+}
+
+async fn approved(engine: &Engine) -> Vec<String> {
+    let domains = engine.approved_domains().await.unwrap();
+    domains.into_iter().map(|d| d.domain).collect()
+}
+
+#[tokio::test]
+async fn update_settings_allowlist_approves_and_removes_domains() {
+    let (_site, url) = site_with("/ownership", ARTICLE).await;
+    let ddg = idle_ddg().await;
+    let (engine, dir) = engine_with(&ddg, |_| {}).await;
+    let engine = engine.with_config_path(dir.path().join("config.toml"));
+    engine.index_url(&url).await.unwrap();
+    let allow = |domains: &[&str]| SettingsPatch {
+        crawl_allowlist: Some(domains.iter().map(|d| (*d).to_owned()).collect()),
+        ..SettingsPatch::default()
+    };
+
+    engine
+        .update_settings(&allow(&["localhost"]))
+        .await
+        .unwrap();
+    assert_eq!(approved(&engine).await, ["localhost"]);
+
+    engine
+        .update_settings(&allow(&["127.0.0.1"]))
+        .await
+        .unwrap();
+    assert_eq!(approved(&engine).await, ["127.0.0.1"]);
+    assert_eq!(engine.status().await.unwrap().documents, 1);
+}
+
+#[tokio::test]
+async fn votes_reorder_search_results() {
+    let ddg = idle_ddg().await;
+    let searx = MockServer::start().await;
+    let hits: Vec<_> = (0..5)
+        .map(|i| serde_json::json!({"url": format!("https://example.test/{i}"), "title": format!("T{i}"), "content": "c"}))
+        .collect();
+    Mock::given(method("GET"))
+        .and(path("/search"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "results": hits })),
+        )
+        .mount(&searx)
+        .await;
+    let (engine, _dir) = engine_with(&ddg, |_| {}).await;
+    engine
+        .update_settings(&SettingsPatch {
+            providers: Some(vec![ProviderPatch::Searxng {
+                base_url: searx.uri(),
+            }]),
+            ..SettingsPatch::default()
+        })
+        .await
+        .unwrap();
+
+    engine
+        .set_vote("  Q ", "https://example.test/4", Some(Vote::Up))
+        .await
+        .unwrap();
+    let found = engine.search("q", Mode::Live, 5).await.unwrap();
+    assert_eq!(found.results[0].title, "T4");
+    assert_eq!(found.results[0].vote, Some(Vote::Up));
+
+    engine.reset_feedback().await.unwrap();
+    let found = engine.search("q", Mode::Live, 5).await.unwrap();
+    assert_eq!(found.results[0].title, "T0");
 }

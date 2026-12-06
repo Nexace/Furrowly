@@ -2,7 +2,7 @@
 
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use chrono::DateTime;
 use rusqlite::{OptionalExtension, params};
@@ -12,11 +12,12 @@ use crate::browser::proxy::EgressPolicy;
 use crate::browser::{BrowserError, BrowserManager};
 use crate::budget::utc_day;
 use crate::chunk::chunk;
-use crate::config::{Config, ConfigError};
+use crate::config::{Config, ConfigError, ProviderConfig};
 use crate::crawler::{CrawlDeps, CrawlReport, Crawler, RunMode, worker_isolation};
 use crate::docs::{DocsEndpoints, DocsError};
 use crate::evict::EvictPolicy;
 use crate::extract::{Extracted, ShapeError};
+use crate::feedback::{HistoryEntry, Vote, apply_feedback};
 use crate::fetch::{Body, FetchError, FetchLimits, FetchOptions, FetchOutcome, Fetcher, RawPage};
 use crate::filters::{self, FilterError, SearchFilters, category_boost, post_filter_web};
 use crate::frontier::{
@@ -37,6 +38,7 @@ use crate::robots::RobotsCache;
 use crate::schedule::{Clock, SystemClock, priority};
 use crate::scrape::{RenderMode, ScrapeOptions};
 use crate::secrets::{SecretsError, load_secrets, secrets_path};
+use crate::settings::{SettingsError, SettingsPatch, normalize_domain};
 use crate::snapshots::{
     ChangedDoc, PageDiff, SnapshotInfo, changed_since, diff_since, list_snapshots, record_snapshot,
 };
@@ -95,6 +97,8 @@ pub enum EngineError {
     Pack(#[from] PackError),
     #[error("browser history import is disabled (set imports.allow_history = true)")]
     HistoryDisabled,
+    #[error("settings error: {0}")]
+    Settings(#[from] SettingsError),
     #[error("invalid filter: {0}")]
     InvalidFilter(#[from] FilterError),
     #[error("unsupported: {0}")]
@@ -127,6 +131,12 @@ impl EngineError {
             | EngineError::InvalidFilter(_)
             | EngineError::Domain(_)
             | EngineError::Docs(_)
+            | EngineError::Settings(
+                SettingsError::InvalidBudget(_)
+                | SettingsError::NoProviders
+                | SettingsError::MissingKey(_)
+                | SettingsError::InvalidDomain(_),
+            )
             | EngineError::Shape(_)
             | EngineError::Extract(_)
             | EngineError::HistoryDisabled => self.to_string(),
@@ -134,6 +144,8 @@ impl EngineError {
             EngineError::Browser(B::Launch(_) | B::Cdp(_)) => {
                 "the browser could not be driven".to_owned()
             }
+            // The URL may carry credentials, so it is not echoed.
+            EngineError::Settings(_) => "provider URL must be http or https".to_owned(),
             EngineError::Browser(_) => self.to_string(),
             EngineError::Worker(_) => "the page content could not be processed".to_owned(),
             // The I/O, store and exists variants carry local paths and OS messages.
@@ -324,7 +336,10 @@ pub struct Engine {
     pub(crate) fetcher: Arc<Fetcher>,
     pub(crate) robots: Arc<RobotsCache>,
     pub(crate) store: Arc<Mutex<Store>>,
-    chain: ProviderChain,
+    /// The settings an update can change while the engine runs.
+    live: RwLock<Live>,
+    provider_base_override: Option<Url>,
+    config_path: Option<PathBuf>,
     pub(crate) workers: Arc<WorkerPool>,
     power: Arc<dyn PowerProbe>,
     pub(crate) clock: Arc<dyn Clock>,
@@ -334,6 +349,41 @@ pub struct Engine {
     secrets_file: PathBuf,
     pub(crate) docs_endpoints: DocsEndpoints,
     browser: BrowserManager,
+}
+
+/// The live-mutable part of the settings; everything else in `config` needs a restart.
+struct Live {
+    chain: Arc<ProviderChain>,
+    providers: Vec<ProviderConfig>,
+    storage_budget_bytes: u64,
+    record_history: bool,
+    browsing_integration: bool,
+    http_enabled: bool,
+}
+
+fn build_providers(
+    configs: &[ProviderConfig],
+    config: &Config,
+    client: &reqwest::Client,
+    base_override: Option<&Url>,
+) -> Vec<Provider> {
+    configs
+        .iter()
+        .map(|cfg| {
+            let interval = config.ddg_min_interval();
+            let state_file = Some(config.data_dir.join("ddg_state.json"));
+            match base_override {
+                Some(base) => Provider::from_config_with_ddg_base(
+                    cfg,
+                    client.clone(),
+                    interval,
+                    base.as_str(),
+                    state_file,
+                ),
+                None => Provider::from_config(cfg, client.clone(), interval, state_file),
+            }
+        })
+        .collect()
 }
 
 impl Engine {
@@ -384,25 +434,20 @@ impl Engine {
         } = opts;
         let allow_private = limits.allow_private;
         let fetcher = Fetcher::new(limits)?;
-        let providers = config
-            .providers
-            .iter()
-            .map(|cfg| {
-                let client = fetcher.client().clone();
-                let interval = config.ddg_min_interval();
-                let state_file = Some(config.data_dir.join("ddg_state.json"));
-                match &provider_base_override {
-                    Some(base) => Provider::from_config_with_ddg_base(
-                        cfg,
-                        client,
-                        interval,
-                        base.as_str(),
-                        state_file,
-                    ),
-                    None => Provider::from_config(cfg, client, interval, state_file),
-                }
-            })
-            .collect();
+        let providers = build_providers(
+            &config.providers,
+            &config,
+            fetcher.client(),
+            provider_base_override.as_ref(),
+        );
+        let live = Live {
+            chain: Arc::new(ProviderChain::new(providers)),
+            providers: config.providers.clone(),
+            storage_budget_bytes: config.storage_budget_bytes,
+            record_history: config.record_history,
+            browsing_integration: config.browsing_integration,
+            http_enabled: config.http_enabled,
+        };
         let db_path = config.db_path();
         let store = join(tokio::task::spawn_blocking(move || {
             if let Some(dir) = db_path.parent() {
@@ -422,7 +467,9 @@ impl Engine {
             fetcher: Arc::new(fetcher),
             robots: Arc::new(RobotsCache::new()),
             store: Arc::new(Mutex::new(store)),
-            chain: ProviderChain::new(providers),
+            live: RwLock::new(live),
+            provider_base_override,
+            config_path: None,
             workers: Arc::new(WorkerPool::new(isolation)),
             power,
             clock,
@@ -458,6 +505,12 @@ impl Engine {
     }
 
     /// Reads API tokens from `path` instead of the default credentials file (tests).
+    /// The config file `update_settings` saves to; `Config::default_path()` when unset.
+    pub fn with_config_path(mut self, path: PathBuf) -> Self {
+        self.config_path = Some(path);
+        self
+    }
+
     pub fn with_secrets_file(mut self, path: PathBuf) -> Self {
         self.secrets_file = path;
         self
@@ -513,7 +566,7 @@ impl Engine {
             if matches!(mode, Mode::Local | Mode::Offline) {
                 return None;
             }
-            Some(self.chain.search_with(query, wide, &f).await)
+            Some(self.live_chain().search_with(query, wide, &f).await)
         };
         let (local, live) = tokio::join!(local, live);
         let mut notices = Vec::new();
@@ -570,7 +623,24 @@ impl Engine {
             }
             boost
         };
-        let results = apply_ranking_boosted(merged, &prefs, now, limit, &boost);
+        let ranked = apply_ranking_boosted(merged, &prefs, now, limit, &boost);
+        // Feedback goes last, in every mode, so a vote beats the other signals.
+        let results = {
+            let (q, urls): (String, Vec<Url>) = (
+                query.to_owned(),
+                ranked.iter().map(|r| r.url.clone()).collect(),
+            );
+            match self
+                .with_store(move |store| store.votes_for(&q, &urls))
+                .await
+            {
+                Ok(votes) => apply_feedback(ranked, &votes),
+                Err(err) => {
+                    notices.push(format!("feedback: {}", err.public_message()));
+                    ranked
+                }
+            }
+        };
         let coverage = self
             .coverage(query, &results, now)
             .await
@@ -751,7 +821,7 @@ impl Engine {
     }
 
     pub async fn status(&self) -> Result<IndexStatus, EngineError> {
-        let budget = self.config.storage_budget_bytes;
+        let budget = self.storage_budget();
         self.with_store(move |store| store.status(budget)).await
     }
 
@@ -910,7 +980,7 @@ impl Engine {
             workers: Arc::clone(&self.workers),
             power: Arc::clone(&self.power),
             clock: Arc::clone(&self.clock),
-            config: Arc::clone(&self.config),
+            config: Arc::new(self.settings()),
             allow_in_process_pdf: self.allow_in_process_pdf,
         })
         .run(mode)
@@ -1247,6 +1317,133 @@ impl Engine {
             .await
     }
 
+    // ---- feedback, history and settings --------------------------------------------------
+
+    /// `None` clears the vote. Votes are keyed by the normalized query and the canonical URL.
+    pub async fn set_vote(
+        &self,
+        query: &str,
+        url: &str,
+        vote: Option<Vote>,
+    ) -> Result<(), EngineError> {
+        let (query, url) = (query.to_owned(), canonicalize(url)?);
+        self.with_store(move |store| store.set_vote(&query, &url, vote))
+            .await
+    }
+
+    pub async fn reset_feedback(&self) -> Result<(), EngineError> {
+        self.with_store(|store| store.reset_feedback()).await
+    }
+
+    /// Records a search in the history; does nothing while `record_history` is off.
+    pub async fn record_search(&self, query: &str, mode: Mode) -> Result<(), EngineError> {
+        if !self.read_live(|live| live.record_history) {
+            return Ok(());
+        }
+        let (query, at) = (query.to_owned(), self.clock.now());
+        let mode = format!("{mode:?}").to_ascii_lowercase();
+        self.with_store(move |store| store.record_history(&query, &mode, at))
+            .await
+    }
+
+    /// Distinct past queries starting with `prefix` (any case), newest first.
+    pub async fn history(
+        &self,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<Vec<HistoryEntry>, EngineError> {
+        let prefix = prefix.to_owned();
+        self.with_store(move |store| store.history(&prefix, limit.min(MAX_LIST)))
+            .await
+    }
+
+    pub async fn clear_history(&self) -> Result<(), EngineError> {
+        self.with_store(|store| store.clear_history()).await
+    }
+
+    /// The config with the live settings overlaid on the one the engine opened with.
+    pub fn settings(&self) -> Config {
+        self.read_live(|live| Config {
+            providers: live.providers.clone(),
+            storage_budget_bytes: live.storage_budget_bytes,
+            record_history: live.record_history,
+            browsing_integration: live.browsing_integration,
+            http_enabled: live.http_enabled,
+            ..(*self.config).clone()
+        })
+    }
+
+    /// Validates and saves the patch, syncs the crawl allowlist when it is given, then
+    /// swaps the live providers and budget in and enforces the new budget. Nothing changes
+    /// when validation or saving fails.
+    pub async fn update_settings(&self, patch: &SettingsPatch) -> Result<Config, EngineError> {
+        let next = self.settings().apply(patch)?;
+        let path = self
+            .config_path
+            .clone()
+            .unwrap_or_else(Config::default_path);
+        let to_save = next.clone();
+        join_blocking(move || to_save.save(&path)).await??;
+        if let Some(list) = &patch.crawl_allowlist {
+            let wanted = list
+                .iter()
+                .map(|d| normalize_domain(d))
+                .collect::<Result<Vec<_>, _>>()?;
+            let have: Vec<String> = self
+                .approved_domains()
+                .await?
+                .into_iter()
+                .map(|d| d.domain)
+                .collect();
+            for domain in have.iter().filter(|d| !wanted.contains(d)) {
+                self.remove_domain(domain).await?;
+            }
+            for domain in wanted.iter().filter(|d| !have.contains(d)) {
+                self.index_domain(domain, None, None).await?;
+            }
+        }
+        let providers = build_providers(
+            &next.providers,
+            &self.config,
+            self.fetcher.client(),
+            self.provider_base_override.as_ref(),
+        );
+        {
+            let mut live = self.live.write().map_err(|_| EngineError::Poisoned)?;
+            live.chain = Arc::new(ProviderChain::new(providers));
+            live.providers = next.providers.clone();
+            live.storage_budget_bytes = next.storage_budget_bytes;
+            live.record_history = next.record_history;
+            live.browsing_integration = next.browsing_integration;
+            live.http_enabled = next.http_enabled;
+        }
+        let (budget, policy, now) = (
+            next.storage_budget_bytes,
+            self.evict_policy(),
+            self.clock.now(),
+        );
+        self.with_store(move |store| enforce_configured(store, budget, policy, now).map(|_| ()))
+            .await?;
+        Ok(self.settings())
+    }
+
+    /// The live storage budget; every budget check reads it here, not from `config`.
+    pub(crate) fn storage_budget(&self) -> u64 {
+        self.read_live(|live| live.storage_budget_bytes)
+    }
+
+    fn live_chain(&self) -> Arc<ProviderChain> {
+        self.read_live(|live| Arc::clone(&live.chain))
+    }
+
+    fn read_live<T>(&self, f: impl FnOnce(&Live) -> T) -> T {
+        // A poisoned lock still holds a consistent value: writers only assign fields.
+        f(&self
+            .live
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
     // ---- internals -----------------------------------------------------------------------
 
     fn frontier_caps(&self) -> FrontierCaps {
@@ -1369,7 +1566,7 @@ impl Engine {
             refresh_interval_secs: WEEK_SECS,
             next_refresh_at: fetched_at.saturating_add(WEEK_SECS),
         };
-        let budget = self.config.storage_budget_bytes;
+        let budget = self.storage_budget();
         let snapshots = self.config.snapshots.clone();
         let policy = self.evict_policy();
         let (lang, published_at) = (parsed.lang.clone(), parsed.published_at);

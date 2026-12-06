@@ -88,7 +88,7 @@ CREATE TABLE packs (id INTEGER PRIMARY KEY, name TEXT NOT NULL, pack_version TEX
 ";
 
 /// Phase 6 tables: document metadata and background jobs.
-const V5: &str = "\
+pub(crate) const V5: &str = "\
 ALTER TABLE documents ADD COLUMN lang TEXT;
 ALTER TABLE documents ADD COLUMN published_at INTEGER;
 CREATE INDEX documents_published ON documents(published_at);
@@ -107,14 +107,24 @@ CREATE TABLE job_items (job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCA
 CREATE INDEX job_items_status ON job_items(job_id, status, seq);
 ";
 
+/// Phase 4 tables: result feedback and search history.
+const V6: &str = "\
+CREATE TABLE feedback (url TEXT NOT NULL, query_norm TEXT NOT NULL,
+  vote INTEGER NOT NULL CHECK (vote IN (-1, 1)), at INTEGER NOT NULL,
+  PRIMARY KEY (url, query_norm));
+CREATE TABLE history (id INTEGER PRIMARY KEY, query TEXT NOT NULL, mode TEXT NOT NULL,
+  at INTEGER NOT NULL);
+";
+
 type Step = fn(&Transaction) -> Result<(), StoreError>;
 
-const STEPS: [(i64, Step); 5] = [
+const STEPS: [(i64, Step); 6] = [
     (1, step_v1),
     (2, step_v2),
     (3, step_v3),
     (4, step_v4),
     (5, step_v5),
+    (6, step_v6),
 ];
 
 fn step_v1(tx: &Transaction) -> Result<(), StoreError> {
@@ -176,6 +186,10 @@ fn step_v4(tx: &Transaction) -> Result<(), StoreError> {
 
 fn step_v5(tx: &Transaction) -> Result<(), StoreError> {
     Ok(tx.execute_batch(V5)?)
+}
+
+fn step_v6(tx: &Transaction) -> Result<(), StoreError> {
+    Ok(tx.execute_batch(V6)?)
 }
 
 /// Runs every step above `user_version`, each in its own transaction.

@@ -410,7 +410,7 @@ impl Engine {
         source_url: &str,
         link: Link,
     ) -> Result<DocsIndexReport, EngineError> {
-        let budget = self.config.storage_budget_bytes;
+        let budget = self.storage_budget();
         let (policy, now) = (self.evict_policy(), self.clock.now());
         let (key, recorded, source_url) = (pkg.clone(), source.clone(), source_url.to_owned());
         let (documents, over_budget) = self

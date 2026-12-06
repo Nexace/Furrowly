@@ -1582,7 +1582,7 @@ mod tests {
         let path = dir.path().join("store.db");
         drop(Store::open(&path).unwrap());
         let store = Store::open(&path).unwrap();
-        assert_eq!(user_version(&store), 5);
+        assert_eq!(user_version(&store), 6);
     }
 
     #[test]
@@ -1613,7 +1613,7 @@ mod tests {
 
         let store = Store::open(&path).unwrap();
 
-        assert_eq!(user_version(&store), 5);
+        assert_eq!(user_version(&store), 6);
         let hits = crate::local::search_docs(&store, "タワー", 10).unwrap();
         assert_eq!(hits.len(), 1);
     }
@@ -1979,6 +1979,39 @@ mod tests {
     }
 
     #[test]
+    fn migration_from_previous_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db");
+        let conn = Connection::open(&path).unwrap();
+        for sql in [schema::V1, schema::V2, schema::V4, schema::V5] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.execute_batch("PRAGMA user_version = 5;").unwrap();
+        conn.execute(
+            "INSERT INTO documents (url, title, markdown, content_hash, source, fetched_at,
+                                    last_accessed, host)
+             VALUES ('https://a.test/', 'T', 'body', 'h', 'agent_fetch', 1, 1, 'a.test')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = Store::open(&path).unwrap();
+
+        assert_eq!(user_version(&store), 6);
+        assert_eq!(doc_count(&store), 1);
+        let tables: i64 = store
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('feedback','history')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 2);
+    }
+
+    #[test]
     fn migration_keeps_existing_documents() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("store.db");
@@ -2003,7 +2036,7 @@ mod tests {
 
         let store = Store::open(&path).unwrap();
 
-        assert_eq!(user_version(&store), 5);
+        assert_eq!(user_version(&store), 6);
         assert_eq!(doc_count(&store), 2);
         let tables: i64 = store
             .conn()

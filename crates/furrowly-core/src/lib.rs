@@ -11,6 +11,7 @@ pub mod docs;
 pub mod engine;
 pub mod evict;
 pub mod extract;
+pub mod feedback;
 pub mod feeds;
 pub mod fetch;
 pub mod filters;
