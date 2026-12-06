@@ -1,6 +1,8 @@
 //! Safe Markdown to HTML for untrusted page content shown in a browser page or app web view.
 
-use pulldown_cmark::{CowStr, Event, LinkType, Options, Parser, Tag, TagEnd, html::push_html};
+use pulldown_cmark::{
+    Alignment, CowStr, Event, LinkType, Options, Parser, Tag, TagEnd, html::push_html,
+};
 use pulldown_cmark_escape::escape_href;
 
 pub const MAX_RENDER_INPUT: usize = 2 * 1024 * 1024;
@@ -33,7 +35,9 @@ pub fn markdown_to_safe_html(md: &str) -> String {
     let mut truncated = cut < md.len();
     let mut out = String::new();
     let mut block: Vec<Event> = Vec::new();
-    let (mut depth, mut skipped, mut link_kept) = (0usize, 0usize, false);
+    let (mut depth, mut skipped) = (0usize, 0usize);
+    // One entry per open link: whether we emitted an <a> for it.
+    let mut links: Vec<bool> = Vec::new();
     for ev in Parser::new_ext(
         &md[..cut],
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH,
@@ -63,19 +67,28 @@ pub fn markdown_to_safe_html(md: &str) -> String {
                 dest_url,
                 ..
             }) => {
-                link_kept = false;
-                if let Some(url) = safe_href(&dest_url, link_type) {
+                // Never nest an <a>: an inner link keeps only its text.
+                let url = if links.contains(&true) {
+                    None
+                } else {
+                    safe_href(&dest_url, link_type)
+                };
+                links.push(url.is_some());
+                if let Some(url) = url {
                     let mut h = String::from("<a href=\"");
                     let _ = escape_href(&mut h, &url);
                     h.push_str("\" rel=\"noopener noreferrer nofollow\">");
                     block.push(Event::Html(CowStr::from(h)));
-                    link_kept = true;
                 }
             }
             Event::End(TagEnd::Link) => {
-                if std::mem::take(&mut link_kept) {
+                if links.pop() == Some(true) {
                     block.push(Event::Html(CowStr::from("</a>")));
                 }
+            }
+            // Cell alignment would render an inline style attribute, which a strict CSP blocks.
+            Event::Start(Tag::Table(al)) => {
+                block.push(Event::Start(Tag::Table(vec![Alignment::None; al.len()])))
             }
             Event::Html(t) | Event::InlineHtml(t) => block.push(Event::Text(t)),
             ev => block.push(ev),
@@ -279,6 +292,52 @@ mod tests {
                 "{t}"
             );
         }
+        assert_eq!(
+            h.matches("<a ").count(),
+            h.matches("</a>").count(),
+            "a: {h}"
+        );
+    }
+
+    #[test]
+    fn nested_links_stay_balanced() {
+        let h =
+            markdown_to_safe_html("[a <javascript:x> b](https://evil.example/)\n\nnext block text");
+        balanced(&h);
+        assert_eq!(h.matches("<a ").count(), 1, "{h}");
+        assert!(h.contains("</a></p>"), "{h}");
+        assert!(h.contains("<p>next block text</p>"), "{h}");
+
+        let h = markdown_to_safe_html("[a <https://x> b](https://c)");
+        balanced(&h);
+        assert_eq!(h.matches("<a ").count(), 1, "{h}");
+        assert!(h.contains("https://x"), "{h}");
+
+        let h = markdown_to_safe_html("[a <https://x> b](javascript:x)");
+        balanced(&h);
+        assert_eq!(h.matches("<a ").count(), 1, "{h}");
+        assert!(!h.contains("javascript"), "{h}");
+
+        let h = markdown_to_safe_html(
+            "[![alt [in](https://i.example) text](https://i.png)](https://o.example)\n\nafter",
+        );
+        balanced(&h);
+        assert_eq!(h.matches("<a ").count(), 1, "{h}");
+        assert!(h.contains("alt") && h.contains("<p>after</p>"), "{h}");
+
+        let h = markdown_to_safe_html(
+            "[![alt <https://i.example> t](https://i.png)](https://o.example)\n\nafter",
+        );
+        balanced(&h);
+        assert_eq!(h.matches("<a ").count(), 1, "{h}");
+        assert!(h.contains("<p>after</p>"), "{h}");
+    }
+
+    #[test]
+    fn table_alignment_emits_no_inline_style() {
+        let h = markdown_to_safe_html("|a|b|c|\n|:-|:-:|-:|\n|1|2|3|\n");
+        assert!(h.contains("<table>") && h.contains("<td>3</td>"), "{h}");
+        assert!(!h.contains("style"), "{h}");
     }
 
     #[test]
