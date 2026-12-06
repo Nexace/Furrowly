@@ -1,0 +1,21 @@
+{
+  "manifest_version": 3,
+  "name": "Furrowly",
+  "version": "0.4.0",
+  "description": "Save pages to your private Furrowly search index. Sends URLs to the local Furrowly core only.",
+  "permissions": ["activeTab", "storage"],
+  "optional_permissions": ["webNavigation"],
+  "host_permissions": ["http://127.0.0.1:47615/*"],
+  "incognito": "not_allowed",
+  "background": {
+    "service_worker": "background.js",
+    "scripts": ["background.js"],
+    "type": "module"
+  },
+  "browser_specific_settings": {
+    "gecko": { "id": "furrowly@furrowly.dev", "strict_min_version": "140.0", "data_collection_permissions": { "required": ["none"] } }
+  },
+  "action": { "default_popup": "popup.html", "default_title": "Furrowly" },
+  "options_ui": { "page": "options.html", "open_in_tab": true },
+  "icons": { "16": "icons/16.png", "48": "icons/48.png", "128": "icons/128.png" }
+}

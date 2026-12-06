@@ -1,0 +1,11 @@
+body { font: 14px system-ui, sans-serif; margin: 0; padding: 12px; color: CanvasText; background: Canvas; }
+.popup { width: 280px; }
+.options { max-width: 520px; margin: 24px auto; }
+h1 { font-size: 16px; margin: 0 0 8px; }
+.url { word-break: break-all; opacity: .8; margin: 0 0 8px; }
+.hint { opacity: .7; font-size: 12px; margin: 4px 0 8px; }
+input[type="password"] { width: 100%; box-sizing: border-box; padding: 6px; }
+button { padding: 6px 10px; cursor: pointer; }
+.row { display: flex; gap: 8px; }
+.check { display: flex; gap: 6px; align-items: center; }
+#status { min-height: 1.2em; }
