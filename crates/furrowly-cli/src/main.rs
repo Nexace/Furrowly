@@ -5,6 +5,7 @@ mod docs_pack;
 mod imports;
 mod manage;
 mod mcp;
+mod serve;
 mod service;
 mod signal;
 mod web_cmd;
@@ -276,6 +277,12 @@ enum Command {
     },
     /// Serve the MCP interface.
     Mcp,
+    /// Run the core: the local API socket, the background crawl, and exit when idle.
+    Serve {
+        /// Start the core in the background and return once it answers.
+        #[arg(long)]
+        detach: bool,
+    },
     /// Internal: isolated parse worker speaking the worker protocol on stdio.
     #[command(name = "__worker", hide = true)]
     Worker,
@@ -399,6 +406,15 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         return api_cmd::token(*rotate);
     }
     let config = Config::load(cli.config.as_deref())?;
+    if let Command::Serve { detach } = &cli.command {
+        return if *detach {
+            serve::detach(&config, cli.config.as_deref()).await
+        } else {
+            // update_settings saves to the file this config came from.
+            let path = cli.config.clone().unwrap_or_else(Config::default_path);
+            serve::serve(config, path).await
+        };
+    }
     match &cli.command {
         Command::Service { action } => return manage::service(action, &config),
         Command::Crawl {
@@ -552,6 +568,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Jobs { action } => api_cmd::jobs(&engine, action).await?,
         Command::Browser { action } => api_cmd::browser(&engine, action).await?,
         Command::Mcp => mcp::serve(engine).await?,
+        Command::Serve { .. } => anyhow::bail!("serve is dispatched before the engine opens"),
         Command::Secret { .. } | Command::Service { .. } => {
             anyhow::bail!("dispatched before the engine opens")
         }

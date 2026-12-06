@@ -1,0 +1,13 @@
+---
+source: crates/furrowly-cli/src/service.rs
+expression: socket
+---
+[Unit]
+Description=Furrowly core endpoint
+
+[Socket]
+ListenStream=127.0.0.1:47615
+FileDescriptorName=http
+
+[Install]
+WantedBy=sockets.target

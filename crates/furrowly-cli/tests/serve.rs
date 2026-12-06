@@ -1,0 +1,278 @@
+//! `furrowly serve` as a real process on a private socket. Unix only: a Windows named pipe is
+//! one per user, so parallel tests there would share one endpoint.
+#![cfg(unix)]
+
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+struct Core {
+    child: Child,
+    dir: TempDir,
+}
+
+impl Core {
+    fn sock(&self) -> PathBuf {
+        sock_in(&self.dir)
+    }
+
+    fn config(&self) -> PathBuf {
+        self.dir.path().join("furrowly.toml")
+    }
+
+    fn cmd(&self) -> Command {
+        command(&self.dir)
+    }
+
+    fn wait_exit(&mut self, within: Duration) -> Option<std::process::ExitStatus> {
+        let end = Instant::now() + within;
+        while Instant::now() < end {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return Some(status);
+            }
+            sleep(Duration::from_millis(50));
+        }
+        None
+    }
+}
+
+impl Drop for Core {
+    fn drop(&mut self) {
+        self.child.kill().ok();
+        self.child.wait().ok();
+    }
+}
+
+/// The socket lives in its own directory: a temp dir is not 0700, and the listener only
+/// creates (never chmods) a directory named through `FURROWLY_SOCKET`.
+fn sock_in(dir: &TempDir) -> PathBuf {
+    dir.path().join("run").join("core.sock")
+}
+
+/// `furrowly` isolated from the user's config, data, home and service manager.
+fn command(dir: &TempDir) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_furrowly"));
+    command
+        .env("FURROWLY_DATA_DIR", dir.path())
+        .env("FURROWLY_CONFIG_DIR", dir.path().join("cfg"))
+        .env("FURROWLY_SOCKET", sock_in(dir))
+        .env("HOME", dir.path().join("home"))
+        .env("FURROWLY_TEST_NO_SERVICE_MANAGER", "1")
+        .env_remove("FURROWLY_API_TOKEN")
+        .env_remove("FURROWLY_SERVE_IDLE_SECS")
+        .arg("--config")
+        .arg(dir.path().join("furrowly.toml"));
+    command
+}
+
+fn start(idle_secs: &str) -> Core {
+    let dir = tempfile::tempdir().unwrap();
+    let child = command(&dir)
+        .env("FURROWLY_SERVE_IDLE_SECS", idle_secs)
+        .arg("serve")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn furrowly serve");
+    Core { child, dir }
+}
+
+fn frame(stream: &mut UnixStream, body: &Value) {
+    let bytes = serde_json::to_vec(body).unwrap();
+    stream
+        .write_all(&(bytes.len() as u32).to_be_bytes())
+        .unwrap();
+    stream.write_all(&bytes).unwrap();
+}
+
+fn read_frame(stream: &mut UnixStream) -> std::io::Result<Value> {
+    let mut len = [0u8; 4];
+    stream.read_exact(&mut len)?;
+    let mut body = vec![0u8; u32::from_be_bytes(len) as usize];
+    stream.read_exact(&mut body)?;
+    Ok(serde_json::from_slice(&body).unwrap())
+}
+
+/// Connects and completes `hello`; the open stream is the caller's to hold or drop.
+fn hello(sock: &Path) -> Option<UnixStream> {
+    let mut stream = UnixStream::connect(sock).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    let request = json!({"jsonrpc": "2.0", "id": 1, "method": "hello",
+        "params": {"client": "test/0", "versions": [1]}});
+    frame(&mut stream, &request);
+    let reply = read_frame(&mut stream).ok()?;
+    (reply["result"]["version"] == 1).then_some(stream)
+}
+
+fn rpc(stream: &mut UnixStream, id: u64, method: &str, params: Value) -> Value {
+    frame(
+        stream,
+        &json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
+    );
+    read_frame(stream).unwrap()
+}
+
+/// Waits until the core answers `hello`, then closes that probe connection.
+fn wait_ready(core: &mut Core) {
+    let end = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < end {
+        if let Some(status) = core.child.try_wait().unwrap() {
+            let mut err = String::new();
+            core.child
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut err)
+                .ok();
+            panic!("serve exited early ({status}): {err}");
+        }
+        if hello(&core.sock()).is_some() {
+            return;
+        }
+        sleep(Duration::from_millis(50));
+    }
+    panic!("serve never answered hello");
+}
+
+fn text(out: &[u8]) -> String {
+    String::from_utf8_lossy(out).into_owned()
+}
+
+#[test]
+fn already_running_exits_zero() {
+    let mut first = start("600");
+    wait_ready(&mut first);
+    let second = first.cmd().arg("serve").output().unwrap();
+    assert!(second.status.success(), "{}", text(&second.stderr));
+    assert_eq!(text(&second.stdout), "furrowly core already running\n");
+    // The first core is still the one answering.
+    assert!(hello(&first.sock()).is_some());
+    assert!(first.child.try_wait().unwrap().is_none());
+}
+
+#[test]
+fn exits_after_idle() {
+    let mut core = start("1");
+    wait_ready(&mut core);
+    let status = core.wait_exit(Duration::from_secs(3)).expect("idle exit");
+    assert!(status.success(), "{status}");
+    assert!(!core.sock().exists(), "the socket is removed on exit");
+}
+
+#[test]
+fn stays_up_while_a_client_is_connected() {
+    let mut core = start("1");
+    wait_ready(&mut core);
+    let client = hello(&core.sock()).expect("hello");
+    assert!(
+        core.wait_exit(Duration::from_secs(3)).is_none(),
+        "an open connection keeps the core alive"
+    );
+    drop(client);
+    let status = core.wait_exit(Duration::from_secs(3)).expect("idle exit");
+    assert!(status.success(), "{status}");
+}
+
+#[test]
+fn serve_holds_crawl_lock() {
+    let mut core = start("600");
+    wait_ready(&mut core);
+    let out = core.cmd().args(["crawl", "--background"]).output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains("already running"),
+        "{}",
+        text(&out.stderr)
+    );
+
+    // Stopping the core releases the lock again.
+    core.child.kill().unwrap();
+    core.child.wait().unwrap();
+    let out = core.cmd().args(["crawl", "--background"]).output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(
+        !text(&out.stderr).contains("already running"),
+        "{}",
+        text(&out.stderr)
+    );
+}
+
+#[test]
+fn detach_starts_core_and_returns() {
+    let dir = tempfile::tempdir().unwrap();
+    // The detached core outlives this test, so it must stop by itself soon after.
+    let out = command(&dir)
+        .env("FURROWLY_SERVE_IDLE_SECS", "2")
+        .args(["serve", "--detach"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let sock = sock_in(&dir);
+    drop(hello(&sock).expect("the detached core answers hello"));
+
+    let end = Instant::now() + Duration::from_secs(8);
+    while sock.exists() && Instant::now() < end {
+        sleep(Duration::from_millis(100));
+    }
+    assert!(!sock.exists(), "the detached core exits when idle");
+}
+
+#[test]
+fn sigterm_stops_the_core_cleanly() {
+    let mut core = start("600");
+    wait_ready(&mut core);
+    let killed = Command::new("kill")
+        .args(["-TERM", &core.child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    let status = core.wait_exit(Duration::from_secs(5)).expect("stops");
+    assert!(status.success(), "{status}");
+    assert!(!core.sock().exists());
+}
+
+#[test]
+fn answers_requests_with_the_cli_token_and_saves_settings() {
+    let mut core = start("600");
+    wait_ready(&mut core);
+    let mut client = hello(&core.sock()).expect("hello");
+
+    let status = rpc(&mut client, 2, "index.status", json!({}));
+    assert_eq!(status["result"]["documents"], 0, "{status}");
+
+    // `http.token` is the API token `furrowly api token` prints.
+    let token = rpc(&mut client, 3, "http.token", json!({}))["result"]["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(token.len(), 43);
+    let printed = core.cmd().args(["api", "token"]).output().unwrap();
+    assert_eq!(text(&printed.stdout).trim(), token);
+
+    let rotated = rpc(&mut client, 4, "http.rotate_token", json!({}))["result"]["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(rotated, token);
+    let printed = core.cmd().args(["api", "token"]).output().unwrap();
+    assert_eq!(text(&printed.stdout).trim(), rotated);
+    let again = rpc(&mut client, 5, "http.token", json!({}));
+    assert_eq!(again["result"]["token"], rotated.as_str());
+
+    // settings.update saves to the config file the core was started with.
+    let updated = rpc(
+        &mut client,
+        6,
+        "settings.update",
+        json!({"record_history": false}),
+    );
+    assert_eq!(updated["result"]["record_history"], false, "{updated}");
+    let saved = std::fs::read_to_string(core.config()).unwrap();
+    assert!(saved.contains("record_history = false"), "{saved}");
+}

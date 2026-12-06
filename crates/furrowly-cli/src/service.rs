@@ -20,6 +20,11 @@ use anyhow::{Context, Result, bail};
 const LABEL: &str = "dev.furrowly.crawl";
 const UNIT_SERVICE: &str = "furrowly-crawl.service";
 const UNIT_TIMER: &str = "furrowly-crawl.timer";
+/// The on-demand core: a socket unit on the loopback HTTP port that starts `furrowly serve`.
+const CORE_SERVICE: &str = "furrowly-core.service";
+const CORE_SOCKET: &str = "furrowly-core.socket";
+/// launchd label of the core agent the macOS app registers.
+pub(crate) const CORE_LABEL: &str = "dev.furrowly.core";
 const TASK_NAME: &str = r"Furrowly\Crawl";
 
 pub fn launchd_plist(exe: &Path, interval_secs: u32, log_path: &Path) -> String {
@@ -79,6 +84,42 @@ pub fn systemd_units(exe: &Path, interval_mins: u32) -> (String, String) {
          WantedBy=timers.target\n"
     );
     (service, timer)
+}
+
+/// The core's socket unit (listening on loopback only) and the service it starts on the first
+/// connection, handing it the listener (`LISTEN_FDS`, descriptor name `http`).
+pub fn systemd_core_units(exe: &Path, http_port: u16) -> (String, String) {
+    let exec = systemd_exec(exe);
+    let socket = format!(
+        "[Unit]\n\
+         Description=Furrowly core endpoint\n\
+         \n\
+         [Socket]\n\
+         ListenStream=127.0.0.1:{http_port}\n\
+         FileDescriptorName=http\n\
+         \n\
+         [Install]\n\
+         WantedBy=sockets.target\n"
+    );
+    let service = format!(
+        "[Unit]\n\
+         Description=Furrowly core\n\
+         \n\
+         [Service]\n\
+         ExecStart={exec} serve\n"
+    );
+    (socket, service)
+}
+
+/// Writes the core's socket and service units into `unit_dir`.
+fn write_core_units(unit_dir: &Path, exe: &Path, http_port: u16) -> Result<()> {
+    let (socket, service) = systemd_core_units(exe, http_port);
+    for (name, contents) in [(CORE_SOCKET, socket), (CORE_SERVICE, service)] {
+        let path = unit_dir.join(name);
+        std::fs::write(&path, contents)
+            .with_context(|| format!("cannot write {}", path.display()))?;
+    }
+    Ok(())
 }
 
 pub fn schtasks_create_args(exe: &Path, interval_mins: u32) -> Vec<String> {
@@ -237,7 +278,7 @@ fn launchd_plist_path() -> Result<PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
-fn uid() -> Result<String> {
+pub(crate) fn uid() -> Result<String> {
     let output = Command::new("id")
         .arg("-u")
         .output()
@@ -319,10 +360,14 @@ fn platform_install(exe: &Path, interval_mins: u32, _data_dir: &Path) -> Result<
         std::fs::write(&path, contents)
             .with_context(|| format!("cannot write {}", path.display()))?;
     }
+    let http_port = furrowly_core::config::Config::load(None)?.api.port;
+    write_core_units(&unit_dir, exe, http_port)?;
     run(Command::new("systemctl").args(["--user", "daemon-reload"]))?;
     run(Command::new("systemctl").args(["--user", "enable", "--now", UNIT_TIMER]))?;
+    run(Command::new("systemctl").args(["--user", "enable", "--now", CORE_SOCKET]))?;
     Ok(format!(
-        "installed systemd timer {UNIT_TIMER} every {interval_mins} min: {}",
+        "installed systemd timer {UNIT_TIMER} every {interval_mins} min and core socket \
+         {CORE_SOCKET} on 127.0.0.1:{http_port}: {}",
         unit_dir.display()
     ))
 }
@@ -330,14 +375,23 @@ fn platform_install(exe: &Path, interval_mins: u32, _data_dir: &Path) -> Result<
 #[cfg(target_os = "linux")]
 fn platform_uninstall() -> Result<String> {
     // Expected to fail when the timer was never enabled; removal below still runs.
+    for unit in [UNIT_TIMER, CORE_SOCKET] {
+        let _ = Command::new("systemctl")
+            .args(["--user", "disable", "--now", unit])
+            .output();
+    }
+    // A running core would otherwise outlive its unit.
     let _ = Command::new("systemctl")
-        .args(["--user", "disable", "--now", UNIT_TIMER])
+        .args(["--user", "stop", CORE_SERVICE])
         .output();
     let unit_dir = linux_unit_dir()?;
-    remove_if_exists(&unit_dir.join(UNIT_SERVICE))?;
-    remove_if_exists(&unit_dir.join(UNIT_TIMER))?;
+    for unit in [UNIT_SERVICE, UNIT_TIMER, CORE_SOCKET, CORE_SERVICE] {
+        remove_if_exists(&unit_dir.join(unit))?;
+    }
     run(Command::new("systemctl").args(["--user", "daemon-reload"]))?;
-    Ok(format!("uninstalled systemd timer {UNIT_TIMER}"))
+    Ok(format!(
+        "uninstalled systemd timer {UNIT_TIMER} and core socket {CORE_SOCKET}"
+    ))
 }
 
 #[cfg(target_os = "linux")]
@@ -423,6 +477,36 @@ mod tests {
         let (service, timer) = systemd_units(Path::new("/opt/furrowly/bin/furrowly"), 15);
         insta::assert_snapshot!("systemd_service", service);
         insta::assert_snapshot!("systemd_timer", timer);
+    }
+
+    #[test]
+    fn systemd_core_units_snapshot() {
+        let (socket, service) = systemd_core_units(Path::new("/opt/furrowly/bin/furrowly"), 47615);
+        insta::assert_snapshot!("systemd_core_socket", socket);
+        insta::assert_snapshot!("systemd_core_service", service);
+    }
+
+    #[test]
+    fn systemd_core_units_follow_the_port_and_escape_the_exe() {
+        let (socket, service) = systemd_core_units(Path::new("/opt/a b/fur%rowly"), 9000);
+        assert!(socket.contains("ListenStream=127.0.0.1:9000\n"));
+        assert!(service.contains(r#"ExecStart="/opt/a b/fur%%rowly" serve"#));
+    }
+
+    #[test]
+    fn core_units_are_written_next_to_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        write_core_units(dir.path(), Path::new("/opt/furrowly/bin/furrowly"), 47615).unwrap();
+        let socket = std::fs::read_to_string(dir.path().join(CORE_SOCKET)).unwrap();
+        let service = std::fs::read_to_string(dir.path().join(CORE_SERVICE)).unwrap();
+        assert!(socket.contains("ListenStream=127.0.0.1:47615"));
+        assert!(service.contains("furrowly\" serve"));
+    }
+
+    #[test]
+    #[should_panic(expected = "newline")]
+    fn systemd_core_units_reject_newline_path() {
+        let _ = systemd_core_units(Path::new("/opt/furrowly\nserve"), 47615);
     }
 
     #[test]

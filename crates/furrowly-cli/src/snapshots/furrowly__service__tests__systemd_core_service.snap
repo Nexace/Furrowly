@@ -1,0 +1,9 @@
+---
+source: crates/furrowly-cli/src/service.rs
+expression: service
+---
+[Unit]
+Description=Furrowly core
+
+[Service]
+ExecStart="/opt/furrowly/bin/furrowly" serve
