@@ -286,6 +286,7 @@ enum ModeArg {
     Hybrid,
     Live,
     Local,
+    Offline,
 }
 
 impl From<ModeArg> for Mode {
@@ -294,6 +295,7 @@ impl From<ModeArg> for Mode {
             ModeArg::Hybrid => Mode::Hybrid,
             ModeArg::Live => Mode::Live,
             ModeArg::Local => Mode::Local,
+            ModeArg::Offline => Mode::Offline,
         }
     }
 }

@@ -4,6 +4,7 @@ use furrowly_core::config::Config;
 use furrowly_core::engine::{Engine, IndexOutcome, Mode};
 use furrowly_core::fetch::FetchLimits;
 use furrowly_core::merge::Origin;
+use furrowly_core::store::ClearScope;
 use furrowly_core::urlnorm::Url;
 use tempfile::TempDir;
 use wiremock::matchers::{method, path};
@@ -203,6 +204,106 @@ async fn local_mode_makes_no_network_call() {
         .unwrap();
     assert_eq!(found.results.len(), 1);
     assert!(found.notices.is_empty());
+}
+
+#[tokio::test]
+async fn offline_mode_makes_no_network_call() {
+    let (_site, url) = site_with("/ownership", ARTICLE).await;
+    let ddg = idle_ddg().await;
+    Mock::given(method("GET"))
+        .respond_with(html(DDG_RESULTS))
+        .expect(0)
+        .mount(&ddg)
+        .await;
+    let (engine, _dir) = engine_with(&ddg, |_| {}).await;
+    engine.index_url(&url).await.unwrap();
+
+    let found = engine
+        .search("borrow checker", Mode::Offline, 10)
+        .await
+        .unwrap();
+    assert_eq!(found.results.len(), 1);
+    assert!(found.notices.is_empty());
+    assert!(!found.offline);
+}
+
+#[tokio::test]
+async fn cached_page_by_canonical_url() {
+    let (_site, url) = site_with("/ownership", ARTICLE).await;
+    let ddg = idle_ddg().await;
+    let (engine, _dir) = engine_with(&ddg, |_| {}).await;
+    engine.index_url(&url).await.unwrap();
+
+    let page = engine
+        .cached_page(&format!("{url}?utm_source=y"))
+        .await
+        .unwrap()
+        .expect("the indexed page is cached");
+    assert_eq!(page.title, "Rust ownership guide");
+    assert!(page.markdown.contains("borrow checker"));
+    assert_eq!(page.indexed, IndexOutcome::Indexed);
+    let stored = engine.inspect(&url).await.unwrap().unwrap().doc;
+    assert_eq!(page.fetched_at, stored.fetched_at);
+    assert_eq!(page.url, stored.url);
+}
+
+#[tokio::test]
+async fn cached_page_missing_is_none() {
+    let ddg = idle_ddg().await;
+    let (engine, _dir) = engine_with(&ddg, |_| {}).await;
+
+    assert!(
+        engine
+            .cached_page("https://missing.test/x")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(engine.status().await.unwrap().documents, 0);
+}
+
+#[tokio::test]
+async fn cached_page_touches_document() {
+    let (_site, url) = site_with("/ownership", ARTICLE).await;
+    let ddg = idle_ddg().await;
+    let (engine, dir) = engine_with(&ddg, |_| {}).await;
+    engine.index_url(&url).await.unwrap();
+    let conn = rusqlite::Connection::open(dir.path().join("furrowly.db")).unwrap();
+    conn.execute(
+        "UPDATE documents SET last_accessed = 1, access_count = 0",
+        [],
+    )
+    .unwrap();
+
+    engine.cached_page(&url).await.unwrap().unwrap();
+
+    let (last_accessed, access_count): (i64, i64) = conn
+        .query_row(
+            "SELECT last_accessed, access_count FROM documents",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert!(last_accessed > 1);
+    assert_eq!(access_count, 1);
+}
+
+#[tokio::test]
+async fn clear_cache_domain_removes_documents_but_keeps_approval() {
+    let (site, url) = site_with("/ownership", ARTICLE).await;
+    let ddg = idle_ddg().await;
+    let (engine, _dir) = engine_with(&ddg, |_| {}).await;
+    engine.index_domain(&site.uri(), None, None).await.unwrap();
+    engine.index_url(&url).await.unwrap();
+
+    let host = format!("127.0.0.1:{}", site.address().port());
+    assert_eq!(
+        engine.clear_cache(ClearScope::Domain(host)).await.unwrap(),
+        1
+    );
+
+    assert_eq!(engine.status().await.unwrap().documents, 0);
+    assert_eq!(engine.approved_domains().await.unwrap().len(), 1);
 }
 
 #[tokio::test]

@@ -41,8 +41,8 @@ use crate::snapshots::{
     ChangedDoc, PageDiff, SnapshotInfo, changed_since, diff_since, list_snapshots, record_snapshot,
 };
 use crate::store::{
-    Change, ContentKind, DocRecord, DocSource, EvictionReport, FetchMeta, IndexStatus, NewDocument,
-    Store, StoreError, compact_fts,
+    Change, ClearScope, ContentKind, DocRecord, DocSource, EvictionReport, FetchMeta, IndexStatus,
+    NewDocument, Store, StoreError, compact_fts,
 };
 use crate::urlnorm::{Url, UrlError, canonicalize, host_key};
 use crate::urlpolicy::{
@@ -162,6 +162,8 @@ pub enum Mode {
     Hybrid,
     Live,
     Local,
+    /// The local index only, like [`Mode::Local`]; never makes a network call.
+    Offline,
 }
 
 #[derive(Debug, Serialize)]
@@ -508,7 +510,7 @@ impl Engine {
             .await
         };
         let live = async {
-            if mode == Mode::Local {
+            if matches!(mode, Mode::Local | Mode::Offline) {
                 return None;
             }
             Some(self.chain.search_with(query, wide, &f).await)
@@ -546,7 +548,7 @@ impl Engine {
             None => (Vec::new(), None),
         };
         if self.config.crawl.discover_from_search
-            && mode != Mode::Local
+            && !matches!(mode, Mode::Local | Mode::Offline)
             && let Err(err) = self.discover(&web, &prefs, now).await
         {
             notices.push(format!("discovery: {}", err.public_message()));
@@ -966,6 +968,40 @@ impl Engine {
     pub async fn pinned(&self, limit: usize) -> Result<Vec<DocRecord>, EngineError> {
         let limit = limit.min(MAX_LIST);
         self.with_store(move |store| store.pinned_docs(limit)).await
+    }
+
+    /// The indexed copy of `url`, if any, with its stored markdown. Counts as an access.
+    /// Never touches the network.
+    pub async fn cached_page(&self, url: &str) -> Result<Option<FetchOutput>, EngineError> {
+        let url = canonicalize(url)?;
+        self.with_store(move |store| {
+            let Some(doc) = store.doc_by_url(&url)? else {
+                return Ok(None);
+            };
+            let markdown = store.markdown(doc.id)?;
+            store.touch(doc.id)?;
+            Ok(Some(FetchOutput {
+                url: doc.url,
+                title: doc.title,
+                markdown,
+                fetched_at: doc.fetched_at,
+                indexed: IndexOutcome::Indexed,
+            }))
+        })
+        .await
+    }
+
+    /// Deletes the cached documents in `scope`, keeping pinned ones and crawl approvals.
+    /// Returns the documents removed.
+    pub async fn clear_cache(&self, scope: ClearScope) -> Result<u64, EngineError> {
+        let removed = self
+            .with_store(move |store| store.delete_documents(&scope))
+            .await?;
+        if removed > 0 {
+            // Deleted text must not linger in FTS segments or free pages.
+            self.with_store(|store| compact_fts(store.conn())).await?;
+        }
+        Ok(removed)
     }
 
     /// Deletes matching documents (with passages, FTS rows and snapshots), frontier rows and

@@ -77,6 +77,7 @@ enum SearchMode {
     Hybrid,
     Live,
     Local,
+    Offline,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -581,6 +582,7 @@ async fn web_search(engine: &Engine, args: WebSearchArgs) -> Result<ToolOutput, 
         SearchMode::Hybrid => Mode::Hybrid,
         SearchMode::Live => Mode::Live,
         SearchMode::Local => Mode::Local,
+        SearchMode::Offline => Mode::Offline,
     };
     let filters = SearchFilters {
         include_domains: args.include_domains.unwrap_or_default(),
@@ -1646,6 +1648,19 @@ mod tests {
             &engine,
             "web_search",
             json!({"query": "zebra", "mode": "local", "limit": 999}),
+        )
+        .await;
+        assert_eq!(assert_labelled(&web, &base).len(), 20);
+    }
+
+    #[tokio::test]
+    async fn offline_mode_is_accepted_where_local_is() {
+        let (engine, mock, _dir) = seeded().await;
+        let base = mock.uri();
+        let web = call_tool(
+            &engine,
+            "web_search",
+            json!({"query": "zebra", "mode": "offline", "limit": 999}),
         )
         .await;
         assert_eq!(assert_labelled(&web, &base).len(), 20);

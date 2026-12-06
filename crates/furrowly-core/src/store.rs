@@ -264,6 +264,15 @@ pub struct HostDoc {
     pub fetched_at: i64,
 }
 
+/// Which documents [`Store::delete_documents`] clears.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClearScope {
+    /// Every unpinned document.
+    All,
+    /// The unpinned documents of one `documents.host` value (exact match).
+    Domain(String),
+}
+
 /// A document index stored in a local SQLite database.
 pub struct Store {
     conn: Connection,
@@ -501,16 +510,38 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let url: String = tx
-            .query_row("SELECT url FROM documents WHERE id = ?1", [doc_id], |row| {
-                row.get(0)
-            })
-            .optional()?
-            .ok_or(StoreError::NotFound(doc_id))?;
-        delete_document(&tx, doc_id)?;
-        tx.execute("DELETE FROM frontier WHERE url = ?1", [url])?;
+        delete_doc_rows(&tx, doc_id)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Removes the documents in `scope`, except pinned ones, with their passages, FTS rows,
+    /// snapshots and frontier entries, in one transaction. Crawl approvals are kept.
+    /// Returns the documents removed.
+    pub fn delete_documents(&mut self, scope: &ClearScope) -> Result<u64, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ids = {
+            let host = match scope {
+                ClearScope::All => None,
+                ClearScope::Domain(host) => Some(host.to_ascii_lowercase()),
+            };
+            let mut stmt = tx.prepare(
+                "SELECT id FROM documents
+                 WHERE pinned = 0 AND (?1 IS NULL OR host = ?1) ORDER BY id",
+            )?;
+            stmt.query_map([host], |row| row.get::<_, i64>(0))?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let mut removed = 0;
+        for id in ids {
+            delete_doc_rows(&tx, id)?;
+            removed += 1;
+        }
+        tx.commit()?;
+        self.conn.execute_batch("PRAGMA incremental_vacuum")?;
+        Ok(removed)
     }
 
     pub fn touch(&self, doc_id: i64) -> Result<(), StoreError> {
@@ -1074,6 +1105,19 @@ fn delete_fts_rows(
             params![rowid, segment_for_index(title), segment_for_index(text)],
         )?;
     }
+    Ok(())
+}
+
+/// Removes one document and its frontier row inside an open transaction.
+fn delete_doc_rows(tx: &Transaction<'_>, doc_id: i64) -> Result<(), StoreError> {
+    let url: String = tx
+        .query_row("SELECT url FROM documents WHERE id = ?1", [doc_id], |row| {
+            row.get(0)
+        })
+        .optional()?
+        .ok_or(StoreError::NotFound(doc_id))?;
+    delete_document(tx, doc_id)?;
+    tx.execute("DELETE FROM frontier WHERE url = ?1", [url])?;
     Ok(())
 }
 
@@ -1781,6 +1825,71 @@ mod tests {
         assert_eq!(count("SELECT count(*) FROM frontier"), 0);
         assert!(match_rowids(&store, "cascadeuniqueterm").is_empty());
         assert!(matches!(store.delete_doc(id), Err(StoreError::NotFound(_))));
+    }
+
+    #[test]
+    fn clear_domain_removes_only_that_host() {
+        let (_dir, mut store) = open_store();
+        let mut a = doc("https://a.test/one", "aardvarkterm", 1);
+        a.passages = vec!["aardvarkterm".to_owned()];
+        store.upsert(&a).unwrap();
+        let mut b = doc("https://b.test/two", "buffaloterm", 1);
+        b.passages = vec!["buffaloterm".to_owned()];
+        store.upsert(&b).unwrap();
+        assert_eq!(match_rowids(&store, "aardvarkterm").len(), 1);
+
+        let removed = store
+            .delete_documents(&ClearScope::Domain("a.test".into()))
+            .unwrap();
+
+        assert_eq!(removed, 1);
+        assert!(
+            store
+                .doc_by_url(&url("https://a.test/one"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .doc_by_url(&url("https://b.test/two"))
+                .unwrap()
+                .is_some()
+        );
+        let passages: i64 = store
+            .conn()
+            .query_row("SELECT count(*) FROM passages", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(passages, 1);
+        assert!(match_rowids(&store, "aardvarkterm").is_empty());
+        assert_eq!(match_rowids(&store, "buffaloterm").len(), 1);
+    }
+
+    #[test]
+    fn clear_all_empties_index() {
+        let (_dir, mut store) = open_store();
+        for u in ["https://a.test/", "https://b.test/"] {
+            store.upsert(&doc(u, "text", 1)).unwrap();
+        }
+
+        assert_eq!(store.delete_documents(&ClearScope::All).unwrap(), 2);
+
+        let status = store.status(1).unwrap();
+        assert_eq!((status.documents, status.passages), (0, 0));
+    }
+
+    #[test]
+    fn clear_all_keeps_pinned_documents() {
+        let (_dir, mut store) = open_store();
+        store.upsert(&doc("https://a.test/", "text", 1)).unwrap();
+        store.upsert(&doc("https://b.test/", "text", 1)).unwrap();
+        assert!(store.set_pinned(&url("https://a.test/"), true).unwrap());
+
+        assert_eq!(store.delete_documents(&ClearScope::All).unwrap(), 1);
+
+        assert_eq!(doc_count(&store), 1);
+        let pinned = store.pinned_docs(10).unwrap();
+        assert_eq!(pinned.len(), 1);
+        assert_eq!(pinned[0].url.as_str(), "https://a.test/");
     }
 
     #[test]
