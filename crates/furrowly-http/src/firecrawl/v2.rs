@@ -55,6 +55,10 @@ pub(crate) fn bad(msg: impl Into<String>) -> Fail {
 
 /// 400 for caller mistakes, 502 for fetch failures, 500 otherwise; text is always public.
 pub(crate) fn engine_fail(e: &EngineError) -> Fail {
+    // Callers only see the public text; the operator log (stderr) keeps the real cause.
+    if matches!(e, EngineError::Browser(_)) {
+        eprintln!("furrowly: browser request failed: {e}");
+    }
     let status = match e {
         EngineError::Url(_)
         | EngineError::Refused(_)
