@@ -17,7 +17,7 @@ use axum::routing::post;
 use chrono::{DateTime, SecondsFormat};
 use furrowly_core::browser::BrowserError;
 use furrowly_core::chunk::chunk;
-use furrowly_core::engine::{Engine, EngineError, Mode, redact_urls};
+use furrowly_core::engine::{Engine, EngineError, Mode, public_notice};
 use furrowly_core::extract::strip_markdown;
 use furrowly_core::fetch::FetchError;
 use furrowly_core::filters::FilterError;
@@ -250,14 +250,6 @@ fn with_notices(response: Response, notices: &[String]) -> Response {
 
 /// A browser notice quotes the URL a page asked for; a header is unlabelled, so it says only
 /// that something was blocked. Any other URL a notice holds is redacted too.
-fn public_notice(notice: &str) -> String {
-    if notice.starts_with("blocked request to ") {
-        "the page made a request that was blocked".to_owned()
-    } else {
-        redact_urls(notice)
-    }
-}
-
 fn with_ignored(response: Response, names: &[String]) -> Response {
     let mut response = response;
     if !names.is_empty()

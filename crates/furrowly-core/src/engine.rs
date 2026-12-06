@@ -178,6 +178,16 @@ pub fn redact_urls(text: &str) -> String {
         .join(" ")
 }
 
+/// A scrape notice made safe to leave the process: a blocked-request notice quotes a page-chosen
+/// URL, so it becomes fixed text; any other URL is redacted.
+pub fn public_notice(notice: &str) -> String {
+    if notice.starts_with("blocked request to ") {
+        "the page made a request that was blocked".to_owned()
+    } else {
+        redact_urls(notice)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Hybrid,

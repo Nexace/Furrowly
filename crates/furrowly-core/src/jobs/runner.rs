@@ -1129,7 +1129,16 @@ fn document(out: &ScrapeOutput, formats: &Formats, links: &[Url]) -> Value {
     meta.insert("contentType".into(), json!(out.content_type));
     doc.insert("metadata".into(), Value::Object(meta));
     if !out.notices.is_empty() {
-        doc.insert("warning".into(), json!(out.notices.join("; ")));
+        doc.insert(
+            "warning".into(),
+            json!(
+                out.notices
+                    .iter()
+                    .map(|n| crate::engine::public_notice(n))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ),
+        );
     }
     Value::Object(doc)
 }
