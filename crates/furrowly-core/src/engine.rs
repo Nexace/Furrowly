@@ -113,6 +113,16 @@ pub enum EngineError {
 }
 
 impl EngineError {
+    /// Every browser session was taken: worth retrying later, not a failure of the page.
+    pub fn is_browser_busy(&self) -> bool {
+        matches!(
+            self,
+            EngineError::Browser(crate::browser::BrowserError::LimitReached(
+                "browser sessions" | "sessions"
+            ))
+        )
+    }
+
     /// The only text of an error that may leave the process (MCP, HTTP, job items, any
     /// `Ok` response that carries an error string). The `Display` form can carry local
     /// paths and OS text from the store, filesystem, workers, browser launch and

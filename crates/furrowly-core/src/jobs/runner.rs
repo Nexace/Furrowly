@@ -13,7 +13,9 @@
 //!   restarted runner sends only numbers above it. That makes delivery at most once per number:
 //!   an event that was given up on, or was still queued when the process died, is not retried
 //!   under a number a later event has already passed. Events the target never saw are re-sent
-//!   after a restart; events it did see are not.
+//!   after a restart; events it did see are not. That holds for finished jobs too: at start the
+//!   runner replays the closing event (and unseen page events) of completed and failed jobs
+//!   whose closing number was never recorded. Cancelled jobs have no closing event.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions, TryLockError};
@@ -30,8 +32,7 @@ use tokio_util::sync::CancellationToken;
 use super::spec::{CrawlSpec, JobsError, Scope, sitemap_options};
 use super::webhook::{WebhookEvent, WebhookQueue, WebhookSender, WebhookTarget};
 use super::{BatchSpec, ExtractJobSpec, ItemStatus, JobItem, JobKind, JobRow, JobStatus};
-use crate::browser::BrowserError;
-use crate::engine::{Engine, EngineError};
+use crate::engine::Engine;
 use crate::map::SitemapMode;
 use crate::robots::MAX_CRAWL_DELAY;
 use crate::schedule::host_delay;
@@ -383,6 +384,11 @@ fn take_lock(engine: &Engine) -> Result<File, JobsError> {
 
 async fn main_loop(ctx: Arc<Ctx>, notify: Arc<Notify>, _lock: File) {
     let _ = ctx.engine.with_store(|s| s.recover_jobs()).await;
+    if let Ok(rows) = ctx.engine.with_store(|s| s.unsent_final_events()).await {
+        for row in rows {
+            let _ = replay_final(&ctx, &row).await;
+        }
+    }
     let max_running = ctx.engine.config.api.max_running_jobs.max(1);
     let mut tasks: Vec<JoinHandle<()>> = Vec::new();
     let mut last_expire = i64::MIN;
@@ -895,6 +901,28 @@ async fn apply(
     Ok(false)
 }
 
+/// A job that finished in an earlier process before its closing event was delivered: send the
+/// page events the target has not seen, then the closing event, under their usual numbers.
+/// A job failed without that event (internal error, expiry) gets it here too.
+async fn replay_final(ctx: &Ctx, row: &JobRow) -> Result<(), JobsError> {
+    let event = match row.status {
+        JobStatus::Completed => WebhookEvent::Completed,
+        JobStatus::Failed => WebhookEvent::Failed,
+        _ => return Ok(()),
+    };
+    let mut emitter = Emitter {
+        queue: webhook_queue(ctx, row),
+        next: row.webhook_seq.max(0),
+        held: BTreeMap::new(),
+    };
+    if emitter.queue.is_none() {
+        return Ok(());
+    }
+    preload(ctx, &row.id, &mut emitter).await?;
+    emitter.send(i64::from(row.max_items) + 1, event, row.error.clone());
+    Ok(())
+}
+
 /// Every item is finished: set the final status and send the closing webhook event.
 async fn complete(ctx: &Ctx, row: &JobRow, p: &mut Progress) -> Result<(), JobsError> {
     let Some(now) = ctx.engine.job(&row.id).await? else {
@@ -1029,9 +1057,7 @@ async fn scrape_item(engine: &Engine, url: &Url, opts: &ScrapeOptions) -> Res {
                 url: url.clone(),
             }
         }
-        Err(EngineError::Browser(BrowserError::LimitReached("browser sessions" | "sessions"))) => {
-            Res::Busy
-        }
+        Err(e) if e.is_browser_busy() => Res::Busy,
         Err(e) => Res::Failed(e.public_message()),
     }
 }
@@ -1044,6 +1070,9 @@ async fn extract_item(engine: &Engine, url: &Url, req: &ExtractRequest) -> Res {
     let page = engine
         .extract_page(url.as_str(), schema.as_ref(), req)
         .await;
+    if page.browser_busy {
+        return Res::Busy;
+    }
     if let Some(error) = page.error.as_deref() {
         return Res::Failed(error.chars().take(300).collect());
     }

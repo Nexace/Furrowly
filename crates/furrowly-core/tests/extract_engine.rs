@@ -462,6 +462,7 @@ fn page(url: &str, data: Value) -> PageExtraction {
         error: None,
         notices: vec![],
         untrusted: false,
+        browser_busy: false,
     }
 }
 

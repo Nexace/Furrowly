@@ -93,6 +93,9 @@ pub struct PageExtraction {
     /// and prompt-only `data` as untrusted content when this is set.
     #[serde(default = "yes")]
     pub untrusted: bool,
+    /// Every browser session was taken: a job retries the page later. Never serialized.
+    #[serde(skip)]
+    pub browser_busy: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -142,6 +145,7 @@ fn failed_page(url: &str, schema: Option<&ExtractSchema>, error: String) -> Page
         error: Some(error),
         notices: Vec::new(),
         untrusted: false,
+        browser_busy: false,
     }
 }
 
@@ -366,6 +370,7 @@ impl Engine {
         let out = match self.scrape(url, &opts).await {
             Ok(o) => o,
             Err(e) => {
+                page.browser_busy = e.is_browser_busy();
                 page.error = Some(e.public_message());
                 return page;
             }
