@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block title %}{{ title }} — Furrowly{% endblock %}
+{% block content %}
+<div class="banner" role="note"><strong>Untrusted page content.</strong> Shown as text-only; scripts never run.</div>
+<article class="reader">
+<h1>{{ title }}</h1>
+<p class="source">{% if let Some(href) = href %}<a href="{{ href }}" rel="noopener noreferrer nofollow">{{ shown_url }}</a>{% else %}{{ shown_url }}{% endif %}{% if !fetched.is_empty() %} · Cached · {{ fetched }}{% endif %}</p>
+<div class="body">{{ body|safe }}</div>
+</article>
+{% endblock %}

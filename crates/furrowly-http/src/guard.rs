@@ -1,8 +1,8 @@
 //! Request guard (Global Constraints order): Host → Origin / Sec-Fetch-Site → token.
 //! Pure checks here; the middleware wiring lives in `lib.rs`.
 
-use axum::http::header::{AUTHORIZATION, HOST, ORIGIN};
-use axum::http::{HeaderMap, Method, Uri};
+use axum::http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HOST, ORIGIN};
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use subtle::ConstantTimeEq;
 
 /// `Host` (and an absolute-form request target, if any) must be exactly
@@ -71,6 +71,54 @@ pub fn is_page_route(method: &Method, path: &str) -> bool {
             path,
             "/" | "/search" | "/read" | "/suggest" | "/opensearch.xml" | "/static/style.css"
         )
+}
+
+/// The two form posts Furrowly's own pages make: exactly `POST /read` and `POST /feedback`.
+/// A browser form cannot carry a bearer, so these skip it and are held to [`form_post_check`]
+/// instead. Every other POST (`/search`, `/extract`, the API) keeps the token.
+pub fn is_form_route(method: &Method, path: &str) -> bool {
+    method == Method::POST && matches!(path, "/read" | "/feedback")
+}
+
+/// The guard's check for a form route, after the Host check: a single `Origin` equal to
+/// `http://<Host>` (a missing or `null` one fails), `Sec-Fetch-Site` absent or `same-origin`,
+/// `Content-Type` exactly `application/x-www-form-urlencoded`, a declared length of at most
+/// [`SMALL_BODY_LIMIT`](crate::SMALL_BODY_LIMIT). The error is the status and fixed text to answer with.
+pub fn form_post_check(
+    headers: &HeaderMap,
+    uri: &Uri,
+    port: u16,
+) -> Result<(), (StatusCode, &'static str)> {
+    let mut sites = headers.get_all("sec-fetch-site").iter();
+    let site_ok = match (sites.next(), sites.next()) {
+        (None, _) => true,
+        (Some(v), None) => v.as_bytes().eq_ignore_ascii_case(b"same-origin"),
+        _ => false,
+    };
+    if !site_ok || !same_origin(headers, uri, port) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "cross-origin form posts are not allowed",
+        ));
+    }
+    let mut types = headers.get_all(CONTENT_TYPE).iter();
+    let type_ok = matches!(
+        (types.next(), types.next()),
+        (Some(v), None) if v.as_bytes().eq_ignore_ascii_case(b"application/x-www-form-urlencoded")
+    );
+    if !type_ok {
+        return Err((
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "form posts must be application/x-www-form-urlencoded",
+        ));
+    }
+    let declared = headers
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+    if declared.is_some_and(|n| n > crate::SMALL_BODY_LIMIT as u64) {
+        return Err((StatusCode::PAYLOAD_TOO_LARGE, "request body too large"));
+    }
+    Ok(())
 }
 
 /// True when the request came from the user (typed URL, bookmark, this server's own pages):
@@ -207,6 +255,95 @@ mod tests {
             9
         ));
         assert!(!page_origin_ok(&h(&[("origin", "null")]), 9));
+    }
+
+    #[test]
+    fn form_route_rules() {
+        for p in ["/read", "/feedback"] {
+            assert!(is_form_route(&Method::POST, p), "{p}");
+            for m in [Method::GET, Method::HEAD, Method::PUT, Method::OPTIONS] {
+                assert!(!is_form_route(&m, p), "{m} {p}");
+            }
+        }
+        for p in [
+            "/search",
+            "/extract",
+            "/read/",
+            "/feedback/x",
+            "/Read",
+            "//read",
+        ] {
+            assert!(!is_form_route(&Method::POST, p), "{p}");
+        }
+    }
+
+    #[test]
+    fn form_post_rules() {
+        let uri: Uri = "/read".parse().unwrap();
+        let ok = [
+            ("host", "127.0.0.1:9"),
+            ("origin", "http://127.0.0.1:9"),
+            ("content-type", "application/x-www-form-urlencoded"),
+        ];
+        assert_eq!(form_post_check(&h(&ok), &uri, 9), Ok(()));
+        let mut same = ok.to_vec();
+        same.push(("sec-fetch-site", "same-origin"));
+        assert_eq!(form_post_check(&h(&same), &uri, 9), Ok(()));
+        let status =
+            |pairs: &[(&'static str, &str)]| form_post_check(&h(pairs), &uri, 9).map_err(|e| e.0);
+        type Pairs<'a> = Vec<(&'static str, &'a str)>;
+        fn without<'a>(base: &[(&'static str, &'a str)], k: &str) -> Pairs<'a> {
+            base.iter()
+                .filter(|(name, _)| *name != k)
+                .copied()
+                .collect()
+        }
+        fn with<'a>(base: &[(&'static str, &'a str)], k: &'static str, v: &'a str) -> Pairs<'a> {
+            let mut m = without(base, k);
+            m.push((k, v));
+            m
+        }
+        let forbidden = Err(StatusCode::FORBIDDEN);
+        assert_eq!(status(&without(&ok, "origin")), forbidden);
+        assert_eq!(status(&with(&ok, "origin", "null")), forbidden);
+        assert_eq!(
+            status(&with(&ok, "origin", "https://evil.example")),
+            forbidden
+        );
+        assert_eq!(
+            status(&with(&ok, "origin", "http://localhost:9")),
+            forbidden
+        );
+        assert_eq!(
+            status(&with(&ok, "origin", "chrome-extension://abc")),
+            forbidden
+        );
+        for site in ["cross-site", "same-site", "none", "weird"] {
+            let mut m = ok.to_vec();
+            m.push(("sec-fetch-site", site));
+            assert_eq!(status(&m), forbidden, "{site}");
+        }
+        assert_eq!(
+            status(&with(&ok, "content-type", "application/json")),
+            Err(StatusCode::UNSUPPORTED_MEDIA_TYPE)
+        );
+        assert_eq!(
+            status(&with(
+                &ok,
+                "content-type",
+                "application/x-www-form-urlencoded; charset=utf-8"
+            )),
+            Err(StatusCode::UNSUPPORTED_MEDIA_TYPE)
+        );
+        assert_eq!(
+            status(&without(&ok, "content-type")),
+            Err(StatusCode::UNSUPPORTED_MEDIA_TYPE)
+        );
+        assert_eq!(status(&with(&ok, "content-length", "16384")), Ok(()));
+        assert_eq!(
+            status(&with(&ok, "content-length", "16385")),
+            Err(StatusCode::PAYLOAD_TOO_LARGE)
+        );
     }
 
     #[test]

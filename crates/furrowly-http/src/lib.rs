@@ -1,6 +1,8 @@
 pub mod api;
 pub mod firecrawl;
+pub mod labels;
 pub mod native;
+pub mod pages;
 pub mod tavily;
 
 pub mod guard;
@@ -74,7 +76,8 @@ pub enum Family {
     Firecrawl,
     Tavily,
     Native,
-    /// Browser page routes (`guard::is_page_route`): errors are plain text.
+    /// Browser page routes (`guard::is_page_route`, `guard::is_form_route`): errors are plain
+    /// text.
     Page,
 }
 
@@ -90,7 +93,7 @@ pub fn family(path: &str) -> Family {
 
 /// `family` for a request: a page route is `Page` whatever its path's API family.
 fn family_of(method: &Method, path: &str) -> Family {
-    if guard::is_page_route(method, path) {
+    if guard::is_page_route(method, path) || guard::is_form_route(method, path) {
         Family::Page
     } else {
         family(path)
@@ -135,7 +138,8 @@ pub fn router(state: ApiState) -> Router {
             .merge(firecrawl::v1::routes())
             .merge(tavily::routes::routes())
             .merge(native::routes())
-            .merge(api::routes()),
+            .merge(api::routes())
+            .merge(pages::routes()),
     )
 }
 
@@ -240,15 +244,24 @@ async fn outer(State(in_flight): State<Arc<Semaphore>>, req: Request, next: Next
 
 /// Host (421) → Origin / Sec-Fetch-Site (403) → OPTIONS (405) → token (401).
 /// Page routes (`guard::is_page_route`) stop after Host and Origin: no token, and
-/// `Sec-Fetch-Site` is the handler's call through `UserInitiated`.
+/// `Sec-Fetch-Site` is the handler's call through `UserInitiated`. The two form posts
+/// (`guard::is_form_route`) stop after `guard::form_post_check`: no token either, but the
+/// same-origin proof is required here, never left to a handler.
 async fn guard(State(st): State<ApiState>, req: Request, next: Next) -> Response {
     let path = req.uri().path().to_owned();
     let page = guard::is_page_route(req.method(), &path);
+    let form = guard::is_form_route(req.method(), &path);
     let fam = family_of(req.method(), &path);
     if !guard::host_ok(req.headers(), req.uri(), st.port) {
         return error_response(fam, StatusCode::MISDIRECTED_REQUEST, "Host not allowed");
     }
     let _busy = st.hook.clone().map(Busy::start);
+    if form {
+        return match guard::form_post_check(req.headers(), req.uri(), st.port) {
+            Ok(()) => next.run(req).await,
+            Err((status, msg)) => error_response(fam, status, msg),
+        };
+    }
     if page {
         if !guard::page_origin_ok(req.headers(), st.port) {
             return error_response(

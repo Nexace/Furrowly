@@ -1,0 +1,683 @@
+//! Browser pages: search, reader, feedback, OpenSearch and the stylesheet. No JavaScript.
+//!
+//! Everything that came from the web (titles, snippets, URLs, Markdown, provider names) is
+//! untrusted. Templates escape every value; the reader body is the only `|safe` value and it
+//! comes from `markdown_to_safe_html`. Only http, https and mailto hrefs are ever emitted.
+//!
+//! A `GET /search` or `GET /read` acts only when `UserInitiated` is true (typed, bookmarked or
+//! reached from these pages); from another site it shows a confirmation and does nothing.
+//! `POST /read` and `POST /feedback` are form posts that the guard lets through on a
+//! same-origin proof alone (`guard::is_form_route`), so they carry no token.
+//!
+//! Errors shown to the user are `EngineError::public_message` or fixed text.
+
+use askama::Template;
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::rejection::BytesRejection;
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::{HeaderValue, StatusCode, Uri, header};
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::routing::{get, post};
+use furrowly_core::engine::{EngineError, IndexOutcome, Mode};
+use furrowly_core::feedback::Vote;
+use furrowly_core::merge::SearchResult;
+use furrowly_core::render::markdown_to_safe_html;
+use furrowly_core::schedule::{Clock, SystemClock};
+use furrowly_core::urlnorm::Url;
+use serde_json::json;
+
+use crate::labels;
+use crate::{ApiState, Family, SMALL_BODY_LIMIT, SameOrigin, UserInitiated, error_response};
+
+const MAX_QUERY_CHARS: usize = 512;
+const MAX_URL_CHARS: usize = 2048;
+const RESULT_LIMIT: usize = 20;
+const SUGGESTIONS: usize = 8;
+const TITLE_CHARS: usize = 200;
+const SNIPPET_CHARS: usize = 400;
+const SHOWN_URL_CHARS: usize = 120;
+const NOTICE_CHARS: usize = 300;
+
+const STYLE: &str = include_str!("../static/style.css");
+
+/// The routes of this module; mounted in `router()` next to the API routes, so they sit behind
+/// the guard. Never merge them onto a finished router.
+pub fn routes() -> Router<ApiState> {
+    Router::new()
+        .route("/", get(home))
+        .route("/search", get(search))
+        .route("/read", get(read_page).post(read_fetch))
+        .route("/feedback", post(feedback))
+        .route("/opensearch.xml", get(opensearch))
+        .route("/suggest", get(suggest))
+        .route("/static/style.css", get(style))
+        .layer(DefaultBodyLimit::max(SMALL_BODY_LIMIT))
+}
+
+// ---- templates ---------------------------------------------------------------------------
+
+struct ModeLink {
+    label: &'static str,
+    href: String,
+    current: bool,
+}
+
+struct ResultView {
+    title: String,
+    /// Set only for an http, https or mailto URL of sane length.
+    href: Option<String>,
+    shown_url: String,
+    snippet: String,
+    provenance: String,
+    badge: &'static str,
+    badge_class: &'static str,
+    read_href: Option<String>,
+    /// The URL the vote form sends: http or https only.
+    vote_url: Option<String>,
+    up_on: bool,
+    down_on: bool,
+    /// `up`, or `clear` when the result is already voted up (the button toggles).
+    up_value: &'static str,
+    down_value: &'static str,
+}
+
+#[derive(Template)]
+#[template(path = "search.html")]
+struct SearchPage {
+    q: String,
+    mode: &'static str,
+    modes: Vec<ModeLink>,
+    results: Vec<ResultView>,
+    notices: Vec<String>,
+    error: Option<String>,
+    searched: bool,
+}
+
+impl SearchPage {
+    /// The form alone (home page and empty query).
+    fn form(q: &str, mode: Mode) -> SearchPage {
+        let modes = if q.is_empty() {
+            Vec::new()
+        } else {
+            labels::MODES
+                .iter()
+                .map(|&m| ModeLink {
+                    label: labels::mode_label(m),
+                    href: search_href(q, m),
+                    current: m == mode,
+                })
+                .collect()
+        };
+        SearchPage {
+            q: q.to_owned(),
+            mode: labels::mode_param(mode),
+            modes,
+            results: Vec::new(),
+            notices: Vec::new(),
+            error: None,
+            searched: false,
+        }
+    }
+
+    fn failed(q: &str, mode: Mode, message: impl Into<String>) -> SearchPage {
+        SearchPage {
+            error: Some(message.into()),
+            ..SearchPage::form(q, mode)
+        }
+    }
+}
+
+#[derive(Template)]
+#[template(path = "confirm.html")]
+struct ConfirmPage {
+    lead: &'static str,
+    subject: String,
+    href: String,
+    button: &'static str,
+}
+
+#[derive(Template)]
+#[template(path = "not_cached.html")]
+struct NotCachedPage {
+    url: String,
+    shown_url: String,
+    message: Option<String>,
+}
+
+#[derive(Template)]
+#[template(path = "read.html")]
+struct ReadPage {
+    title: String,
+    href: Option<String>,
+    shown_url: String,
+    fetched: String,
+    /// Output of `markdown_to_safe_html`: the one value the templates do not escape.
+    body: String,
+}
+
+#[derive(Template)]
+#[template(path = "opensearch.xml")]
+struct OpenSearch {
+    port: u16,
+}
+
+// ---- small helpers -----------------------------------------------------------------------
+
+fn html<T: Template>(status: StatusCode, page: &T) -> Response {
+    match page.render() {
+        Ok(body) => (status, Html(body)).into_response(),
+        Err(_) => error_response(
+            Family::Page,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal error",
+        ),
+    }
+}
+
+fn typed(content_type: &'static str, body: String) -> Response {
+    (
+        [(header::CONTENT_TYPE, HeaderValue::from_static(content_type))],
+        body,
+    )
+        .into_response()
+}
+
+fn plain(status: StatusCode, msg: &str) -> Response {
+    error_response(Family::Page, status, msg)
+}
+
+/// At most `max` characters, control characters as spaces, `…` when cut.
+fn clip(text: &str, max: usize) -> String {
+    let mut out: String = text
+        .chars()
+        .take(max)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if text.chars().nth(max).is_some() {
+        out.push('…');
+    }
+    out
+}
+
+fn status_of(error: &EngineError) -> StatusCode {
+    match error {
+        EngineError::Url(_) | EngineError::Refused(_) | EngineError::InvalidFilter(_) => {
+            StatusCode::BAD_REQUEST
+        }
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+/// Query or form parameters; the first value of a repeated name wins.
+struct Params(Vec<(String, String)>);
+
+impl Params {
+    fn parse(raw: &[u8]) -> Params {
+        Params(form_urlencoded::parse(raw).into_owned().collect())
+    }
+
+    fn of_uri(uri: &Uri) -> Params {
+        Params::parse(uri.query().unwrap_or_default().as_bytes())
+    }
+
+    fn get(&self, name: &str) -> Option<&str> {
+        self.0
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+fn encoded(pairs: &[(&str, &str)]) -> String {
+    let mut s = form_urlencoded::Serializer::new(String::new());
+    for (k, v) in pairs {
+        s.append_pair(k, v);
+    }
+    s.finish()
+}
+
+fn search_href(q: &str, mode: Mode) -> String {
+    format!(
+        "/search?{}",
+        encoded(&[("q", q), ("mode", labels::mode_param(mode))])
+    )
+}
+
+fn read_href(url: &str) -> String {
+    format!("/read?{}", encoded(&[("url", url)]))
+}
+
+/// An absolute http or https URL of at most `MAX_URL_CHARS` characters.
+fn web_url(raw: &str) -> Option<Url> {
+    let url = Url::parse(raw).ok()?;
+    (matches!(url.scheme(), "http" | "https") && raw.chars().count() <= MAX_URL_CHARS)
+        .then_some(url)
+}
+
+/// The href of a link to a page of the web: only http, https or mailto, of sane length.
+fn link_for(url: &Url) -> Option<String> {
+    (matches!(url.scheme(), "http" | "https" | "mailto") && url.as_str().len() <= MAX_URL_CHARS)
+        .then(|| url.as_str().to_owned())
+}
+
+fn result_view(r: &SearchResult, now: i64) -> ResultView {
+    let shown_url = clip(r.url.as_str(), SHOWN_URL_CHARS);
+    let title = match clip(r.title.trim(), TITLE_CHARS) {
+        t if t.is_empty() => shown_url.clone(),
+        t => t,
+    };
+    let href = link_for(&r.url);
+    let web = web_url(r.url.as_str());
+    let badge = labels::badge(&r.origin);
+    ResultView {
+        title,
+        href,
+        shown_url,
+        snippet: clip(r.snippet.trim(), SNIPPET_CHARS),
+        provenance: labels::provenance(&r.origin, r.fetched_at, now),
+        badge,
+        badge_class: if badge == "Live" { "live" } else { "cached" },
+        read_href: web.as_ref().map(|u| read_href(u.as_str())),
+        vote_url: web.map(|u| u.as_str().to_owned()),
+        up_on: r.vote == Some(Vote::Up),
+        down_on: r.vote == Some(Vote::Down),
+        up_value: if r.vote == Some(Vote::Up) {
+            "clear"
+        } else {
+            "up"
+        },
+        down_value: if r.vote == Some(Vote::Down) {
+            "clear"
+        } else {
+            "down"
+        },
+    }
+}
+
+// ---- GET pages ---------------------------------------------------------------------------
+
+async fn home() -> Response {
+    html(StatusCode::OK, &SearchPage::form("", Mode::Hybrid))
+}
+
+async fn search(
+    State(st): State<ApiState>,
+    UserInitiated(user): UserInitiated,
+    uri: Uri,
+) -> Response {
+    let params = Params::of_uri(&uri);
+    let mode = labels::parse_mode(params.get("mode"));
+    let q = params.get("q").unwrap_or_default().trim();
+    if q.chars().count() > MAX_QUERY_CHARS {
+        let message = format!("The search is too long: at most {MAX_QUERY_CHARS} characters.");
+        return html(
+            StatusCode::BAD_REQUEST,
+            &SearchPage::failed("", mode, message),
+        );
+    }
+    if q.is_empty() {
+        return html(StatusCode::OK, &SearchPage::form("", mode));
+    }
+    if !user {
+        return html(
+            StatusCode::OK,
+            &ConfirmPage {
+                lead: "Search Furrowly for",
+                subject: q.to_owned(),
+                href: search_href(q, mode),
+                button: "Search",
+            },
+        );
+    }
+    let found = match st.engine.search(q, mode, RESULT_LIMIT).await {
+        Ok(found) => found,
+        Err(e) => {
+            let page = SearchPage::failed(q, mode, e.public_message());
+            return html(status_of(&e), &page);
+        }
+    };
+    // History is a convenience: failing to save it never hides the results.
+    let _ = st.engine.record_search(q, mode).await;
+    let now = SystemClock.now();
+    let page = SearchPage {
+        results: found
+            .results
+            .iter()
+            .take(RESULT_LIMIT)
+            .map(|r| result_view(r, now))
+            .collect(),
+        notices: found
+            .notices
+            .iter()
+            .map(|n| clip(n, NOTICE_CHARS))
+            .collect(),
+        searched: true,
+        ..SearchPage::form(q, mode)
+    };
+    html(StatusCode::OK, &page)
+}
+
+/// The cached copy of a page; never fetches.
+async fn read_page(
+    State(st): State<ApiState>,
+    UserInitiated(user): UserInitiated,
+    uri: Uri,
+) -> Response {
+    let params = Params::of_uri(&uri);
+    let url = params.get("url").unwrap_or_default().trim();
+    if url.is_empty() || url.chars().count() > MAX_URL_CHARS {
+        let page = SearchPage::failed(
+            "",
+            Mode::Hybrid,
+            "Give a page address of at most 2048 characters.",
+        );
+        return html(StatusCode::BAD_REQUEST, &page);
+    }
+    if !user {
+        return html(
+            StatusCode::OK,
+            &ConfirmPage {
+                lead: "Open the saved copy of",
+                subject: clip(url, SHOWN_URL_CHARS),
+                href: read_href(url),
+                button: "Open",
+            },
+        );
+    }
+    match st.engine.cached_page(url).await {
+        Ok(Some(page)) => {
+            let now = SystemClock.now();
+            let markdown = page.markdown;
+            // Up to 2 MiB of Markdown: keep it off the async workers.
+            let Ok(body) =
+                tokio::task::spawn_blocking(move || markdown_to_safe_html(&markdown)).await
+            else {
+                return plain(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "the page could not be rendered",
+                );
+            };
+            let page = ReadPage {
+                title: match clip(page.title.trim(), TITLE_CHARS) {
+                    t if t.is_empty() => clip(page.url.as_str(), SHOWN_URL_CHARS),
+                    t => t,
+                },
+                href: link_for(&page.url),
+                shown_url: clip(page.url.as_str(), SHOWN_URL_CHARS),
+                fetched: labels::relative_date(page.fetched_at, now),
+                body,
+            };
+            html(StatusCode::OK, &page)
+        }
+        Ok(None) => html(StatusCode::OK, &not_cached(url, None)),
+        Err(e) => {
+            let page = SearchPage::failed("", Mode::Hybrid, e.public_message());
+            html(status_of(&e), &page)
+        }
+    }
+}
+
+fn not_cached(url: &str, message: Option<String>) -> NotCachedPage {
+    NotCachedPage {
+        url: url.to_owned(),
+        shown_url: clip(url, SHOWN_URL_CHARS),
+        message,
+    }
+}
+
+async fn opensearch(State(st): State<ApiState>) -> Response {
+    match (OpenSearch { port: st.port }).render() {
+        Ok(xml) => typed("application/opensearchdescription+xml", xml),
+        Err(_) => plain(StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
+    }
+}
+
+/// OpenSearch suggestions from the user's own search history; no search, no network.
+async fn suggest(State(st): State<ApiState>, uri: Uri) -> Response {
+    let params = Params::of_uri(&uri);
+    let q = params.get("q").unwrap_or_default();
+    if q.chars().count() > MAX_QUERY_CHARS {
+        return plain(StatusCode::BAD_REQUEST, "query too long");
+    }
+    let names: Vec<String> = if q.trim().is_empty() {
+        Vec::new()
+    } else {
+        match st.engine.history(q, SUGGESTIONS).await {
+            Ok(entries) => entries.into_iter().map(|e| e.query).collect(),
+            Err(e) => return plain(status_of(&e), &e.public_message()),
+        }
+    };
+    typed(
+        "application/x-suggestions+json",
+        json!([q, names]).to_string(),
+    )
+}
+
+async fn style() -> Response {
+    typed("text/css; charset=utf-8", STYLE.to_owned())
+}
+
+// ---- form posts (same-origin proof is checked by the guard) -------------------------------
+
+/// The decoded form of a request, or the status and fixed text to refuse it with.
+fn form(body: Result<Bytes, BytesRejection>) -> Result<Params, (StatusCode, &'static str)> {
+    match body {
+        Ok(bytes) => Ok(Params::parse(&bytes)),
+        Err(r) if r.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            Err((r.status(), "request body too large"))
+        }
+        Err(r) => Err((r.status(), "request body rejected")),
+    }
+}
+
+/// Fetches a page the user asked to read, indexes it and shows the cached copy.
+async fn read_fetch(
+    State(st): State<ApiState>,
+    _: SameOrigin,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let params = match form(body) {
+        Ok(p) => p,
+        Err((status, msg)) => return plain(status, msg),
+    };
+    let url = params.get("url").unwrap_or_default().trim();
+    if url.is_empty() || url.chars().count() > MAX_URL_CHARS {
+        return plain(StatusCode::BAD_REQUEST, "url is missing or too long");
+    }
+    match st.engine.fetch_page(url, true).await {
+        Ok(out) if out.indexed == IndexOutcome::Indexed => {
+            Redirect::to(&read_href(out.url.as_str())).into_response()
+        }
+        Ok(out) => {
+            let why = match &out.indexed {
+                IndexOutcome::Skipped(reason) => clip(reason, 200),
+                _ => "indexing is turned off".to_owned(),
+            };
+            let message = format!("The page was fetched but not saved to your index: {why}.");
+            html(StatusCode::OK, &not_cached(url, Some(message)))
+        }
+        Err(e) => html(StatusCode::OK, &not_cached(url, Some(e.public_message()))),
+    }
+}
+
+/// Saves a thumbs up, thumbs down or clear for one result of one query.
+async fn feedback(
+    State(st): State<ApiState>,
+    _: SameOrigin,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let params = match form(body) {
+        Ok(p) => p,
+        Err((status, msg)) => return plain(status, msg),
+    };
+    let q = params.get("q").unwrap_or_default().trim();
+    let url = params.get("url").unwrap_or_default().trim();
+    if q.is_empty() || q.chars().count() > MAX_QUERY_CHARS {
+        return plain(StatusCode::BAD_REQUEST, "q is missing or too long");
+    }
+    let Some(url) = web_url(url) else {
+        return plain(
+            StatusCode::BAD_REQUEST,
+            "url must be an http or https address",
+        );
+    };
+    let vote = match params.get("vote") {
+        Some("up") => Some(Vote::Up),
+        Some("down") => Some(Vote::Down),
+        Some("clear") => None,
+        _ => return plain(StatusCode::BAD_REQUEST, "vote must be up, down or clear"),
+    };
+    if let Err(e) = st.engine.set_vote(q, url.as_str(), vote).await {
+        return plain(status_of(&e), &e.public_message());
+    }
+    let mode = params.get("mode").map(|m| labels::parse_mode(Some(m)));
+    let location = match mode {
+        Some(m) if m != Mode::Hybrid => search_href(q, m),
+        _ => format!("/search?{}", encoded(&[("q", q)])),
+    };
+    Redirect::to(&location).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use furrowly_core::merge::Origin;
+
+    fn result(url: &str) -> SearchResult {
+        SearchResult {
+            url: Url::parse(url).unwrap(),
+            title: "T".into(),
+            snippet: "S".into(),
+            origin: Origin::Live {
+                provider: "duckduckgo",
+            },
+            fetched_at: None,
+            published_at: None,
+            vote: None,
+        }
+    }
+
+    #[test]
+    fn only_web_urls_become_links() {
+        for ok in [
+            "https://a.example/x?y=1&z=2",
+            "http://a.example/",
+            "mailto:a@b.example",
+        ] {
+            let v = result_view(&result(ok), 0);
+            assert_eq!(
+                v.href.as_deref(),
+                Some(Url::parse(ok).unwrap().as_str()),
+                "{ok}"
+            );
+        }
+        for bad in [
+            "javascript:alert(1)",
+            "JaVaScRiPt:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "vbscript:x",
+            "file:///etc/passwd",
+            "ftp://a.example/",
+            "blob:https://a.example/uuid",
+            "view-source:https://a.example/",
+        ] {
+            let v = result_view(&result(bad), 0);
+            assert_eq!(v.href, None, "{bad}");
+            assert_eq!(v.read_href, None, "{bad}");
+            assert_eq!(v.vote_url, None, "{bad}");
+        }
+        let long = format!("https://a.example/{}", "x".repeat(MAX_URL_CHARS));
+        assert_eq!(result_view(&result(&long), 0).href, None);
+    }
+
+    #[test]
+    fn mailto_is_a_link_but_not_readable() {
+        let v = result_view(&result("mailto:a@b.example"), 0);
+        assert!(v.href.is_some());
+        assert_eq!((v.read_href, v.vote_url), (None, None));
+    }
+
+    #[test]
+    fn text_is_clipped_and_cleaned() {
+        let mut r = result("https://a.example/");
+        r.title = String::new();
+        r.snippet = format!("{}\n\u{7}end", "ab".repeat(300));
+        let v = result_view(&r, 0);
+        assert_eq!(
+            v.title, "https://a.example/",
+            "empty title falls back to the URL"
+        );
+        assert_eq!(v.snippet.chars().count(), SNIPPET_CHARS + 1);
+        assert!(v.snippet.ends_with('…'));
+        assert_eq!(clip("a\nb\u{0}c", 10), "a b c");
+        assert_eq!(clip("héllo", 2), "hé…");
+        assert_eq!(clip("héllo", 5), "héllo");
+    }
+
+    #[test]
+    fn vote_buttons_toggle() {
+        let mut r = result("https://a.example/");
+        let v = result_view(&r, 0);
+        assert_eq!(
+            (v.up_value, v.down_value, v.up_on, v.down_on),
+            ("up", "down", false, false)
+        );
+        r.vote = Some(Vote::Up);
+        let v = result_view(&r, 0);
+        assert_eq!(
+            (v.up_value, v.down_value, v.up_on, v.down_on),
+            ("clear", "down", true, false)
+        );
+        r.vote = Some(Vote::Down);
+        let v = result_view(&r, 0);
+        assert_eq!(
+            (v.up_value, v.down_value, v.up_on, v.down_on),
+            ("up", "clear", false, true)
+        );
+    }
+
+    #[test]
+    fn query_strings_round_trip() {
+        let href = search_href("c++ & rust=1?", Mode::Live);
+        assert_eq!(href, "/search?q=c%2B%2B+%26+rust%3D1%3F&mode=live");
+        let p = Params::parse(href.split_once('?').unwrap().1.as_bytes());
+        assert_eq!(p.get("q"), Some("c++ & rust=1?"));
+        assert_eq!(p.get("mode"), Some("live"));
+        let dup = Params::parse(b"q=first&q=second");
+        assert_eq!(dup.get("q"), Some("first"));
+    }
+
+    /// The reader body is the only value a template does not escape, and no template carries
+    /// script, inline style or inline event handlers.
+    #[test]
+    fn templates_never_unescape_or_script() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/templates");
+        let mut safe = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let text = std::fs::read_to_string(&path).unwrap().to_ascii_lowercase();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if text.contains("|safe") || text.contains("| safe") {
+                safe.push(name.clone());
+            }
+            for bad in [
+                "<script",
+                "<style",
+                "style=",
+                "javascript:",
+                "<iframe",
+                "<object",
+                "onclick=",
+                "onerror=",
+                "onload=",
+                "onfocus=",
+                "onsubmit=",
+            ] {
+                assert!(!text.contains(bad), "{name} contains {bad}");
+            }
+            assert!(!text.contains("escape = \"none\"") && !text.contains("escape=\"none\""));
+        }
+        assert_eq!(safe, ["read.html"]);
+    }
+}

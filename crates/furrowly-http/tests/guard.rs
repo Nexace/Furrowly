@@ -49,6 +49,8 @@ fn test_routes() -> Router<ApiState> {
         .route("/test", get(|| async { "ok" }))
         .route("/api/v1/tools/x", post(echo))
         .route("/search", post(echo))
+        .route("/read", post(echo))
+        .route("/feedback", post(echo))
         .route("/v2/scrape", post(echo))
         .route(
             "/slow",
@@ -429,6 +431,89 @@ async fn error_shapes_per_family() {
     assert_eq!(family("/api/v1/ping"), Family::Native);
     assert_eq!(family("/v2"), Family::Native);
     assert_eq!(family("/searchx"), Family::Native);
+}
+
+/// The two form posts need a same-origin proof, not a token, and the guard asks for it before
+/// any handler runs (the handlers here are bare echoes).
+#[tokio::test]
+async fn form_posts_are_checked_in_the_guard_without_a_token() {
+    let (app, _d) = app().await;
+    let form = |path: &str| {
+        req("POST", path)
+            .header("origin", format!("http://{HOST}"))
+            .header("sec-fetch-site", "same-origin")
+            .header("content-type", "application/x-www-form-urlencoded")
+    };
+    let body = |b: axum::http::request::Builder| b.body(Body::from("url=x")).unwrap();
+    for path in ["/read", "/feedback"] {
+        let resp = send(&app, body(form(path))).await;
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+        assert_security_headers(&resp);
+        assert_eq!(
+            status(
+                &app,
+                body(form(path).header("origin", "https://evil.example"))
+            )
+            .await,
+            StatusCode::FORBIDDEN,
+            "cross-site form post {path}"
+        );
+        let no_origin = req("POST", path)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from("url=x"))
+            .unwrap();
+        assert_eq!(
+            status(&app, no_origin).await,
+            StatusCode::FORBIDDEN,
+            "{path}"
+        );
+        assert_eq!(
+            status(&app, body(form(path).header("origin", "null"))).await,
+            StatusCode::FORBIDDEN,
+            "{path}"
+        );
+        assert_eq!(
+            status(
+                &app,
+                body(form(path).header("sec-fetch-site", "cross-site"))
+            )
+            .await,
+            StatusCode::FORBIDDEN,
+            "{path}"
+        );
+        assert_eq!(
+            status(
+                &app,
+                body(form(path).header("content-type", "application/json"))
+            )
+            .await,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "{path}"
+        );
+        let big = form(path).header("content-length", 16 * 1024 + 1);
+        assert_eq!(status(&app, body(big)).await, StatusCode::PAYLOAD_TOO_LARGE);
+        // A bearer does not replace the same-origin proof on these routes.
+        let bearer = form(path)
+            .header("authorization", format!("Bearer {TOK}"))
+            .header("origin", "https://evil.example");
+        assert_eq!(status(&app, body(bearer)).await, StatusCode::FORBIDDEN);
+    }
+    // POST /search and every other POST keep the token.
+    for path in ["/search", "/v2/scrape", "/api/v1/tools/x"] {
+        assert_eq!(
+            status(&app, body(form(path))).await,
+            StatusCode::UNAUTHORIZED,
+            "{path}"
+        );
+    }
+    // Errors on the form routes are plain text.
+    let resp = send(&app, body(form("/read").header("origin", "null"))).await;
+    assert!(
+        resp.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/plain")
+    );
 }
 
 #[tokio::test]
