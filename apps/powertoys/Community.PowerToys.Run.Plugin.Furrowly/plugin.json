@@ -1,0 +1,13 @@
+{
+  "ID": "6F1C2E0B8D4A4C7FA1B3E5D7C9F0A2B4",
+  "ActionKeyword": "fw",
+  "IsGlobal": false,
+  "Name": "Furrowly",
+  "Author": "Furrowly",
+  "Version": "0.1.0",
+  "Language": "csharp",
+  "Description": "Search your private Furrowly index and the web.",
+  "IcoPathDark": "Images\\furrowly.png",
+  "IcoPathLight": "Images\\furrowly.png",
+  "ExecuteFileName": "Community.PowerToys.Run.Plugin.Furrowly.dll"
+}
