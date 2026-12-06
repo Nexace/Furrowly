@@ -1,0 +1,230 @@
+//! One client connection: handshake, pipelined dispatch and response writing.
+
+use std::fmt;
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
+
+use crate::codec::{FrameError, MAX_REQUEST_FRAME, MAX_RESPONSE_FRAME, read_frame, write_frame};
+use crate::proto::{API_VERSIONS, HelloParams, HelloResult, Response, RpcError, code, method};
+
+/// Requests a connection may have running at once.
+pub const MAX_INFLIGHT: usize = 8;
+/// How long one handler call may run before it is answered with an internal error.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+const SERVER: &str = concat!("furrowly/", env!("CARGO_PKG_VERSION"));
+
+/// Answers every method except `hello`, which the session handles itself.
+pub trait Handler: Send + Sync + 'static {
+    fn handle(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> impl Future<Output = Result<Value, RpcError>> + Send;
+    fn capabilities(&self) -> Vec<String>;
+}
+
+#[derive(Debug)]
+pub enum SessionError {
+    Frame(FrameError),
+}
+
+impl fmt::Display for SessionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SessionError::Frame(e) => write!(f, "session ended: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for SessionError {}
+
+#[derive(Deserialize)]
+struct Incoming {
+    id: u64,
+    method: String,
+    #[serde(default)]
+    params: Option<Value>,
+}
+
+/// Serve one connection until the peer closes it or breaks the protocol.
+/// Dropping the returned future aborts every in-flight handler.
+pub async fn serve_connection<S, H>(stream: S, handler: Arc<H>) -> Result<(), SessionError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    H: Handler,
+{
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(MAX_INFLIGHT + 1);
+    let writer = async move {
+        while let Some(frame) = rx.recv().await {
+            write_frame(&mut wr, &frame).await?;
+        }
+        wr.shutdown().await?;
+        Ok(())
+    };
+    let (read, write) = tokio::join!(read_loop(&mut rd, handler, tx), writer);
+    read.and(write).map_err(SessionError::Frame)
+}
+
+async fn read_loop<R, H>(
+    rd: &mut R,
+    handler: Arc<H>,
+    tx: mpsc::Sender<Vec<u8>>,
+) -> Result<(), FrameError>
+where
+    R: AsyncRead + Unpin,
+    H: Handler,
+{
+    // Dropped on return, which aborts in-flight handlers.
+    let mut tasks = JoinSet::new();
+    let mut greeted = false;
+    // Send errors mean the writer is gone; the next read then ends the loop.
+    let reply = |frame: Vec<u8>| {
+        let tx = tx.clone();
+        async move {
+            let _ = tx.send(frame).await;
+        }
+    };
+    loop {
+        let frame = match read_frame(rd, MAX_REQUEST_FRAME).await {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return Ok(()),
+            Err(FrameError::TooLarge(_)) => {
+                reply(error(0, code::FRAME_TOO_LARGE, "Frame too large", None)).await;
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        let value: Value = match serde_json::from_slice(&frame) {
+            Ok(v) => v,
+            Err(_) => {
+                reply(error(0, code::PARSE, "Parse error", None)).await;
+                continue;
+            }
+        };
+        let raw_id = value.get("id").and_then(Value::as_u64).unwrap_or(0);
+        let Ok(req) = serde_json::from_value::<Incoming>(value) else {
+            reply(error(
+                raw_id,
+                code::INVALID_REQUEST,
+                "Invalid request",
+                None,
+            ))
+            .await;
+            continue;
+        };
+        let id = req.id;
+        let params = req.params.unwrap_or_else(|| json!({}));
+
+        if !greeted {
+            if req.method != method::HELLO {
+                reply(error(
+                    id,
+                    code::HANDSHAKE_REQUIRED,
+                    "Handshake required",
+                    None,
+                ))
+                .await;
+                return Ok(());
+            }
+            let Ok(hello) = serde_json::from_value::<HelloParams>(params) else {
+                reply(error(id, code::INVALID_PARAMS, "Invalid params", None)).await;
+                continue;
+            };
+            let common = hello
+                .versions
+                .iter()
+                .copied()
+                .filter(|v| API_VERSIONS.contains(v))
+                .max();
+            let Some(version) = common else {
+                let data = json!({ "supported": API_VERSIONS });
+                reply(error(
+                    id,
+                    code::UNSUPPORTED_VERSION,
+                    "Unsupported API version",
+                    Some(data),
+                ))
+                .await;
+                return Ok(());
+            };
+            let result = HelloResult {
+                version,
+                server: SERVER.to_string(),
+                capabilities: handler.capabilities(),
+            };
+            reply(encode(
+                id,
+                serde_json::to_value(result).map_err(|_| internal("Internal error")),
+            ))
+            .await;
+            greeted = true;
+            continue;
+        }
+
+        if req.method == method::HELLO {
+            reply(error(id, code::INVALID_REQUEST, "Already greeted", None)).await;
+            continue;
+        }
+        while tasks.try_join_next().is_some() {}
+        if tasks.len() >= MAX_INFLIGHT {
+            reply(error(id, code::BUSY, "Too many requests in flight", None)).await;
+            continue;
+        }
+        let handler = handler.clone();
+        let tx = tx.clone();
+        tasks.spawn(async move {
+            let out = tokio::time::timeout(REQUEST_TIMEOUT, handler.handle(&req.method, params))
+                .await
+                .unwrap_or_else(|_| Err(internal("Request timed out")));
+            let _ = tx.send(encode(id, out)).await;
+        });
+    }
+}
+
+fn internal(message: &str) -> RpcError {
+    RpcError {
+        code: code::INTERNAL,
+        message: message.to_string(),
+        data: None,
+    }
+}
+
+fn error(id: u64, code: i32, message: &str, data: Option<Value>) -> Vec<u8> {
+    encode(
+        id,
+        Err(RpcError {
+            code,
+            message: message.to_string(),
+            data,
+        }),
+    )
+}
+
+/// Serialize a response; anything over the response frame limit becomes an internal error.
+fn encode(id: u64, out: Result<Value, RpcError>) -> Vec<u8> {
+    let (result, error) = match out {
+        Ok(v) => (Some(v), None),
+        Err(e) => (None, Some(e)),
+    };
+    let response = Response {
+        jsonrpc: "2.0".to_string(),
+        id,
+        result,
+        error,
+    };
+    match serde_json::to_vec(&response) {
+        Ok(bytes) if bytes.len() <= MAX_RESPONSE_FRAME => bytes,
+        // The fallbacks are small fixed errors, so this recursion ends after one step.
+        Ok(_) => encode(id, Err(internal("Response too large"))),
+        Err(_) => encode(id, Err(internal("Internal error"))),
+    }
+}
