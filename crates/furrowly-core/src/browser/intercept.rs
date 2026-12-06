@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tokio::sync::{broadcast, oneshot};
 use url::{Host, Url};
 
-use super::cdp::{CdpConn, CdpEvent};
+use super::cdp::{CdpConn, CdpEvent, OVERSIZED};
 use crate::fetch::is_blocked_ip;
 
 const MAX_NOTICES: usize = 50;
@@ -197,6 +197,15 @@ impl Interceptor {
                         });
                     }
                 }
+                // A message of this session was skipped unread; it may have been a request
+                // or a commit the guards needed, so the page goes. Unknown session: kill.
+                OVERSIZED => {
+                    let Some(target) = ev.session.as_deref().and_then(|s| self.oversized(s)) else {
+                        return;
+                    };
+                    let me = self.clone();
+                    tokio::spawn(async move { me.close_target(&target).await });
+                }
                 // Backstop for pages that never auto-attach: a page in a context with
                 // no Furrowly page registered is not ours.
                 "Target.targetCreated" => {
@@ -218,6 +227,18 @@ impl Interceptor {
     fn page_of(&self, sid: &str) -> Option<Arc<PageState>> {
         let ctx = lock(&self.sessions).get(sid)?.0.clone();
         lock(&self.pages).get(&ctx).cloned()
+    }
+
+    /// Marks the page of session `sid` blocked and returns the target to close: the page,
+    /// else the session's own target. `None` when the session is unknown.
+    fn oversized(&self, sid: &str) -> Option<String> {
+        let page = self.page_of(sid);
+        if let Some(page) = &page {
+            *lock(&page.blocked) =
+                Some("the page made the browser send a message over the size limit".into());
+        }
+        page.and_then(|p| lock(&p.target).clone())
+            .or_else(|| lock(&self.sessions).get(sid).map(|s| s.1.clone()))
     }
 
     async fn close_target(&self, target: &str) {
