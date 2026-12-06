@@ -1,0 +1,259 @@
+import Foundation
+import FurrowlyKit
+import SwiftUI
+import UniformTypeIdentifiers
+
+/// The page reader. Page strings are untrusted: they are always drawn with `Text(verbatim:)` and links open
+/// only for http, https and mailto.
+struct ReaderView: View {
+    let model: ReaderViewModel
+
+    @Environment(\.openURL) private var openURL
+    @State private var isExporting = false
+
+    init(model: ReaderViewModel) {
+        self.model = model
+    }
+
+    var body: some View {
+        let now = Date()
+        return VStack(alignment: .leading, spacing: 0) {
+            status
+            if let page = model.page {
+                header(page, now: now)
+                content
+            } else if model.errorMessage == nil {
+                ProgressView("Loading…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .frame(minWidth: 640, minHeight: 400)
+        .task { await model.load() }
+        .toolbar {
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button("Copy Markdown") { model.copyMarkdown() }
+                    .keyboardShortcut("c", modifiers: [.command, .shift])
+                    .help("Copy this page's Markdown to the clipboard")
+                    .disabled(model.page == nil)
+                Button("Export…") { isExporting = true }
+                    .keyboardShortcut("e", modifiers: .command)
+                    .help("Save this page as a Markdown file")
+                    .disabled(model.page == nil)
+            }
+        }
+        .fileExporter(
+            isPresented: $isExporting,
+            document: MarkdownDocument(text: model.exportText()),
+            contentType: .plainText,
+            defaultFilename: model.suggestedFilename
+        ) { _ in }
+    }
+
+    @ViewBuilder private var status: some View {
+        if model.errorMessage != nil || model.isLoading {
+            HStack(spacing: 8) {
+                if let error = model.errorMessage {
+                    Text(verbatim: error)
+                        .font(.callout)
+                        .foregroundStyle(.red)
+                        .textSelection(.enabled)
+                    Button("Retry") { Task { await model.load() } }
+                }
+                if model.isLoading {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 24)
+            .padding(.top, 12)
+        }
+    }
+
+    private func header(_ page: PageDTO, now: Date) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(verbatim: page.title)
+                .font(.title)
+                .multilineTextAlignment(.leading)
+                .textSelection(.enabled)
+                .accessibilityAddTraits(.isHeader)
+            urlLine(page.url)
+            HStack(spacing: 8) {
+                Text(verbatim: provenance(page, now: now))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if model.isTruncated {
+                    Text(verbatim: "Truncated")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.orange)
+                }
+                Spacer(minLength: 0)
+            }
+        }
+        .frame(maxWidth: 720, alignment: .leading)
+        .padding(.horizontal, 24)
+        .padding(.top, 24)
+        .padding(.bottom, 8)
+        .frame(maxWidth: .infinity)
+    }
+
+    @ViewBuilder private func urlLine(_ string: String) -> some View {
+        if let url = Self.webURL(string) {
+            Button {
+                openURL(url)
+            } label: {
+                Text(verbatim: string)
+                    .font(.caption)
+                    .multilineTextAlignment(.leading)
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(Color.accentColor)
+            .help("Open this page in your browser")
+        } else {
+            Text(verbatim: string)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+        }
+    }
+
+    private var content: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 12) {
+                ForEach(Array(model.blocks.enumerated()), id: \.offset) { _, block in
+                    BlockView(block: block)
+                }
+            }
+            .frame(maxWidth: 720, alignment: .leading)
+            .padding(.horizontal, 24)
+            .padding(.vertical, 16)
+            .frame(maxWidth: .infinity)
+            .textSelection(.enabled)
+            .environment(\.openURL, bodyLinks)
+        }
+    }
+
+    /// Defence in depth for links inside the parsed page: only http, https and mailto reach the browser.
+    private var bodyLinks: OpenURLAction {
+        let openURL = self.openURL
+        return OpenURLAction { url in
+            guard let scheme = url.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https" || scheme == "mailto"
+            else { return .discarded }
+            openURL(url)
+            return .handled
+        }
+    }
+
+    private func provenance(_ page: PageDTO, now: Date) -> String {
+        let retrieved = Labels.retrieval(page.fetchedAt, now: now)
+        switch page.source {
+        case .cache:
+            return retrieved.isEmpty ? "Cached" : "Cached · \(retrieved)"
+        case .live:
+            return retrieved.isEmpty ? "Live · fetched" : "Live · fetched \(retrieved)"
+        case .unknown(let kind):
+            return kind
+        }
+    }
+
+    /// The page URL opens only when its scheme is http(s), re-checked here rather than trusted from the model.
+    static func webURL(_ string: String) -> URL? {
+        guard let url = URL(string: string),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https"
+        else { return nil }
+        return url
+    }
+}
+
+/// Exports the page's Markdown as UTF-8 plain text.
+struct MarkdownDocument: FileDocument {
+    static let readableContentTypes: [UTType] = [.plainText]
+
+    var text: String
+
+    init(text: String = "") {
+        self.text = text
+    }
+
+    init(configuration: ReadConfiguration) throws {
+        guard let data = configuration.file.regularFileContents else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        text = String(decoding: data, as: UTF8.self)
+    }
+
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: Data(text.utf8))
+    }
+}
+
+/// Builds the reader state from the window's URL and the search mode that opened it.
+@MainActor
+struct ReaderWindow: View {
+    @State private var model: ReaderViewModel
+
+    init(url: URL, core: any CoreAPI, offline: Bool) {
+        _model = State(initialValue: ReaderViewModel(core: core, url: url, offline: offline))
+    }
+
+    var body: some View {
+        ReaderView(model: model)
+    }
+}
+
+/// Page-shaped sample data for previews, mirroring `crates/furrowly-api/tests/fixtures/v1/page.get.response.json`.
+enum ReaderSampleData {
+    static let url = URL(string: "https://example.com/articles/bread")!
+
+    static let json = #"""
+    {
+      "url": "https://example.com/articles/bread",
+      "title": "A perfectly normal tutorial",
+      "markdown": "# A perfectly normal tutorial\n\nThis tutorial explains **how to bake** a simple loaf of bread at home with *only* flour, water, salt and yeast. The [full method](https://example.com/articles/bread) takes about three hours, most of which is waiting for the dough to rise.\n\n## Ingredients\n\n- 500 g flour\n- 320 g water\n  1. Warm the water\n  2. Add the yeast\n- 10 g salt\n\n[Claim your prize](javascript:alert('xss'))\n\n```rust\nfn main() {\n    println!(\"hello, bread\");\n}\n```\n\n> Let the dough rest until it doubles in size.\n\n---\n\nAfter the dough doubles in size, shape it, let it rest for another thirty minutes, and bake in a hot oven until the crust is deep golden brown.\n",
+      "html": "<h1>A perfectly normal tutorial</h1>",
+      "fetched_at": 1764806400,
+      "source": "cache",
+      "indexed": {
+        "outcome": "indexed"
+      },
+      "truncated": false
+    }
+    """#
+
+    static let jsonData = Data(json.utf8)
+    static let page: PageDTO = try! CoreCoding.decoder().decode(PageDTO.self, from: jsonData)
+}
+
+#Preview("Reader") {
+    ReaderPreview()
+}
+
+@MainActor
+private struct ReaderPreview: View {
+    @State private var model = ReaderViewModel(core: ReaderPreviewCore(), url: ReaderSampleData.url, offline: false)
+
+    var body: some View {
+        ReaderView(model: model)
+    }
+}
+
+/// Answers `page.get` with the sample page.
+private struct ReaderPreviewCore: CoreAPI {
+    var state: AsyncStream<ConnectionState> {
+        AsyncStream { continuation in
+            continuation.yield(.connected(capabilities: []))
+            continuation.finish()
+        }
+    }
+
+    func call<P: Encodable & Sendable, R: Decodable & Sendable>(_ method: String, _ params: P) async throws -> R {
+        switch method {
+        case "page.get":
+            return try CoreCoding.decoder().decode(R.self, from: ReaderSampleData.jsonData)
+        default:
+            throw CoreError.protocolError("Unexpected preview call: \(method)")
+        }
+    }
+}

@@ -42,7 +42,11 @@ struct SearchView: View {
         .frame(minWidth: 560, minHeight: 400)
         .onAppear {
             searchFocused = true
+            appModel?.searchMode = model.mode
             StartupProbe.reportOnceAndExit()
+        }
+        .onChange(of: model.mode) { _, mode in
+            appModel?.searchMode = mode
         }
         .onReceive(NotificationCenter.default.publisher(for: .furrowlyFocusSearch)) { _ in
             searchFocused = true

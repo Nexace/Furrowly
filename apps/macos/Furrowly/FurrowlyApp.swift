@@ -45,8 +45,12 @@ struct FurrowlyApp: App {
             }
         }
         WindowGroup(id: "reader", for: URL.self) { $url in
-            ReaderPlaceholderView(url: url)
-                .environment(model)
+            if let url {
+                ReaderWindow(url: url, core: model.core, offline: model.searchMode == .offline)
+                    .environment(model)
+            } else {
+                Text("No page open")
+            }
         }
         Window("Index", id: "index") {
             IndexPlaceholderView()

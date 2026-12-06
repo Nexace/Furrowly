@@ -13,6 +13,8 @@ final class AppModel {
     let core: CoreClient
     var connection: ConnectionState = .connecting
     var pendingRoute: AppRoute?
+    /// The search screen's mode, so a new reader window knows whether it may fetch.
+    var searchMode: SearchMode = .hybrid
 
     init(core: CoreClient) {
         self.core = core
