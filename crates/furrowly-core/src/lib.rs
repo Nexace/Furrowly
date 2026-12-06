@@ -28,6 +28,7 @@ pub mod poller;
 pub mod power;
 pub mod prefs;
 pub mod provider;
+pub mod render;
 pub mod robots;
 pub mod schedule;
 mod schema;
