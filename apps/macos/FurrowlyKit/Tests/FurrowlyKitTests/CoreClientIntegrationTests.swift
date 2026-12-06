@@ -4,6 +4,8 @@ import XCTest
 
 /// `CoreClient` against the real `furrowly serve`. Skipped unless `FURROWLY_BIN` names the binary:
 /// `cargo build -p furrowly-cli && FURROWLY_BIN=$PWD/target/debug/furrowly swift test --package-path apps/macos/FurrowlyKit`
+private struct CoreBinaryMissing: Error {}
+
 final class CoreClientIntegrationTests: XCTestCase {
     private var root = ""
     private var socket = ""
@@ -11,8 +13,16 @@ final class CoreClientIntegrationTests: XCTestCase {
     private var process: Process?
 
     override func setUpWithError() throws {
-        guard let bin = ProcessInfo.processInfo.environment["FURROWLY_BIN"], !bin.isEmpty else {
-            throw XCTSkip("FURROWLY_BIN is not set")
+        let env = ProcessInfo.processInfo.environment
+        guard let bin = env["FURROWLY_BIN"], !bin.isEmpty else {
+            let how = "Set FURROWLY_BIN to the core binary: cargo build -p furrowly-cli && "
+                + "FURROWLY_BIN=$PWD/target/debug/furrowly swift test --package-path apps/macos/FurrowlyKit"
+            // In CI a missing binary must not pass silently.
+            if env["CI"] != nil, env["CI"] != "" {
+                XCTFail("FURROWLY_BIN is not set, so the integration tests did not run. " + how)
+                throw CoreBinaryMissing()
+            }
+            throw XCTSkip(how)
         }
         self.bin = bin
         (root, socket) = try makeSocketDir()
@@ -56,11 +66,13 @@ final class CoreClientIntegrationTests: XCTestCase {
         return client
     }
 
+    /// Wait until the core accepts connections (a socket file can exist before `listen`).
     private func waitForSocket() async throws {
         let end = Date().addingTimeInterval(10)
-        while !FileManager.default.fileExists(atPath: socket), Date() < end {
+        while !canConnect(to: socket), Date() < end {
             try await Task.sleep(for: .milliseconds(50))
         }
+        XCTAssertTrue(canConnect(to: socket), "the core did not start listening")
     }
 
     func testHelloAndIndexStatus() async throws {
@@ -139,7 +151,7 @@ final class CoreClientIntegrationTests: XCTestCase {
             if result == nil { try await Task.sleep(for: .milliseconds(100)) }
         }
         XCTAssertNotNil(result, "a call succeeds within 6 s of the restart")
-        guard let firstDown = seen.value.firstIndex(of: .unavailable) else { return }
+        let firstDown = try XCTUnwrap(seen.value.firstIndex(of: .unavailable), "unavailable was never published")
         XCTAssertTrue(seen.value[firstDown...].contains { if case .connected = $0 { true } else { false } },
                       "unavailable, then connected: \(seen.value)")
     }

@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import Network
+import os
 
 /// A self-healing client for the Furrowly core's local API (length-prefixed JSON-RPC over a Unix socket).
 ///
@@ -15,11 +16,18 @@ import Network
 public actor CoreClient: CoreAPI {
     static let maxInFlight = 8
     static let apiVersions: [UInt32] = [1]
+    /// Fixed handshake limits, independent of the per-call timeout (the core drops a silent peer after 5 s).
+    static let connectTimeout: Duration = .seconds(5)
+    static let helloTimeout: Duration = .seconds(10)
+    /// `sockaddr_un.sun_path` holds 104 bytes on macOS, including the terminator.
+    static let maxSocketPathBytes = 103
+    private static let log = Logger(subsystem: "dev.furrowly", category: "core-client")
 
     private let socketPath: String
     private let clientName: String
     private let starter: (@Sendable () async -> Void)?
     private let callTimeout: Duration
+    private let stuckLimit: Duration
     private let hub = StateHub(.connecting)
     private let queue = DispatchQueue(label: "dev.furrowly.coreclient")
 
@@ -30,6 +38,8 @@ public actor CoreClient: CoreAPI {
     private var attemptTask: Task<Outcome, Never>?
     private var loopRunning = false
     private var loopTask: Task<Void, Never>?
+    private var windowEnd = ContinuousClock.now
+    private var backoff = 0.5
     private var stopped = false
 
     /// `clientName` is sent as-is in `hello`; see `defaultClientName`.
@@ -38,19 +48,21 @@ public actor CoreClient: CoreAPI {
         clientName: String,
         starter: (@Sendable () async -> Void)? = nil
     ) {
-        self.init(socketPath: socketPath, clientName: clientName, starter: starter, callTimeout: .seconds(30))
+        self.init(socketPath: socketPath, clientName: clientName, starter: starter, callTimeout: .seconds(30), stuckLimit: .seconds(60))
     }
 
     init(
         socketPath: String,
         clientName: String,
         starter: (@Sendable () async -> Void)? = nil,
-        callTimeout: Duration
+        callTimeout: Duration,
+        stuckLimit: Duration = .seconds(60)
     ) {
         self.socketPath = socketPath
         self.clientName = clientName
         self.starter = starter
         self.callTimeout = callTimeout
+        self.stuckLimit = stuckLimit
         Task { await self.start() }
     }
 
@@ -81,7 +93,7 @@ public actor CoreClient: CoreAPI {
         let deadline = ContinuousClock.now + callTimeout
         var retried = false
         while true {
-            let s = try await liveSession()
+            let s = try await liveSession(deadline: deadline)
             // The connection died without us hearing yet, and nothing was written: replace it once.
             if s.connection.state != .ready {
                 guard !retried else { throw CoreError.unavailable }
@@ -97,15 +109,17 @@ public actor CoreClient: CoreAPI {
             do { envelope = try CoreCoding.decoder().decode(Envelope<R>.self, from: data) }
             catch { throw CoreError.protocolError("malformed response") }
             if let e = envelope.error {
-                throw CoreError.rpc(code: Int(e.code), message: String(e.message.prefix(CoreError.maxRPCMessage)))
+                throw CoreError.rpc(code: Int(e.code), message: CoreError.clean(e.message))
             }
-            guard let result = envelope.result else { throw CoreError.protocolError("missing result") }
-            return result
+            if let result = envelope.result { return result }
+            // `result` may be null or absent for methods that return nothing.
+            if let empty = Empty() as? R { return empty }
+            throw CoreError.protocolError("missing result")
         }
     }
 
     /// The published connection. Waits only for an attempt that callers are allowed to wait for.
-    private func liveSession() async throws -> Session {
+    private func liveSession(deadline: ContinuousClock.Instant) async throws -> Session {
         while true {
             if let s = session { return s }
             switch hub.value {
@@ -114,9 +128,22 @@ public actor CoreClient: CoreAPI {
             case .connecting, .connected:
                 if hub.value == .connecting { start() }
                 guard let task = attemptTask else { throw CoreError.unavailable }
-                _ = await task.value
+                try await wait(for: task, until: deadline)
             }
         }
+    }
+
+    /// Wait for an attempt, but no longer than the call's own deadline.
+    private func wait(for task: Task<Outcome, Never>, until deadline: ContinuousClock.Instant) async throws {
+        let gate = OnceGate()
+        let watcher = Task { _ = await task.value; gate.finish(true) }
+        let timer = Task {
+            if await self.sleep(until: deadline) { gate.finish(false) }
+        }
+        let finished = await gate.wait()
+        watcher.cancel()
+        timer.cancel()
+        if !finished { throw CoreError.timeout }
     }
 
     // MARK: - Request bookkeeping
@@ -142,6 +169,7 @@ public actor CoreClient: CoreAPI {
         var nextRequestID: UInt64 = 1 // 0 is the core's own id for errors it cannot tie to a request
         var closed = false
         var silenced = false
+        var stuckWatchdog: Task<Void, Never>?
         init(id: Int, connection: NWConnection) {
             self.id = id
             self.connection = connection
@@ -199,6 +227,33 @@ public actor CoreClient: CoreAPI {
         p.cont = nil
         s.pending[id] = p // the entry, and so the slot, stays until the core answers
         cont.resume(throwing: CoreError.timeout)
+        updateStuckWatchdog(s)
+    }
+
+    /// Every slot taken by a call that gave up: the core may never answer them, so after `stuckLimit`
+    /// the connection is dropped and replaced (which frees the slots).
+    private func isStuck(_ s: Session) -> Bool {
+        s.pending.count >= Self.maxInFlight && s.pending.values.allSatisfy { $0.cont == nil }
+    }
+
+    private func updateStuckWatchdog(_ s: Session) {
+        if isStuck(s) {
+            guard s.stuckWatchdog == nil else { return }
+            let sid = s.id
+            s.stuckWatchdog = Task {
+                do { try await Task.sleep(for: self.stuckLimit) } catch { return }
+                self.stuckFired(sid)
+            }
+        } else {
+            s.stuckWatchdog?.cancel()
+            s.stuckWatchdog = nil
+        }
+    }
+
+    private func stuckFired(_ sid: Int) {
+        guard let s = lookup(sid), isStuck(s) else { return }
+        Self.log.debug("all request slots held by timed-out calls; reconnecting")
+        end(s, .unavailable, outage: true)
     }
 
     private func sendFailed(_ sid: Int) {
@@ -262,6 +317,7 @@ public actor CoreClient: CoreAPI {
                 p.timer.cancel()
                 releaseSlot(s)
                 p.cont?.resume(returning: frame)
+                updateStuckWatchdog(s)
             }
         } catch {
             end(s, .protocolError("response frame too large"), outage: true)
@@ -286,6 +342,7 @@ public actor CoreClient: CoreAPI {
         s.closed = true
         s.connection.stateUpdateHandler = nil
         s.connection.cancel()
+        s.stuckWatchdog?.cancel()
         let pending = s.pending
         s.pending = [:]
         s.inUse = 0
@@ -338,37 +395,49 @@ public actor CoreClient: CoreAPI {
         guard !loopRunning, !stopped else { return }
         loopRunning = true
         if tryNow { startAttempt() } // so calls made right after `init` can wait for it
-        loopTask = Task {
-            await self.reconnectLoop(tryNow: tryNow)
-            self.loopRunning = false
+        // The loop holds the client weakly between ticks, so dropping the last reference ends it.
+        loopTask = Task { [weak self] in
+            var delay = await self?.loopTick(first: true, tryNow: tryNow)
+            while let wait = delay {
+                try? await Task.sleep(for: wait)
+                delay = await self?.loopTick(first: false, tryNow: false)
+            }
         }
     }
 
-    private func reconnectLoop(tryNow: Bool) async {
-        var outcome = tryNow ? await attempt() : .unavailable
-        if session != nil || stopped { return }
-        if outcome == .unavailable {
+    /// One step of the reconnect schedule. Returns how long to sleep before the next step, or nil
+    /// when the loop is over (connected, or stopped).
+    private func loopTick(first: Bool, tryNow: Bool) async -> Duration? {
+        func over() -> Duration? {
+            loopRunning = false
+            return nil
+        }
+        if stopped || session != nil { return over() }
+        if first {
+            backoff = 0.5
+            let outcome: Outcome = tryNow ? await attempt() : .unavailable
+            if session != nil || stopped { return over() }
+            guard outcome == .unavailable else { return nextBackoff() } // core is up: skip starter and window
             if let starter { await starter() }
-            let windowEnd = ContinuousClock.now + .seconds(3)
-            while ContinuousClock.now < windowEnd {
-                try? await Task.sleep(for: .milliseconds(500))
-                if stopped { return }
-                outcome = await attempt()
-                if session != nil || stopped { return }
-            }
+            windowEnd = ContinuousClock.now + .seconds(3)
+            return .milliseconds(500)
         }
-        var delay = 0.5
-        while !stopped {
-            try? await Task.sleep(for: .seconds(delay))
-            if stopped { return }
-            _ = await attempt()
-            if session != nil { return }
-            delay = min(delay * 2, 5)
-        }
+        _ = await attempt()
+        if session != nil || stopped { return over() }
+        return ContinuousClock.now < windowEnd ? .milliseconds(500) : nextBackoff()
+    }
+
+    private func nextBackoff() -> Duration {
+        defer { backoff = min(backoff * 2, 5) }
+        return .seconds(backoff)
     }
 
     private func connectOnce() async -> Outcome {
-        guard !stopped, Self.peerPathIsOurs(socketPath) else { return failed() }
+        guard !stopped, Self.fitsSunPath(socketPath) else {
+            Self.log.debug("socket path is too long for sockaddr_un: \(self.socketPath.utf8.count) bytes")
+            return failed()
+        }
+        guard Self.peerPathIsOurs(socketPath) else { return failed() }
         nextSessionID += 1
         let s = Session(id: nextSessionID, connection: NWConnection(to: .unix(path: socketPath), using: .tcp))
         handshaking = s
@@ -378,7 +447,7 @@ public actor CoreClient: CoreAPI {
         }
         receiveNext(s)
         let hello = HelloParams(client: clientName, versions: Self.apiVersions)
-        let deadline = ContinuousClock.now + min(callTimeout, .seconds(10))
+        let deadline = ContinuousClock.now + Self.helloTimeout
         do {
             let data = try await roundTrip(s, deadline: deadline) { id in
                 try CoreCoding.encoder().encode(RequestEnvelope(id: id, method: "hello", params: hello))
@@ -397,9 +466,15 @@ public actor CoreClient: CoreAPI {
                 hub.set(.incompatible(supported: supported))
                 return .incompatible(supported)
             }
-            guard let result = envelope.result, Self.apiVersions.contains(result.version), !s.closed, !stopped else {
+            guard let result = envelope.result, !s.closed, !stopped else {
                 end(s, .unavailable, outage: false)
                 return failed()
+            }
+            guard Self.apiVersions.contains(result.version) else {
+                // The core picked a version we did not offer.
+                end(s, .unavailable, outage: false)
+                hub.set(.incompatible(supported: [result.version]))
+                return .incompatible([result.version])
             }
             handshaking = nil
             session = s
@@ -432,12 +507,16 @@ public actor CoreClient: CoreAPI {
         }
         s.connection.start(queue: queue)
         let timer = Task {
-            try? await Task.sleep(for: min(callTimeout, .seconds(5)))
+            try? await Task.sleep(for: Self.connectTimeout)
             gate.finish(false)
         }
         let ok = await gate.wait()
         timer.cancel()
         return ok
+    }
+
+    static func fitsSunPath(_ path: String) -> Bool {
+        path.utf8.count <= maxSocketPathBytes
     }
 
     /// Nothing is sent to a socket whose directory or file is not ours: a squatted socket would see the
@@ -497,6 +576,8 @@ private final class StateHub: @unchecked Sendable {
     var value: ConnectionState { lock.withLock { current } }
 
     func set(_ new: ConnectionState) {
+        // Yielding under the lock is safe: `yield` never calls `onTermination` (the buffer is unbounded)
+        // and keeps states in order across threads.
         lock.withLock {
             guard new != current, !finished else { return }
             current = new

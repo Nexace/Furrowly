@@ -257,6 +257,60 @@ final class CoreClientTests: XCTestCase {
         XCTAssertEqual(seen.value, ["small"])
     }
 
+    func testZeroLengthFrameIsAMalformedResponse() async throws {
+        let (_, path) = try tempSocketDir()
+        let sawClose = LockedBox(false)
+        _ = try serve(path) { conn in
+            conn.greet()
+            guard conn.readRequest() != nil else { return }
+            conn.write(Data())
+            if conn.readFrame(timeout: 5) == nil { sawClose.value = true }
+        }
+        let c = client(path)
+        do {
+            let _: Empty = try await c.call("x", Empty())
+            XCTFail("expected an error")
+        } catch let error as CoreError {
+            XCTAssertEqual(error, .protocolError("malformed response"))
+        }
+        let end = Date().addingTimeInterval(5)
+        while !sawClose.value, Date() < end { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertTrue(sawClose.value)
+    }
+
+    func testNullOrEmptyResultIsFineForEmptyOnly() async throws {
+        let (_, path) = try tempSocketDir()
+        _ = try serve(path) { conn in
+            conn.greet()
+            while let req = conn.readRequest() {
+                switch req.method {
+                case "null": conn.reply(id: req.id, result: NSNull())
+                case "object": conn.reply(id: req.id, result: [String: Any]())
+                default: conn.write(Data(#"{"jsonrpc":"2.0","id":\#(req.id)}"#.utf8)) // result absent
+                }
+            }
+        }
+        let c = client(path)
+        let _: Empty = try await c.call("null", Empty())
+        let _: Empty = try await c.call("object", Empty())
+        let _: Empty = try await c.call("absent", Empty())
+        let r: Result<Echo, Error> = await Result { try await c.call("null", Echo(text: "x")) }
+        XCTAssertEqual(r.failure as? CoreError, .protocolError("missing result"))
+    }
+
+    func testHelloWithAnUnofferedVersionIsIncompatible() async throws {
+        let (_, path) = try tempSocketDir()
+        _ = try serve(path) { conn in
+            guard let hello = conn.readRequest() else { return }
+            conn.reply(id: hello.id, result: ["version": 7, "server": "x", "capabilities": [String]()])
+            _ = conn.readFrame(timeout: 2)
+        }
+        let c = client(path)
+        let rec = Recorder(c)
+        let saw = await rec.wait(for: .incompatible(supported: [7]))
+        XCTAssertTrue(saw)
+    }
+
     func testRpcErrorMapsToCoreError() async throws {
         let (_, path) = try tempSocketDir()
         _ = try serve(path) { conn in
@@ -272,6 +326,70 @@ final class CoreClientTests: XCTestCase {
         } catch let error as CoreError {
             XCTAssertEqual(error, .rpc(code: -32003, message: String(repeating: "m", count: 512)))
         }
+    }
+
+    func testShortCallTimeoutIsIndependentOfSlowHandshake() async throws {
+        let (_, path) = try tempSocketDir()
+        _ = try serve(path) { conn in
+            guard let hello = conn.readRequest() else { return }
+            Thread.sleep(forTimeInterval: 0.8) // slower than the 300 ms call budget, well inside hello's own
+            conn.reply(id: hello.id, result: ["version": 1, "server": "fake/0", "capabilities": [String]()])
+            while let req = conn.readRequest() { conn.reply(id: req.id, result: ["text": "ok"]) }
+        }
+        let c = client(path, timeout: .milliseconds(300))
+        let started = Date()
+        do {
+            let _: Echo = try await c.call("first", Echo(text: "x"))
+            XCTFail("expected a timeout")
+        } catch let error as CoreError {
+            XCTAssertEqual(error, .timeout, "the caller's budget ends; the handshake carries on")
+            XCTAssertLessThan(Date().timeIntervalSince(started), 0.7)
+        }
+        try await Task.sleep(for: .milliseconds(900))
+        let ok: Echo = try await c.call("second", Echo(text: "y"))
+        XCTAssertEqual(ok.text, "ok", "the handshake was not cut short by the 300 ms call timeout")
+    }
+
+    func testSocketPathLongerThanSunPathIsUnavailable() async throws {
+        XCTAssertTrue(CoreClient.fitsSunPath("/" + String(repeating: "a", count: 102)))
+        XCTAssertFalse(CoreClient.fitsSunPath("/" + String(repeating: "a", count: 103)))
+        let c = client("/tmp/" + String(repeating: "a", count: 120) + "/core.sock")
+        let r: Result<Empty, Error> = await Result { try await c.call("x", Empty()) }
+        XCTAssertEqual(r.failure as? CoreError, .unavailable)
+    }
+
+    func testConnectionIsReplacedWhenEverySlotIsHeldByTimedOutCalls() async throws {
+        let (_, path) = try tempSocketDir()
+        let firstConnectionClosed = LockedBox(false)
+        let connections = LockedBox(0)
+        _ = try serve(path) { conn in
+            conn.greet()
+            connections.value += 1
+            if connections.value == 1 {
+                var n = 0
+                while n < 8, conn.readRequest() != nil { n += 1 } // never answered
+                if conn.readFrame(timeout: 5) == nil { firstConnectionClosed.value = true }
+            } else {
+                while let req = conn.readRequest() { conn.reply(id: req.id, result: ["text": "fresh"]) }
+            }
+        }
+        let c = CoreClient(socketPath: path, clientName: "furrowly-test/1", callTimeout: .milliseconds(100), stuckLimit: .milliseconds(500))
+        addTeardownBlock { await c.stop() }
+        await withTaskGroup(of: Void.self) { group in
+            for _ in 0..<8 {
+                group.addTask { let _: Result<Echo, Error> = await Result { try await c.call("stuck", Echo(text: "s")) } }
+            }
+        }
+        let end = Date().addingTimeInterval(6)
+        while connections.value < 2, Date() < end { try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertEqual(connections.value, 2, "reconnected")
+        XCTAssertTrue(firstConnectionClosed.value, "the wedged connection was dropped")
+        var fresh: Echo?
+        while fresh == nil, Date() < end {
+            fresh = try? await c.call("again", Echo(text: "a"))
+            if fresh == nil { try await Task.sleep(for: .milliseconds(100)) }
+        }
+        XCTAssertEqual(fresh?.text, "fresh")
     }
 
     func testUnavailableImmediatelyWhenNothingListens() async throws {

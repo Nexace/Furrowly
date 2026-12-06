@@ -13,6 +13,21 @@ func makeSocketDir() throws -> (root: String, socket: String) {
     return (root, root + "/s/core.sock")
 }
 
+/// True once a connection to the Unix socket at `path` succeeds (that is, it is listening, not merely bound).
+func canConnect(to path: String) -> Bool {
+    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0 else { return false }
+    defer { close(fd) }
+    var addr = sockaddr_un()
+    addr.sun_family = sa_family_t(AF_UNIX)
+    _ = withUnsafeMutableBytes(of: &addr.sun_path) { buf in
+        path.withCString { strncpy(buf.baseAddress!.assumingMemoryBound(to: CChar.self), $0, buf.count - 1) }
+    }
+    return withUnsafePointer(to: &addr) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) == 0 }
+    }
+}
+
 /// A server speaking the core's framing on a real Unix socket, for client tests without Rust.
 final class FakeServer: @unchecked Sendable {
     let path: String
@@ -116,7 +131,7 @@ final class ServerConnection: @unchecked Sendable {
         }
     }
 
-    func reply(id: UInt64, result: [String: Any]) {
+    func reply(id: UInt64, result: Any) {
         write(try! JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": id, "result": result]))
     }
 

@@ -40,11 +40,17 @@ public enum CoreError: Error, Equatable, Sendable {
         }
     }
 
-    /// Bound a core-supplied message and replace control characters (it may echo untrusted text).
+    /// Bound a core-supplied message (it may echo untrusted text) to `maxRPCMessage` scalars and replace
+    /// control, format (bidi overrides, zero-width) and line/paragraph separator characters with a space.
     static func clean(_ message: String) -> String {
-        String(message.prefix(maxRPCMessage).unicodeScalars.map {
-            $0.properties.generalCategory == .control ? " " : Character($0)
-        })
+        var out = String.UnicodeScalarView()
+        for scalar in message.unicodeScalars.prefix(maxRPCMessage) {
+            switch scalar.properties.generalCategory {
+            case .control, .format, .lineSeparator, .paragraphSeparator: out.append(" ")
+            default: out.append(scalar)
+            }
+        }
+        return String(out)
     }
 }
 

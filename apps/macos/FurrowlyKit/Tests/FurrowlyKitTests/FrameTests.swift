@@ -79,6 +79,19 @@ final class CoreErrorTests: XCTestCase {
         XCTAssertEqual(text.count, "Furrowly core reported an error (-32003): ".count + 512)
     }
 
+    func testRpcMessageReplacesFormatAndSeparatorCharacters() {
+        // Bidi override, zero-width space, line separator, paragraph separator.
+        let text = CoreError.clean("a\u{202E}b\u{200B}c\u{2028}d\u{2029}e")
+        XCTAssertEqual(text, "a b c d e")
+    }
+
+    func testRpcMessageIsCappedByScalarsNotCharacters() {
+        // One Character made of 600 scalars (a base letter and combining marks).
+        let cluster = "e" + String(repeating: "\u{0301}", count: 599)
+        XCTAssertEqual(cluster.count, 1)
+        XCTAssertEqual(CoreError.clean(cluster).unicodeScalars.count, 512)
+    }
+
     func testSocketPathOverrideAndDefault() {
         XCTAssertEqual(CorePaths.socketPath(environment: ["FURROWLY_SOCKET": "/tmp/x/s"], home: URL(filePath: "/h")), "/tmp/x/s")
         XCTAssertEqual(CorePaths.socketPath(environment: ["FURROWLY_SOCKET": ""], home: URL(filePath: "/h")),
