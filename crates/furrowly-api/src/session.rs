@@ -11,8 +11,11 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
-use crate::codec::{FrameError, MAX_REQUEST_FRAME, MAX_RESPONSE_FRAME, read_frame, write_frame};
+use crate::codec::{
+    FrameError, MAX_REQUEST_FRAME, MAX_RESPONSE_FRAME, read_frame_within, timed_out, write_frame,
+};
 use crate::proto::{API_VERSIONS, HelloParams, HelloResult, Response, RpcError, code, method};
+use crate::transport::Activity;
 
 /// Requests a connection may have running at once.
 pub const MAX_INFLIGHT: usize = 8;
@@ -46,6 +49,18 @@ impl fmt::Display for SessionError {
 
 impl std::error::Error for SessionError {}
 
+/// Limits the transports add around a session. The default has none, which is what
+/// [`serve_connection`] uses.
+#[derive(Default)]
+pub(crate) struct ServeOptions {
+    /// Drop the connection if `hello` has not succeeded this long after it opened.
+    pub handshake_timeout: Option<Duration>,
+    /// Once a frame has started, the rest must arrive within this long.
+    pub frame_timeout: Option<Duration>,
+    /// Touched on every request frame.
+    pub activity: Option<Arc<Activity>>,
+}
+
 #[derive(Deserialize)]
 struct Incoming {
     id: u64,
@@ -61,6 +76,18 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     H: Handler,
 {
+    serve_with(stream, handler, ServeOptions::default()).await
+}
+
+pub(crate) async fn serve_with<S, H>(
+    stream: S,
+    handler: Arc<H>,
+    opts: ServeOptions,
+) -> Result<(), SessionError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    H: Handler,
+{
     let (mut rd, mut wr) = tokio::io::split(stream);
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(MAX_INFLIGHT + 1);
     let writer = async move {
@@ -70,7 +97,7 @@ where
         wr.shutdown().await?;
         Ok(())
     };
-    let (read, write) = tokio::join!(read_loop(&mut rd, handler, tx), writer);
+    let (read, write) = tokio::join!(read_loop(&mut rd, handler, tx, opts), writer);
     read.and(write).map_err(SessionError::Frame)
 }
 
@@ -78,6 +105,7 @@ async fn read_loop<R, H>(
     rd: &mut R,
     handler: Arc<H>,
     tx: mpsc::Sender<Vec<u8>>,
+    opts: ServeOptions,
 ) -> Result<(), FrameError>
 where
     R: AsyncRead + Unpin,
@@ -86,6 +114,9 @@ where
     // Dropped on return, which aborts in-flight handlers.
     let mut tasks = JoinSet::new();
     let mut greeted = false;
+    let handshake_deadline = opts
+        .handshake_timeout
+        .map(|d| tokio::time::Instant::now() + d);
     // Send errors mean the writer is gone; the next read then ends the loop.
     let reply = |frame: Vec<u8>| {
         let tx = tx.clone();
@@ -94,8 +125,20 @@ where
         }
     };
     loop {
-        let frame = match read_frame(rd, MAX_REQUEST_FRAME).await {
-            Ok(Some(frame)) => frame,
+        let next = read_frame_within(rd, MAX_REQUEST_FRAME, opts.frame_timeout);
+        let next = match handshake_deadline.filter(|_| !greeted) {
+            Some(at) => tokio::time::timeout_at(at, next)
+                .await
+                .unwrap_or_else(|_| Err(timed_out())),
+            None => next.await,
+        };
+        let frame = match next {
+            Ok(Some(frame)) => {
+                if let Some(activity) = &opts.activity {
+                    activity.touch();
+                }
+                frame
+            }
             Ok(None) => return Ok(()),
             Err(FrameError::TooLarge(_)) => {
                 reply(error(0, code::FRAME_TOO_LARGE, "Frame too large", None)).await;
@@ -226,5 +269,82 @@ fn encode(id: u64, out: Result<Value, RpcError>) -> Vec<u8> {
         // The fallbacks are small fixed errors, so this recursion ends after one step.
         Ok(_) => encode(id, Err(internal("Response too large"))),
         Err(_) => encode(id, Err(internal("Internal error"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::read_frame;
+    use crate::transport::{FRAME_TIMEOUT, HANDSHAKE_TIMEOUT};
+    use tokio::io::DuplexStream;
+    use tokio::task::JoinHandle;
+    use tokio::time::Instant;
+
+    struct Echo;
+
+    impl Handler for Echo {
+        async fn handle(&self, _method: &str, params: Value) -> Result<Value, RpcError> {
+            Ok(params)
+        }
+
+        fn capabilities(&self) -> Vec<String> {
+            Vec::new()
+        }
+    }
+
+    fn start() -> (DuplexStream, JoinHandle<Result<(), SessionError>>) {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let opts = ServeOptions {
+            handshake_timeout: Some(HANDSHAKE_TIMEOUT),
+            frame_timeout: Some(FRAME_TIMEOUT),
+            activity: None,
+        };
+        (
+            client,
+            tokio::spawn(serve_with(server, Arc::new(Echo), opts)),
+        )
+    }
+
+    async fn request(c: &mut DuplexStream, id: u64, method: &str, params: Value) -> Value {
+        let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        write_frame(c, &serde_json::to_vec(&req).unwrap())
+            .await
+            .unwrap();
+        let frame = read_frame(c, MAX_RESPONSE_FRAME).await.unwrap().unwrap();
+        serde_json::from_slice(&frame).unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_peer_dropped_after_handshake_timeout() {
+        let (mut c, task) = start();
+        let opened = Instant::now();
+        let closed = read_frame(&mut c, MAX_RESPONSE_FRAME).await.unwrap();
+        assert!(closed.is_none(), "dropped without a response");
+        assert!(opened.elapsed() >= HANDSHAKE_TIMEOUT);
+        assert!(task.await.unwrap().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_frame_dropped() {
+        let (mut c, task) = start();
+        let hello = json!({"client": "test/0", "versions": [1]});
+        assert_eq!(
+            request(&mut c, 0, "hello", hello).await["result"]["version"],
+            1
+        );
+        // An idle connection after hello is never timed out.
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        let echoed = request(&mut c, 1, "echo", json!({"a": 1})).await;
+        assert_eq!(echoed["result"], json!({"a": 1}));
+
+        // Start a 100-byte frame, send 10 bytes of it, then stall.
+        c.write_all(&100u32.to_be_bytes()).await.unwrap();
+        c.write_all(&[b' '; 10]).await.unwrap();
+        let stalled = Instant::now();
+        let closed = read_frame(&mut c, MAX_RESPONSE_FRAME).await.unwrap();
+        assert!(closed.is_none(), "dropped without a response");
+        assert!(stalled.elapsed() >= FRAME_TIMEOUT);
+        assert!(task.await.unwrap().is_err());
     }
 }
