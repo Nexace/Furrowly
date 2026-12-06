@@ -29,11 +29,3 @@ struct ReaderPlaceholderView: View {
             .padding()
     }
 }
-
-struct DashboardPlaceholderView: View {
-    var body: some View {
-        Text("Dashboard")
-            .frame(minWidth: 480, minHeight: 320)
-            .padding()
-    }
-}

@@ -9,6 +9,7 @@ struct FurrowlyApp: App {
     @State private var search: SearchViewModel
     @State private var settings: SettingsViewModel
     @State private var index: IndexViewModel
+    @State private var dashboard: DashboardViewModel
     @State private var launcher: LauncherStatus
 
     init() {
@@ -21,6 +22,7 @@ struct FurrowlyApp: App {
         _search = State(initialValue: SearchViewModel(core: model.core))
         _settings = State(initialValue: SettingsViewModel(core: model.core))
         _index = State(initialValue: IndexViewModel(core: model.core, capabilities: []))
+        _dashboard = State(initialValue: DashboardViewModel(core: model.core, capabilities: []))
     }
 
     var body: some Scene {
@@ -61,7 +63,7 @@ struct FurrowlyApp: App {
                 .environment(model)
         }
         Window("Dashboard", id: "dashboard") {
-            DashboardPlaceholderView()
+            DashboardView(model: dashboard)
                 .environment(model)
         }
         Settings {
