@@ -4,7 +4,11 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use super::{ProviderError, WebResult, api_error, endpoint, web_result};
+use super::{
+    ProviderError, ProviderSearch, WebResult, api_error, endpoint, parse_date, safe_domain,
+    web_result,
+};
+use crate::filters::{Category, FilterKind, SearchFilters};
 
 pub struct Searxng {
     client: reqwest::Client,
@@ -20,10 +24,27 @@ impl Searxng {
     }
 
     pub async fn search(&self, query: &str, limit: usize) -> Result<Vec<WebResult>, ProviderError> {
+        let filters = SearchFilters::default();
+        self.search_with(query, limit, &filters)
+            .await
+            .map(|found| found.results)
+    }
+
+    pub async fn search_with(
+        &self,
+        query: &str,
+        limit: usize,
+        filters: &SearchFilters,
+    ) -> Result<ProviderSearch, ProviderError> {
+        let (q, params, unapplied, notes) = searxng_params(query, filters);
         let mut url = endpoint(&self.base_url, "search")?;
-        url.query_pairs_mut()
-            .append_pair("q", query)
-            .append_pair("format", "json");
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("q", &q).append_pair("format", "json");
+            for (key, value) in &params {
+                pairs.append_pair(key, value);
+            }
+        }
         let resp = self
             .client
             .get(url)
@@ -42,11 +63,102 @@ impl Searxng {
         let mut results: Vec<WebResult> = parsed
             .results
             .into_iter()
-            .filter_map(|item| web_result(&item.url, item.title, item.content))
+            .filter_map(|item| {
+                let published = item
+                    .published
+                    .as_ref()
+                    .and_then(|value| value.as_str())
+                    .and_then(parse_date);
+                web_result(&item.url, item.title, item.content).map(|mut result| {
+                    result.published = published;
+                    result
+                })
+            })
             .collect();
         results.truncate(limit);
-        Ok(results)
+        Ok(ProviderSearch {
+            results,
+            unapplied,
+            notes,
+        })
     }
+}
+
+/// Builds SearXNG's `q` and extra params, plus the filters it cannot apply.
+// SearXNG takes `language` as a language-region tag, so country rides along with it.
+// The tuple shape matches `ddg_params`.
+#[allow(clippy::type_complexity)]
+fn searxng_params(
+    query: &str,
+    filters: &SearchFilters,
+) -> (
+    String,
+    Vec<(&'static str, String)>,
+    Vec<FilterKind>,
+    Vec<String>,
+) {
+    let mut q = query.to_owned();
+    let mut params: Vec<(&'static str, String)> = Vec::new();
+    let mut unapplied = Vec::new();
+    let mut notes = Vec::new();
+
+    if filters.include_domains.len() == 1 && safe_domain(&filters.include_domains[0]) {
+        q.push_str(" site:");
+        q.push_str(&filters.include_domains[0]);
+    } else if !filters.include_domains.is_empty() {
+        unapplied.push(FilterKind::IncludeDomains);
+    }
+
+    if !filters.exclude_domains.is_empty() {
+        let mut skipped = false;
+        for domain in &filters.exclude_domains {
+            if !safe_domain(domain) {
+                skipped = true;
+                continue;
+            }
+            q.push_str(" -site:");
+            q.push_str(domain);
+        }
+        if skipped {
+            unapplied.push(FilterKind::ExcludeDomains);
+        }
+    }
+
+    if let Some(days) = filters.recency_days {
+        let bucket = [(1, "day"), (7, "week"), (31, "month"), (365, "year")]
+            .into_iter()
+            .find(|(max, _)| days <= *max);
+        match bucket {
+            Some((max, label)) => {
+                params.push(("time_range", label.to_owned()));
+                if days != max {
+                    notes.push(format!("searxng: recency rounded up to the past {label}"));
+                }
+            }
+            None => unapplied.push(FilterKind::Recency),
+        }
+    } else if filters.date_from.is_some() || filters.date_to.is_some() {
+        unapplied.push(FilterKind::DateRange);
+    }
+
+    if let Some(language) = &filters.language {
+        let value = match &filters.country {
+            Some(country) => format!("{language}-{country}"),
+            None => language.clone(),
+        };
+        params.push(("language", value));
+    } else if filters.country.is_some() {
+        unapplied.push(FilterKind::Country);
+    }
+
+    match filters.category {
+        Some(Category::News) => params.push(("categories", "news".to_owned())),
+        Some(Category::Papers) => params.push(("categories", "science".to_owned())),
+        Some(Category::Code) => params.push(("categories", "it".to_owned())),
+        Some(Category::General) | None => {}
+    }
+
+    (q, params, unapplied, notes)
 }
 
 /// SearXNG is typically local (`http://localhost:8888`), so it must not go through
@@ -76,11 +188,14 @@ struct SearxItem {
     title: String,
     #[serde(default)]
     content: String,
+    #[serde(default, rename = "publishedDate")]
+    published: Option<serde_json::Value>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::filters::{Category, FilterKind, SearchFilters};
     use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -177,5 +292,144 @@ mod tests {
     async fn invalid_base_url_is_not_configured() {
         let result = Searxng::new(client(), "").search("rust", 5).await;
         assert!(matches!(result, Err(ProviderError::NotConfigured)));
+    }
+
+    #[tokio::test]
+    async fn searxng_language_time_range_categories() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/search"))
+            .and(query_param("q", "rust"))
+            .and(query_param("format", "json"))
+            .and(query_param("language", "de-DE"))
+            .and(query_param("time_range", "week"))
+            .and(query_param("categories", "it"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(BODY, "application/json"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let filters = SearchFilters {
+            language: Some("de".into()),
+            country: Some("DE".into()),
+            recency_days: Some(7),
+            category: Some(Category::Code),
+            ..Default::default()
+        };
+
+        let found = Searxng::new(client(), server.uri())
+            .search_with("rust", 10, &filters)
+            .await
+            .unwrap();
+
+        assert_eq!(found.results.len(), 2);
+        assert!(found.unapplied.is_empty());
+        assert!(found.notes.is_empty());
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn searxng_parses_published_date() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                r#"{"results": [
+                    {"url": "https://example.com/a", "title": "A", "content": "first",
+                     "publishedDate": "2026-05-01T10:00:00+00:00"},
+                    {"url": "https://example.com/b", "title": "B", "content": "second",
+                     "publishedDate": "not a date"},
+                    {"url": "https://example.com/c", "title": "C", "content": "third",
+                     "publishedDate": 123}
+                ]}"#,
+                "application/json",
+            ))
+            .mount(&server)
+            .await;
+
+        let found = Searxng::new(client(), server.uri())
+            .search_with("rust", 10, &SearchFilters::default())
+            .await
+            .unwrap();
+
+        assert_eq!(found.results.len(), 3);
+        let expected = chrono::DateTime::parse_from_rfc3339("2026-05-01T10:00:00+00:00")
+            .unwrap()
+            .timestamp();
+        assert_eq!(found.results[0].published, Some(expected));
+        assert_eq!(found.results[1].published, None);
+        assert_eq!(found.results[2].published, None);
+    }
+
+    #[test]
+    fn searxng_params_map_domains_and_unapplied() {
+        let (q, params, unapplied, notes) = searxng_params(
+            "rust",
+            &SearchFilters {
+                include_domains: vec!["docs.rs".into()],
+                exclude_domains: vec!["bad.example".into()],
+                ..Default::default()
+            },
+        );
+        assert_eq!(q, "rust site:docs.rs -site:bad.example");
+        assert!(params.is_empty());
+        assert!(unapplied.is_empty());
+        assert!(notes.is_empty());
+
+        let (q, _, unapplied, _) = searxng_params(
+            "rust",
+            &SearchFilters {
+                include_domains: vec!["docs.rs".into(), "crates.io".into()],
+                exclude_domains: vec!["x.com inurl:admin".into()],
+                ..Default::default()
+            },
+        );
+        assert_eq!(q, "rust");
+        assert_eq!(
+            unapplied,
+            [FilterKind::IncludeDomains, FilterKind::ExcludeDomains]
+        );
+    }
+
+    #[test]
+    fn searxng_params_round_recency_and_reject_ranges() {
+        let (_, params, unapplied, notes) = searxng_params(
+            "rust",
+            &SearchFilters {
+                recency_days: Some(3),
+                ..Default::default()
+            },
+        );
+        assert_eq!(params, [("time_range", "week".to_owned())]);
+        assert!(unapplied.is_empty());
+        assert_eq!(notes, ["searxng: recency rounded up to the past week"]);
+
+        let (_, params, unapplied, _) = searxng_params(
+            "rust",
+            &SearchFilters {
+                recency_days: Some(400),
+                ..Default::default()
+            },
+        );
+        assert!(params.is_empty());
+        assert_eq!(unapplied, [FilterKind::Recency]);
+
+        let (_, params, unapplied, _) = searxng_params(
+            "rust",
+            &SearchFilters {
+                date_from: Some(chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap()),
+                date_to: Some(chrono::NaiveDate::from_ymd_opt(2026, 2, 1).unwrap()),
+                ..Default::default()
+            },
+        );
+        assert!(params.is_empty());
+        assert_eq!(unapplied, [FilterKind::DateRange]);
+
+        let (_, _, unapplied, _) = searxng_params(
+            "rust",
+            &SearchFilters {
+                country: Some("DE".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(unapplied, [FilterKind::Country]);
     }
 }

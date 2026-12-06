@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head><title>Microdata product</title></head>
+<body>
+  <main>
+    <article itemscope itemtype="https://schema.org/Product">
+      <h1 itemprop="name"> Widget </h1>
+      <img itemprop="image" src="/a.png" alt="Widget">
+      <span itemprop="brand">Acme</span>
+      <span itemprop="brand">Beta</span>
+      <div itemprop="offers" itemscope itemtype="https://schema.org/Offer">
+        <meta itemprop="price" content="9.50">
+        <meta itemprop="priceCurrency" content="USD">
+        <link itemprop="availability" href="https://schema.org/InStock">
+      </div>
+      <time itemprop="releaseDate" datetime="2026-01-02">January 2</time>
+      <data itemprop="sku" value="SKU-1">One</data>
+    </article>
+  </main>
+</body>
+</html>

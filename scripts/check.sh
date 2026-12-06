@@ -5,6 +5,8 @@ run() {
   local name=$1; shift
   local out
   if ! out=$("$@" 2>&1); then
+    # Failing test names first: the head of a long cargo log never shows them.
+    printf '%s\n' "$out" | sed 's/\x1b\[[0-9;]*m//g' | grep -E 'FAILED|panicked at|^error' | grep -v 'worker/mod.rs' | head -20
     printf '%s\n' "$out" | head -40
     echo "CHECK FAILED: $name"
     exit 1

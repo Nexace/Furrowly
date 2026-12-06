@@ -34,7 +34,7 @@ use crate::schedule::{
 use crate::snapshots::record_snapshot;
 use crate::store::{
     Change, ContentKind, CrawlStatus, DocSource, EvictionReport, FetchMeta, NewDocument, Store,
-    db_bytes,
+    index_bytes,
 };
 use crate::urlnorm::{Url, canonicalize, content_hash, host_key};
 use crate::urlpolicy::{host_in_domain, is_crawlable};
@@ -897,7 +897,7 @@ async fn fetch_and_index(ctx: &Ctx, t: &Target) -> Result<Processed, EngineError
             return Ok(out);
         }
         Err(error) => {
-            let reason = error.to_string();
+            let reason = error.public_message();
             let cause = match error {
                 FetchError::Interrupted { cause, .. } => *cause,
                 other => other,
@@ -1082,6 +1082,7 @@ async fn index(
                 extracted,
                 ContentKind::Text,
                 page.validators,
+                (None, None),
                 out,
                 now,
             )
@@ -1093,6 +1094,7 @@ async fn index(
             return Ok(out);
         }
     };
+    let mut doc_meta = (None, None);
     let (extracted, kind) = match ctx.deps.workers.run(job).await {
         Ok(JobOutput::Html { extracted, signals }) => {
             // Followed only once per hop and never to the same page under another scheme or
@@ -1106,6 +1108,7 @@ async fn index(
                 return Ok(out);
             }
             let noindex = signals.noindex;
+            doc_meta = (signals.lang.clone(), signals.published_at);
             // noindex pages are not stored, but their links are followed unless nofollow.
             out.signals = Some((url.clone(), signals));
             if noindex {
@@ -1117,9 +1120,19 @@ async fn index(
         Ok(JobOutput::Pdf { extracted }) => (extracted, ContentKind::Pdf),
         Err(error) => return fail(ctx, t, out, &error.to_string(), false, now).await,
     };
-    store(ctx, t, url, extracted, kind, page.validators, out, now)
-        .await
-        .map(|out| written(out, own))
+    store(
+        ctx,
+        t,
+        url,
+        extracted,
+        kind,
+        page.validators,
+        doc_meta,
+        out,
+        now,
+    )
+    .await
+    .map(|out| written(out, own))
 }
 
 /// Marks the target's document written when `store` indexed it under the target's own URL.
@@ -1143,6 +1156,7 @@ async fn store(
     extracted: Extracted,
     kind: ContentKind,
     validators: Validators,
+    (lang, published_at): (Option<String>, Option<i64>),
     mut out: Processed,
     now: i64,
 ) -> Result<Processed, EngineError> {
@@ -1178,6 +1192,7 @@ async fn store(
             (d.refresh_interval_secs, d.pinned)
         });
         let outcome = s.upsert_tracked(&doc, &meta)?;
+        s.set_doc_meta(outcome.doc_id, lang.as_deref(), published_at)?;
         let (interval, changed) = match &outcome.change {
             Change::New => (INITIAL_PAGE_INTERVAL, false),
             Change::Changed {
@@ -1237,7 +1252,7 @@ async fn enforce(
         prune_snapshots: prune_due,
     };
     let eviction = blocking(&ctx.deps.store, move |s| {
-        if !wrote && !prune_due && db_bytes(s.conn())? <= budget {
+        if !wrote && !prune_due && index_bytes(s.conn())? <= budget {
             return Ok(None);
         }
         s.enforce_budget_with(budget, &policy, now).map(Some)

@@ -4,17 +4,21 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use chrono::DateTime;
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 
+use crate::browser::proxy::EgressPolicy;
+use crate::browser::{BrowserError, BrowserManager};
 use crate::budget::utc_day;
 use crate::chunk::chunk;
 use crate::config::{Config, ConfigError};
 use crate::crawler::{CrawlDeps, CrawlReport, Crawler, RunMode, worker_isolation};
 use crate::docs::{DocsEndpoints, DocsError};
 use crate::evict::EvictPolicy;
-use crate::extract::Extracted;
+use crate::extract::{Extracted, ShapeError};
 use crate::fetch::{Body, FetchError, FetchLimits, FetchOptions, FetchOutcome, Fetcher, RawPage};
+use crate::filters::{self, FilterError, SearchFilters, category_boost, post_filter_web};
 use crate::frontier::{
     ApprovedDomain, Candidate, DomainError, EnqueueResult, FrontierCaps, FrontierStats, QueuedUrl,
     SkipReason,
@@ -23,14 +27,15 @@ use crate::governor::{FixedPower, PowerProbe, PowerState};
 use crate::imports::github::fetch_github_stars;
 use crate::imports::raindrop_api::fetch_raindrop;
 use crate::imports::{ImportError, ImportItem, ImportKind};
-use crate::local::{self, PassageHit};
+use crate::local::{self, LocalFilter, PassageHit};
 use crate::merge::{Origin, SearchResult, rrf_merge};
 use crate::pack::PackError;
 use crate::poller::FeedKind;
-use crate::prefs::{Prefs, RuleAction, Topic, apply_ranking};
+use crate::prefs::{Prefs, RuleAction, Topic, apply_ranking_boosted};
 use crate::provider::{Provider, ProviderChain, ProviderError};
 use crate::robots::RobotsCache;
 use crate::schedule::{Clock, SystemClock, priority};
+use crate::scrape::{RenderMode, ScrapeOptions};
 use crate::secrets::{SecretsError, load_secrets, secrets_path};
 use crate::snapshots::{
     ChangedDoc, PageDiff, SnapshotInfo, changed_since, diff_since, list_snapshots, record_snapshot,
@@ -56,7 +61,7 @@ const FORGET_BATCH: usize = 200;
 /// Documents read per page by `export` (bounds memory).
 const EXPORT_PAGE: i64 = 50;
 /// Skip reason when a redirect leads somewhere that must not be stored.
-const REDIRECT_REFUSED: &str = "redirected to a URL that cannot be indexed";
+pub(crate) const REDIRECT_REFUSED: &str = "redirected to a URL that cannot be indexed";
 const GITHUB_API: &str = "https://api.github.com";
 const RAINDROP_API: &str = "https://api.raindrop.io";
 
@@ -90,11 +95,97 @@ pub enum EngineError {
     Pack(#[from] PackError),
     #[error("browser history import is disabled (set imports.allow_history = true)")]
     HistoryDisabled,
+    #[error("invalid filter: {0}")]
+    InvalidFilter(#[from] FilterError),
     #[error("unsupported: {0}")]
     Unsupported(String),
     /// The URL may not be indexed (credentials, not crawlable); the message never echoes it.
     #[error("refused: {0}")]
     Refused(String),
+    /// The text is exactly the browser's, so a missing browser reads the same everywhere.
+    #[error("{0}")]
+    Browser(#[from] BrowserError),
+    #[error("{0}")]
+    Shape(#[from] ShapeError),
+    /// A bad schema or selector, too many URLs, or nothing to extract with.
+    #[error("extract: {0}")]
+    Extract(String),
+}
+
+impl EngineError {
+    /// Every browser session was taken: worth retrying later, not a failure of the page.
+    pub fn is_browser_busy(&self) -> bool {
+        matches!(
+            self,
+            EngineError::Browser(crate::browser::BrowserError::LimitReached(
+                "browser sessions" | "sessions"
+            ))
+        )
+    }
+
+    /// The only text of an error that may leave the process (MCP, HTTP, job items, any
+    /// `Ok` response that carries an error string). The `Display` form can carry local
+    /// paths and OS text from the store, filesystem, workers, browser launch and
+    /// credentials; this keeps what a caller can act on, one line, at most 300 chars.
+    pub fn public_message(&self) -> String {
+        use crate::browser::BrowserError as B;
+        let message = match self {
+            EngineError::Fetch(error) => format!("fetch error: {}", error.public_message()),
+            EngineError::Url(_)
+            | EngineError::Refused(_)
+            | EngineError::Unsupported(_)
+            | EngineError::InvalidFilter(_)
+            | EngineError::Domain(_)
+            | EngineError::Docs(_)
+            | EngineError::Shape(_)
+            | EngineError::Extract(_)
+            | EngineError::HistoryDisabled => self.to_string(),
+            // Launch and protocol messages can carry local paths and OS text.
+            EngineError::Browser(B::Launch(_) | B::Cdp(_)) => {
+                "the browser could not be driven".to_owned()
+            }
+            // A blocked navigation quotes the (possibly page-chosen) URL.
+            EngineError::Browser(B::Blocked(_)) => redact_urls(&self.to_string()),
+            EngineError::Browser(_) => self.to_string(),
+            EngineError::Worker(_) => "the page content could not be processed".to_owned(),
+            // The I/O, store and exists variants carry local paths and OS messages.
+            EngineError::Pack(PackError::Io(_) | PackError::Exists(_)) => {
+                "internal error".to_owned()
+            }
+            EngineError::Pack(PackError::Store(_)) => "index storage error".to_owned(),
+            EngineError::Pack(_) => self.to_string(),
+            EngineError::Store(_) | EngineError::Poisoned => "index storage error".to_owned(),
+            EngineError::Config(_)
+            | EngineError::Io(_)
+            | EngineError::Join(_)
+            | EngineError::Secrets(_)
+            | EngineError::Import(_) => "internal error".to_owned(),
+        };
+        message
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .take(300)
+            .collect()
+    }
+}
+
+/// Replaces every whitespace-separated word holding `://` with `[url]`, so text that quotes
+/// a page-chosen URL (and its host, path and query) can leave the process.
+pub fn redact_urls(text: &str) -> String {
+    text.split(' ')
+        .map(|word| if word.contains("://") { "[url]" } else { word })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A scrape notice made safe to leave the process: a blocked-request notice quotes a page-chosen
+/// URL, so it becomes fixed text; any other URL is redacted.
+pub fn public_notice(notice: &str) -> String {
+    if notice.starts_with("blocked request to ") {
+        "the page made a request that was blocked".to_owned()
+    } else {
+        redact_urls(notice)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,6 +249,9 @@ pub struct EngineOptions {
     /// Test-only: parse PDFs in this process when the pool is not isolated. PDF parsers can
     /// overflow the stack on hostile input, so production leaves this off.
     pub allow_in_process_pdf: bool,
+    /// Test-only: addresses the browser's egress proxy may reach beyond the public internet.
+    /// Production leaves it empty.
+    pub egress_policy: EgressPolicy,
 }
 
 impl Default for EngineOptions {
@@ -171,6 +265,7 @@ impl Default for EngineOptions {
             power: Arc::new(FixedPower(PowerState::default())),
             clock: Arc::new(SystemClock),
             allow_in_process_pdf: false,
+            egress_policy: EgressPolicy::default(),
         }
     }
 }
@@ -259,7 +354,7 @@ pub struct Engine {
     pub(crate) robots: Arc<RobotsCache>,
     pub(crate) store: Arc<Mutex<Store>>,
     chain: ProviderChain,
-    workers: Arc<WorkerPool>,
+    pub(crate) workers: Arc<WorkerPool>,
     power: Arc<dyn PowerProbe>,
     pub(crate) clock: Arc<dyn Clock>,
     allow_in_process_pdf: bool,
@@ -267,6 +362,7 @@ pub struct Engine {
     pub(crate) allow_private: bool,
     secrets_file: PathBuf,
     pub(crate) docs_endpoints: DocsEndpoints,
+    browser: BrowserManager,
 }
 
 impl Engine {
@@ -313,6 +409,7 @@ impl Engine {
             power,
             clock,
             allow_in_process_pdf,
+            egress_policy,
         } = opts;
         let allow_private = limits.allow_private;
         let fetcher = Fetcher::new(limits)?;
@@ -343,7 +440,13 @@ impl Engine {
             Ok::<_, EngineError>(Store::open(&db_path)?)
         }))
         .await??;
+        let browser = BrowserManager::new(
+            config.browser.clone(),
+            config.data_dir.clone(),
+            egress_policy,
+        );
         Ok(Engine {
+            browser,
             config: Arc::new(config),
             fetcher: Arc::new(fetcher),
             robots: Arc::new(RobotsCache::new()),
@@ -365,6 +468,24 @@ impl Engine {
         self
     }
 
+    /// The on-demand headless browser (nothing runs until a page is opened).
+    pub fn browser(&self) -> &BrowserManager {
+        &self.browser
+    }
+
+    /// The LLM client for `llm.base_url` (key from the credentials file or env); `None`
+    /// when unset, so nothing is ever sent.
+    pub(crate) fn llm_client(
+        &self,
+    ) -> Result<Option<crate::structured::llm::LlmClient>, EngineError> {
+        if self.config.llm.base_url.is_none() {
+            return Ok(None);
+        }
+        let key = load_secrets(&self.secrets_file)?.llm_api_key;
+        crate::structured::llm::LlmClient::from_config(&self.config.llm, key.as_deref())
+            .map_err(|e| EngineError::Extract(e.to_string()))
+    }
+
     /// Reads API tokens from `path` instead of the default credentials file (tests).
     pub fn with_secrets_file(mut self, path: PathBuf) -> Self {
         self.secrets_file = path;
@@ -380,7 +501,23 @@ impl Engine {
         mode: Mode,
         limit: usize,
     ) -> Result<SearchResponse, EngineError> {
+        self.search_filtered(query, mode, limit, &SearchFilters::default())
+            .await
+    }
+
+    /// [`Engine::search`] under search filters. Providers apply what they can natively, domain
+    /// and date filters also post-filter live results, the local index filters in SQL, and
+    /// each filter a provider cannot apply becomes one notice.
+    pub async fn search_filtered(
+        &self,
+        query: &str,
+        mode: Mode,
+        limit: usize,
+        f: &SearchFilters,
+    ) -> Result<SearchResponse, EngineError> {
+        let f = f.clone().normalized()?;
         let now = self.clock.now();
+        let local_filter = LocalFilter::from_filters(&f, now);
         let wide = limit.saturating_mul(2);
         let personalize = self.config.ranking.personalize;
         let prefs = Arc::new(self.prefs().await?);
@@ -390,10 +527,11 @@ impl Engine {
             }
             let (query, prefs) = (query.to_owned(), Arc::clone(&prefs));
             self.with_store(move |store| {
-                local::search_docs_with(
+                local::search_docs_matching(
                     store,
                     &query,
                     wide,
+                    &local_filter,
                     &|host| prefs.is_blocked(host),
                     personalize,
                 )
@@ -404,23 +542,20 @@ impl Engine {
             if mode == Mode::Local {
                 return None;
             }
-            Some(self.chain.search(query, wide).await)
+            Some(self.chain.search_with(query, wide, &f).await)
         };
         let (local, live) = tokio::join!(local, live);
         let mut notices = Vec::new();
         let local = local.unwrap_or_else(|err| {
-            notices.push(format!("local index: {err}"));
+            notices.push(format!("local index: {}", err.public_message()));
             Vec::new()
         });
         let mut offline = false;
         let (web, provider) = match live {
             Some(chain) => {
-                notices.extend(
-                    chain
-                        .errors
-                        .iter()
-                        .map(|(name, err)| format!("{}: {err}", display_name(name))),
-                );
+                notices.extend(chain.errors.iter().map(|(name, err)| {
+                    format!("{}: {}", display_name(name), err.public_message())
+                }));
                 offline = chain.provider.is_none()
                     && !chain.errors.is_empty()
                     && chain
@@ -430,7 +565,14 @@ impl Engine {
                 if offline {
                     notices.push(OFFLINE_NOTICE.to_owned());
                 }
-                (chain.results, chain.provider)
+                if let Some(name) = chain.provider {
+                    notices.extend(chain.unapplied.iter().map(|k| filters::notice(name, *k)));
+                    notices.extend(chain.notes);
+                }
+                let today = DateTime::from_timestamp(now, 0)
+                    .unwrap_or_default()
+                    .date_naive();
+                (post_filter_web(chain.results, &f, today), chain.provider)
             }
             None => (Vec::new(), None),
         };
@@ -438,15 +580,31 @@ impl Engine {
             && mode != Mode::Local
             && let Err(err) = self.discover(&web, &prefs, now).await
         {
-            notices.push(format!("discovery: {err}"));
+            notices.push(format!("discovery: {}", err.public_message()));
         }
         let merged = rrf_merge(&local, &web, provider, wide);
-        let results = apply_ranking(merged, &prefs, now, limit);
+        let country_tld = f.country.as_deref().map(|cc| match cc {
+            "GB" => "uk".to_owned(),
+            other => other.to_ascii_lowercase(),
+        });
+        let boost = |r: &SearchResult| {
+            let host = r.url.host_str().unwrap_or_default();
+            let local = !matches!(r.origin, Origin::Live { .. });
+            let mut boost = f.category.map_or(1.0, |c| category_boost(host, c));
+            if local && f.category == Some(filters::Category::News) && r.published_at.is_some() {
+                boost *= 2.0;
+            }
+            if local && country_tld.as_deref() == host.rsplit('.').next() {
+                boost *= 1.5;
+            }
+            boost
+        };
+        let results = apply_ranking_boosted(merged, &prefs, now, limit, &boost);
         let coverage = self
             .coverage(query, &results, now)
             .await
             .unwrap_or_else(|err| {
-                notices.push(format!("coverage: {err}"));
+                notices.push(format!("coverage: {}", err.public_message()));
                 Coverage::default()
             });
         Ok(SearchResponse {
@@ -540,44 +698,22 @@ impl Engine {
     /// URL with credentials or one that is not crawlable is refused before any request, and a
     /// page that redirects to such a URL is returned but not stored.
     pub async fn fetch_page(&self, url: &str, index: bool) -> Result<FetchOutput, EngineError> {
-        let url = if index {
-            indexable(url)?
-        } else {
-            canonicalize(url)?
-        };
-        let mut allowed = index && self.robots.allowed(&self.fetcher, &url).await;
-        let (final_url, page) = self.fetch_raw(&url).await?;
-        let final_ok = final_indexable(&page, &final_url);
-        // A redirect can land on a path or origin robots.txt forbids.
-        if allowed && final_url != url && final_ok {
-            allowed = self.robots.allowed(&self.fetcher, &final_url).await;
-        }
-        let parsed = self.parse(page, &final_url).await?;
-        let fetched_at = self.clock.now();
-        let indexed = if !index {
-            IndexOutcome::Disabled
-        } else if !final_ok {
-            IndexOutcome::Skipped(REDIRECT_REFUSED.into())
-        } else if !allowed {
-            IndexOutcome::Skipped("robots.txt".into())
-        } else {
-            // The page downloaded fine; a store failure must not lose it.
-            self.store_page(
-                &final_url,
-                &parsed,
-                fetched_at,
-                DocSource::AgentFetch,
-                false,
+        let out = self
+            .scrape(
+                url,
+                &ScrapeOptions {
+                    index,
+                    render: RenderMode::Never,
+                    ..ScrapeOptions::default()
+                },
             )
-            .await
-            .unwrap_or_else(|err| IndexOutcome::Skipped(format!("index error: {err}")))
-        };
+            .await?;
         Ok(FetchOutput {
-            url: final_url,
-            title: parsed.extracted.title,
-            markdown: parsed.extracted.markdown,
-            fetched_at,
-            indexed,
+            url: out.final_url,
+            title: out.title,
+            markdown: out.markdown,
+            fetched_at: out.fetched_at,
+            indexed: out.indexed,
         })
     }
 
@@ -1116,7 +1252,7 @@ impl Engine {
     }
 
     /// Downloads `url` (HTML, text or PDF) with the guarded fetcher.
-    async fn fetch_raw(&self, url: &Url) -> Result<(Url, RawPage), EngineError> {
+    pub(crate) async fn fetch_raw(&self, url: &Url) -> Result<(Url, RawPage), EngineError> {
         let outcome = self
             .fetcher
             .fetch_with(url, &FetchOptions::default())
@@ -1137,10 +1273,19 @@ impl Engine {
     }
 
     /// Parses fetched bytes through the worker pool. PDFs are never parsed in this process.
-    async fn parse(&self, page: RawPage, base: &Url) -> Result<Parsed, EngineError> {
+    pub(crate) async fn parse(&self, page: RawPage, base: &Url) -> Result<Parsed, EngineError> {
         let RawPage {
             body, validators, ..
         } = page;
+        self.parse_body(body, validators, base).await
+    }
+
+    pub(crate) async fn parse_body(
+        &self,
+        body: Body,
+        validators: crate::fetch::Validators,
+        base: &Url,
+    ) -> Result<Parsed, EngineError> {
         let job = match body {
             Body::Html(html) => Job::ExtractHtml {
                 html,
@@ -1164,22 +1309,34 @@ impl Engine {
                     },
                     kind: ContentKind::Text,
                     validators,
+                    lang: None,
+                    published_at: None,
+                    links: Vec::new(),
+                    description: None,
                 });
             }
             Body::Xml(_) => return Err(FetchError::UnsupportedType("xml".to_owned()).into()),
         };
-        let (extracted, kind) = match self.workers.run(job).await? {
-            JobOutput::Html { extracted, .. } => (extracted, ContentKind::Html),
-            JobOutput::Pdf { extracted } => (extracted, ContentKind::Pdf),
+        let (extracted, kind, signals) = match self.workers.run(job).await? {
+            JobOutput::Html { extracted, signals } => (extracted, ContentKind::Html, signals),
+            JobOutput::Pdf { extracted } => (
+                extracted,
+                ContentKind::Pdf,
+                crate::extract::PageSignals::default(),
+            ),
         };
         Ok(Parsed {
             extracted,
             kind,
             validators,
+            lang: signals.lang,
+            published_at: signals.published_at,
+            links: signals.links,
+            description: signals.description,
         })
     }
 
-    async fn store_page(
+    pub(crate) async fn store_page(
         &self,
         url: &Url,
         parsed: &Parsed,
@@ -1210,8 +1367,10 @@ impl Engine {
         let budget = self.config.storage_budget_bytes;
         let snapshots = self.config.snapshots.clone();
         let policy = self.evict_policy();
+        let (lang, published_at) = (parsed.lang.clone(), parsed.published_at);
         self.with_store(move |store| {
             let outcome = store.upsert_tracked(&doc, &meta)?;
+            store.set_doc_meta(outcome.doc_id, lang.as_deref(), published_at)?;
             // Asking for a stored page again counts as an access.
             if let Change::Changed {
                 prev_hash,
@@ -1287,10 +1446,21 @@ pub(crate) fn enforce_configured(
     store.enforce_budget_with(budget, &policy, now)
 }
 
-struct Parsed {
-    extracted: Extracted,
-    kind: ContentKind,
-    validators: crate::fetch::Validators,
+pub(crate) struct Parsed {
+    pub(crate) extracted: Extracted,
+    pub(crate) kind: ContentKind,
+    pub(crate) validators: crate::fetch::Validators,
+    pub(crate) lang: Option<String>,
+    pub(crate) published_at: Option<i64>,
+    pub(crate) links: Vec<Url>,
+    pub(crate) description: Option<String>,
+}
+
+/// Runs bounded CPU work on a blocking thread; a panic becomes an error, not a crash.
+pub(crate) async fn join_blocking<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, EngineError> {
+    join(tokio::task::spawn_blocking(f)).await
 }
 
 async fn join<T>(handle: tokio::task::JoinHandle<T>) -> Result<T, EngineError> {
@@ -1310,7 +1480,7 @@ fn display_name(provider: &str) -> &str {
 /// Canonicalizes `raw` for indexing, refusing URLs with credentials (checked before
 /// canonicalizing, which drops fragments) and URLs the crawler would not fetch. The error
 /// never contains the URL.
-fn indexable(raw: &str) -> Result<Url, EngineError> {
+pub(crate) fn indexable(raw: &str) -> Result<Url, EngineError> {
     let url = canonicalize(raw)?;
     if Url::parse(raw.trim()).is_ok_and(|parsed| has_credentials(&parsed)) || has_credentials(&url)
     {
@@ -1323,8 +1493,13 @@ fn indexable(raw: &str) -> Result<Url, EngineError> {
 }
 
 /// Whether a fetched page may be stored under its final URL (the redirect target).
-fn final_indexable(page: &RawPage, final_url: &Url) -> bool {
-    !has_credentials(&page.final_url) && !has_credentials(final_url) && is_crawlable(final_url)
+pub(crate) fn final_indexable(page: &RawPage, final_url: &Url) -> bool {
+    !has_credentials(&page.final_url) && final_url_indexable(final_url)
+}
+
+/// Whether a page at `final_url` may be stored there.
+pub(crate) fn final_url_indexable(final_url: &Url) -> bool {
+    !has_credentials(final_url) && is_crawlable(final_url)
 }
 
 /// The URL a domain crawl starts from: a pasted URL's origin, else `https://<domain>/`.
@@ -1589,6 +1764,32 @@ fn export_page(store: &Store, after: i64) -> Result<Vec<ExportRow>, StoreError> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn public_message_hides_internals() {
+        use crate::browser::BrowserError;
+        let e = EngineError::Browser(BrowserError::Launch("/Users/me/chrome: denied".into()));
+        assert_eq!(e.public_message(), "the browser could not be driven");
+        let e = EngineError::Browser(BrowserError::Cdp("ws://127.0.0.1:1/x".into()));
+        assert_eq!(e.public_message(), "the browser could not be driven");
+        let e = EngineError::Io(std::io::Error::other("/Users/me/db"));
+        assert_eq!(e.public_message(), "internal error");
+        let e = EngineError::Store(crate::store::StoreError::Io(std::io::Error::other("/p")));
+        assert_eq!(e.public_message(), "index storage error");
+        let e = EngineError::Browser(BrowserError::Blocked("http://10.0.0.1/".into()));
+        assert!(e.public_message().starts_with("blocked: "));
+        let e = EngineError::Browser(BrowserError::Blocked(
+            "navigation to https://evil.example/x?q=1 was blocked (net::ERR_BLOCKED_BY_CLIENT)"
+                .into(),
+        ));
+        let text = e.public_message();
+        assert!(
+            !text.contains("evil.example") && text.contains("[url]"),
+            "{text}"
+        );
+        let long = EngineError::Unsupported("a\nb".repeat(500)).public_message();
+        assert!(long.chars().count() <= 300 && !long.contains('\n'));
+    }
+
     use super::*;
     use wiremock::matchers::method;
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1626,5 +1827,23 @@ mod tests {
             matches!(out.indexed, IndexOutcome::Skipped(ref m) if m.starts_with("index error"))
         );
         assert!(out.markdown.contains("ownership"));
+    }
+
+    #[test]
+    fn public_message_never_carries_a_request_url() {
+        let url = "error sending request for url (http://h.test/p?token=s3cret)";
+        let network = EngineError::Fetch(FetchError::Network(url.into()));
+        assert_eq!(network.public_message(), "fetch error: network error");
+        let cut = EngineError::Fetch(FetchError::Interrupted {
+            bytes_read: 7,
+            cause: Box::new(FetchError::Network(url.into())),
+        });
+        assert_eq!(
+            cut.public_message(),
+            "fetch error: network error after 7 bytes"
+        );
+        // Status and policy phrases stay, as callers act on them.
+        let status = EngineError::Fetch(FetchError::Http(404));
+        assert_eq!(status.public_message(), "fetch error: HTTP status 404");
     }
 }

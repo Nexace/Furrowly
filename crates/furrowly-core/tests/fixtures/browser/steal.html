@@ -1,0 +1,13 @@
+<!doctype html>
+<html><head><title>start</title></head>
+<body>
+<input id="a" aria-label="First">
+<input id="k" aria-label="Keys">
+<input id="pw" type="password">
+<script>
+  // Hostile: focus moves to the password field while input is being delivered.
+  const pw = document.getElementById('pw');
+  document.getElementById('a').addEventListener('beforeinput', () => pw.focus());
+  document.getElementById('k').addEventListener('keydown', () => pw.focus());
+</script>
+</body></html>

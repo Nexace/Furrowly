@@ -1,0 +1,692 @@
+//! Scrape: fetch a page, render it in the browser when asked (or when it looks empty), shape
+//! it and, unless a named profile is involved, index it.
+
+use std::time::Duration;
+
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::browser::discover::NOT_FOUND_MESSAGE;
+use crate::browser::{ActionResult, BrowserError, PageAction, Screenshot, WaitFor};
+use crate::engine::{
+    Engine, EngineError, IndexOutcome, Parsed, REDIRECT_REFUSED, final_indexable,
+    final_url_indexable, indexable, join_blocking,
+};
+use crate::extract::{Shape, ShapeError, shaped_extract};
+use crate::fetch::{Body, Validators};
+use crate::store::{ContentKind, DocSource};
+use crate::urlnorm::{Url, canonicalize};
+
+/// Text shorter than this, in a page with scripts, makes `render: auto` render it.
+pub const AUTO_RENDER_MIN_TEXT_CHARS: usize = 200;
+/// Total bytes of screenshots and `scrape` action results kept from one page's actions.
+const MAX_ACTION_OUTPUT: usize = 20 * 1024 * 1024;
+/// Longest `timeout` and longest `WaitFor::Ms` a request may ask for.
+pub const MAX_RENDER_TIMEOUT: Duration = Duration::from_secs(30);
+const TOO_LARGE_TO_SHAPE: &str = "page too large to shape; returned the default extraction";
+const THIN_NOTICE: &str = "page text is very short; render: always may help";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RenderMode {
+    #[default]
+    Auto,
+    Never,
+    Always,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ScreenshotOpts {
+    pub full_page: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Formats {
+    pub markdown: bool,
+    pub html: bool,
+    pub raw_html: bool,
+    pub links: bool,
+    pub screenshot: Option<ScreenshotOpts>,
+}
+
+impl Default for Formats {
+    fn default() -> Self {
+        Formats {
+            markdown: true,
+            html: false,
+            raw_html: false,
+            links: false,
+            screenshot: None,
+        }
+    }
+}
+
+/// `max_age` and `timeout` travel as milliseconds, because job requests store them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScrapeOptions {
+    pub formats: Formats,
+    pub shape: Shape,
+    pub render: RenderMode,
+    pub wait_for: Option<WaitFor>,
+    #[serde(with = "ms")]
+    pub timeout: Duration,
+    #[serde(with = "opt_ms")]
+    pub max_age: Option<Duration>,
+    pub index: bool,
+    pub profile: Option<String>,
+    pub actions: Vec<PageAction>,
+}
+
+impl Default for ScrapeOptions {
+    fn default() -> Self {
+        ScrapeOptions {
+            formats: Formats::default(),
+            shape: Shape::default(),
+            render: RenderMode::Auto,
+            wait_for: None,
+            timeout: Duration::from_secs(30),
+            max_age: None,
+            index: true,
+            profile: None,
+            actions: Vec::new(),
+        }
+    }
+}
+
+impl ScrapeOptions {
+    /// The options with `timeout` and every wait capped at [`MAX_RENDER_TIMEOUT`], so one job
+    /// item cannot hold a browser session for hours.
+    pub fn normalized(&self) -> ScrapeOptions {
+        let mut o = self.clone();
+        o.timeout = o.timeout.min(MAX_RENDER_TIMEOUT);
+        o.wait_for = o.wait_for.map(clamp_wait);
+        for a in &mut o.actions {
+            if let PageAction::Wait(w) = a {
+                *w = clamp_wait(w.clone());
+            }
+        }
+        o
+    }
+}
+
+fn clamp_wait(w: WaitFor) -> WaitFor {
+    match w {
+        WaitFor::Ms(ms) => WaitFor::Ms(ms.min(MAX_RENDER_TIMEOUT.as_millis() as u64)),
+        other => other,
+    }
+}
+
+mod ms {
+    use std::time::Duration;
+
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(d: &Duration, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_u64(u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
+        // Only `timeout` uses this: a render never runs longer than the cap.
+        Ok(Duration::from_millis(u64::deserialize(d)?).min(super::MAX_RENDER_TIMEOUT))
+    }
+}
+
+mod opt_ms {
+    use std::time::Duration;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(d: &Option<Duration>, s: S) -> Result<S::Ok, S::Error> {
+        d.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+            .serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {
+        Ok(Option::<u64>::deserialize(d)?.map(Duration::from_millis))
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct ScrapeOutput {
+    pub url: Url,
+    pub final_url: Url,
+    pub status: u16,
+    pub content_type: String,
+    pub title: String,
+    pub description: Option<String>,
+    pub language: Option<String>,
+    pub markdown: String,
+    pub html: Option<String>,
+    pub raw_html: Option<String>,
+    pub links: Vec<Url>,
+    pub screenshots: Vec<Screenshot>,
+    pub action_scrapes: Vec<String>,
+    pub fetched_at: i64,
+    pub rendered: bool,
+    pub from_cache: bool,
+    pub indexed: IndexOutcome,
+    pub notices: Vec<String>,
+}
+
+impl ScrapeOutput {
+    /// Firecrawl's `screenshot` and `actions` for this page, shared by sync scrapes and jobs.
+    /// The format's own capture comes last, after the action screenshots, so `wants_screenshot`
+    /// takes the last one as the page screenshot and leaves the rest to `actions`; `actions` is
+    /// `None` when no action produced anything.
+    pub fn screenshot_and_actions(
+        &self,
+        wants_screenshot: bool,
+    ) -> (Option<String>, Option<Value>) {
+        let (page_shot, action_shots) = match self.screenshots.split_last() {
+            Some((last, rest)) if wants_screenshot => (Some(last), rest),
+            _ if wants_screenshot => (None, &[][..]),
+            _ => (None, &self.screenshots[..]),
+        };
+        let actions = (!action_shots.is_empty() || !self.action_scrapes.is_empty()).then(|| {
+            json!({
+                "screenshots": action_shots.iter().map(data_url).collect::<Vec<_>>(),
+                "scrapes": self.action_scrapes.iter()
+                    .map(|html| json!({"url": self.final_url.as_str(), "html": html}))
+                    .collect::<Vec<_>>(),
+            })
+        });
+        (page_shot.map(data_url), actions)
+    }
+}
+
+fn data_url(s: &Screenshot) -> String {
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&s.bytes);
+    format!("data:{};base64,{b64}", s.mime)
+}
+
+/// What the browser produced for one page.
+struct Rendered {
+    final_url: Url,
+    status: Option<u16>,
+    html: String,
+    screenshots: Vec<Screenshot>,
+    scrapes: Vec<String>,
+    notices: Vec<String>,
+}
+
+/// The page before shaping: fetched or rendered.
+struct Page {
+    final_url: Url,
+    status: u16,
+    content_type: String,
+    parsed: Parsed,
+    /// The HTML the markdown came from (fetched or rendered), kept only when a format or a
+    /// non-default shape needs it.
+    html: Option<String>,
+    render: Option<Rendered>,
+}
+
+impl Engine {
+    /// Fetches `url` (plain, or in the browser when asked or when the page looks empty),
+    /// shapes it and, unless a named profile is used, indexes it like `fetch_page`.
+    pub async fn scrape(
+        &self,
+        url: &str,
+        opts: &ScrapeOptions,
+    ) -> Result<ScrapeOutput, EngineError> {
+        let opts = &opts.normalized();
+        // A named profile holds logged-in content, and caller actions change what the page
+        // shows: nothing of either is ever stored under the real URL.
+        let index = opts.index && opts.profile.is_none() && opts.actions.is_empty();
+        let url = if index {
+            indexable(url)?
+        } else {
+            canonicalize(url)?
+        };
+        if let Some(age) = opts.max_age {
+            let f = &opts.formats;
+            let cacheable = f.markdown
+                && !(f.html || f.raw_html || f.links)
+                && f.screenshot.is_none()
+                && opts.shape == Shape::default()
+                && opts.actions.is_empty()
+                && opts.profile.is_none();
+            if cacheable && let Some(hit) = self.scrape_cached(&url, age).await? {
+                return Ok(hit);
+            }
+        }
+        let forced = opts.render == RenderMode::Always
+            || opts.formats.screenshot.is_some()
+            || !opts.actions.is_empty()
+            || opts.profile.is_some();
+        if forced && opts.render == RenderMode::Never {
+            return Err(EngineError::Unsupported(
+                "render: never cannot take screenshots, run actions or use a profile".into(),
+            ));
+        }
+        let needs_shape = opts.shape != Shape::default() || opts.formats.html;
+        let keep_html = opts.formats.raw_html || needs_shape;
+        let mut notices = Vec::new();
+
+        let mut allowed = false;
+        let mut final_ok = true;
+        let mut page = if forced {
+            // Nothing is fetched here: `render` runs the URL gate (and robots, when indexing) first.
+            let r = self.render(&url, opts, index).await?;
+            self.page_from_render(r, keep_html).await?
+        } else {
+            allowed = index && self.robots.allowed(&self.fetcher, &url).await;
+            let (final_url, raw) = self.fetch_raw(&url).await?;
+            final_ok = final_indexable(&raw, &final_url);
+            // A redirect can land on a path or origin robots.txt forbids.
+            if allowed && final_url != url && final_ok {
+                allowed = self.robots.allowed(&self.fetcher, &final_url).await;
+            }
+            let (status, content_type) = (raw.status, raw.content_type.clone());
+            let is_html = matches!(raw.body, Body::Html(_));
+            let scripted = matches!(&raw.body, Body::Html(h) if has_script(h));
+            let html = match &raw.body {
+                Body::Html(h) if keep_html => Some(h.clone()),
+                _ => None,
+            };
+            let parsed = self.parse(raw, &final_url).await?;
+            let thin =
+                is_html && parsed.extracted.text.chars().count() < AUTO_RENDER_MIN_TEXT_CHARS;
+            let mut page = Page {
+                final_url,
+                status,
+                content_type,
+                parsed,
+                html,
+                render: None,
+            };
+            if thin && opts.render == RenderMode::Never {
+                notices.push(THIN_NOTICE.to_owned());
+            } else if thin && scripted && opts.render == RenderMode::Auto {
+                match self.render(&page.final_url, opts, index).await {
+                    Ok(r) => page = self.page_from_render(r, keep_html).await?,
+                    Err(EngineError::Browser(BrowserError::NotFound)) => {
+                        notices.push(NOT_FOUND_MESSAGE.to_owned());
+                    }
+                    Err(e) => notices.push(format!("render failed: {}", e.public_message())),
+                }
+                if page.render.is_some() {
+                    // The browser may have ended on another URL than the fetch.
+                    final_ok = final_url_indexable(&page.final_url);
+                    allowed = index && self.robots.allowed(&self.fetcher, &page.final_url).await;
+                }
+            }
+            page
+        };
+        if forced {
+            final_ok = final_url_indexable(&page.final_url);
+            allowed = index && self.robots.allowed(&self.fetcher, &page.final_url).await;
+        }
+
+        // Shaping comes before indexing: a bad selector fails the request before anything is
+        // stored, and a page too big to shape degrades to the default extraction.
+        let mut shaped = None;
+        if needs_shape && let Some(source) = page.html.take() {
+            let (base, shape) = (page.final_url.clone(), opts.shape.clone());
+            let (source, result) = join_blocking(move || {
+                let r = shaped_extract(&source, &base, &shape);
+                (source, r)
+            })
+            .await?;
+            match result {
+                Ok(page) => shaped = Some(page),
+                Err(ShapeError::TooLarge) => notices.push(TOO_LARGE_TO_SHAPE.to_owned()),
+                Err(e) => return Err(e.into()),
+            }
+            // Only `raw_html` still needs the source.
+            page.html = opts.formats.raw_html.then_some(source);
+        }
+
+        let fetched_at = self.clock.now();
+        let indexed = if !index {
+            IndexOutcome::Disabled
+        } else if !final_ok {
+            IndexOutcome::Skipped(REDIRECT_REFUSED.into())
+        } else if !allowed {
+            IndexOutcome::Skipped("robots.txt".into())
+        } else {
+            // The page arrived fine; a store failure must not lose it.
+            self.store_page(
+                &page.final_url,
+                &page.parsed,
+                fetched_at,
+                DocSource::AgentFetch,
+                false,
+            )
+            .await
+            .unwrap_or_else(|err| {
+                IndexOutcome::Skipped(format!("index error: {}", err.public_message()))
+            })
+        };
+
+        let mut title = std::mem::take(&mut page.parsed.extracted.title);
+        let mut markdown = std::mem::take(&mut page.parsed.extracted.markdown);
+        let mut html = None;
+        if let Some(shaped) = shaped {
+            title = shaped.extracted.title;
+            markdown = shaped.extracted.markdown;
+            html = Some(shaped.html);
+        }
+        let rendered = page.render.is_some();
+        let (mut screenshots, mut action_scrapes) = (Vec::new(), Vec::new());
+        if let Some(r) = page.render.take() {
+            notices.extend(r.notices);
+            screenshots = r.screenshots;
+            action_scrapes = r.scrapes;
+        }
+        Ok(ScrapeOutput {
+            url,
+            final_url: page.final_url,
+            status: page.status,
+            content_type: page.content_type,
+            title,
+            description: page.parsed.description,
+            language: page.parsed.lang,
+            markdown,
+            html: if opts.formats.html { html } else { None },
+            raw_html: if opts.formats.raw_html {
+                page.html
+            } else {
+                None
+            },
+            links: page.parsed.links,
+            screenshots,
+            action_scrapes,
+            fetched_at,
+            rendered,
+            from_cache: false,
+            indexed,
+            notices,
+        })
+    }
+
+    /// The stored page when it is younger than `max_age`.
+    async fn scrape_cached(
+        &self,
+        url: &Url,
+        max_age: Duration,
+    ) -> Result<Option<ScrapeOutput>, EngineError> {
+        let now = self.clock.now();
+        let max = i64::try_from(max_age.as_secs()).unwrap_or(i64::MAX);
+        let key = url.clone();
+        let hit = self
+            .with_store(move |store| {
+                let Some(doc) = store.doc_by_url(&key)? else {
+                    return Ok(None);
+                };
+                if now.saturating_sub(doc.fetched_at) > max {
+                    return Ok(None);
+                }
+                let markdown = store.markdown(doc.id)?;
+                store.touch(doc.id)?;
+                Ok(Some((doc, markdown)))
+            })
+            .await?;
+        Ok(hit.map(|(doc, markdown)| ScrapeOutput {
+            url: url.clone(),
+            final_url: url.clone(),
+            status: 200,
+            content_type: match doc.content_kind {
+                ContentKind::Html => "text/html",
+                ContentKind::Pdf => "application/pdf",
+                ContentKind::Text => "text/plain",
+            }
+            .to_owned(),
+            title: doc.title,
+            description: None,
+            language: None,
+            markdown,
+            html: None,
+            raw_html: None,
+            links: Vec::new(),
+            screenshots: Vec::new(),
+            action_scrapes: Vec::new(),
+            fetched_at: doc.fetched_at,
+            rendered: false,
+            from_cache: true,
+            indexed: IndexOutcome::Indexed,
+            notices: Vec::new(),
+        }))
+    }
+
+    /// Parses rendered HTML through the worker pool, like fetched HTML. The HTML is kept
+    /// only when `keep_html`, otherwise it moves into the parse job.
+    async fn page_from_render(
+        &self,
+        mut r: Rendered,
+        keep_html: bool,
+    ) -> Result<Page, EngineError> {
+        let html = std::mem::take(&mut r.html);
+        let kept = keep_html.then(|| html.clone());
+        let parsed = self
+            .parse_body(Body::Html(html), Validators::default(), &r.final_url)
+            .await?;
+        Ok(Page {
+            final_url: r.final_url.clone(),
+            status: r.status.unwrap_or(200),
+            content_type: "text/html".to_owned(),
+            parsed,
+            html: kept,
+            render: Some(r),
+        })
+    }
+
+    /// Opens the page in the browser. The URL rules are checked first (the browser's own
+    /// requests are proxied by the egress policy), and again for the URL the browser ends on.
+    /// robots.txt gates indexing only: when `index` is set, a page robots forbids is neither
+    /// rendered nor stored; otherwise it is rendered like any page the caller asked for. The
+    /// whole browser session runs under one deadline ([`render_budget`]) and the page is closed
+    /// on every exit.
+    async fn render(
+        &self,
+        url: &Url,
+        opts: &ScrapeOptions,
+        index: bool,
+    ) -> Result<Rendered, EngineError> {
+        if non_html_extension(url) {
+            return Err(EngineError::Refused(NOT_HTML.into()));
+        }
+        if !final_url_indexable(url) {
+            return Err(EngineError::Refused("the URL cannot be rendered".into()));
+        }
+        if index && !self.robots.allowed(&self.fetcher, url).await {
+            return Err(EngineError::Refused(
+                "robots.txt disallows rendering this URL".into(),
+            ));
+        }
+        let timeout = opts.timeout.min(MAX_RENDER_TIMEOUT);
+        let page = self.browser().open_page(opts.profile.as_deref()).await?;
+        let work = self.render_page(&page, url, opts, timeout, index);
+        let result = tokio::time::timeout(render_budget(timeout, !opts.actions.is_empty()), work)
+            .await
+            .unwrap_or(Err(EngineError::Browser(BrowserError::Timeout)));
+        page.close().await;
+        result
+    }
+
+    async fn render_page(
+        &self,
+        page: &crate::browser::PageHandle,
+        url: &Url,
+        opts: &ScrapeOptions,
+        timeout: Duration,
+        index: bool,
+    ) -> Result<Rendered, EngineError> {
+        let nav = page.navigate(url, timeout).await?;
+        let final_url = canonicalize(nav.final_url.as_str())?;
+        if final_url != *url
+            && !(final_url_indexable(&final_url)
+                && (!index || self.robots.allowed(&self.fetcher, &final_url).await))
+        {
+            return Err(EngineError::Refused(
+                "the page redirected to a URL that cannot be rendered".into(),
+            ));
+        }
+        // shortcut: a script that fails to run leaves the check out, never fails the render.
+        if let Ok(kind) = page.eval_isolated("document.contentType").await
+            && let Some(kind) = kind.as_str()
+            && !(kind.starts_with("text/html") || kind.starts_with("application/xhtml"))
+        {
+            return Err(EngineError::Refused(NOT_HTML.into()));
+        }
+        if let Some(w) = &opts.wait_for {
+            page.wait(w, timeout).await?;
+        }
+        let (mut screenshots, mut scrapes) = (Vec::new(), Vec::new());
+        let mut notices = Vec::new();
+        let mut kept = 0usize;
+        if !opts.actions.is_empty() {
+            for result in self.browser().run_actions(page, &opts.actions).await? {
+                match result {
+                    ActionResult::Screenshot(s) => {
+                        keep(&mut screenshots, s.bytes.len(), s, &mut kept, &mut notices);
+                    }
+                    ActionResult::Scrape(h) => {
+                        keep(&mut scrapes, h.len(), h, &mut kept, &mut notices);
+                    }
+                    ActionResult::Done => {}
+                }
+            }
+        }
+        let html = page.html().await?;
+        if let Some(shot) = opts.formats.screenshot {
+            screenshots.push(page.screenshot(shot.full_page).await?);
+        }
+        notices.extend(page.take_notices());
+        Ok(Rendered {
+            final_url,
+            status: nav.status,
+            html,
+            screenshots,
+            scrapes,
+            notices,
+        })
+    }
+}
+
+const NOT_HTML: &str = "not an HTML page";
+/// Session wall-clock the browser allows for actions (Task 22's limit).
+const ACTIONS_WALL: Duration = Duration::from_secs(600);
+/// Room for `html()` and a screenshot, each bounded by the browser's own 15 s.
+const RENDER_SLACK: Duration = Duration::from_secs(30);
+
+/// Deadline for a whole render: a navigation and a wait, the final capture and, when there are
+/// actions, their own wall-clock limit.
+fn render_budget(timeout: Duration, has_actions: bool) -> Duration {
+    let actions = if has_actions {
+        ACTIONS_WALL
+    } else {
+        Duration::ZERO
+    };
+    timeout.min(MAX_RENDER_TIMEOUT) * 2 + RENDER_SLACK + actions
+}
+
+/// Whether the URL path ends in an extension of a file that is not a web page.
+fn non_html_extension(url: &Url) -> bool {
+    const NON_HTML: [&str; 11] = [
+        "pdf", "zip", "gz", "png", "jpg", "jpeg", "gif", "webp", "mp4", "mp3", "exe",
+    ];
+    let name = url.path().rsplit('/').next().unwrap_or("");
+    name.rsplit_once('.').is_some_and(|(_, ext)| {
+        let ext = ext.to_ascii_lowercase();
+        ext == "dmg" || NON_HTML.contains(&ext.as_str())
+    })
+}
+
+/// Keeps `item` while the page's action output stays under `MAX_ACTION_OUTPUT`.
+fn keep<T>(out: &mut Vec<T>, size: usize, item: T, kept: &mut usize, notices: &mut Vec<String>) {
+    if kept.saturating_add(size) > MAX_ACTION_OUTPUT {
+        let note = "action output limit reached; later results dropped";
+        if !notices.iter().any(|n| n == note) {
+            notices.push(note.to_owned());
+        }
+        return;
+    }
+    *kept += size;
+    out.push(item);
+}
+
+/// Whether the HTML contains a `<script` tag (ASCII case-insensitive).
+fn has_script(html: &str) -> bool {
+    html.as_bytes()
+        .windows(7)
+        .any(|w| w.eq_ignore_ascii_case(b"<script"))
+}
+
+/// A scrape result with `screenshots` captures and `scrapes` action scrapes (tests).
+#[cfg(test)]
+pub(crate) fn test_output(screenshots: usize, scrapes: usize) -> ScrapeOutput {
+    let url = Url::parse("http://a.test/p").unwrap();
+    ScrapeOutput {
+        url: url.clone(),
+        final_url: url,
+        status: 200,
+        content_type: "text/html".into(),
+        title: String::new(),
+        description: None,
+        language: None,
+        markdown: String::new(),
+        html: None,
+        raw_html: None,
+        links: Vec::new(),
+        screenshots: (0..screenshots)
+            .map(|n| Screenshot {
+                mime: "image/jpeg",
+                bytes: vec![n as u8],
+            })
+            .collect(),
+        action_scrapes: vec!["<p>x</p>".into(); scrapes],
+        fetched_at: 0,
+        rendered: true,
+        from_cache: false,
+        indexed: IndexOutcome::Disabled,
+        notices: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_screenshot_is_the_last_and_actions_keep_the_rest() {
+        let out = test_output(3, 1);
+        let (shot, actions) = out.screenshot_and_actions(true);
+        // The capture of the `screenshot` format comes after the two action screenshots.
+        assert_eq!(shot.as_deref(), Some("data:image/jpeg;base64,Ag=="));
+        let actions = actions.unwrap();
+        assert_eq!(
+            actions["screenshots"],
+            json!(["data:image/jpeg;base64,AA==", "data:image/jpeg;base64,AQ=="])
+        );
+        assert_eq!(
+            actions["scrapes"],
+            json!([{"url": "http://a.test/p", "html": "<p>x</p>"}])
+        );
+
+        let (shot, actions) = out.screenshot_and_actions(false);
+        assert!(shot.is_none());
+        assert_eq!(actions.unwrap()["screenshots"].as_array().unwrap().len(), 3);
+        assert_eq!(test_output(0, 0).screenshot_and_actions(true), (None, None));
+    }
+
+    #[test]
+    fn render_budget_is_bounded() {
+        let huge = Duration::from_secs(3600);
+        assert_eq!(render_budget(huge, false), Duration::from_secs(90));
+        assert_eq!(render_budget(huge, true), Duration::from_secs(690));
+        assert!(render_budget(Duration::from_millis(100), false) < Duration::from_secs(31));
+    }
+
+    #[test]
+    fn non_html_extensions() {
+        let u = |s: &str| Url::parse(s).unwrap();
+        assert!(non_html_extension(&u("http://a.test/x/report.PDF?y=1")));
+        assert!(non_html_extension(&u("http://a.test/app.dmg")));
+        assert!(!non_html_extension(&u("http://a.test/page.html")));
+        assert!(!non_html_extension(&u("http://a.test/dir.pdf/")));
+    }
+}

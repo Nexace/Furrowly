@@ -8,6 +8,8 @@ jobs:
   test:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    env:
+      FURROWLY_REQUIRE_BROWSER: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -17,7 +19,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - name: Free disk space (the test build is large)
+        if: runner.os == 'Linux'
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
       - uses: Swatinem/rust-cache@v2
+      - name: Let Chrome's sandbox use user namespaces (never --no-sandbox)
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: No dead Pocket API
         shell: bash
         run: |

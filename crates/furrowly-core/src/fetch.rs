@@ -185,6 +185,19 @@ pub enum FetchError {
 }
 
 impl FetchError {
+    /// The text that may leave the process: `Display`, except that a network failure is a fixed
+    /// phrase, because reqwest's text carries the full request URL with its query string.
+    pub fn public_message(&self) -> String {
+        match self {
+            FetchError::Network(_) => "network error".to_owned(),
+            FetchError::UnsupportedType(_) => "unsupported content type".to_owned(),
+            FetchError::Interrupted { bytes_read, cause } => {
+                format!("{} after {bytes_read} bytes", cause.public_message())
+            }
+            other => other.to_string(),
+        }
+    }
+
     /// Body bytes downloaded before this error (0 when none were, or none are known).
     pub fn bytes_read(&self) -> u64 {
         match self {
@@ -224,6 +237,8 @@ pub struct Fetcher {
     /// For [`Fetcher::fetch_bytes`]: same guards, but no transport decoding and a longer
     /// total timeout.
     bytes_client: reqwest::Client,
+    /// The same guard as `client`, but a redirect is returned, not followed.
+    no_redirect_client: reqwest::Client,
     limits: FetchLimits,
 }
 
@@ -252,9 +267,15 @@ impl Fetcher {
                 .timeout(limits.timeout.max(BYTES_TOTAL_TIMEOUT))
                 .read_timeout(limits.timeout),
         )?;
+        let no_redirect_client = build(
+            guarded_builder(&limits)
+                .redirect(redirect::Policy::none())
+                .timeout(limits.timeout),
+        )?;
         Ok(Fetcher {
             client,
             bytes_client,
+            no_redirect_client,
             limits,
         })
     }
@@ -268,6 +289,13 @@ impl Fetcher {
     /// through [`Fetcher::fetch`].
     pub fn client(&self) -> &reqwest::Client {
         &self.client
+    }
+
+    /// A client with the guard of [`Fetcher::client`] (same resolver, same literal-IP caveat)
+    /// that follows no redirects, for requests that carry a body or secret headers: a
+    /// 307/308 would send them on to another host.
+    pub fn no_redirect_client(&self) -> &reqwest::Client {
+        &self.no_redirect_client
     }
 
     /// HTML, XHTML or plain text. PDFs and feeds are rejected as `UnsupportedType`.
@@ -594,7 +622,7 @@ fn header_string(resp: &reqwest::Response, name: reqwest::header::HeaderName) ->
         .map(str::to_owned)
 }
 
-fn now_secs() -> i64 {
+pub(crate) fn now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
@@ -640,8 +668,8 @@ fn check_target(url: &Url, allow_private: bool) -> Result<(), Blocked> {
         return Err(Blocked("credentials in URL".into()));
     }
     if !allow_private && !is_allowed_target(url) {
-        let host = url.host_str().unwrap_or("");
-        return Err(Blocked(format!("{host} is a private or reserved address")));
+        // A redirect hop's host is page-chosen, and this text reaches callers: never quote it.
+        return Err(Blocked("the host is a private or reserved address".into()));
     }
     Ok(())
 }
@@ -724,7 +752,7 @@ impl Resolve for GuardedResolver {
                 .filter(|addr| !is_blocked_ip(addr.ip()))
                 .collect();
             if addrs.is_empty() {
-                let blocked = Blocked(format!("{host} resolves only to blocked addresses"));
+                let blocked = Blocked("the host resolves only to blocked addresses".into());
                 return Err(Box::new(blocked) as Box<dyn StdError + Send + Sync>);
             }
             Ok(Box::new(addrs.into_iter()) as Addrs)

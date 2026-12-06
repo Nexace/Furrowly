@@ -5,8 +5,10 @@
 //! dropped, and text that merely reads like a prompt is kept as plain data.
 
 use std::collections::HashSet;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use dom_query::Document;
+use chrono::{DateTime, NaiveDate, NaiveDateTime};
+use dom_query::{Document, Matcher};
 use dom_smoothie::Readability;
 use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
@@ -30,18 +32,94 @@ pub struct PageSignals {
     pub nofollow: bool,
     pub canonical: Option<Url>,
     pub feeds: Vec<Url>,
+    /// `<html lang>`, else `<meta http-equiv="content-language">`, lowercase.
+    #[serde(default)]
+    pub lang: Option<String>,
+    /// Publication time in Unix seconds; unparseable or future dates are dropped.
+    #[serde(default)]
+    pub published_at: Option<i64>,
+    /// Meta description, whitespace collapsed, at most 500 chars.
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// How much of a page to keep and clean.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Shape {
+    pub only_main_content: bool,
+    pub include_tags: Vec<String>,
+    pub exclude_tags: Vec<String>,
+    pub remove_base64_images: bool,
+}
+
+impl Default for Shape {
+    fn default() -> Self {
+        Self {
+            only_main_content: true,
+            include_tags: Vec::new(),
+            exclude_tags: Vec::new(),
+            remove_base64_images: true,
+        }
+    }
+}
+
+/// Why shaping a page failed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ShapeError {
+    #[error("invalid CSS selector: {0}")]
+    BadSelector(String),
+    #[error("page is too large or too deeply nested to shape")]
+    TooLarge,
+}
+
+/// Extracted content and the cleaned HTML it came from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShapedPage {
+    pub extracted: Extracted,
+    pub html: String,
 }
 
 /// Most links taken from one page.
 pub const MAX_LINKS_PER_PAGE: usize = 500;
 
+/// Largest page [`shape_html`] accepts.
+pub const MAX_SHAPE_INPUT_BYTES: usize = 5 * 1024 * 1024;
+/// Largest HTML [`shape_html`] assembles from `include_tags` matches.
+pub const MAX_SHAPE_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+/// Deepest element nesting [`shape_html`] accepts.
+pub const MAX_SHAPE_DEPTH: usize = 512;
+/// Most selectors in `include_tags` and `exclude_tags` together, and longest one.
+const MAX_SELECTORS: usize = 32;
+const MAX_SELECTOR_BYTES: usize = 256;
+
 /// Elements removed with their content: executable, embedded or non-content.
 const DROP: &str = "script, style, iframe, frame, frameset, object, embed, applet, noscript, \
                     template, link, meta, base, svg, math, canvas, audio, video, source, track";
 
+/// Attributes removed outright (every `on*` handler goes too).
+const STRIP_ATTRS: [&str; 8] = [
+    "srcdoc",
+    "style",
+    "srcset",
+    "poster",
+    "background",
+    "ping",
+    "formaction",
+    "action",
+];
+
+/// Attributes holding a URL.
+const URL_ATTRS: [&str; 6] = ["href", "src", "xlink:href", "data", "cite", "longdesc"];
+
 /// Extract the main content of `html`; relative links resolve against `base`.
 /// Never panics and never fails: unparseable or empty pages give empty output.
 pub fn extract(html: &str, base: &Url) -> Extracted {
+    extract_article(html, base, true).0
+}
+
+/// Main content and its sanitized HTML, computed in one pass.
+fn extract_article(html: &str, base: &Url, remove_base64_images: bool) -> (Extracted, String) {
     let article = Readability::new(html, Some(base.as_str()), None)
         .and_then(|mut r| r.parse())
         .ok()
@@ -55,23 +133,247 @@ pub fn extract(html: &str, base: &Url) -> Extracted {
         ),
     };
 
-    let markdown = to_markdown(&sanitize(&content, base));
+    let content = sanitize(&content, base, remove_base64_images);
+    let markdown = to_markdown(&content);
     let text = strip_markdown(&markdown);
+    let extracted = Extracted {
+        title: page_title(html, base, title),
+        markdown,
+        text,
+    };
+    (extracted, content)
+}
+
+/// First non-empty of the Readability title, `<title>` and `<h1>`, else the host.
+fn page_title(html: &str, base: &Url, readability_title: String) -> String {
     let doc = Document::from(html);
-    let title = [
-        title,
+    [
+        readability_title,
         doc.select("title").text().to_string(),
         doc.select("h1").first().text().to_string(),
     ]
     .iter()
     .map(|t| t.split_whitespace().collect::<Vec<_>>().join(" "))
     .find(|t| !t.is_empty())
-    .unwrap_or_else(|| base.host_str().unwrap_or(base.as_str()).to_owned());
-    Extracted {
-        title,
+    .unwrap_or_else(|| base.host_str().unwrap_or(base.as_str()).to_owned())
+}
+
+/// Clean `html` for API clients: scrub it (see [`scrub`]), drop `exclude_tags`
+/// matches and, when `include_tags` is set, everything that does not match it.
+/// Hostile input is bounded: pages over [`MAX_SHAPE_INPUT_BYTES`] or nested
+/// deeper than [`MAX_SHAPE_DEPTH`], and `include_tags` output over
+/// [`MAX_SHAPE_OUTPUT_BYTES`], give [`ShapeError::TooLarge`].
+pub fn shape_html(html: &str, shape: &Shape) -> Result<String, ShapeError> {
+    let (include, exclude) = matchers(&shape.include_tags, &shape.exclude_tags)?;
+    if html.len() > MAX_SHAPE_INPUT_BYTES {
+        return Err(ShapeError::TooLarge);
+    }
+    // The HTML parser is quadratic in depth, so reject hopeless nesting first.
+    if nests_beyond(html, 16 * MAX_SHAPE_DEPTH) {
+        return Err(ShapeError::TooLarge);
+    }
+    let doc = Document::from(html);
+    if too_deep(&doc) {
+        return Err(ShapeError::TooLarge);
+    }
+    for matcher in &exclude {
+        doc.select_matcher(matcher).remove();
+    }
+    let doc = if include.is_empty() {
+        doc
+    } else {
+        // Document-order walk; a matched node is emitted whole and not entered,
+        // so nested matches are never emitted twice.
+        let mut body = String::new();
+        let mut stack = vec![doc.root()];
+        while let Some(node) = stack.pop() {
+            if include.iter().any(|m| node.is_match(m)) {
+                body.push_str(&node.html());
+                if body.len() > MAX_SHAPE_OUTPUT_BYTES {
+                    return Err(ShapeError::TooLarge);
+                }
+            } else {
+                stack.extend(node.children_it(true));
+            }
+        }
+        Document::from(format!("<html><body>{body}</body></html>"))
+    };
+    scrub(&doc, None, shape.remove_base64_images);
+    Ok(doc.html().to_string())
+}
+
+/// Parse the include and exclude selectors once each, enforcing the caps.
+/// The first selector that is invalid, too long or over the count is reported.
+fn matchers(
+    include: &[String],
+    exclude: &[String],
+) -> Result<(Vec<Matcher>, Vec<Matcher>), ShapeError> {
+    let mut all = include
+        .iter()
+        .chain(exclude)
+        .enumerate()
+        .map(|(i, tag)| {
+            if i >= MAX_SELECTORS || tag.len() > MAX_SELECTOR_BYTES {
+                return Err(ShapeError::BadSelector(tag.clone()));
+            }
+            Matcher::new(tag).map_err(|_| ShapeError::BadSelector(tag.clone()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let exclude = all.split_off(include.len());
+    Ok((all, exclude))
+}
+
+/// Elements that never add nesting: void, or closed implicitly by the parser.
+const FLAT: [&str; 29] = [
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
+    "track", "wbr", "p", "li", "dt", "dd", "tr", "td", "th", "tbody", "thead", "tfoot", "option",
+    "optgroup", "colgroup", "rt", "rp",
+];
+
+/// Linear-time estimate of whether `html` nests tags deeper than `limit`, from
+/// tag text alone, without building a tree. Script and style bodies are skipped.
+/// shortcut: counts unclosed non-void tags as open, so it can over-count on
+/// malformed markup; the limit leaves slack and the parsed tree is checked exactly.
+fn nests_beyond(html: &str, limit: usize) -> bool {
+    let b = html.as_bytes();
+    let (mut depth, mut i) = (0usize, 0usize);
+    while let Some(at) = b[i..].iter().position(|&c| c == b'<') {
+        i += at + 1;
+        let closing = b.get(i) == Some(&b'/');
+        let start = i + usize::from(closing);
+        let len = b[start..]
+            .iter()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .count();
+        let name = &b[start..start + len];
+        let after = start + len;
+        if name.is_empty() || FLAT.iter().any(|t| name.eq_ignore_ascii_case(t.as_bytes())) {
+            continue;
+        }
+        if !closing && (name.eq_ignore_ascii_case(b"script") || name.eq_ignore_ascii_case(b"style"))
+        {
+            let end = [&b"</script"[..], b"</style"].map(|needle| {
+                b[after..]
+                    .windows(needle.len())
+                    .position(|w| w.eq_ignore_ascii_case(needle))
+            });
+            match end.into_iter().flatten().min() {
+                Some(end) => i = after + end,
+                None => return false,
+            }
+            continue;
+        }
+        // Self-closing only if `/>` ends the tag before the next `<`.
+        let tag_end = b[after..].iter().position(|&c| c == b'<' || c == b'>');
+        let self_closing =
+            tag_end.is_some_and(|q| b[after + q] == b'>' && q > 0 && b[after + q - 1] == b'/');
+        if closing {
+            depth = depth.saturating_sub(1);
+        } else if !self_closing {
+            depth += 1;
+            if depth > limit {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether the tree nests deeper than [`MAX_SHAPE_DEPTH`]; iterative, so hostile
+/// nesting cannot overflow the stack.
+fn too_deep(doc: &Document) -> bool {
+    let mut stack = vec![(doc.root(), 0usize)];
+    while let Some((node, depth)) = stack.pop() {
+        if depth > MAX_SHAPE_DEPTH {
+            return true;
+        }
+        stack.extend(node.children_it(false).map(|child| (child, depth + 1)));
+    }
+    false
+}
+
+/// The one scrub for untrusted pages, used by [`sanitize`] and [`shape_html`].
+/// Removes [`DROP`] elements, every `on*` attribute and [`STRIP_ATTRS`], and any
+/// [`URL_ATTRS`] value that, ignoring case, whitespace and control characters
+/// anywhere in it, starts with `javascript:`, `vbscript:` or `data:`. The one
+/// exception is an `<img src>` holding a png, jpeg, gif or webp data URL while
+/// `remove_base64_images` is false. With a `base`, `href` and `src` are also
+/// resolved against it and anything but http(s) and mailto is dropped.
+fn scrub(doc: &Document, base: Option<&Url>, remove_base64_images: bool) {
+    doc.select(DROP).remove();
+    for node in doc.select("*").nodes() {
+        let is_img = node
+            .node_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("img"));
+        for attr in node.attrs() {
+            let name: &str = &attr.name.local;
+            let lower = name.to_ascii_lowercase();
+            if lower.starts_with("on") || STRIP_ATTRS.contains(&lower.as_str()) {
+                node.remove_attr(name);
+            } else if URL_ATTRS.contains(&lower.as_str()) {
+                // Only the scheme matters; bound the work on huge data URLs.
+                let head: String = attr
+                    .value
+                    .chars()
+                    .filter(|c| !c.is_ascii_whitespace() && !c.is_ascii_control())
+                    .take(24)
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+                if is_img && lower == "src" && !remove_base64_images && is_inline_image(&head) {
+                    continue;
+                }
+                if ["javascript:", "vbscript:", "data:"]
+                    .iter()
+                    .any(|scheme| head.starts_with(scheme))
+                {
+                    node.remove_attr(name);
+                } else if let (Some(base), "href" | "src") = (base, lower.as_str()) {
+                    match safe_url(&attr.value, base) {
+                        Some(url) => node.set_attr(name, &url),
+                        None => node.remove_attr(name),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Whether a cleaned, lowercase URL head is a png, jpeg, gif or webp data URL.
+fn is_inline_image(head: &str) -> bool {
+    head.strip_prefix("data:image/").is_some_and(|rest| {
+        ["png", "jpeg", "gif", "webp"].iter().any(|kind| {
+            rest.strip_prefix(kind)
+                .is_some_and(|tail| tail.starts_with([';', ',']))
+        })
+    })
+}
+
+/// Shape `html` and extract it: main content when asked, the whole body
+/// otherwise. `html` of the result is always the cleaned HTML.
+pub fn shaped_extract(html: &str, base: &Url, shape: &Shape) -> Result<ShapedPage, ShapeError> {
+    // shape_html enforces the size and depth caps, so Readability, which is
+    // quadratic in depth, only ever sees bounded input.
+    let shaped = shape_html(html, shape)?;
+    if shape.only_main_content {
+        let (extracted, html) = extract_article(&shaped, base, shape.remove_base64_images);
+        return Ok(ShapedPage { extracted, html });
+    }
+
+    let body = Document::from(shaped.as_str())
+        .select("body")
+        .inner_html()
+        .to_string();
+    let markdown = to_markdown(&body);
+    let text = strip_markdown(&markdown);
+    let extracted = Extracted {
+        title: page_title(&shaped, base, String::new()),
         markdown,
         text,
-    }
+    };
+    Ok(ShapedPage {
+        extracted,
+        html: shaped,
+    })
 }
 
 /// Crawl signals of `html`; relative URLs resolve against `base`.
@@ -79,20 +381,100 @@ pub fn extract(html: &str, base: &Url) -> Extracted {
 pub fn page_signals(html: &str, base: &Url) -> PageSignals {
     let doc = Html::parse_document(html);
     // These static selectors are valid; if one were not, it would yield nothing.
-    let (Ok(anchor), Ok(meta), Ok(link)) = (
+    let (Ok(anchor), Ok(meta), Ok(link), Ok(root), Ok(itemprop), Ok(time), Ok(script)) = (
         Selector::parse("a[href]"),
-        Selector::parse("meta[name=robots]"),
+        Selector::parse("meta"),
         Selector::parse("link[rel][href]"),
+        Selector::parse("html"),
+        Selector::parse(r#"[itemprop="datePublished"]"#),
+        Selector::parse("article time[datetime]"),
+        Selector::parse("script[type]"),
     ) else {
         return PageSignals::default();
     };
 
+    let now = unix_now();
     let mut signals = PageSignals::default();
+    let (
+        mut article_date,
+        mut named_date,
+        mut named_description,
+        mut og_description,
+        mut meta_lang,
+    ) = (None, None, None, None, None);
     for tag in doc.select(&meta) {
-        let content = tag.value().attr("content").unwrap_or_default();
-        signals.noindex |= has_token(content, "noindex");
-        signals.nofollow |= has_token(content, "nofollow");
+        let attr = tag.value();
+        let content = attr.attr("content").unwrap_or_default();
+        let name = attr.attr("name").unwrap_or_default();
+        let property = attr.attr("property").unwrap_or_default();
+        if name.eq_ignore_ascii_case("robots") {
+            signals.noindex |= has_token(content, "noindex");
+            signals.nofollow |= has_token(content, "nofollow");
+        }
+        if property.eq_ignore_ascii_case("article:published_time") {
+            article_date = article_date.or_else(|| parse_published(content, now));
+        }
+        if is_date_name(name) {
+            named_date = named_date.or_else(|| parse_published(content, now));
+        }
+        if name.eq_ignore_ascii_case("description") {
+            named_description = named_description.or_else(|| clean_description(content));
+        } else if property.eq_ignore_ascii_case("og:description") {
+            og_description = og_description.or_else(|| clean_description(content));
+        }
+        if attr
+            .attr("http-equiv")
+            .is_some_and(|value| value.eq_ignore_ascii_case("content-language"))
+        {
+            meta_lang = meta_lang.or_else(|| language(content));
+        }
     }
+
+    // Publication date, first source wins: article meta, named date meta,
+    // microdata, JSON-LD, then the first time element in an article.
+    let mut published = article_date.or(named_date);
+    if published.is_none() {
+        published = doc.select(&itemprop).find_map(|tag| {
+            let attr = tag.value();
+            parse_published(attr.attr("content").or_else(|| attr.attr("datetime"))?, now)
+        });
+    }
+    if published.is_none() {
+        published = doc.select(&script).find_map(|tag| {
+            let attr = tag.value();
+            if !attr
+                .attr("type")
+                .is_some_and(|value| value.eq_ignore_ascii_case("application/ld+json"))
+            {
+                return None;
+            }
+            let json: serde_json::Value =
+                serde_json::from_str(&tag.text().collect::<String>()).ok()?;
+            let date = json
+                .get("datePublished")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| {
+                    json.get("@graph")?
+                        .as_array()?
+                        .iter()
+                        .find_map(|node| node.get("datePublished")?.as_str())
+                });
+            parse_published(date?, now)
+        });
+    }
+    if published.is_none() {
+        published = doc
+            .select(&time)
+            .find_map(|tag| parse_published(tag.value().attr("datetime")?, now));
+    }
+    signals.published_at = published;
+    signals.description = named_description.or(og_description);
+    signals.lang = doc
+        .select(&root)
+        .next()
+        .and_then(|tag| tag.value().attr("lang"))
+        .and_then(language)
+        .or(meta_lang);
 
     let mut seen = HashSet::new();
     for tag in doc.select(&anchor) {
@@ -132,6 +514,51 @@ pub fn page_signals(html: &str, base: &Url) -> PageSignals {
     signals
 }
 
+/// Whether a meta `name` is one of the publication-date names.
+fn is_date_name(name: &str) -> bool {
+    ["date", "pubdate", "publish-date", "dc.date"]
+        .iter()
+        .any(|candidate| name.eq_ignore_ascii_case(candidate))
+}
+
+/// Normalize a language tag: trimmed, lowercase, `_` as `-`; empty is `None`.
+fn language(value: &str) -> Option<String> {
+    let value = value.trim().to_lowercase().replace('_', "-");
+    (!value.is_empty()).then_some(value)
+}
+
+/// Collapse whitespace and cap at 500 chars; empty is `None`.
+fn clean_description(text: &str) -> Option<String> {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text: String = text.chars().take(500).collect();
+    (!text.is_empty()).then_some(text)
+}
+
+/// Parse an RFC 3339, `YYYY-MM-DDTHH:MM:SS` (UTC) or `YYYY-MM-DD` (UTC
+/// midnight) time; `None` when unparseable or more than a day after `now`.
+fn parse_published(value: &str, now: i64) -> Option<i64> {
+    let value = value.trim();
+    let at = if let Ok(time) = DateTime::parse_from_rfc3339(value) {
+        time.timestamp()
+    } else if let Ok(time) = NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S") {
+        time.and_utc().timestamp()
+    } else {
+        NaiveDate::parse_from_str(value, "%Y-%m-%d")
+            .ok()?
+            .and_hms_opt(0, 0, 0)?
+            .and_utc()
+            .timestamp()
+    };
+    (at <= now.saturating_add(86_400)).then_some(at)
+}
+
+/// Current Unix time in seconds; 0 if the system clock is before the epoch.
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs() as i64)
+}
+
 /// Whether a comma- or whitespace-separated token list contains `token`.
 fn has_token(list: &str, token: &str) -> bool {
     list.split(|c: char| c == ',' || c.is_ascii_whitespace())
@@ -144,25 +571,10 @@ fn resolved(href: &str, base: &Url) -> Option<Url> {
     canonicalize(url.as_str()).ok()
 }
 
-/// Remove active content, drop event handlers and unsafe URLs, absolutize links.
-fn sanitize(content: &str, base: &Url) -> String {
+/// Scrub active content and unsafe URLs, absolutize links.
+fn sanitize(content: &str, base: &Url, remove_base64_images: bool) -> String {
     let doc = Document::from(content);
-    doc.select(DROP).remove();
-    for node in doc.select("*").nodes() {
-        for attr in node.attrs() {
-            let name: &str = &attr.name.local;
-            if name.starts_with("on") {
-                node.remove_attr(name);
-            } else if matches!(name, "href" | "src") {
-                match safe_url(&attr.value, base) {
-                    Some(url) => node.set_attr(name, &url),
-                    None => node.remove_attr(name),
-                }
-            } else if matches!(name, "srcset" | "style" | "formaction" | "action") {
-                node.remove_attr(name);
-            }
-        }
-    }
+    scrub(&doc, Some(base), remove_base64_images);
     doc.select("body").inner_html().to_string()
 }
 
@@ -180,7 +592,7 @@ fn to_markdown(html: &str) -> String {
 /// Plain text of the Markdown that [`to_markdown`] produces: no heading,
 /// emphasis, list or quote markers, no code fences, and links keep only their
 /// label.
-fn strip_markdown(md: &str) -> String {
+pub fn strip_markdown(md: &str) -> String {
     let mut out = Vec::new();
     let mut in_fence = false;
     for line in md.lines() {

@@ -241,6 +241,18 @@ pub fn apply_ranking(
     now: i64,
     limit: usize,
 ) -> Vec<SearchResult> {
+    apply_ranking_boosted(results, prefs, now, limit, &|_| 1.0)
+}
+
+/// [`apply_ranking`] with an extra per-result multiplier (search filter boosts), clamped to
+/// the topic range.
+pub fn apply_ranking_boosted(
+    results: Vec<SearchResult>,
+    prefs: &Prefs,
+    now: i64,
+    limit: usize,
+    boost: &dyn Fn(&SearchResult) -> f64,
+) -> Vec<SearchResult> {
     let mut scored = Vec::with_capacity(results.len());
     for (index, result) in results.into_iter().enumerate() {
         if prefs.is_blocked(host_of(&result)) {
@@ -250,7 +262,8 @@ pub fn apply_ranking(
         let score = 1.0 / (RRF_K + index as f64 + 1.0)
             * prefs.domain_multiplier(host_of(&result))
             * prefs.topic_multiplier(&text)
-            * freshness(result.fetched_at, now);
+            * freshness(result.fetched_at, now)
+            * boost(&result).clamp(0.25, 4.0);
         scored.push((score, result));
     }
 
@@ -305,6 +318,7 @@ mod tests {
             snippet: format!("{title} snippet"),
             origin: Origin::Local,
             fetched_at: None,
+            published_at: None,
         }
     }
 

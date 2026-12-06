@@ -321,7 +321,7 @@ fn engine_error(error: EngineError) -> anyhow::Error {
 
 /// Untrusted multi-line text for the terminal: control characters other than newline and tab
 /// (escape sequences, bells) become spaces.
-fn clean_block(text: &str) -> String {
+pub(crate) fn clean_block(text: &str) -> String {
     text.chars()
         .map(|c| {
             if c.is_control() && c != '\n' && c != '\t' {

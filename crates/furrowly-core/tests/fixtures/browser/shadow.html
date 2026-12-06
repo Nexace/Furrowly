@@ -1,0 +1,29 @@
+<!doctype html>
+<html><head><title>start</title></head>
+<body>
+<div id="notes" contenteditable aria-label="Notes"></div>
+<pw-box id="box"></pw-box>
+<open-box id="open"></open-box>
+<input id="q" aria-label="Search">
+<script>
+  // Closed shadow roots with delegated focus hide a password field behind an
+  // innocent-looking host: document.activeElement reports only the host.
+  const pw = '<input type="password" style="width:200px;height:24px">';
+  document.getElementById('notes').attachShadow({ mode: 'closed', delegatesFocus: true }).innerHTML = pw;
+  customElements.define('pw-box', class extends HTMLElement {
+    constructor() { super(); this.attachShadow({ mode: 'closed', delegatesFocus: true }).innerHTML = pw; }
+  });
+  customElements.define('open-box', class extends HTMLElement {
+    constructor() { super(); this.attachShadow({ mode: 'open', delegatesFocus: true }).innerHTML = pw; }
+  });
+  const hidden = document.createElement('span');
+  document.body.append(hidden);
+  hidden.attachShadow({ mode: 'closed', delegatesFocus: true }).innerHTML = pw;
+  document.getElementById('q').addEventListener('focus', () => hidden.focus());
+  let keys = 0, inputs = 0;
+  window.addEventListener('keydown', () => keys++, true);
+  window.addEventListener('beforeinput', () => inputs++, true);
+  window.addEventListener('input', () => inputs++, true);
+  setInterval(() => { document.title = 'keys=' + keys + ' inputs=' + inputs; }, 50);
+</script>
+</body></html>

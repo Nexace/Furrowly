@@ -28,6 +28,9 @@ pub struct SearchResult {
     pub snippet: String,
     pub origin: Origin,
     pub fetched_at: Option<i64>,
+    /// Publication time (Unix seconds) when the page or provider says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<i64>,
 }
 
 /// Fuses the two ranked lists by reciprocal rank, one result per canonical URL,
@@ -52,6 +55,7 @@ pub fn rrf_merge(
             snippet: hit.snippet.clone(),
             origin: Origin::Local,
             fetched_at: Some(hit.fetched_at),
+            published_at: hit.published_at,
         };
         match slots.entry(url) {
             Entry::Occupied(entry) => {
@@ -74,6 +78,7 @@ pub fn rrf_merge(
             snippet: hit.snippet.clone(),
             origin: Origin::Live { provider },
             fetched_at: None,
+            published_at: hit.published,
         };
         match slots.entry(url) {
             Entry::Occupied(entry) => {
@@ -116,6 +121,8 @@ mod tests {
             snippet: format!("{title} local snippet"),
             fetched_at: 1_000,
             score: 1.0,
+            published_at: None,
+            lang: None,
         }
     }
 
@@ -124,6 +131,7 @@ mod tests {
             url: Url::parse(url).unwrap(),
             title: title.to_owned(),
             snippet: format!("{title} live snippet"),
+            published: None,
         }
     }
 

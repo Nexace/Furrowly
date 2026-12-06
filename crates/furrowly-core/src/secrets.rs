@@ -1,4 +1,5 @@
-//! API tokens (Raindrop, GitHub) kept in `<config_dir>/credentials.toml`.
+//! API tokens (Raindrop, GitHub, the local API, the LLM provider) kept in
+//! `<config_dir>/credentials.toml`.
 //!
 //! Tokens never reach logs, error messages, `Debug` output, the database or
 //! argv. On Unix the file is created owner-only (0600) and loading refuses a
@@ -20,6 +21,8 @@ const FILE_NAME: &str = "credentials.toml";
 pub enum SecretKey {
     Raindrop,
     Github,
+    ApiToken,
+    LlmApiKey,
 }
 
 impl SecretKey {
@@ -27,6 +30,8 @@ impl SecretKey {
         match self {
             SecretKey::Raindrop => "FURROWLY_RAINDROP_TOKEN",
             SecretKey::Github => "FURROWLY_GITHUB_TOKEN",
+            SecretKey::ApiToken => "FURROWLY_API_TOKEN",
+            SecretKey::LlmApiKey => "FURROWLY_LLM_API_KEY",
         }
     }
 }
@@ -42,6 +47,10 @@ pub struct Secrets {
     pub raindrop_token: Option<String>,
     #[serde(default)]
     pub github_token: Option<String>,
+    #[serde(default)]
+    pub api_token: Option<String>,
+    #[serde(default)]
+    pub llm_api_key: Option<String>,
 }
 
 /// On-disk form, used only by `save_secret`.
@@ -51,6 +60,10 @@ struct FileRepr<'a> {
     raindrop_token: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     github_token: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    api_token: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    llm_api_key: Option<&'a str>,
 }
 
 /// Trims; blank means unset; control characters (newline, NUL, ...) are an error.
@@ -82,6 +95,8 @@ impl fmt::Debug for Secrets {
                 "github_token",
                 &format_args!("{}", show(&self.github_token)),
             )
+            .field("api_token", &format_args!("{}", show(&self.api_token)))
+            .field("llm_api_key", &format_args!("{}", show(&self.llm_api_key)))
             .finish()
     }
 }
@@ -91,6 +106,8 @@ impl Secrets {
         match key {
             SecretKey::Raindrop => &mut self.raindrop_token,
             SecretKey::Github => &mut self.github_token,
+            SecretKey::ApiToken => &mut self.api_token,
+            SecretKey::LlmApiKey => &mut self.llm_api_key,
         }
     }
 
@@ -98,6 +115,8 @@ impl Secrets {
         for (name, t) in [
             ("raindrop_token", &mut self.raindrop_token),
             ("github_token", &mut self.github_token),
+            ("api_token", &mut self.api_token),
+            ("llm_api_key", &mut self.llm_api_key),
         ] {
             if let Some(v) = t.take() {
                 *t = clean(name, &v)?;
@@ -145,7 +164,12 @@ pub fn load_secrets_with(
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Secrets, SecretsError> {
     let mut secrets = read_file(path)?;
-    for key in [SecretKey::Raindrop, SecretKey::Github] {
+    for key in [
+        SecretKey::Raindrop,
+        SecretKey::Github,
+        SecretKey::ApiToken,
+        SecretKey::LlmApiKey,
+    ] {
         if let Some(v) = env(key.env_name())
             .map(|v| clean(key.env_name(), &v))
             .transpose()?
@@ -220,6 +244,8 @@ pub fn save_secret(path: &Path, key: SecretKey, value: &str) -> Result<(), Secre
     let text = toml::to_string(&FileRepr {
         raindrop_token: secrets.raindrop_token.as_deref(),
         github_token: secrets.github_token.as_deref(),
+        api_token: secrets.api_token.as_deref(),
+        llm_api_key: secrets.llm_api_key.as_deref(),
     })
     .map_err(|_| SecretsError::Parse("cannot serialize".into()))?;
 
@@ -273,6 +299,8 @@ mod tests {
         Secrets {
             raindrop_token: Some(tok.into()),
             github_token: Some(tok.into()),
+            api_token: Some(tok.into()),
+            llm_api_key: Some(tok.into()),
         }
     }
 
@@ -457,6 +485,37 @@ mod tests {
             load_secrets_with(&secrets_path(&tmp.path().join("none")), &env),
             Err(SecretsError::InvalidToken("FURROWLY_RAINDROP_TOKEN"))
         ));
+    }
+
+    #[test]
+    fn api_token_round_trips_and_is_redacted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = secrets_path(tmp.path());
+        save_secret(&path, SecretKey::ApiToken, "api_tok_123").unwrap();
+        save_secret(&path, SecretKey::LlmApiKey, "llm_key_456").unwrap();
+        let s = load_secrets_with(&path, &no_env).unwrap();
+        assert_eq!(s.api_token.as_deref(), Some("api_tok_123"));
+        assert_eq!(s.llm_api_key.as_deref(), Some("llm_key_456"));
+        let dbg = format!("{s:?}");
+        assert!(dbg.contains("api_token: Some(<redacted>)"), "{dbg}");
+        assert!(!dbg.contains("api_tok_123"), "{dbg}");
+        assert!(!dbg.contains("llm_key_456"), "{dbg}");
+    }
+
+    #[test]
+    fn env_overrides_api_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = secrets_path(tmp.path());
+        save_secret(&path, SecretKey::ApiToken, "from_file").unwrap();
+        save_secret(&path, SecretKey::LlmApiKey, "llm_file").unwrap();
+        let env = |name: &str| match name {
+            "FURROWLY_API_TOKEN" => Some("from_env".to_string()),
+            "FURROWLY_LLM_API_KEY" => Some(String::new()), // empty = unset
+            _ => None,
+        };
+        let s = load_secrets_with(&path, &env).unwrap();
+        assert_eq!(s.api_token.as_deref(), Some("from_env"));
+        assert_eq!(s.llm_api_key.as_deref(), Some("llm_file"));
     }
 
     #[cfg(unix)]

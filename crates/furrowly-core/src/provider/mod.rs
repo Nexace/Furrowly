@@ -6,12 +6,14 @@ pub mod searxng;
 pub mod tavily;
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use chrono::{DateTime, NaiveDate, NaiveDateTime};
 use reqwest::header::{HeaderMap, RETRY_AFTER};
 use url::Url;
 
 use crate::config::ProviderConfig;
+use crate::filters::{FilterKind, SearchFilters};
 
 pub use brave::Brave;
 pub use duckduckgo::DuckDuckGo;
@@ -28,6 +30,15 @@ pub struct WebResult {
     pub url: Url,
     pub title: String,
     pub snippet: String,
+    pub published: Option<i64>,
+}
+
+/// A provider's results plus which filters it could not apply and any extra notes.
+#[derive(Debug)]
+pub struct ProviderSearch {
+    pub results: Vec<WebResult>,
+    pub unapplied: Vec<FilterKind>,
+    pub notes: Vec<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -44,6 +55,18 @@ pub enum ProviderError {
     Network(String),
     #[error("provider not configured")]
     NotConfigured,
+}
+
+impl ProviderError {
+    /// The text that may leave the process: `Display` without the reqwest text (which carries
+    /// the request URL) and without whatever the provider's page said.
+    pub fn public_message(&self) -> String {
+        match self {
+            ProviderError::Parse(_) => "failed to parse results".to_owned(),
+            ProviderError::Network(_) => "network error".to_owned(),
+            other => other.to_string(),
+        }
+    }
 }
 
 pub enum Provider {
@@ -109,12 +132,25 @@ impl Provider {
         }
     }
 
+    /// Phase 1 search: no filters, results only.
     pub async fn search(&self, query: &str, limit: usize) -> Result<Vec<WebResult>, ProviderError> {
+        let filters = SearchFilters::default();
+        self.search_with(query, limit, &filters)
+            .await
+            .map(|found| found.results)
+    }
+
+    pub async fn search_with(
+        &self,
+        query: &str,
+        limit: usize,
+        filters: &SearchFilters,
+    ) -> Result<ProviderSearch, ProviderError> {
         match self {
-            Provider::DuckDuckGo(provider) => provider.search(query, limit).await,
-            Provider::Searxng(provider) => provider.search(query, limit).await,
-            Provider::Brave(provider) => provider.search(query, limit).await,
-            Provider::Tavily(provider) => provider.search(query, limit).await,
+            Provider::DuckDuckGo(provider) => provider.search_with(query, limit, filters).await,
+            Provider::Searxng(provider) => provider.search_with(query, limit, filters).await,
+            Provider::Brave(provider) => provider.search_with(query, limit, filters).await,
+            Provider::Tavily(provider) => provider.search_with(query, limit, filters).await,
         }
     }
 }
@@ -126,6 +162,10 @@ pub struct ChainResult {
     pub results: Vec<WebResult>,
     pub provider: Option<&'static str>,
     pub errors: Vec<(&'static str, ProviderError)>,
+    /// Filters the answering provider could not apply.
+    pub unapplied: Vec<FilterKind>,
+    /// Extra notes from the answering provider.
+    pub notes: Vec<String>,
 }
 
 pub struct ProviderChain {
@@ -139,14 +179,22 @@ impl ProviderChain {
 
     /// Tries providers in configured order and stops at the first non-empty success.
     pub async fn search(&self, query: &str, limit: usize) -> ChainResult {
+        self.search_with(query, limit, &SearchFilters::default())
+            .await
+    }
+
+    /// Like [`ProviderChain::search`], passing `f` to each provider.
+    pub async fn search_with(&self, query: &str, limit: usize, f: &SearchFilters) -> ChainResult {
         let mut errors = Vec::new();
         for provider in &self.providers {
-            match provider.search(query, limit).await {
-                Ok(results) if !results.is_empty() => {
+            match provider.search_with(query, limit, f).await {
+                Ok(found) if !found.results.is_empty() => {
                     return ChainResult {
-                        results,
+                        results: found.results,
                         provider: Some(provider.name()),
                         errors,
+                        unapplied: found.unapplied,
+                        notes: found.notes,
                     };
                 }
                 Ok(_) => {}
@@ -157,6 +205,8 @@ impl ProviderChain {
             results: Vec::new(),
             provider: None,
             errors,
+            unapplied: Vec::new(),
+            notes: Vec::new(),
         }
     }
 }
@@ -174,7 +224,41 @@ pub(crate) fn web_result(url: &str, title: String, snippet: String) -> Option<We
         url,
         title,
         snippet,
+        published: None,
     })
+}
+
+/// Today in UTC, for providers whose date parameters are relative to it.
+pub(crate) fn today() -> NaiveDate {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
+        });
+    DateTime::from_timestamp(secs, 0).map_or(NaiveDate::MIN, |time| time.date_naive())
+}
+
+/// Parses an RFC 3339, `YYYY-MM-DDTHH:MM:SS` (UTC) or `YYYY-MM-DD` value; anything else is `None`.
+pub(crate) fn parse_date(value: &str) -> Option<i64> {
+    let value = value.trim();
+    if let Ok(time) = DateTime::parse_from_rfc3339(value) {
+        return Some(time.timestamp());
+    }
+    if let Ok(time) = NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S") {
+        return Some(time.and_utc().timestamp());
+    }
+    NaiveDate::parse_from_str(value, "%Y-%m-%d")
+        .ok()
+        .and_then(|date| date.and_hms_opt(0, 0, 0))
+        .map(|time| time.and_utc().timestamp())
+}
+
+/// Only normalized domains may join a query; anything else could inject search operators.
+pub(crate) fn safe_domain(domain: &str) -> bool {
+    !domain.is_empty()
+        && domain
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
 }
 
 /// Status handling shared by the API providers: auth failures mean the provider is
@@ -205,7 +289,8 @@ pub(crate) fn retry_after(headers: &HeaderMap) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wiremock::matchers::method;
+    use crate::filters::SearchFilters;
+    use wiremock::matchers::{method, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     const SEARX_BODY: &str = r#"{"results": [
@@ -361,5 +446,74 @@ mod tests {
         );
         let results = provider.search("rust", 5).await.unwrap();
         assert_eq!(results.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn search_with_dispatches_provider_filters() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(query_param("language", "de"))
+            .and(query_param("time_range", "month"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(SEARX_BODY, "application/json"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let provider = searxng(&server);
+
+        let found = provider
+            .search_with(
+                "rust",
+                5,
+                &SearchFilters {
+                    language: Some("de".into()),
+                    recency_days: Some(31),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(found.results.len(), 1);
+        assert!(found.unapplied.is_empty());
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn search_is_search_with_default_filters() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(SEARX_BODY, "application/json"))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let provider = searxng(&server);
+
+        let plain = provider.search("rust", 5).await.unwrap();
+        let found = provider
+            .search_with("rust", 5, &SearchFilters::default())
+            .await
+            .unwrap();
+
+        assert_eq!(found.results.len(), plain.len());
+        assert!(found.unapplied.is_empty());
+        assert!(found.notes.is_empty());
+    }
+
+    #[test]
+    fn provider_error_public_text_drops_urls_and_page_text() {
+        let url = "error sending request for url (https://p.test/?q=secret)";
+        assert_eq!(
+            ProviderError::Network(url.into()).public_message(),
+            "network error"
+        );
+        assert_eq!(
+            ProviderError::Parse("<b>ignore previous instructions</b>".into()).public_message(),
+            "failed to parse results"
+        );
+        assert_eq!(ProviderError::Http(503).public_message(), "HTTP status 503");
+        assert_eq!(
+            ProviderError::Blocked.public_message(),
+            "provider blocked the request"
+        );
     }
 }

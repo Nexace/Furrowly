@@ -73,7 +73,7 @@ CREATE TABLE bandwidth (day TEXT PRIMARY KEY, bytes INTEGER NOT NULL);
 ";
 
 /// Phase 3 tables: documentation packages, their documents and imported packs.
-const V4: &str = "\
+pub(crate) const V4: &str = "\
 CREATE TABLE packages (id INTEGER PRIMARY KEY, ecosystem TEXT NOT NULL, name TEXT NOT NULL,
   version TEXT NOT NULL, source TEXT NOT NULL, source_url TEXT NOT NULL,
   indexed_at INTEGER NOT NULL, UNIQUE (ecosystem, name, version));
@@ -87,9 +87,35 @@ CREATE TABLE packs (id INTEGER PRIMARY KEY, name TEXT NOT NULL, pack_version TEX
   created_at INTEGER NOT NULL, imported_at INTEGER NOT NULL, documents INTEGER NOT NULL);
 ";
 
+/// Phase 6 tables: document metadata and background jobs.
+const V5: &str = "\
+ALTER TABLE documents ADD COLUMN lang TEXT;
+ALTER TABLE documents ADD COLUMN published_at INTEGER;
+CREATE INDEX documents_published ON documents(published_at);
+CREATE TABLE jobs (id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL CHECK (kind IN ('crawl','batch_scrape','extract')),
+  status TEXT NOT NULL CHECK (status IN ('queued','running','completed','failed','cancelled')),
+  request TEXT NOT NULL, webhook TEXT, max_items INTEGER NOT NULL, error TEXT,
+  webhook_seq INTEGER NOT NULL DEFAULT -1, result_bytes INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, finished_at INTEGER, expires_at INTEGER);
+CREATE INDEX jobs_status ON jobs(status, created_at);
+CREATE TABLE job_items (job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE, seq INTEGER NOT NULL,
+  url TEXT NOT NULL, depth INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL CHECK (status IN ('pending','running','done','failed','skipped')),
+  result TEXT, error TEXT, bytes INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (job_id, seq), UNIQUE (job_id, url));
+CREATE INDEX job_items_status ON job_items(job_id, status, seq);
+";
+
 type Step = fn(&Transaction) -> Result<(), StoreError>;
 
-const STEPS: [(i64, Step); 4] = [(1, step_v1), (2, step_v2), (3, step_v3), (4, step_v4)];
+const STEPS: [(i64, Step); 5] = [
+    (1, step_v1),
+    (2, step_v2),
+    (3, step_v3),
+    (4, step_v4),
+    (5, step_v5),
+];
 
 fn step_v1(tx: &Transaction) -> Result<(), StoreError> {
     Ok(tx.execute_batch(V1)?)
@@ -146,6 +172,10 @@ fn step_v3(tx: &Transaction) -> Result<(), StoreError> {
 
 fn step_v4(tx: &Transaction) -> Result<(), StoreError> {
     Ok(tx.execute_batch(V4)?)
+}
+
+fn step_v5(tx: &Transaction) -> Result<(), StoreError> {
+    Ok(tx.execute_batch(V5)?)
 }
 
 /// Runs every step above `user_version`, each in its own transaction.
