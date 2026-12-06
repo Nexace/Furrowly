@@ -14,7 +14,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf};
 use tokio::process::Command;
-use tokio::sync::{Mutex, Semaphore, oneshot};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
@@ -25,11 +25,14 @@ use crate::proto::{API_VERSIONS, HelloParams, HelloResult, Response, RpcError, c
 use crate::session::MAX_INFLIGHT;
 use crate::transport::{ConnectError, Endpoint, FRAME_TIMEOUT, connect, connect_to};
 
-/// How long one call may take, queueing and connecting included, unless overridden.
+/// How long one call may take end to end (waiting for the connection, connecting, starting
+/// the core, `hello`, queueing for a slot and the answer), unless overridden.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 /// After starting the core, how long to keep trying to connect, and how often.
 const AUTOSTART_WAIT: Duration = Duration::from_secs(3);
 const AUTOSTART_RETRY: Duration = Duration::from_millis(500);
+/// Longest `RpcError::message` the client hands on.
+const MAX_RPC_MESSAGE: usize = 512;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClientError {
@@ -54,7 +57,12 @@ impl fmt::Display for ClientError {
                 f.write_str("the furrowly core speaks no compatible API version")
             }
             ClientError::Rpc(e) => {
-                write!(f, "the core reported an error ({}): {}", e.code, e.message)
+                let message: String = e
+                    .message
+                    .chars()
+                    .map(|c| if c.is_control() { ' ' } else { c })
+                    .collect();
+                write!(f, "the core reported an error ({}): {message}", e.code)
             }
             ClientError::Timeout => f.write_str("the furrowly core did not answer in time"),
             ClientError::Protocol(what) => write!(f, "protocol error: {what}"),
@@ -83,8 +91,16 @@ struct Shared {
 
 #[derive(Default)]
 struct State {
-    pending: HashMap<u64, oneshot::Sender<Result<Response, ClientError>>>,
+    pending: HashMap<u64, Waiter>,
     closed: Option<ClientError>,
+}
+
+/// A request the core has not answered. It holds one of the connection's in-flight slots
+/// until the answer arrives or the connection ends, even if the call itself timed out or
+/// was dropped (`tx` is then `None`): the core still counts that request as running.
+struct Waiter {
+    tx: Option<oneshot::Sender<Result<Response, ClientError>>>,
+    _slot: OwnedSemaphorePermit,
 }
 
 impl Shared {
@@ -95,24 +111,34 @@ impl Shared {
     fn register(
         &self,
         id: u64,
+        slot: OwnedSemaphorePermit,
     ) -> Result<oneshot::Receiver<Result<Response, ClientError>>, ClientError> {
         let mut state = self.lock();
         if let Some(err) = &state.closed {
             return Err(err.clone());
         }
         let (tx, rx) = oneshot::channel();
-        state.pending.insert(id, tx);
+        state.pending.insert(
+            id,
+            Waiter {
+                tx: Some(tx),
+                _slot: slot,
+            },
+        );
         Ok(rx)
     }
 
-    fn forget(&self, id: u64) {
-        self.lock().pending.remove(&id);
+    /// The call stopped waiting: nobody takes the answer, but the slot stays taken.
+    fn abandon(&self, id: u64) {
+        if let Some(waiter) = self.lock().pending.get_mut(&id) {
+            waiter.tx = None;
+        }
     }
 
-    /// A response for an id nobody waits for (a call that timed out) is dropped.
+    /// An answer for an id nobody waits for is dropped.
     fn deliver(&self, response: Response) {
-        let sender = self.lock().pending.remove(&response.id);
-        if let Some(tx) = sender {
+        let waiter = self.lock().pending.remove(&response.id);
+        if let Some(tx) = waiter.and_then(|w| w.tx) {
             let _ = tx.send(Ok(response));
         }
     }
@@ -124,7 +150,7 @@ impl Shared {
             let err = state.closed.get_or_insert(err).clone();
             (err, std::mem::take(&mut state.pending))
         };
-        for tx in waiting.into_values() {
+        for tx in waiting.into_values().filter_map(|w| w.tx) {
             let _ = tx.send(Err(err.clone()));
         }
     }
@@ -150,13 +176,19 @@ async fn read_loop(mut rd: ReadHalf<BoxStream>, shared: Arc<Shared>) {
     shared.close(err);
 }
 
-/// Forgets a call's pending entry when the call ends, however it ends.
-struct Forget<'a>(&'a Shared, u64);
+/// Releases a call's claim on its pending entry when the call ends, however it ends.
+struct Abandon<'a>(&'a Shared, u64);
 
-impl Drop for Forget<'_> {
+impl Drop for Abandon<'_> {
     fn drop(&mut self) {
-        self.0.forget(self.1);
+        self.0.abandon(self.1);
     }
+}
+
+/// Why an exchange failed, and whether any byte of the request may have reached the core.
+struct Failed {
+    err: ClientError,
+    sent: bool,
 }
 
 /// Kills the connection unless disarmed: a write cut short leaves a half frame behind.
@@ -176,7 +208,7 @@ struct Conn {
     /// Id 0 is the core's own for errors it cannot tie to a request.
     next_id: AtomicU64,
     /// The core refuses more than this many requests in flight on one connection.
-    slots: Semaphore,
+    slots: Arc<Semaphore>,
     reader: AbortHandle,
 }
 
@@ -200,41 +232,59 @@ impl Conn {
     ) -> Result<Value, ClientError> {
         tokio::time::timeout(timeout, self.exchange(method, params))
             .await
-            .unwrap_or(Err(ClientError::Timeout))
+            .unwrap_or(Err(Failed {
+                err: ClientError::Timeout,
+                sent: true,
+            }))
+            .map_err(|f| f.err)
     }
 
-    async fn exchange(&self, method: &str, params: Value) -> Result<Value, ClientError> {
-        let _slot = self
+    async fn exchange(&self, method: &str, params: Value) -> Result<Value, Failed> {
+        let unsent = |err| Failed { err, sent: false };
+        let slot = self
             .slots
-            .acquire()
+            .clone()
+            .acquire_owned()
             .await
-            .map_err(|_| ClientError::Unavailable)?;
+            .map_err(|_| unsent(ClientError::Unavailable))?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let frame = serde_json::to_vec(&json!({
             "jsonrpc": "2.0", "id": id, "method": method, "params": params,
         }))
-        .map_err(|_| protocol("request cannot be encoded"))?;
+        .map_err(|_| unsent(protocol("request cannot be encoded")))?;
         if frame.len() > MAX_REQUEST_FRAME {
-            return Err(protocol("request too large"));
+            return Err(unsent(protocol("request too large")));
         }
-        let rx = self.shared.register(id)?;
-        let _forget = Forget(&self.shared, id);
+        let rx = self.shared.register(id, slot).map_err(unsent)?;
+        let _abandon = Abandon(&self.shared, id);
         {
             let mut writer = self.writer.lock().await;
             if self.shared.closed() {
-                return Err(ClientError::Unavailable);
+                return Err(unsent(ClientError::Unavailable));
             }
             let mut guard = KillOnDrop(Some(self));
             write_frame(&mut *writer, &frame)
                 .await
-                .map_err(|_| ClientError::Unavailable)?;
+                .map_err(|_| Failed {
+                    err: ClientError::Unavailable,
+                    sent: true,
+                })?;
             guard.0 = None;
         }
+        let sent = |err| Failed { err, sent: true };
         match rx.await {
-            Ok(Ok(Response { error: Some(e), .. })) => Err(ClientError::Rpc(e)),
+            Ok(Ok(Response {
+                error: Some(mut e), ..
+            })) => {
+                // The core's messages are short and already clean; this bounds a bad one.
+                if let Some((end, _)) = e.message.char_indices().nth(MAX_RPC_MESSAGE) {
+                    e.message.truncate(end);
+                }
+                Err(sent(ClientError::Rpc(e)))
+            }
             Ok(Ok(Response { result, .. })) => Ok(result.unwrap_or(Value::Null)),
-            Ok(Err(e)) => Err(e),
-            Err(_) => Err(ClientError::Unavailable),
+            Ok(Err(e)) => Err(sent(e)),
+            Err(_) => Err(sent(ClientError::Unavailable)),
         }
     }
 }
@@ -256,7 +306,7 @@ impl Live {
             writer: Mutex::new(wr),
             shared,
             next_id: AtomicU64::new(1),
-            slots: Semaphore::new(MAX_INFLIGHT),
+            slots: Arc::new(Semaphore::new(MAX_INFLIGHT)),
             reader,
         });
         let hello = HelloParams {
@@ -373,13 +423,31 @@ impl Client {
     }
 
     pub async fn call_value(&self, method: &str, params: Value) -> Result<Value, ClientError> {
-        let live = self.live().await?;
-        live.conn.request(method, params, self.timeout).await
+        let attempts = async {
+            // A connection found dead before anything was written is replaced once, at once.
+            for retry in [true, false] {
+                let live = self.live().await?;
+                match live.conn.exchange(method, params.clone()).await {
+                    Err(Failed {
+                        err: ClientError::Unavailable,
+                        sent: false,
+                    }) if retry => {}
+                    other => return other.map_err(|f| f.err),
+                }
+            }
+            Err(ClientError::Unavailable)
+        };
+        tokio::time::timeout(self.timeout, attempts)
+            .await
+            .unwrap_or(Err(ClientError::Timeout))
     }
 
     /// The methods the core offered in its `hello` answer.
     pub async fn capabilities(&self) -> Result<Vec<String>, ClientError> {
-        Ok(self.live().await?.capabilities.to_vec())
+        let live = tokio::time::timeout(self.timeout, self.live())
+            .await
+            .unwrap_or(Err(ClientError::Timeout))?;
+        Ok(live.capabilities.to_vec())
     }
 
     /// The open connection, made if there is none. One caller at a time makes it, so a
@@ -567,9 +635,183 @@ mod tests {
         let err = c.call_value("a", json!({})).await.unwrap_err();
         assert_eq!(err, ClientError::Timeout);
         let live = c.link.live.lock().await.clone().unwrap();
-        assert!(live.conn.shared.lock().pending.is_empty());
+        // The core is still running the first request, so it keeps its slot, answerless.
+        assert_eq!(live.conn.shared.lock().pending.len(), 1);
+        assert!(live.conn.shared.lock().pending[&2].tx.is_none());
         assert_eq!(c.call_value("b", json!({})).await.unwrap(), json!("ok"));
+        // Its late answer arrived and released the entry.
         assert!(live.conn.shared.lock().pending.is_empty());
+    }
+
+    /// A server end handed out by `scripted`, for tests that play the core by hand.
+    fn manual() -> (
+        Client,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::sync::mpsc::UnboundedReceiver<DuplexStream>,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (c, count) = scripted(Arc::new(move |_, s| {
+            let _ = tx.send(s);
+        }));
+        (c, count, rx)
+    }
+
+    #[tokio::test]
+    async fn dropped_call_keeps_its_slot_until_the_answer() {
+        let (c, _, mut rx) = manual();
+        let c = c.with_timeout(Duration::from_secs(10));
+        let call = tokio::spawn({
+            let c = c.clone();
+            async move { c.call_value("a", json!({})).await }
+        });
+        let mut s = rx.recv().await.unwrap();
+        greet(&mut s).await;
+        let req = recv(&mut s).await;
+        call.abort();
+        let _ = call.await;
+        let live = c.link.live.lock().await.clone().unwrap();
+        assert!(live.conn.shared.lock().pending[&2].tx.is_none());
+        assert_eq!(live.conn.slots.available_permits(), MAX_INFLIGHT - 1);
+        send(
+            &mut s,
+            json!({"jsonrpc": "2.0", "id": req["id"], "result": 1}),
+        )
+        .await;
+        while !live.conn.shared.lock().pending.is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(live.conn.slots.available_permits(), MAX_INFLIGHT);
+    }
+
+    #[tokio::test]
+    async fn timed_out_calls_keep_their_slots_so_the_ninth_queues() {
+        let (c, _, mut rx) = manual();
+        let c = c.with_timeout(Duration::from_millis(100));
+        let calls: Vec<_> = (0..MAX_INFLIGHT)
+            .map(|_| {
+                let c = c.clone();
+                tokio::spawn(async move { c.call_value("stall", json!({})).await })
+            })
+            .collect();
+        let mut s = rx.recv().await.unwrap();
+        greet(&mut s).await;
+        let mut ids = Vec::new();
+        for _ in 0..MAX_INFLIGHT {
+            ids.push(recv(&mut s).await["id"].clone());
+        }
+        for call in calls {
+            assert_eq!(call.await.unwrap().unwrap_err(), ClientError::Timeout);
+        }
+        // All eight slots are still the core's: the ninth waits for one, never reaches the
+        // wire (so the core cannot answer BUSY) and times out while queued.
+        let err = c.call_value("ninth", json!({})).await.unwrap_err();
+        assert_eq!(err, ClientError::Timeout);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), recv(&mut s))
+                .await
+                .is_err(),
+            "the ninth request was sent"
+        );
+        // A slot frees when the core answers one of the stalled requests.
+        send(&mut s, json!({"jsonrpc": "2.0", "id": ids[0], "result": 0})).await;
+        let tenth = tokio::spawn({
+            let c = c.clone();
+            async move { c.call_value("tenth", json!({})).await }
+        });
+        let req = recv(&mut s).await;
+        assert_eq!(req["method"], "tenth");
+        send(
+            &mut s,
+            json!({"jsonrpc": "2.0", "id": req["id"], "result": "ok"}),
+        )
+        .await;
+        assert_eq!(tenth.await.unwrap().unwrap(), json!("ok"));
+    }
+
+    #[tokio::test]
+    async fn a_core_that_never_answers_hello_times_out_every_caller_together() {
+        let (c, _) = scripted(Arc::new(|_, mut s| {
+            tokio::spawn(async move {
+                recv(&mut s).await;
+                std::future::pending::<()>().await;
+            });
+        }));
+        let c = c.with_timeout(Duration::from_millis(200));
+        let start = std::time::Instant::now();
+        let calls: Vec<_> = (0..3)
+            .map(|_| {
+                let c = c.clone();
+                tokio::spawn(async move { c.call_value("echo", json!({})).await })
+            })
+            .collect();
+        for call in calls {
+            assert_eq!(call.await.unwrap().unwrap_err(), ClientError::Timeout);
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_first_calls_share_one_connection() {
+        let (c, count) = scripted(Arc::new(|_, mut s| {
+            tokio::spawn(async move {
+                greet(&mut s).await;
+                loop {
+                    let req = recv(&mut s).await;
+                    send(
+                        &mut s,
+                        json!({"jsonrpc": "2.0", "id": req["id"], "result": req["params"]}),
+                    )
+                    .await;
+                }
+            });
+        }));
+        let calls: Vec<_> = (0..10)
+            .map(|i| {
+                let c = c.clone();
+                tokio::spawn(async move { c.call_value("echo", json!(i)).await })
+            })
+            .collect();
+        for (i, call) in calls.into_iter().enumerate() {
+            assert_eq!(call.await.unwrap().unwrap(), json!(i));
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn rpc_messages_are_bounded_and_clean_when_shown() {
+        let err = ClientError::Rpc(RpcError {
+            code: -32603,
+            message: "a\nb\u{1b}[31mc".into(),
+            data: None,
+        });
+        assert_eq!(
+            err.to_string(),
+            "the core reported an error (-32603): a b [31mc"
+        );
+    }
+
+    #[tokio::test]
+    async fn long_rpc_message_is_truncated() {
+        let (c, _) = scripted(Arc::new(|_, mut s| {
+            tokio::spawn(async move {
+                greet(&mut s).await;
+                let req = recv(&mut s).await;
+                let error = json!({"code": -32603, "message": "é".repeat(2000)});
+                send(
+                    &mut s,
+                    json!({"jsonrpc": "2.0", "id": req["id"], "error": error}),
+                )
+                .await;
+            });
+        }));
+        match c.call_value("x", json!({})).await.unwrap_err() {
+            ClientError::Rpc(e) => assert_eq!(e.message.chars().count(), MAX_RPC_MESSAGE),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[tokio::test]

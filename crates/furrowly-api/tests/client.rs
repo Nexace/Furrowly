@@ -234,3 +234,18 @@ async fn timeout_is_reported() {
     assert_eq!(c.call_value("echo", json!(1)).await.unwrap(), json!(1));
     server.stop().await;
 }
+
+#[test]
+fn unknown_result_enum_values_do_not_fail_the_response() {
+    use furrowly_api::proto::{IndexOutcome, IndexOutcomeDto, PageSource};
+    let outcome: IndexOutcomeDto =
+        serde_json::from_value(json!({"outcome": "quarantined", "extra": 1})).unwrap();
+    assert_eq!(outcome.outcome, IndexOutcome::Unknown);
+    let source: PageSource = serde_json::from_value(json!("mirror")).unwrap();
+    assert_eq!(source, PageSource::Unknown);
+    // Known values are unchanged.
+    assert_eq!(
+        serde_json::to_value(PageSource::Cache).unwrap(),
+        json!("cache")
+    );
+}
