@@ -15,7 +15,7 @@ Measured on the final Phase 6 code with `scripts/bench-phase6.sh` (binary size, 
 
 | Measurement | Target | Result | Pass |
 | --- | --- | --- | --- |
-| Release binary size | under 15 MB (Phase 2: 11.7 MB) | 14.7 MB (14,728,160 bytes) | pass |
+| Release binary size | under 15 MB (Phase 2: 11.7 MB) | 14.7 MB (14,744,736 bytes) | pass |
 | `furrowly api`, idle RSS after 5 s | 30–70 MB (spec search RAM) | 13.4 MB | pass |
 | 20-URL batch scrape, peak RSS (includes the mock site) | 100–200 MB (Phase 2 crawl) | 19.1 MB; 20 of 20 pages in 0.99 s | pass |
 | Browser cold launch to first rendered page | n/a | 0.63 s | n/a |
