@@ -16,6 +16,12 @@ final class AppModel {
     /// The search screen's mode, so a new reader window knows whether it may fetch.
     var searchMode: SearchMode = .hybrid
 
+    /// What the connected core says it can serve; empty until the handshake lands.
+    var capabilities: [String] {
+        if case .connected(let capabilities) = connection { return capabilities }
+        return []
+    }
+
     init(core: CoreClient) {
         self.core = core
         Task { [weak self] in

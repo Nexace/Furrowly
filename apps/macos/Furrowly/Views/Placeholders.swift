@@ -30,14 +30,6 @@ struct ReaderPlaceholderView: View {
     }
 }
 
-struct IndexPlaceholderView: View {
-    var body: some View {
-        Text("Index")
-            .frame(minWidth: 480, minHeight: 320)
-            .padding()
-    }
-}
-
 struct DashboardPlaceholderView: View {
     var body: some View {
         Text("Dashboard")
