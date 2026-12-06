@@ -1,0 +1,13 @@
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": {
+    "version": 1,
+    "server": "furrowly/0.1.0",
+    "capabilities": [
+      "pins",
+      "crawl_queue",
+      "resources_live"
+    ]
+  }
+}

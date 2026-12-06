@@ -1,0 +1,8 @@
+{
+  "jsonrpc": "2.0",
+  "id": 19,
+  "method": "pins.remove",
+  "params": {
+    "url": "https://docs.rs/old-crate/0.1.0/"
+  }
+}

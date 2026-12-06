@@ -1,0 +1,13 @@
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "error": {
+    "code": -32001,
+    "message": "Unsupported API version",
+    "data": {
+      "supported": [
+        1
+      ]
+    }
+  }
+}

@@ -1,0 +1,40 @@
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "result": {
+    "results": [
+      {
+        "url": "https://tokio.rs/",
+        "title": "Tokio - An asynchronous Rust runtime",
+        "snippet": "Tokio is an asynchronous runtime for Rust: multithreaded, work-stealing, and built for network applications.",
+        "origin": {
+          "kind": "live",
+          "provider": "duckduckgo"
+        }
+      },
+      {
+        "url": "https://doc.rust-lang.org/book/ch16-00-concurrency.html",
+        "title": "Fearless Concurrency - The Rust Programming Language",
+        "snippet": "Handling concurrent programming safely and efficiently is another of Rust's major goals.",
+        "origin": {
+          "kind": "local"
+        },
+        "fetched_at": 1764806400
+      },
+      {
+        "url": "https://docs.rs/tokio/latest/tokio/",
+        "title": "tokio - Rust",
+        "snippet": "A runtime for writing reliable, asynchronous, and slim applications with the Rust programming language.",
+        "origin": {
+          "kind": "both",
+          "provider": "brave"
+        },
+        "fetched_at": 1764710400,
+        "vote": "up"
+      }
+    ],
+    "notices": [
+      "Some results came from the local cache."
+    ]
+  }
+}

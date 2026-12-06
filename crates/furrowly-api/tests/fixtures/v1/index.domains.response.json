@@ -1,0 +1,23 @@
+{
+  "jsonrpc": "2.0",
+  "id": 6,
+  "result": [
+    {
+      "domain": "docs.rs",
+      "documents": 312,
+      "bytes": 52428800,
+      "last_fetched": 1764960000
+    },
+    {
+      "domain": "tokio.rs",
+      "documents": 45,
+      "bytes": 7340032,
+      "last_fetched": 1764950000
+    },
+    {
+      "domain": "doc.rust-lang.org",
+      "documents": 89,
+      "bytes": 12582912
+    }
+  ]
+}

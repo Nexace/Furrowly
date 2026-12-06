@@ -1,0 +1,21 @@
+{
+  "jsonrpc": "2.0",
+  "id": 20,
+  "result": [
+    {
+      "url": "https://example.com/blog/one",
+      "state": "queued",
+      "enqueued_at": 1764969000
+    },
+    {
+      "url": "https://example.com/blog/two",
+      "state": "running",
+      "enqueued_at": 1764968000
+    },
+    {
+      "url": "https://example.com/blog/three",
+      "state": "failed",
+      "enqueued_at": 1764967000
+    }
+  ]
+}

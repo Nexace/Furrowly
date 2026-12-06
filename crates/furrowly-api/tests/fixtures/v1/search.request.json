@@ -1,0 +1,11 @@
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "method": "search",
+  "params": {
+    "query": "rust async runtime",
+    "mode": "hybrid",
+    "limit": 20,
+    "record_history": true
+  }
+}

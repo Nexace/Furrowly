@@ -1,0 +1,8 @@
+{
+  "jsonrpc": "2.0",
+  "id": 4,
+  "method": "index.add",
+  "params": {
+    "url": "https://docs.rs/tokio/latest/tokio/"
+  }
+}

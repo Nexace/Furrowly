@@ -1,0 +1,16 @@
+{
+  "jsonrpc": "2.0",
+  "id": 3,
+  "result": {
+    "url": "https://example.com/articles/rust-async",
+    "title": "Async Rust in practice",
+    "markdown": "# Async Rust in practice\n\nFutures are lazy in Rust; a task only makes progress when polled by an executor.\n",
+    "html": "<h1>Async Rust in practice</h1><p>Futures are lazy in Rust; a task only makes progress when polled by an executor.</p>",
+    "fetched_at": 1764969600,
+    "source": "cache",
+    "indexed": {
+      "outcome": "indexed"
+    },
+    "truncated": false
+  }
+}
