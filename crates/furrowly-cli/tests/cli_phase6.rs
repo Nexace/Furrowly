@@ -234,6 +234,54 @@ fn api_shuts_down_cleanly_on_sigterm_and_sighup() {
     }
 }
 
+/// The first signal waits for in-flight requests; a second one must not be swallowed.
+#[cfg(unix)]
+#[test]
+fn api_second_signal_forces_exit_during_drain() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let mut api = start_api(&dir, &dir.path().join("absent.toml"), port);
+    wait_ping(port);
+    let token = stdout(&cmd(&dir).args(["api", "token"]).assert().success());
+    // A host that accepts the connection and never answers keeps the scrape in flight.
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let body = format!(
+        r#"{{"url":"http://127.0.0.1:{}/"}}"#,
+        silent.local_addr().unwrap().port()
+    );
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(
+        stream,
+        "POST /v2/scrape HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        token.trim(),
+        body.len()
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    send_signal(&api.child, "TERM");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        api.child.try_wait().unwrap().is_none(),
+        "the first signal waits for the in-flight request"
+    );
+    send_signal(&api.child, "TERM");
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let status = loop {
+        if let Some(status) = api.child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            api.child.kill().ok();
+            api.child.wait().ok();
+            panic!("the second signal did not force an exit");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(!status.success(), "{status:?}");
+    drop((stream, silent));
+}
+
 #[cfg(unix)]
 #[test]
 fn mcp_shuts_down_cleanly_on_sigterm() {
