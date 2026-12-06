@@ -27,9 +27,13 @@ pub type Stream = UnixStream;
 /// Below every platform's `sun_path` limit (104 on macOS, 108 on Linux).
 const MAX_PATH: usize = 100;
 
-/// `FURROWLY_SOCKET` if set; on Linux `$XDG_RUNTIME_DIR/furrowly/core.sock` if that is set;
-/// otherwise `<data_dir>/core.sock`.
+/// `FURROWLY_SOCKET` if set (must be absolute); on Linux `$XDG_RUNTIME_DIR/furrowly/core.sock`
+/// if that is set and absolute; otherwise `<data_dir>/core.sock`.
 pub fn socket_path(data_dir: &Path) -> Result<PathBuf, ListenError> {
+    resolve_env(data_dir).map(|(path, _)| path)
+}
+
+fn resolve_env(data_dir: &Path) -> Result<(PathBuf, bool), ListenError> {
     resolve(
         data_dir,
         std::env::var_os("FURROWLY_SOCKET"),
@@ -37,19 +41,38 @@ pub fn socket_path(data_dir: &Path) -> Result<PathBuf, ListenError> {
     )
 }
 
+/// The socket path, and whether its directory is ours to tighten to `0700`. A directory
+/// named by `FURROWLY_SOCKET` is never changed, only checked.
 fn resolve(
     data_dir: &Path,
     over: Option<OsString>,
     xdg: Option<OsString>,
-) -> Result<PathBuf, ListenError> {
+) -> Result<(PathBuf, bool), ListenError> {
     let set = |v: Option<OsString>| v.filter(|s| !s.is_empty()).map(PathBuf::from);
-    let path = match (set(over), set(xdg)) {
-        (Some(path), _) => path,
-        (None, Some(run)) if cfg!(target_os = "linux") => run.join("furrowly").join("core.sock"),
+    if let Some(path) = set(over) {
+        // `core.sock` or `~/core.sock` would land in whatever the working directory is.
+        if !path.is_absolute() {
+            return Err(ListenError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "FURROWLY_SOCKET must be an absolute path, not {}",
+                    path.display()
+                ),
+            )));
+        }
+        check_len(&path)?;
+        return Ok((path, false));
+    }
+    // The XDG spec says to ignore a relative XDG_RUNTIME_DIR.
+    let path = match set(xdg) {
+        Some(run) if cfg!(target_os = "linux") && run.is_absolute() => {
+            run.join("furrowly").join("core.sock")
+        }
         _ => data_dir.join("core.sock"),
     };
     check_len(&path)?;
-    Ok(path)
+    let tighten = path.is_absolute();
+    Ok((path, tighten))
 }
 
 fn check_len(path: &Path) -> Result<(), ListenError> {
@@ -68,28 +91,64 @@ fn euid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-/// Create `dir` as `0700`, or tighten it to `0700` if it exists and belongs to this user.
-fn private_dir(dir: &Path) -> io::Result<()> {
+/// Create `dir` as `0700`, or check an existing one: it must be a real directory (not a
+/// symlink) owned by this user and mode `0700`. A looser mode is tightened only if `tighten`.
+fn private_dir(dir: &Path, tighten: bool) -> io::Result<()> {
     DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-    let meta = fs::metadata(dir)?;
-    if meta.uid() != euid() {
-        return Err(io::Error::new(
+    let refuse = |why: &str| {
+        Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
-                "socket directory {} is not owned by the current user",
+                "socket directory {} {why}; it must be a 0700 directory owned by you \
+                 (fix it or set FURROWLY_SOCKET to a path in one)",
                 dir.display()
             ),
-        ));
+        ))
+    };
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() {
+        return refuse("is a symlink");
+    }
+    if !meta.is_dir() {
+        return refuse("is not a directory");
+    }
+    if meta.uid() != euid() {
+        return refuse("is not owned by the current user");
     }
     if meta.mode() & 0o777 != 0o700 {
+        if !tighten {
+            return refuse(&format!("has mode {:o}", meta.mode() & 0o777));
+        }
         fs::set_permissions(dir, Permissions::from_mode(0o700))?;
     }
     Ok(())
 }
 
-/// [`super::listen`] on an explicit socket path.
+/// [`super::listen`]: the default or `FURROWLY_SOCKET` path for `data_dir`.
+pub(super) async fn listen_default<H: Handler>(
+    data_dir: &Path,
+    handler: Arc<H>,
+    activity: Arc<Activity>,
+    shutdown: CancellationToken,
+) -> Result<(), ListenError> {
+    let (path, tighten) = resolve_env(data_dir)?;
+    listen_at(&path, tighten, handler, activity, shutdown).await
+}
+
+/// [`super::listen`] on an explicit socket path. Like a `FURROWLY_SOCKET` path, its
+/// directory is created `0700` or must already be `0700`; it is never loosened or tightened.
 pub async fn listen_on<H: Handler>(
     path: &Path,
+    handler: Arc<H>,
+    activity: Arc<Activity>,
+    shutdown: CancellationToken,
+) -> Result<(), ListenError> {
+    listen_at(path, false, handler, activity, shutdown).await
+}
+
+async fn listen_at<H: Handler>(
+    path: &Path,
+    tighten: bool,
     handler: Arc<H>,
     activity: Arc<Activity>,
     shutdown: CancellationToken,
@@ -99,7 +158,7 @@ pub async fn listen_on<H: Handler>(
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
-    private_dir(dir)?;
+    private_dir(dir, tighten)?;
 
     let mut lock_path = path.as_os_str().to_owned();
     lock_path.push(".lock");
@@ -180,6 +239,10 @@ pub async fn connect_to(path: &Path) -> Result<Stream, ConnectError> {
 mod tests {
     use super::*;
 
+    fn path(got: Result<(PathBuf, bool), ListenError>) -> PathBuf {
+        got.unwrap().0
+    }
+
     #[test]
     fn path_over_100_bytes_errors() {
         let long = format!("/{}", "a".repeat(119));
@@ -193,25 +256,60 @@ mod tests {
     fn override_wins_and_empty_is_unset() {
         let data = Path::new("/data");
         let got = resolve(data, Some("/run/x.sock".into()), Some("/run/user/1".into()));
-        assert_eq!(got.unwrap(), PathBuf::from("/run/x.sock"));
-        let got = resolve(data, Some("".into()), None).unwrap();
-        assert_eq!(got, PathBuf::from("/data/core.sock"));
+        assert_eq!(got.unwrap(), (PathBuf::from("/run/x.sock"), false));
+        let got = resolve(data, Some("".into()), None);
+        assert_eq!(got.unwrap(), (PathBuf::from("/data/core.sock"), true));
+    }
+
+    #[test]
+    fn relative_override_refused() {
+        for over in ["core.sock", "~/core.sock", "./run/core.sock"] {
+            let err = resolve(Path::new("/data"), Some(over.into()), None).unwrap_err();
+            let ListenError::Io(e) = &err else {
+                panic!("{over}: {err}")
+            };
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+            assert!(err.to_string().contains("FURROWLY_SOCKET"), "{err}");
+        }
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn uses_xdg_runtime_dir() {
-        let got = resolve(Path::new("/data"), None, Some("/run/user/1000".into())).unwrap();
-        assert_eq!(got, PathBuf::from("/run/user/1000/furrowly/core.sock"));
-        let got = resolve(Path::new("/data"), None, None).unwrap();
-        assert_eq!(got, PathBuf::from("/data/core.sock"));
+        let data = Path::new("/data");
+        let got = resolve(data, None, Some("/run/user/1000".into()));
+        assert_eq!(
+            path(got),
+            PathBuf::from("/run/user/1000/furrowly/core.sock")
+        );
+        assert_eq!(
+            path(resolve(data, None, None)),
+            PathBuf::from("/data/core.sock")
+        );
+        // A relative XDG_RUNTIME_DIR is ignored, per the XDG spec.
+        let got = resolve(data, None, Some("run/user/1000".into()));
+        assert_eq!(path(got), PathBuf::from("/data/core.sock"));
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_ignores_xdg_runtime_dir() {
-        let got = resolve(Path::new("/data"), None, Some("/run/user/501".into())).unwrap();
-        assert_eq!(got, PathBuf::from("/data/core.sock"));
+        let got = resolve(Path::new("/data"), None, Some("/run/user/501".into()));
+        assert_eq!(path(got), PathBuf::from("/data/core.sock"));
+    }
+
+    #[test]
+    fn default_dir_is_tightened_override_dir_is_not() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("d");
+        DirBuilder::new().mode(0o755).create(&dir).unwrap();
+        let mode = || fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        let err = private_dir(&dir, false).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("FURROWLY_SOCKET"), "{err}");
+        assert_eq!(mode(), 0o755, "an override directory is left alone");
+        private_dir(&dir, true).unwrap();
+        assert_eq!(mode(), 0o700);
     }
 
     #[test]

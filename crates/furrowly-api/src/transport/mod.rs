@@ -106,7 +106,15 @@ pub async fn listen<H: Handler>(
     activity: Arc<Activity>,
     shutdown: CancellationToken,
 ) -> Result<(), ListenError> {
-    listen_on(&endpoint(data_dir)?, handler, activity, shutdown).await
+    #[cfg(unix)]
+    {
+        unix::listen_default(data_dir, handler, activity, shutdown).await
+    }
+    #[cfg(windows)]
+    {
+        let _ = data_dir;
+        listen_on(&pipe_name()?, handler, activity, shutdown).await
+    }
 }
 
 /// Connect to this user's running core.

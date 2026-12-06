@@ -62,7 +62,16 @@ fn spawn_listener(ep: &Endpoint) -> Server {
     }
 }
 
+/// Every wait in these tests is bounded, so a regression fails instead of hanging CI.
+const LIMIT: Duration = Duration::from_secs(10);
+
 async fn start(ep: &Endpoint) -> Server {
+    tokio::time::timeout(LIMIT, start_inner(ep))
+        .await
+        .expect("listener start timed out")
+}
+
+async fn start_inner(ep: &Endpoint) -> Server {
     let server = spawn_listener(ep);
     for _ in 0..200 {
         if let Ok(mut probe) = connect_to(ep).await {
@@ -79,6 +88,12 @@ async fn start(ep: &Endpoint) -> Server {
 }
 
 async fn hello(s: &mut Stream) -> Option<Value> {
+    tokio::time::timeout(LIMIT, hello_inner(s))
+        .await
+        .expect("hello timed out")
+}
+
+async fn hello_inner(s: &mut Stream) -> Option<Value> {
     let req = json!({"jsonrpc": "2.0", "id": 1, "method": "hello",
         "params": {"client": "test/0", "versions": [1]}});
     // The write may fail if the server already closed the connection; the read then says so.
@@ -102,14 +117,9 @@ async fn wait_for(mut cond: impl FnMut() -> bool) {
 #[cfg(unix)]
 #[tokio::test]
 async fn socket_and_dir_permissions() {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
     let dir = TempDir::new().unwrap();
     let ep = endpoint(&dir);
-    // An existing, too-open directory is tightened.
-    std::fs::DirBuilder::new()
-        .mode(0o755)
-        .create(ep.parent().unwrap())
-        .unwrap();
     let server = start(&ep).await;
     let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(ep.parent().unwrap()), 0o700);
@@ -124,7 +134,11 @@ async fn socket_and_dir_permissions() {
 async fn stale_socket_is_replaced() {
     let dir = TempDir::new().unwrap();
     let ep = endpoint(&dir);
-    std::fs::create_dir(ep.parent().unwrap()).unwrap();
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(ep.parent().unwrap())
+        .unwrap();
     drop(std::os::unix::net::UnixListener::bind(&ep).unwrap());
     assert!(ep.exists());
     assert!(matches!(
@@ -162,6 +176,57 @@ async fn second_server_gets_already_running() {
     second_listener_refused().await;
 }
 
+#[cfg(unix)]
+fn listen_error(ep: &Endpoint) -> ListenError {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(listen_on(
+        ep,
+        Arc::new(Echo),
+        Arc::new(Activity::default()),
+        CancellationToken::new(),
+    ))
+    .unwrap_err()
+}
+
+#[cfg(unix)]
+#[test]
+fn loose_existing_parent_refused_not_tightened() {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let dir = TempDir::new().unwrap();
+    let ep = endpoint(&dir);
+    let parent = ep.parent().unwrap();
+    std::fs::DirBuilder::new()
+        .mode(0o755)
+        .create(parent)
+        .unwrap();
+    let err = listen_error(&ep);
+    assert!(err.to_string().contains("FURROWLY_SOCKET"), "{err}");
+    assert!(matches!(&err, ListenError::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied));
+    let mode = std::fs::metadata(parent).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o755, "left as it was");
+    assert!(!ep.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_parent_refused() {
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = TempDir::new().unwrap();
+    let ep = endpoint(&dir);
+    let real = dir.path().join("real");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&real)
+        .unwrap();
+    std::os::unix::fs::symlink(&real, ep.parent().unwrap()).unwrap();
+    let err = listen_error(&ep);
+    assert!(err.to_string().contains("symlink"), "{err}");
+    assert!(!real.join("core.sock").exists());
+}
+
 #[tokio::test]
 async fn connect_when_not_running_is_not_running() {
     let dir = TempDir::new().unwrap();
@@ -176,6 +241,8 @@ async fn seventeenth_connection_closed() {
     let dir = TempDir::new().unwrap();
     let ep = endpoint(&dir);
     let server = start(&ep).await;
+    // start() made a request; clear it so the check below proves these requests touch it.
+    server.activity.last_request_ms.store(0, Ordering::SeqCst);
     let mut open = Vec::new();
     for _ in 0..MAX_CONNECTIONS {
         let mut c = connect_to(&ep).await.unwrap();
