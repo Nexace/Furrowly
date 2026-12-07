@@ -1,6 +1,6 @@
 //! Local BM25 search over the document store.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::types::Value;
 
@@ -88,11 +88,73 @@ pub fn est_tokens(text: &str) -> usize {
     text.chars().count().div_ceil(4)
 }
 
+/// Take hits in rank order while the token budget and passage count allow.
+/// A skipped oversized hit does not stop the scan; a later, smaller hit can
+/// still fit.
+pub fn take_within_budget(
+    hits: Vec<PassageHit>,
+    token_budget: usize,
+    max_passages: usize,
+) -> Vec<PassageHit> {
+    let mut remaining = token_budget;
+    let mut taken = Vec::new();
+    for hit in hits {
+        if taken.len() >= max_passages {
+            break;
+        }
+        if hit.est_tokens > remaining {
+            continue;
+        }
+        remaining -= hit.est_tokens;
+        taken.push(hit);
+    }
+    taken
+}
+
+/// Pair each item with its score and sort by score descending, stable, with
+/// NaN scores last. A length mismatch returns `items` unchanged.
+pub fn apply_scores<T>(items: Vec<T>, scores: &[f32]) -> Vec<T> {
+    if items.len() != scores.len() {
+        return items;
+    }
+    let mut scored = items
+        .into_iter()
+        .zip(scores.iter().copied())
+        .collect::<Vec<_>>();
+    scored.sort_by(|a, b| match (a.1.is_nan(), b.1.is_nan()) {
+        (false, false) => b.1.total_cmp(&a.1),
+        (true, false) => std::cmp::Ordering::Greater,
+        (false, true) => std::cmp::Ordering::Less,
+        (true, true) => std::cmp::Ordering::Equal,
+    });
+    scored.into_iter().map(|(item, _)| item).collect()
+}
+
+/// A matching document with the full text of its best-matching passage.
+#[derive(Debug)]
+pub struct Candidate {
+    pub doc_id: i64,
+    pub hit: LocalHit,
+    pub passage: String,
+}
+
 /// Search documents by BM25 (title weighted 5x), best match first. Each
 /// returned document gets a snippet from its best-matching passage and its
 /// `last_accessed` refreshed.
 pub fn search_docs(store: &Store, query: &str, limit: usize) -> Result<Vec<LocalHit>, StoreError> {
-    search_docs_filtered(store, query, limit, &LocalFilter::default())
+    Ok(search_candidates(store, query, limit)?
+        .into_iter()
+        .map(|candidate| candidate.hit)
+        .collect())
+}
+
+/// Like [`search_docs`], also returning the full text of each document's best-matching passage.
+pub fn search_candidates(
+    store: &Store,
+    query: &str,
+    k: usize,
+) -> Result<Vec<Candidate>, StoreError> {
+    candidates_matching(store, query, k, &LocalFilter::default(), &|_| false, true)
 }
 
 /// Like [`search_docs`], keeping only documents that match the metadata filter.
@@ -133,11 +195,25 @@ pub fn search_docs_matching(
     blocked: &dyn Fn(&str) -> bool,
     count_access: bool,
 ) -> Result<Vec<LocalHit>, StoreError> {
-    let mut hits = Vec::new();
+    Ok(candidates_matching(store, query, limit, f, blocked, count_access)?
+        .into_iter()
+        .map(|candidate| candidate.hit)
+        .collect())
+}
+
+fn candidates_matching(
+    store: &Store,
+    query: &str,
+    limit: usize,
+    f: &LocalFilter,
+    blocked: &dyn Fn(&str) -> bool,
+    count_access: bool,
+) -> Result<Vec<Candidate>, StoreError> {
+    let mut candidates = Vec::new();
     let mut seen = HashSet::new();
     let mut ids = Vec::new();
     for row in ranked_hits(store, &terms(query), None, f)? {
-        if hits.len() >= limit {
+        if candidates.len() >= limit {
             break;
         }
         let url = Url::parse(&row.url)?;
@@ -145,18 +221,22 @@ pub fn search_docs_matching(
             continue;
         }
         ids.push(row.doc_id);
-        hits.push(LocalHit {
-            url,
-            title: row.title,
-            snippet: snippet(&row.text),
-            fetched_at: row.fetched_at,
-            score: row.score,
-            published_at: row.published_at,
-            lang: row.lang,
+        candidates.push(Candidate {
+            doc_id: row.doc_id,
+            hit: LocalHit {
+                url,
+                title: row.title,
+                snippet: snippet(&row.text),
+                fetched_at: row.fetched_at,
+                score: row.score,
+                published_at: row.published_at,
+                lang: row.lang,
+            },
+            passage: row.text,
         });
     }
     touch(store, &ids, count_access);
-    Ok(hits)
+    Ok(candidates)
 }
 
 /// Best-effort: a failed recency update must not fail the search.
@@ -291,36 +371,57 @@ fn passage_hits(
     package_id: Option<i64>,
 ) -> Result<Vec<PassageHit>, StoreError> {
     let mut hits = Vec::new();
-    let mut remaining = token_budget;
-    let mut touched = HashSet::new();
+    let mut ids = HashMap::new();
     for row in ranked_hits(store, &terms(query), package_id, f)? {
-        if hits.len() >= max_passages {
-            break;
-        }
         let url = Url::parse(&row.url)?;
         if url.host_str().is_some_and(blocked) {
             continue;
         }
-        let tokens = est_tokens(&row.text);
-        if tokens > remaining {
-            continue;
-        }
-        remaining -= tokens;
-        touched.insert(row.doc_id);
+        let est_tokens = est_tokens(&row.text);
+        ids.insert(url.clone(), row.doc_id);
         hits.push(PassageHit {
             url,
             title: row.title,
             text: row.text,
             fetched_at: row.fetched_at,
-            est_tokens: tokens,
+            est_tokens,
         });
     }
-    touch(
-        store,
-        &touched.into_iter().collect::<Vec<_>>(),
-        count_access,
-    );
+    let hits = take_within_budget(hits, token_budget, max_passages);
+    let touched = hits
+        .iter()
+        .filter_map(|hit| ids.get(&hit.url).copied())
+        .collect::<Vec<_>>();
+    touch(store, &touched, count_access);
     Ok(hits)
+}
+
+/// A document and its passages in ordinal order.
+#[derive(Debug)]
+pub struct DocPassages {
+    pub url: Url,
+    pub title: String,
+    pub fetched_at: i64,
+    pub passages: Vec<String>,
+}
+
+/// Fetch a document's passages in ordinal order; `None` when nothing has that URL.
+pub fn document_passages(store: &Store, url: &Url) -> Result<Option<DocPassages>, StoreError> {
+    let Some(doc) = store.doc_by_url(url)? else {
+        return Ok(None);
+    };
+    let mut stmt = store
+        .conn()
+        .prepare("SELECT text FROM passages WHERE doc_id = ?1 ORDER BY ordinal")?;
+    let passages = stmt
+        .query_map([doc.id], |row| row.get(0))?
+        .collect::<Result<Vec<String>, _>>()?;
+    Ok(Some(DocPassages {
+        url: doc.url,
+        title: doc.title,
+        fetched_at: doc.fetched_at,
+        passages,
+    }))
 }
 
 struct Ranked {
@@ -1109,5 +1210,109 @@ mod tests {
             .timestamp();
         assert_eq!(range.published_from, Some(start));
         assert_eq!(range.published_to, Some(end));
+    }
+
+    fn passage_hit(text: &str) -> PassageHit {
+        PassageHit {
+            url: Url::parse("https://example.com/x").unwrap(),
+            title: "T".to_owned(),
+            text: text.to_owned(),
+            fetched_at: 1,
+            est_tokens: est_tokens(text),
+        }
+    }
+
+    #[test]
+    fn candidates_match_search_docs_order() {
+        let store = seeded_store();
+        let docs = search_docs(&store, "tokio", 10).unwrap();
+        let candidates = search_candidates(&store, "tokio", 10).unwrap();
+
+        assert_eq!(docs.len(), candidates.len());
+        for (doc, candidate) in docs.iter().zip(&candidates) {
+            assert_eq!(doc.url, candidate.hit.url);
+            assert_eq!(doc.score.to_bits(), candidate.hit.score.to_bits());
+            assert_eq!(candidate.doc_id, doc_id(&store, doc.url.as_str()));
+        }
+    }
+
+    #[test]
+    fn candidate_passage_is_full_text() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let text = format!("needle {}", "x".repeat(1193));
+        add_doc(&mut store, "https://example.com/long", "Long", &[text], 1);
+
+        let candidates = search_candidates(&store, "needle", 10).unwrap();
+
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].passage.chars().count(), 1200);
+        assert!(candidates[0].hit.snippet.chars().count() <= 300);
+    }
+
+    #[test]
+    fn take_within_budget_skips_oversize_keeps_order() {
+        let hits = vec![
+            passage_hit("aaaa "),
+            passage_hit(&"bbbb ".repeat(10)),
+            passage_hit("cccc cc"),
+        ];
+
+        let taken = take_within_budget(hits, 6, 10);
+
+        assert_eq!(
+            taken.iter().map(|hit| hit.text.as_str()).collect::<Vec<_>>(),
+            ["aaaa ", "cccc cc"]
+        );
+    }
+
+    #[test]
+    fn apply_scores_sorts_desc_stable() {
+        assert_eq!(
+            apply_scores(vec!['a', 'b', 'c'], &[0.1, 0.9, 0.1]),
+            vec!['b', 'a', 'c']
+        );
+    }
+
+    #[test]
+    fn apply_scores_nan_last() {
+        assert_eq!(
+            apply_scores(vec!['a', 'b', 'c'], &[f32::NAN, 2.0, 1.0]),
+            vec!['b', 'c', 'a']
+        );
+    }
+
+    #[test]
+    fn apply_scores_len_mismatch_returns_unchanged() {
+        assert_eq!(apply_scores(vec!['a', 'b', 'c'], &[0.1]), vec!['a', 'b', 'c']);
+    }
+
+    #[test]
+    fn document_passages_in_ordinal_order() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        add_doc(
+            &mut store,
+            "https://example.com/ord",
+            "Ordered",
+            &["first", "second", "third"],
+            42,
+        );
+
+        let doc = document_passages(&store, &Url::parse("https://example.com/ord").unwrap())
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(doc.title, "Ordered");
+        assert_eq!(doc.fetched_at, 42);
+        assert_eq!(doc.passages, ["first", "second", "third"]);
+    }
+
+    #[test]
+    fn document_passages_unknown_url_none() {
+        let store = seeded_store();
+
+        let doc = document_passages(&store, &Url::parse("https://example.com/missing").unwrap())
+            .unwrap();
+
+        assert!(doc.is_none());
     }
 }
