@@ -1,0 +1,480 @@
+//! Live track: seeded queries, blind pooled judging and feedback export.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, Write};
+use std::path::Path;
+
+use furrowly_core::config::Config;
+use furrowly_core::engine::{Engine, IndexOutcome, Mode};
+use rand::SeedableRng;
+use rand::seq::SliceRandom;
+use rand_chacha::ChaCha8Rng;
+use rusqlite::{Connection, OpenFlags};
+
+use crate::metrics::{EvalError, Qrels, Runs, write_trec_run};
+
+/// Documents pooled per query for judging.
+pub const JUDGE_K: usize = 10;
+/// Fixed shuffle seed, so every judge restart asks the same order.
+pub const JUDGE_SEED: u64 = 42;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum LiveSystem {
+    MetasearchBaseline,
+    FurrowlyHybrid,
+    FurrowlyHybridRerank,
+}
+
+impl LiveSystem {
+    pub fn name(self) -> &'static str {
+        match self {
+            LiveSystem::MetasearchBaseline => "metasearch-baseline",
+            LiveSystem::FurrowlyHybrid => "furrowly-hybrid",
+            LiveSystem::FurrowlyHybridRerank => "furrowly-hybrid-rerank",
+        }
+    }
+
+    fn mode(self) -> Mode {
+        match self {
+            LiveSystem::MetasearchBaseline => Mode::Live,
+            LiveSystem::FurrowlyHybrid | LiveSystem::FurrowlyHybridRerank => Mode::Hybrid,
+        }
+    }
+}
+
+fn engine_error(error: furrowly_core::engine::EngineError) -> EvalError {
+    EvalError::Engine(error.public_message())
+}
+
+fn config(data_dir: &Path, system: LiveSystem) -> Config {
+    let mut config = Config {
+        data_dir: data_dir.to_path_buf(),
+        ..Config::default()
+    };
+    config.rerank.enabled = system == LiveSystem::FurrowlyHybridRerank;
+    config
+}
+
+/// Read one query per line; ids are `L01`, `L02`, … in file order.
+pub fn read_queries(path: &Path) -> Result<Vec<(String, String)>, EvalError> {
+    let text = fs::read_to_string(path)?;
+    let mut queries = Vec::new();
+    for line in text.lines() {
+        let query = line.trim();
+        if query.is_empty() {
+            continue;
+        }
+        queries.push((format!("L{:02}", queries.len() + 1), query.to_owned()));
+    }
+    Ok(queries)
+}
+
+/// Search every query live and index each result, simulating an agent that read them.
+///
+/// A per-URL index failure is reported and counted, not fatal, so one dead page cannot stop
+/// the seed. Counts go to stderr; the return value is the number of indexed pages.
+pub async fn seed(queries: &[(String, String)], data_dir: &Path) -> Result<u32, EvalError> {
+    let engine = Engine::open(config(data_dir, LiveSystem::MetasearchBaseline))
+        .await
+        .map_err(engine_error)?;
+    let mut indexed = 0;
+    let mut skipped = 0;
+    let mut failed = 0;
+    for (_, query) in queries {
+        let response = engine
+            .search(query, Mode::Live, JUDGE_K)
+            .await
+            .map_err(engine_error)?;
+        for result in response.results {
+            match engine.index_url(result.url.as_str()).await {
+                Ok(IndexOutcome::Indexed) => indexed += 1,
+                Ok(_) => skipped += 1,
+                Err(error) => {
+                    eprintln!("seed: {} failed: {}", result.url, error.public_message());
+                    failed += 1;
+                }
+            }
+        }
+    }
+    eprintln!("seed: {indexed} indexed, {skipped} skipped, {failed} failed");
+    Ok(indexed)
+}
+
+/// Run one system over every query and return the top-10 canonical URLs per query.
+pub async fn run(
+    system: LiveSystem,
+    queries: &[(String, String)],
+    data_dir: &Path,
+) -> Result<Runs, EvalError> {
+    let engine = Engine::open(config(data_dir, system))
+        .await
+        .map_err(engine_error)?;
+    let mut runs = Runs::new();
+    for (qid, query) in queries {
+        let response = engine
+            .search(query, system.mode(), JUDGE_K)
+            .await
+            .map_err(engine_error)?;
+        if system == LiveSystem::FurrowlyHybridRerank {
+            for notice in &response.notices {
+                eprintln!("{qid}: {notice}");
+            }
+        }
+        let docs = response
+            .results
+            .iter()
+            .map(|result| result.url.to_string())
+            .collect();
+        runs.insert(qid.clone(), docs);
+    }
+    Ok(runs)
+}
+
+pub fn write_run(path: &Path, runs: &Runs, system: LiveSystem) -> Result<(), EvalError> {
+    write_trec_run(path, runs, system.name())
+}
+
+/// Union of each run's top `k` docs per query, deduped and shuffled with `seed`.
+pub fn pool(runs: &[Runs], k: usize, seed: u64) -> BTreeMap<String, Vec<String>> {
+    let mut union: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for run in runs {
+        for (qid, docs) in run {
+            let entry = union.entry(qid.clone()).or_default();
+            entry.extend(docs.iter().take(k).cloned());
+        }
+    }
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    let mut pooled = BTreeMap::new();
+    for (qid, docs) in union {
+        let mut docs: Vec<String> = docs.into_iter().collect();
+        docs.shuffle(&mut rng);
+        pooled.insert(qid, docs);
+    }
+    pooled
+}
+
+fn read_judged(path: &Path) -> Result<BTreeSet<(String, String)>, EvalError> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Ok(BTreeSet::new());
+    };
+    let mut judged = BTreeSet::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut fields = line.split('\t');
+        match (fields.next(), fields.next(), fields.next()) {
+            (Some(qid), Some(url), Some(_)) => {
+                judged.insert((qid.to_owned(), url.to_owned()));
+            }
+            _ => return Err(EvalError::Parse(format!("bad judgment line: {line}"))),
+        }
+    }
+    Ok(judged)
+}
+
+fn db_error(error: rusqlite::Error) -> EvalError {
+    EvalError::Parse(format!("feedback db: {error}"))
+}
+
+fn title_of(conn: Option<&Connection>, url: &str) -> Option<String> {
+    conn?
+        .query_row("SELECT title FROM documents WHERE url = ?1", [url], |row| {
+            row.get(0)
+        })
+        .ok()
+}
+
+/// Blind judging: show each unjudged pair, append its grade at once, resume where left off.
+pub fn judge<R: BufRead, W: Write>(
+    queries: &[(String, String)],
+    runs: &[Runs],
+    out_path: &Path,
+    mut input: R,
+    mut display: W,
+) -> Result<usize, EvalError> {
+    let mut judged = read_judged(out_path)?;
+    let pooled = pool(runs, JUDGE_K, JUDGE_SEED);
+    let titles = Connection::open_with_flags(
+        Config::default().db_path(),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .ok();
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(out_path)?;
+    let mut written = 0;
+    for (qid, text) in queries {
+        let docs = pooled.get(qid).cloned().unwrap_or_default();
+        for url in docs {
+            if judged.contains(&(qid.clone(), url.clone())) {
+                continue;
+            }
+            writeln!(display, "\n{qid}: {text}")?;
+            writeln!(
+                display,
+                "  title: {}",
+                title_of(titles.as_ref(), &url).as_deref().unwrap_or("-")
+            )?;
+            writeln!(display, "  url: {url}")?;
+            loop {
+                write!(display, "grade [0/1/2/s/q]: ")?;
+                display.flush()?;
+                let mut line = String::new();
+                if input.read_line(&mut line)? == 0 {
+                    return Ok(written);
+                }
+                match line.trim() {
+                    grade @ ("0" | "1" | "2") => {
+                        writeln!(file, "{qid}\t{url}\t{grade}")?;
+                        file.flush()?;
+                        judged.insert((qid.clone(), url));
+                        written += 1;
+                        break;
+                    }
+                    "s" => break,
+                    "q" => return Ok(written),
+                    _ => writeln!(display, "enter 0, 1, 2, s or q")?,
+                }
+            }
+        }
+    }
+    Ok(written)
+}
+
+/// One row per `query_norm` and `url`, the latest vote. Query ids `F001`… in `query_norm` order.
+pub fn feedback_to_qrels(conn: &Connection) -> Result<(Vec<(String, String)>, Qrels), EvalError> {
+    let mut stmt = conn
+        .prepare("SELECT query_norm, url, vote FROM feedback ORDER BY query_norm, url")
+        .map_err(db_error)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })
+        .map_err(db_error)?;
+    let mut order: Vec<String> = Vec::new();
+    let mut ids: BTreeMap<String, String> = BTreeMap::new();
+    let mut qrels = Qrels::new();
+    for row in rows {
+        let (query_norm, url, vote) = row.map_err(db_error)?;
+        let qid = match ids.get(&query_norm) {
+            Some(qid) => qid.clone(),
+            None => {
+                let qid = format!("F{:03}", order.len() + 1);
+                ids.insert(query_norm.clone(), qid.clone());
+                order.push(query_norm);
+                qid
+            }
+        };
+        let grade = u8::from(vote > 0);
+        qrels.entry(qid).or_default().insert(url, grade);
+    }
+    let queries = order
+        .into_iter()
+        .enumerate()
+        .map(|(i, text)| (format!("F{:03}", i + 1), text))
+        .collect();
+    Ok((queries, qrels))
+}
+
+/// Write `queries.jsonl` and `qrels.tsv` in the same shapes as the NQ dataset.
+pub fn export_feedback(db: &Path, out_dir: &Path) -> Result<(usize, usize), EvalError> {
+    let conn =
+        Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(db_error)?;
+    let (queries, qrels) = feedback_to_qrels(&conn)?;
+    fs::create_dir_all(out_dir)?;
+    let mut jsonl = String::new();
+    for (id, text) in &queries {
+        jsonl.push_str(&serde_json::json!({"id": id, "text": text}).to_string());
+        jsonl.push('\n');
+    }
+    fs::write(out_dir.join("queries.jsonl"), jsonl)?;
+    let mut tsv = String::new();
+    for (qid, docs) in &qrels {
+        for (docid, grade) in docs {
+            tsv.push_str(&format!("{qid}\t{docid}\t{grade}\n"));
+        }
+    }
+    fs::write(out_dir.join("qrels.tsv"), tsv)?;
+    let pairs = qrels.values().map(BTreeMap::len).sum();
+    Ok((queries.len(), pairs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use furrowly_core::feedback::Vote;
+    use furrowly_core::store::Store;
+    use furrowly_core::urlnorm::Url;
+    use std::io::Cursor;
+
+    fn queries_file() -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../eval/live-queries.txt")
+    }
+
+    #[test]
+    fn queries_file_has_20_unique_nonempty_lines() {
+        let text = fs::read_to_string(queries_file()).unwrap();
+        let lines: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        assert_eq!(lines.len(), 20);
+        let unique: BTreeSet<&str> = lines.iter().copied().collect();
+        assert_eq!(unique.len(), 20);
+        let queries = read_queries(&queries_file()).unwrap();
+        assert_eq!(queries.first().unwrap().0, "L01");
+        assert_eq!(queries.last().unwrap().0, "L20");
+    }
+
+    const POOL_DOCS: [&str; 9] = [
+        "https://e.com/0",
+        "https://e.com/1",
+        "https://e.com/2",
+        "https://e.com/3",
+        "https://e.com/4",
+        "https://e.com/5",
+        "https://e.com/6",
+        "https://e.com/7",
+        "https://e.com/8",
+    ];
+
+    fn run_of(docs: &[&str]) -> Runs {
+        let mut run = Runs::new();
+        run.insert(
+            "L01".to_owned(),
+            docs.iter().map(|s| (*s).to_owned()).collect(),
+        );
+        run
+    }
+
+    #[test]
+    fn pool_is_union_deduped_and_seeded() {
+        let runs = [run_of(&POOL_DOCS[..6]), run_of(&POOL_DOCS[3..])];
+        let pooled = pool(&runs, 10, 7);
+        let union = &pooled["L01"];
+        assert_eq!(union.len(), 9);
+        assert_eq!(union.iter().collect::<BTreeSet<_>>().len(), 9);
+        assert_eq!(pool(&runs, 10, 7), pooled);
+        assert_ne!(pool(&runs, 10, 8), pooled);
+    }
+
+    fn one_run() -> Runs {
+        let mut run = Runs::new();
+        run.insert(
+            "L01".to_owned(),
+            (1..=5).map(|i| format!("https://e.com/{i}")).collect(),
+        );
+        run
+    }
+
+    #[test]
+    fn judge_resumes_skipping_judged_pairs() {
+        let dir = tempfile::tempdir().unwrap();
+        let out_path = dir.path().join("judgments.tsv");
+        let queries = vec![("L01".to_owned(), "rust docs".to_owned())];
+        let run = one_run();
+        let pooled = pool(std::slice::from_ref(&run), JUDGE_K, JUDGE_SEED)["L01"].clone();
+        fs::write(
+            &out_path,
+            format!("L01\t{}\t2\nL01\t{}\t1\n", pooled[0], pooled[1]),
+        )
+        .unwrap();
+        let mut display = Vec::new();
+        let written = judge(
+            &queries,
+            &[run],
+            &out_path,
+            Cursor::new(b"1\nq\n".to_vec()),
+            &mut display,
+        )
+        .unwrap();
+        assert_eq!(written, 1);
+        let lines: Vec<String> = fs::read_to_string(&out_path)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[2], format!("L01\t{}\t1", pooled[2]));
+        let display = String::from_utf8(display).unwrap();
+        assert!(!display.contains(&pooled[0]));
+        assert!(!display.contains(&pooled[1]));
+        assert!(display.contains(&pooled[2]));
+    }
+
+    #[test]
+    fn judge_rejects_invalid_grade_and_reprompts() {
+        let dir = tempfile::tempdir().unwrap();
+        let out_path = dir.path().join("judgments.tsv");
+        let queries = vec![("L01".to_owned(), "rust docs".to_owned())];
+        let mut display = Vec::new();
+        let written = judge(
+            &queries,
+            &[one_run()],
+            &out_path,
+            Cursor::new(b"9\n1\nq\n".to_vec()),
+            &mut display,
+        )
+        .unwrap();
+        assert_eq!(written, 1);
+        assert_eq!(fs::read_to_string(&out_path).unwrap().lines().count(), 1);
+        assert!(
+            String::from_utf8(display)
+                .unwrap()
+                .contains("enter 0, 1, 2, s or q")
+        );
+    }
+
+    #[test]
+    fn feedback_latest_vote_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("furrowly.db");
+        {
+            let mut store = Store::open(&db).unwrap();
+            let url = Url::parse("https://example.com/a").unwrap();
+            store
+                .set_vote("Rust HashMap", &url, Some(Vote::Up))
+                .unwrap();
+            store
+                .set_vote("Rust HashMap", &url, Some(Vote::Down))
+                .unwrap();
+            let other = Url::parse("https://example.com/b").unwrap();
+            store
+                .set_vote("Other Query", &other, Some(Vote::Up))
+                .unwrap();
+        }
+        let conn = Connection::open(&db).unwrap();
+        let (queries, qrels) = feedback_to_qrels(&conn).unwrap();
+        assert_eq!(
+            queries,
+            vec![
+                ("F001".to_owned(), "other query".to_owned()),
+                ("F002".to_owned(), "rust hashmap".to_owned()),
+            ]
+        );
+        assert_eq!(qrels["F001"]["https://example.com/b"], 1);
+        assert_eq!(qrels["F002"]["https://example.com/a"], 0);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_smoke() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(config(dir.path(), LiveSystem::MetasearchBaseline))
+            .await
+            .unwrap();
+        let response = engine
+            .search("rust hashmap documentation", Mode::Live, JUDGE_K)
+            .await
+            .unwrap();
+        assert!(!response.results.is_empty());
+    }
+}

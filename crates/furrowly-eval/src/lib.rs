@@ -1,6 +1,7 @@
 //! Offline retrieval evaluation: qrels/runs I/O and IR metrics.
 
 pub mod dataset;
+pub mod live;
 pub mod metrics;
 
 pub use dataset::{
