@@ -151,7 +151,9 @@ impl CrossEncoder {
             .session
             .run(inputs)
             .map_err(|e| format!("inference: {e}"))?;
-        let (_, logits) = outputs["logits"]
+        let (_, logits) = outputs
+            .get("logits")
+            .ok_or("model has no `logits` output")?
             .try_extract_tensor::<f32>()
             .map_err(|e| format!("inference output: {e}"))?;
         if logits.len() != batch {

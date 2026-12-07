@@ -132,13 +132,19 @@ fn many_docs_span_sub_batches() {
 fn long_query_across_sub_batches() {
     let Some(dir) = model_dir() else { return };
     let mut m = CrossEncoder::load(&dir, 2).unwrap();
-    let query = "how many legs does a spider have ".repeat(25); // ~825 chars, > max_len tokens
-    let docs: Vec<String> = (0..24)
+    // ~825 chars is ~175 tokens: with max_len 32 the query itself is truncated.
+    let query = "how many legs does a spider have ".repeat(25);
+    let same = "Spiders have eight legs.";
+    let mut docs: Vec<String> = (0..24)
         .map(|i| format!("document {i} about spiders"))
         .collect();
-    let s = m.score(&query, &docs, 256).unwrap();
+    docs[0] = same.into(); // sub-batch 1
+    docs[20] = same.into(); // sub-batch 2
+    let s = m.score(&query, &docs, 32).unwrap();
     assert_eq!(s.len(), 24);
     assert!(s.iter().all(|v| v.is_finite()));
+    // Same truncation rule in every sub-batch: an identical doc scores alike (int8 batch drift measured ~0.046).
+    assert!((s[0] - s[20]).abs() < 0.1, "{} vs {}", s[0], s[20]);
 }
 
 #[test]
