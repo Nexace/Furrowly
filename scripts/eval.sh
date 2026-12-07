@@ -86,6 +86,8 @@ for spec in nq-1k:1000 nq-10k:10000; do
   size=${spec##*:}
   "$eval" build-dataset --size "$size" --out "target/eval/$dataset"
   for system in furrowly-bm25 tantivy-bm25; do
+    # A rerun starts from an empty index: Tantivy refuses to create over an existing one.
+    rm -rf "target/eval/index/$dataset/$system"
     "$eval" ingest \
       --dataset "target/eval/$dataset" \
       --system "$system" \
