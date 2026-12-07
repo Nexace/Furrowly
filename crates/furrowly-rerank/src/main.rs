@@ -1,0 +1,138 @@
+//! `furrowly-rerank`: scores (query, document) pairs with an ONNX cross-encoder over stdio.
+//!
+//! Exit codes: 0 on EOF, `Shutdown` or idle timeout; 2 on bad arguments; 3 when the model
+//! directory fails its checksums or the model cannot be loaded.
+
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::process::exit;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use furrowly_core::rerank::proto::{MAX_DOCS, RerankRequest, RerankResponse, decode, encode};
+use furrowly_core::worker::proto::{read_msg, write_msg};
+use furrowly_rerank::model::{CrossEncoder, verify_dir};
+
+struct Args {
+    model_dir: PathBuf,
+    idle: Duration,
+    max_len: usize,
+    threads: usize,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut model_dir = None;
+    let (mut idle, mut max_len) = (60u64, 256usize);
+    let mut threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(4);
+    let mut it = std::env::args().skip(1);
+    while let Some(flag) = it.next() {
+        let mut value = || it.next().ok_or_else(|| format!("{flag} needs a value"));
+        let num = |v: String| {
+            v.parse::<u64>()
+                .map_err(|_| format!("bad number for {flag}: {v}"))
+        };
+        match flag.as_str() {
+            "--model-dir" => model_dir = Some(PathBuf::from(value()?)),
+            "--idle-secs" => idle = num(value()?)?,
+            "--max-len" => max_len = num(value()?)? as usize,
+            "--threads" => threads = num(value()?)? as usize,
+            _ => return Err(format!("unknown argument: {flag}")),
+        }
+    }
+    if max_len < 8 || threads == 0 {
+        return Err("--max-len must be at least 8 and --threads at least 1".into());
+    }
+    Ok(Args {
+        model_dir: model_dir.ok_or("--model-dir is required")?,
+        idle: Duration::from_secs(idle),
+        max_len,
+        threads,
+    })
+}
+
+fn peak_rss() -> Option<u64> {
+    #[cfg(unix)]
+    {
+        // SAFETY: getrusage fills the zeroed struct we hand it.
+        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+        if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) } != 0 {
+            return None;
+        }
+        let max = u64::try_from(ru.ru_maxrss).ok()?;
+        // macOS reports bytes, Linux kilobytes.
+        Some(if cfg!(target_os = "macos") {
+            max
+        } else {
+            max * 1024
+        })
+    }
+    #[cfg(not(unix))]
+    None
+}
+
+fn main() {
+    let args = parse_args().unwrap_or_else(|e| {
+        eprintln!("furrowly-rerank: {e}");
+        exit(2)
+    });
+    let started = Instant::now();
+    let mut model = verify_dir(&args.model_dir)
+        .and_then(|()| CrossEncoder::load(&args.model_dir, args.threads))
+        .unwrap_or_else(|e| {
+            eprintln!("furrowly-rerank: {}", e.replace('\n', " "));
+            exit(3)
+        });
+    let model_load_ms = started.elapsed().as_millis() as u64;
+
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut stdin = io::stdin().lock();
+        while let Ok(Some((header, _))) = read_msg(&mut stdin) {
+            if tx.send(header).is_err() {
+                return;
+            }
+        }
+        // EOF or a broken frame drops `tx`, which ends the loop below.
+    });
+
+    let mut out = io::stdout().lock();
+    // recv_timeout also fails on a closed channel, so EOF and idle both exit 0.
+    while let Ok(header) = rx.recv_timeout(args.idle) {
+        let reply = match decode::<RerankRequest>(&header) {
+            Ok(RerankRequest::Shutdown) => return,
+            Ok(RerankRequest::Stats) => RerankResponse::Stats {
+                pid: std::process::id(),
+                rss_bytes: memory_stats::memory_stats().map_or(0, |m| m.physical_mem as u64),
+                peak_rss_bytes: peak_rss(),
+                model_load_ms,
+            },
+            Ok(RerankRequest::Score { query, docs }) => {
+                if docs.len() > MAX_DOCS {
+                    RerankResponse::Error {
+                        message: format!("too many documents: {} (max {MAX_DOCS})", docs.len()),
+                    }
+                } else {
+                    // A panic in a dependency must not take the worker down.
+                    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        model.score(&query, &docs, args.max_len)
+                    }));
+                    match run {
+                        Ok(Ok(scores)) => RerankResponse::Scores { scores },
+                        Ok(Err(message)) => RerankResponse::Error { message },
+                        Err(_) => RerankResponse::Error {
+                            message: "scoring panicked".into(),
+                        },
+                    }
+                }
+            }
+            Err(e) => RerankResponse::Error {
+                message: e.to_string(),
+            },
+        };
+        if write_msg(&mut out, &encode(&reply), b"").is_err() || out.flush().is_err() {
+            return;
+        }
+    }
+}
