@@ -1,0 +1,98 @@
+name: Verify Linux packages
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version without the leading v (for example 0.4.0-rc.1)
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  EVENT_TAG: ${{ github.event.release.tag_name }}
+  INPUT_VERSION: ${{ inputs.version }}
+  OWNER: ${{ github.repository_owner }}
+  REPO: ${{ github.repository }}
+
+jobs:
+  aur:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - name: Install tools
+        run: pacman -Syu --noconfirm base-devel git namcap sudo
+      - uses: actions/checkout@v4
+      - name: Render PKGBUILD
+        run: |
+          set -euo pipefail
+          if [[ -n $EVENT_TAG ]]; then v=${EVENT_TAG#v}; else v=$INPUT_VERSION; fi
+          t="furrowly-$v-linux-x86_64.tar.gz"
+          sha=$(curl -fsSL "https://github.com/$REPO/releases/download/v$v/$t.sha256" | awk '{print $1}')
+          useradd -m builder
+          echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
+          install -d -o builder /home/builder/pkg
+          scripts/render-manifest.sh packaging/aur/PKGBUILD.in "$v" "$sha" | sed "s#<owner>#$OWNER#g" > /home/builder/pkg/PKGBUILD
+          chown builder /home/builder/pkg/PKGBUILD
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+      - name: namcap, build, install
+        run: |
+          # namcap prints warnings (for example the TODO license); only its exit status is checked.
+          sudo -u builder bash -c 'cd ~/pkg && namcap PKGBUILD && makepkg -si --noconfirm'
+      - name: Assert install
+        run: |
+          furrowly --version | grep -F "$VERSION"
+          test -f /usr/share/krunner/dbusplugins/furrowly.desktop
+
+  deb:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["ubuntu:22.04", "debian:12"]
+    container: ${{ matrix.image }}
+    steps:
+      - name: Download .deb
+        run: |
+          set -euo pipefail
+          apt-get update && apt-get install -y curl ca-certificates
+          if [[ -n $EVENT_TAG ]]; then v=${EVENT_TAG#v}; else v=$INPUT_VERSION; fi
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+          f="furrowly_${v}_amd64.deb"
+          base="https://github.com/$REPO/releases/download/v$v"
+          curl -fsSLO "$base/$f"
+          want=$(curl -fsSL "$base/$f.sha256" | awk '{print $1}')
+          echo "$want  $f" | sha256sum -c -
+      - name: Install, check, remove
+        run: |
+          set -euo pipefail
+          apt-get install -y ./furrowly_*.deb
+          furrowly --version | grep -F "$VERSION"
+          command -v furrowly-desktop
+          apt-get remove -y furrowly
+
+  appimage:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Download AppImage
+        run: |
+          set -euo pipefail
+          if [[ -n $EVENT_TAG ]]; then v=${EVENT_TAG#v}; else v=$INPUT_VERSION; fi
+          f="Furrowly-$v-linux-x86_64.AppImage"
+          base="https://github.com/$REPO/releases/download/v$v"
+          curl -fsSLO "$base/$f"
+          curl -fsSL "$base/$f.sha256" | awk -v f="$f" '{print $1 "  " f}' | sha256sum -c -
+          chmod +x "$f"
+          echo "APPIMAGE=$f" >> "$GITHUB_ENV"
+      - name: Extract and check CLI
+        run: |
+          sudo apt-get update && sudo apt-get install -y libfuse2 xvfb libwebkit2gtk-4.1-0
+          ./"$APPIMAGE" --appimage-extract >/dev/null
+          squashfs-root/usr/bin/furrowly --version
+      - name: Startup probe
+        run: |
+          xvfb-run -a env FURROWLY_MEASURE_STARTUP=1 timeout 60 ./"$APPIMAGE" | tee startup.txt
+          grep -q 'startup_ms=' startup.txt

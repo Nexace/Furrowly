@@ -1,0 +1,29 @@
+# Maintainer: Furrowly <https://github.com/<owner>/furrowly>
+pkgname=furrowly-bin
+_name=furrowly
+# pkgver may not contain '-', so release candidates (0.4.0-rc.1) become 0.4.0_rc.1
+_ver=@VERSION@
+pkgver=${_ver//-/_}
+pkgrel=1
+pkgdesc='Private, self-growing local web search'
+arch=('x86_64')
+url='https://github.com/<owner>/furrowly'
+license=('custom') # TODO: set the real license once the repo has one
+depends=('webkit2gtk-4.1' 'gtk3' 'libayatana-appindicator')
+optdepends=('plasma-workspace: KRunner integration')
+provides=('furrowly')
+conflicts=('furrowly')
+options=('!strip')
+source=("furrowly-$_ver-linux-x86_64.tar.gz::https://github.com/<owner>/furrowly/releases/download/v$_ver/furrowly-$_ver-linux-x86_64.tar.gz")
+sha256sums=('@SHA256@')
+
+package() {
+  cd "$srcdir/furrowly-$_ver-linux-x86_64/usr"
+  install -Dm755 bin/furrowly bin/furrowly-desktop bin/furrowly-krunner -t "$pkgdir/usr/bin"
+  install -Dm644 share/krunner/dbusplugins/furrowly.desktop -t "$pkgdir/usr/share/krunner/dbusplugins"
+  install -Dm644 share/dbus-1/services/dev.furrowly.KRunner.service -t "$pkgdir/usr/share/dbus-1/services"
+  install -Dm644 share/applications/furrowly.desktop -t "$pkgdir/usr/share/applications"
+  for sz in 32x32 128x128; do
+    install -Dm644 "share/icons/hicolor/$sz/apps/furrowly.png" -t "$pkgdir/usr/share/icons/hicolor/$sz/apps"
+  done
+}

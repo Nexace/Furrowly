@@ -1,0 +1,53 @@
+name: Verify Homebrew cask
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version without the leading v (for example 0.4.0-rc.1)
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  cask:
+    runs-on: macos-15
+    env:
+      EVENT_TAG: ${{ github.event.release.tag_name }}
+      INPUT_VERSION: ${{ inputs.version }}
+      OWNER: ${{ github.repository_owner }}
+      REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Render cask
+        run: |
+          set -euo pipefail
+          if [[ -n $EVENT_TAG ]]; then v=${EVENT_TAG#v}; else v=$INPUT_VERSION; fi
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+          dmg="Furrowly-$v-macos-universal.dmg"
+          sha=$(curl -fsSL "https://github.com/$REPO/releases/download/v$v/$dmg.sha256" | awk '{print $1}')
+          scripts/render-manifest.sh packaging/homebrew/furrowly.rb.in "$v" "$sha" | sed "s#<owner>#$OWNER#g" > furrowly.rb
+
+      - name: Audit and install
+        run: |
+          set -euo pipefail
+          brew tap-new local/furrowly --no-git
+          cp furrowly.rb "$(brew --repository local/furrowly)/Casks/furrowly.rb"
+          brew audit --cask --strict local/furrowly/furrowly
+          brew install --cask local/furrowly/furrowly
+
+      - name: Check install
+        run: |
+          set -euo pipefail
+          [[ "$(furrowly --version)" == *"$VERSION"* ]] || { echo "version mismatch" >&2; furrowly --version; exit 1; }
+          spctl -a -vv /Applications/Furrowly.app 2>&1 | tee spctl.txt
+          grep -q "Notarized Developer ID" spctl.txt
+
+      - name: Uninstall
+        run: |
+          brew uninstall --cask furrowly
+          [[ ! -e /Applications/Furrowly.app ]]

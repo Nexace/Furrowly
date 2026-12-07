@@ -1,0 +1,88 @@
+name: Verify winget and Scoop
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version without the leading v (for example 0.4.0-rc.1)
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      EVENT_TAG: ${{ github.event.release.tag_name }}
+      INPUT_VERSION: ${{ inputs.version }}
+      OWNER: ${{ github.repository_owner }}
+      REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Render manifests
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n $EVENT_TAG ]]; then v=${EVENT_TAG#v}; else v=$INPUT_VERSION; fi
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+          base="https://github.com/$REPO/releases/download/v$v"
+          sha() { curl -fsSL "$base/$1.sha256" | awk '{print $1}'; }
+          msi_sha=$(sha "Furrowly-$v-windows-x64.msi")
+          zip_sha=$(sha "Furrowly-$v-windows-x64.zip")
+          mkdir -p out/winget
+          for t in packaging/winget/*.in; do
+            f=$(basename "$t" .in)
+            scripts/render-manifest.sh "$t" "$v" "$msi_sha" | sed "s#<owner>#$OWNER#g" > "out/winget/$f"
+          done
+          scripts/render-manifest.sh packaging/scoop/furrowly.json.in "$v" "$zip_sha" | sed "s#<owner>#$OWNER#g" > out/furrowly.json
+          echo "MSI_URL=$base/Furrowly-$v-windows-x64.msi" >> "$GITHUB_ENV"
+
+      - name: Ensure winget
+        shell: pwsh
+        run: |
+          if (Get-Command winget -ErrorAction SilentlyContinue) { winget --version; exit 0 }
+          # Fallback: install App Installer from the microsoft/winget-cli release.
+          $rel = Invoke-RestMethod https://api.github.com/repos/microsoft/winget-cli/releases/latest
+          foreach ($n in 'Microsoft.DesktopAppInstaller_8wekyb3d8bbwe.msixbundle', 'DesktopAppInstaller_Dependencies.zip') {
+            $a = $rel.assets | Where-Object name -eq $n
+            Invoke-WebRequest $a.browser_download_url -OutFile $n
+          }
+          Expand-Archive DesktopAppInstaller_Dependencies.zip deps
+          $deps = Get-ChildItem deps\x64\*.appx | ForEach-Object FullName
+          Add-AppxPackage Microsoft.DesktopAppInstaller_8wekyb3d8bbwe.msixbundle -DependencyPath $deps
+          winget --version
+
+      - name: winget validate
+        shell: pwsh
+        run: winget validate --manifest out\winget
+
+      - name: MSI install, check, uninstall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Invoke-WebRequest $env:MSI_URL -OutFile furrowly.msi
+          $p = Start-Process msiexec -ArgumentList '/i', "$PWD\furrowly.msi", '/qn', '/norestart' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "msiexec install exit $($p.ExitCode)" }
+          $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+          $out = furrowly --version
+          if ($out -notmatch [regex]::Escape($env:VERSION)) { throw "unexpected version: $out" }
+          $menus = "$env:ProgramData\Microsoft\Windows\Start Menu\Programs", "$env:APPDATA\Microsoft\Windows\Start Menu\Programs"
+          if (-not (Get-ChildItem $menus -Recurse -Filter 'Furrowly*.lnk' -ErrorAction SilentlyContinue)) { throw 'no Start-menu shortcut' }
+          $p = Start-Process msiexec -ArgumentList '/x', "$PWD\furrowly.msi", '/qn', '/norestart' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "msiexec uninstall exit $($p.ExitCode)" }
+
+      - name: Scoop install, check, uninstall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Invoke-RestMethod get.scoop.sh -OutFile install.ps1
+          .\install.ps1 -RunAsAdmin
+          $env:Path = "$env:USERPROFILE\scoop\shims;$env:Path"
+          scoop install .\out\furrowly.json
+          $out = furrowly --version
+          if ($out -notmatch [regex]::Escape($env:VERSION)) { throw "unexpected version: $out" }
+          scoop uninstall furrowly

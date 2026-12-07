@@ -1,0 +1,247 @@
+name: Release (Windows and Linux)
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version without the leading v (for example 0.4.0-rc.1)
+        required: true
+      publish_draft:
+        description: Attach the artifacts to a draft release (otherwise they stay workflow artifacts)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  # Never interpolate inputs into scripts; they reach the shell through this env var only.
+  REF_NAME: ${{ github.ref_name }}
+  INPUT_VERSION: ${{ inputs.version }}
+  IS_TAG: ${{ github.ref_type == 'tag' }}
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      # Signing is skipped when these are absent (forks, release candidates).
+      AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+      AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+      AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+      AZURE_SIGNING_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Resolve version
+        id: v
+        shell: bash
+        run: |
+          if [[ $IS_TAG == true ]]; then v=${REF_NAME#v}; else v=$INPUT_VERSION; fi
+          [[ $v =~ ^[0-9]+\.[0-9]+\.[0-9]+([.+-][0-9A-Za-z.+-]+)?$ ]] || { echo "bad version: $v" >&2; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Build furrowly (sidecar)
+        shell: bash
+        run: |
+          cargo build --release -p furrowly-cli
+          mkdir -p sign-sidecar
+          cp target/release/furrowly.exe sign-sidecar/
+
+      - name: Sign furrowly.exe (before it is bundled)
+        if: ${{ env.AZURE_CLIENT_ID != '' && env.AZURE_CLIENT_SECRET != '' && env.AZURE_TENANT_ID != '' }}
+        uses: azure/trusted-signing-action@v0
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          trusted-signing-account-name: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ secrets.AZURE_SIGNING_PROFILE }}
+          files-folder: sign-sidecar
+          files-folder-filter: exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Place sidecar
+        shell: bash
+        run: |
+          # TAURI-DEPENDENT (Task 24 gate): apps/desktop does not exist yet.
+          mkdir -p apps/desktop/src-tauri/binaries
+          cp sign-sidecar/furrowly.exe apps/desktop/src-tauri/binaries/furrowly-x86_64-pc-windows-msvc.exe
+
+      # TAURI-DEPENDENT (Task 24 gate): needs apps/desktop and the tauri.conf.json bundle.windows
+      # WiX/NSIS settings from Task 35 (not yet written because the file is absent).
+      - name: Tauri build (msi, nsis)
+        shell: bash
+        working-directory: apps/desktop
+        run: |
+          npm ci
+          npx tauri build --bundles msi,nsis
+
+      - name: Collect bundles
+        shell: bash
+        env:
+          V: ${{ steps.v.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist stage/furrowly
+          # Cargo workspace target dir; falls back to the crate's own target dir.
+          b=$(ls -d target/release/bundle apps/desktop/src-tauri/target/release/bundle 2>/dev/null | head -1)
+          cp "$b"/msi/*.msi "dist/Furrowly-$V-windows-x64.msi"
+          cp "$b"/nsis/*-setup.exe "dist/Furrowly-$V-windows-x64-setup.exe"
+          cp sign-sidecar/furrowly.exe stage/furrowly/
+          cp "$(dirname "$b")/furrowly-desktop.exe" stage/furrowly/
+          # PowerToys Run plugin (Task 30)
+          dotnet publish apps/powertoys/Community.PowerToys.Run.Plugin.Furrowly -c Release -o stage/furrowly/PowerToysRunPlugin
+
+      - name: Sign installers
+        if: ${{ env.AZURE_CLIENT_ID != '' && env.AZURE_CLIENT_SECRET != '' && env.AZURE_TENANT_ID != '' }}
+        uses: azure/trusted-signing-action@v0
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          trusted-signing-account-name: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ secrets.AZURE_SIGNING_PROFILE }}
+          files-folder: dist
+          files-folder-filter: msi,exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      - name: Sign zip contents
+        if: ${{ env.AZURE_CLIENT_ID != '' && env.AZURE_CLIENT_SECRET != '' && env.AZURE_TENANT_ID != '' }}
+        uses: azure/trusted-signing-action@v0
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          trusted-signing-account-name: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ secrets.AZURE_SIGNING_PROFILE }}
+          files-folder: stage/furrowly
+          files-folder-filter: exe,dll
+          files-folder-recurse: true
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Zip
+        shell: bash
+        env:
+          V: ${{ steps.v.outputs.version }}
+        run: (cd stage && 7z a -tzip "../dist/Furrowly-$V-windows-x64.zip" furrowly)
+
+      - name: Checksums
+        shell: bash
+        run: cd dist && for f in *; do sha256sum "$f" > "$f.sha256"; done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*
+
+  linux:
+    runs-on: ubuntu-22.04 # older glibc for AppImage reach
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Resolve version
+        id: v
+        run: |
+          if [[ $IS_TAG == true ]]; then v=${REF_NAME#v}; else v=$INPUT_VERSION; fi
+          [[ $v =~ ^[0-9]+\.[0-9]+\.[0-9]+([.+-][0-9A-Za-z.+-]+)?$ ]] || { echo "bad version: $v" >&2; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: System dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libfuse2 patchelf
+
+      - name: Build furrowly and furrowly-krunner (sidecars)
+        run: |
+          cargo build --release -p furrowly-cli -p furrowly-krunner
+          # TAURI-DEPENDENT (Task 24 gate): apps/desktop does not exist yet.
+          mkdir -p apps/desktop/src-tauri/binaries
+          for b in furrowly furrowly-krunner; do
+            cp "target/release/$b" "apps/desktop/src-tauri/binaries/$b-x86_64-unknown-linux-gnu"
+          done
+
+      # TAURI-DEPENDENT (Task 24 gate): needs apps/desktop and tauri.conf.json bundle.linux.deb.files
+      # (KRunner runner plus its two files), which Task 35 would add but the file is absent.
+      - name: Tauri build (appimage, deb)
+        working-directory: apps/desktop
+        run: |
+          npm ci
+          npx tauri build --bundles appimage,deb
+
+      - name: Collect bundles and tarball
+        env:
+          V: ${{ steps.v.outputs.version }}
+        run: |
+          set -euo pipefail
+          out=dist; mkdir -p "$out"
+          b=$(ls -d target/release/bundle apps/desktop/src-tauri/target/release/bundle 2>/dev/null | head -1)
+          cp "$b"/appimage/*.AppImage "$out/Furrowly-$V-linux-x86_64.AppImage"
+          cp "$b"/deb/*.deb "$out/furrowly_${V}_amd64.deb"
+          dpkg-deb -c "$out/furrowly_${V}_amd64.deb" > deb.lst
+          for p in ./usr/bin/furrowly ./usr/bin/furrowly-krunner ./usr/share/krunner/dbusplugins/furrowly.desktop; do
+            grep -q " $p\$" deb.lst || { echo "deb is missing $p" >&2; exit 1; }
+          done
+          # tar.gz mirrors the filesystem under usr/ (consumed by the AUR PKGBUILD)
+          t="furrowly-$V-linux-x86_64"
+          s="stage/$t/usr"
+          install -Dm755 target/release/furrowly target/release/furrowly-krunner -t "$s/bin"
+          install -Dm755 "$(dirname "$b")/furrowly-desktop" -t "$s/bin"
+          install -Dm644 packaging/linux/krunner/furrowly.desktop -t "$s/share/krunner/dbusplugins"
+          install -Dm644 packaging/linux/krunner/dev.furrowly.KRunner.service -t "$s/share/dbus-1/services"
+          install -Dm644 packaging/linux/furrowly-desktop.desktop "$s/share/applications/furrowly.desktop"
+          for sz in 32x32 128x128; do # TAURI-DEPENDENT: icons live in apps/desktop
+            install -Dm644 "apps/desktop/src-tauri/icons/$sz.png" "$s/share/icons/hicolor/$sz/apps/furrowly.png"
+          done
+          tar -C stage -czf "$out/$t.tar.gz" "$t"
+
+      - name: Checksums
+        run: cd dist && for f in *; do sha256sum "$f" > "$f.sha256"; done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/*
+
+  release:
+    needs: [windows, linux]
+    if: ${{ github.ref_type == 'tag' || inputs.publish_draft }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create/update the draft release
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Resolve tag
+        id: t
+        run: |
+          if [[ $IS_TAG == true ]]; then t=$REF_NAME; else t=v$INPUT_VERSION; fi
+          echo "tag=$t" >> "$GITHUB_OUTPUT"
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.t.outputs.tag }}
+          draft: true
+          files: dist/*

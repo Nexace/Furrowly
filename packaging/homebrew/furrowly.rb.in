@@ -1,0 +1,19 @@
+cask "furrowly" do
+  version "@VERSION@"
+  sha256 "@SHA256@"
+
+  url "https://github.com/<owner>/furrowly/releases/download/v#{version}/Furrowly-#{version}-macos-universal.dmg"
+  name "Furrowly"
+  desc "Private, self-growing local web search"
+  homepage "https://github.com/<owner>/furrowly"
+
+  depends_on macos: ">= :sonoma"
+
+  app "Furrowly.app"
+  binary "#{appdir}/Furrowly.app/Contents/MacOS/furrowly"
+
+  uninstall quit:      "dev.furrowly.app",
+            launchctl: "dev.furrowly.core"
+
+  zap trash: "~/Library/Application Support/dev.furrowly.furrowly"
+end

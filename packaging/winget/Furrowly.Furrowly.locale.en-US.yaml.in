@@ -1,0 +1,11 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.9.0.schema.json
+PackageIdentifier: Furrowly.Furrowly
+PackageVersion: @VERSION@
+PackageLocale: en-US
+Publisher: Furrowly
+PackageName: Furrowly
+License: Proprietary # TODO: set the real SPDX license (repo has no LICENSE yet)
+ShortDescription: Private, self-growing local web search
+PackageUrl: https://github.com/<owner>/furrowly
+ManifestType: defaultLocale
+ManifestVersion: 1.9.0
