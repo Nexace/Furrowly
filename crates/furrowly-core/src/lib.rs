@@ -30,6 +30,7 @@ pub mod power;
 pub mod prefs;
 pub mod provider;
 pub mod render;
+pub mod rerank;
 pub mod robots;
 pub mod schedule;
 mod schema;
