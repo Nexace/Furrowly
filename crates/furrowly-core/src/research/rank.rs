@@ -47,6 +47,7 @@ pub fn tokenize(text: &str) -> Vec<String> {
 pub fn bm25_rank(query: &str, mut passages: Vec<BundlePassage>) -> Vec<BundlePassage> {
     let terms = tokenize(query);
     if terms.is_empty() || passages.is_empty() {
+        passages.iter_mut().for_each(|p| p.score = 0.0);
         return passages;
     }
 
@@ -54,23 +55,27 @@ pub fn bm25_rank(query: &str, mut passages: Vec<BundlePassage>) -> Vec<BundlePas
     let n = docs.len() as f32;
     let avgdl = docs.iter().map(Vec::len).sum::<usize>() as f32 / n;
     if avgdl == 0.0 {
+        passages.iter_mut().for_each(|p| p.score = 0.0);
         return passages;
     }
 
-    let mut idf: HashMap<&str, f32> = HashMap::new();
-    for term in &terms {
-        idf.entry(term).or_insert_with(|| {
+    // Unique query terms in query order, so the f32 sum is deterministic.
+    let mut seen = std::collections::HashSet::new();
+    let idf: Vec<(&str, f32)> = terms
+        .iter()
+        .filter(|t| seen.insert(t.as_str()))
+        .map(|term| {
             let df = docs.iter().filter(|doc| doc.contains(term)).count() as f32;
-            (1.0 + (n - df + 0.5) / (df + 0.5)).ln()
-        });
-    }
+            (term.as_str(), (1.0 + (n - df + 0.5) / (df + 0.5)).ln())
+        })
+        .collect();
 
     for (passage, doc) in passages.iter_mut().zip(&docs) {
         let norm = K1 * (1.0 - B + B * doc.len() as f32 / avgdl);
         passage.score = idf
             .iter()
             .map(|(term, idf)| {
-                let tf = doc.iter().filter(|t| *t == *term).count() as f32;
+                let tf = doc.iter().filter(|t| t.as_str() == *term).count() as f32;
                 idf * tf * (K1 + 1.0) / (tf + norm)
             })
             .sum();
@@ -106,7 +111,6 @@ pub fn select_passages(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::local::est_tokens;
 
     fn p(source: &str, text: &str) -> BundlePassage {
         BundlePassage {
