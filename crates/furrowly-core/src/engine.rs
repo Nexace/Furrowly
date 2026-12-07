@@ -117,6 +117,16 @@ pub enum EngineError {
 }
 
 impl EngineError {
+    /// Every browser session was taken: worth retrying later, not a failure of the page.
+    pub fn is_browser_busy(&self) -> bool {
+        matches!(
+            self,
+            EngineError::Browser(crate::browser::BrowserError::LimitReached(
+                "browser sessions" | "sessions"
+            ))
+        )
+    }
+
     /// The only text of an error that may leave the process (MCP, HTTP, job items, any
     /// `Ok` response that carries an error string). The `Display` form can carry local
     /// paths and OS text from the store, filesystem, workers, browser launch and
@@ -148,6 +158,8 @@ impl EngineError {
             EngineError::Settings(SettingsError::InvalidUrl(_)) => {
                 "provider URL must be http or https".to_owned()
             }
+            // A blocked navigation quotes the (possibly page-chosen) URL.
+            EngineError::Browser(B::Blocked(_)) => redact_urls(&self.to_string()),
             EngineError::Browser(_) => self.to_string(),
             EngineError::Worker(_) => "the page content could not be processed".to_owned(),
             // The I/O, store and exists variants carry local paths and OS messages.
@@ -168,6 +180,25 @@ impl EngineError {
             .map(|c| if c.is_control() { ' ' } else { c })
             .take(300)
             .collect()
+    }
+}
+
+/// Replaces every whitespace-separated word holding `://` with `[url]`, so text that quotes
+/// a page-chosen URL (and its host, path and query) can leave the process.
+pub fn redact_urls(text: &str) -> String {
+    text.split(' ')
+        .map(|word| if word.contains("://") { "[url]" } else { word })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A scrape notice made safe to leave the process: a blocked-request notice quotes a page-chosen
+/// URL, so it becomes fixed text; any other URL is redacted.
+pub fn public_notice(notice: &str) -> String {
+    if notice.starts_with("blocked request to ") {
+        "the page made a request that was blocked".to_owned()
+    } else {
+        redact_urls(notice)
     }
 }
 
@@ -1996,6 +2027,15 @@ mod tests {
         assert_eq!(e.public_message(), "index storage error");
         let e = EngineError::Browser(BrowserError::Blocked("http://10.0.0.1/".into()));
         assert!(e.public_message().starts_with("blocked: "));
+        let e = EngineError::Browser(BrowserError::Blocked(
+            "navigation to https://evil.example/x?q=1 was blocked (net::ERR_BLOCKED_BY_CLIENT)"
+                .into(),
+        ));
+        let text = e.public_message();
+        assert!(
+            !text.contains("evil.example") && text.contains("[url]"),
+            "{text}"
+        );
         let long = EngineError::Unsupported("a\nb".repeat(500)).public_message();
         assert!(long.chars().count() <= 300 && !long.contains('\n'));
     }

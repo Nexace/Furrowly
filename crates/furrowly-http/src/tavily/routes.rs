@@ -17,7 +17,7 @@ use axum::routing::post;
 use chrono::{DateTime, SecondsFormat};
 use furrowly_core::browser::BrowserError;
 use furrowly_core::chunk::chunk;
-use furrowly_core::engine::{Engine, EngineError, Mode};
+use furrowly_core::engine::{Engine, EngineError, Mode, public_notice};
 use furrowly_core::extract::strip_markdown;
 use furrowly_core::fetch::FetchError;
 use furrowly_core::filters::FilterError;
@@ -225,8 +225,17 @@ const MAX_NOTICES_HEADER: usize = 512;
 /// `X-Furrowly-Notices`: why a result list may be short or empty (a provider that failed, a
 /// filter it could not apply). The notices are fixed vocabulary; anything outside printable
 /// ASCII is still replaced and the value capped, so no text can break or flood the header.
+/// A browser notice quotes the URL a page asked for; a header is unlabelled, so it says only
+/// that something was blocked. Any other URL a notice holds is redacted too.
 fn with_notices(response: Response, notices: &[String]) -> Response {
-    let text: String = notices
+    let mut public: Vec<String> = Vec::new();
+    for notice in notices {
+        let notice = public_notice(notice);
+        if !public.contains(&notice) {
+            public.push(notice);
+        }
+    }
+    let text: String = public
         .join("; ")
         .chars()
         .map(|c| if c.is_ascii_graphic() { c } else { ' ' })
@@ -531,4 +540,37 @@ fn rank_chunks(text: &str, query: &str, max: usize) -> String {
         .map(|(_, _, text)| text)
         .collect::<Vec<_>>()
         .join(" [...] ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notices_header_holds_no_page_chosen_url() {
+        let notices = [
+            "blocked request to http://10.0.0.1/secret?k=v (private or local address)".to_owned(),
+            "blocked request to http://evil.example/\u{7}x (scheme)".to_owned(),
+            "duckduckgo: rate limited".to_owned(),
+            "render failed: blocked: navigation to https://evil.example/a was blocked".to_owned(),
+            "\u{1b}[31m\n".repeat(400),
+        ];
+        let resp = with_notices(Response::default(), &notices);
+        let value = resp.headers()["x-furrowly-notices"].to_str().unwrap();
+        assert!(
+            value.len() <= MAX_NOTICES_HEADER && value.is_ascii(),
+            "{value}"
+        );
+        assert!(
+            !value.contains("10.0.0.1") && !value.contains("evil.example"),
+            "{value}"
+        );
+        assert_eq!(
+            value
+                .matches("the page made a request that was blocked")
+                .count(),
+            1
+        );
+        assert!(value.contains("duckduckgo: rate limited"), "{value}");
+    }
 }

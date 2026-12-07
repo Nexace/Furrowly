@@ -443,7 +443,7 @@ async fn batch_cancel(
     cancel(&st, &id, Which::Batch).await
 }
 
-async fn errors(st: ApiState, id: String, which: Which) -> Result<Response, Fail> {
+pub(crate) async fn errors(st: ApiState, id: String, which: Which) -> Result<Response, Fail> {
     let row = load(&st, &id, which.kind()).await?;
     let items = st.engine.job_errors(&row.id).await.map_err(jobs_fail)?;
     let (mut failed, mut robots) = (Vec::new(), Vec::new());

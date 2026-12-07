@@ -744,8 +744,9 @@ async fn cdp_reader_death_closes_the_connection() {
     );
 }
 
+/// A response over the CDP message cap fails its own call; the browser keeps running.
 #[tokio::test]
-async fn oversized_cdp_message_kills_the_browser_and_it_relaunches() {
+async fn oversized_cdp_response_fails_only_its_call() {
     let Some(_gate) = require_browser().await else {
         return;
     };
@@ -759,19 +760,109 @@ async fn oversized_cdp_message_kills_the_browser_and_it_relaunches() {
             .await
             .is_err()
     );
-    let mut stopped = false;
-    for _ in 0..50 {
-        if !e.mgr.status().running {
-            stopped = true;
+    assert!(e.mgr.status().running);
+    assert_eq!(page.eval_isolated("1 + 1").await.unwrap(), 2);
+    page.close().await;
+}
+
+/// A page that makes the browser send a paused request over the CDP cap (a huge POST body)
+/// loses its own page; the request never goes out and a concurrent render is unharmed.
+#[tokio::test]
+async fn oversized_post_closes_only_its_own_page() {
+    let Some(_gate) = require_browser().await else {
+        return;
+    };
+    let a = MockServer::start().await;
+    serve(&a, "/ok", "<p id=\"ok\">ok</p>".into()).await;
+    serve(
+        &a,
+        "/hostile",
+        "<p>h</p><script>fetch('/sink', {method: 'POST', body: 'x'.repeat(40 * 1024 * 1024)});\
+         </script>"
+            .into(),
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/sink"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&a)
+        .await;
+    let e = env(&a);
+    let other = e.mgr.open_page(None).await.unwrap();
+    other.navigate(&url(&a, "/ok"), NAV).await.unwrap();
+    let hostile = e.mgr.open_page(None).await.unwrap();
+    let _ = hostile.navigate(&url(&a, "/hostile"), NAV).await;
+    let mut blocked = false;
+    for _ in 0..100 {
+        if matches!(hostile.html().await, Err(BrowserError::Blocked(_))) {
+            blocked = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(stopped, "browser kept running without its CDP connection");
-    drop(page);
-    let page = e.mgr.open_page(None).await.unwrap();
-    page.navigate(&url(&a, "/p"), NAV).await.unwrap();
-    page.close().await;
+    assert!(blocked, "the hostile page was not closed");
+    assert!(e.mgr.status().running, "the shared browser was killed");
+    other.navigate(&url(&a, "/ok"), NAV).await.unwrap();
+    assert!(other.html().await.unwrap().contains("id=\"ok\""));
+    let posts = a
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/sink")
+        .count();
+    assert_eq!(posts, 0);
+    other.close().await;
+    hostile.close().await;
+}
+
+/// Oversized messages over a fake DevTools socket: a response fails its call, a target's
+/// event becomes `Furrowly.oversized` for that session, and the connection stays up.
+#[tokio::test]
+async fn oversized_cdp_messages_fail_only_their_owner() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        let huge = "x".repeat(40 * 1024 * 1024);
+        let _first = ws.next().await;
+        let reply = format!(r#"{{"id":1,"result":{{"data":"{huge}"}}}}"#);
+        ws.send(Message::text(reply)).await.unwrap();
+        // Page text is escaped, so a forged session id inside it does not count.
+        let event = format!(
+            r#"{{"method":"Fetch.requestPaused","params":{{"requestId":"r","request":{{"postData":"{huge}\",\"sessionId\":\"EVIL\"}}"}}}},"sessionId":"ABC123"}}"#
+        );
+        ws.send(Message::text(event)).await.unwrap();
+        let _second = ws.next().await;
+        ws.send(Message::text(r#"{"id":2,"result":{"ok":true}}"#))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    });
+    let conn = furrowly_core::browser::cdp::CdpConn::connect(&format!("ws://{addr}/"))
+        .await
+        .unwrap();
+    let mut events = conn.events();
+    let first = tokio::time::timeout(
+        Duration::from_secs(10),
+        conn.call(None, "A.a", serde_json::json!({})),
+    )
+    .await
+    .expect("the oversized reply must fail the call at once");
+    assert!(matches!(first, Err(BrowserError::Cdp(_))), "{first:?}");
+    let ev = tokio::time::timeout(Duration::from_secs(10), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ev.method, "Furrowly.oversized");
+    assert_eq!(ev.session.as_deref(), Some("ABC123"));
+    let second = conn.call(None, "B.b", serde_json::json!({})).await.unwrap();
+    assert_eq!(second["ok"], true);
+    assert!(!conn.is_closed());
 }
 
 #[tokio::test]

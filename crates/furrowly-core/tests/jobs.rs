@@ -522,6 +522,74 @@ async fn webhook_events_not_resent_after_restart() {
     second.shutdown().await;
 }
 
+/// The job finishes while its target still refuses the first event, and the process dies with
+/// the closing event queued behind it. The next start sends what the target never saw, once.
+#[tokio::test]
+async fn closing_webhook_event_replayed_after_a_crash() {
+    let site = MockServer::start().await;
+    serve(&site, "/a", page("A", &[])).await;
+    let blocked = Arc::new(AtomicBool::new(true));
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let hook = MockServer::start().await;
+    let (gate, hook_log) = (Arc::clone(&blocked), Arc::clone(&log));
+    Mock::given(method("POST"))
+        .respond_with(move |r: &Request| {
+            let body: Value = serde_json::from_slice(&r.body).unwrap_or(Value::Null);
+            let status = if gate.load(Ordering::SeqCst) {
+                500
+            } else {
+                200
+            };
+            hook_log.lock().unwrap().push((body, status));
+            ResponseTemplate::new(status)
+        })
+        .mount(&hook)
+        .await;
+    let dir = Arc::new(TempDir::new().unwrap());
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (dir_a, config_a, tgt, a_url) = (
+        Arc::clone(&dir),
+        hooked(&dir, &hook, 0),
+        target(&hook),
+        url(&site, "/a"),
+    );
+    let id = rt
+        .spawn(async move {
+            let a = engine_with(&dir_a, config_a).await;
+            let id = a.start_batch(batch(vec![a_url]), Some(tgt)).await.unwrap();
+            let first = Running::start(&a);
+            first.notify.notify_one();
+            wait_for(&a, &id, finished).await;
+            id
+        })
+        .await
+        .unwrap();
+    rt.shutdown_background();
+    assert!(log.lock().unwrap().iter().all(|(_, s)| *s == 500));
+    blocked.store(false, Ordering::SeqCst);
+
+    for _ in 0..2 {
+        let b = engine_with(&dir, hooked(&dir, &hook, 0)).await;
+        let running = Running::start_when_free(&b).await;
+        for _ in 0..200 {
+            if !acked(&log, "batch_scrape.completed").is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // Wait for the delivered number to be stored before the next start.
+        let row = wait_for(&b, &id, |r| r.webhook_seq == 2).await;
+        assert_eq!(row.status, JobStatus::Completed);
+        running.shutdown().await;
+    }
+    assert_eq!(acked(&log, "batch_scrape.completed").len(), 1);
+    assert_eq!(acked(&log, "batch_scrape.page").len(), 1);
+}
+
 #[tokio::test]
 async fn cancel_stops_new_items() {
     let (site, urls) = slow_site(8).await;
@@ -689,6 +757,48 @@ async fn browser_busy_items_are_retried_before_they_fail() {
     assert_eq!(row.status, JobStatus::Failed);
     assert_eq!(row.counts.failed, 1);
     // Twenty tries, not one: a busy browser is not a permanent failure.
+    assert_eq!(tries.load(Ordering::SeqCst), 20);
+    let errors = engine.job_errors(&id).await.unwrap();
+    assert_eq!(errors[0].error.as_deref(), Some("browser busy"));
+    running.shutdown().await;
+}
+
+#[tokio::test]
+async fn browser_busy_extract_items_are_retried_before_they_fail() {
+    let site = MockServer::start().await;
+    serve(&site, "/a", page("A", &[])).await;
+    let dir = TempDir::new().unwrap();
+    let mut c = config(&dir, 0);
+    // A browser that "exists" but never has a free session: no process is ever started.
+    c.browser.executable = Some(std::env::current_exe().unwrap());
+    c.browser.max_sessions = 0;
+    let engine = engine_with(&dir, c).await;
+    let request = ExtractRequest {
+        targets: ExtractTargets::Urls(vec![url(&site, "/a").to_string()]),
+        schema: Some(json!({"type": "object", "properties": {"name": {"type": "string"}}})),
+        instructions: None,
+        selectors: Default::default(),
+        render: RenderMode::Always,
+        include_subdomains: false,
+        use_sitemap: true,
+    };
+    let id = engine
+        .start_extract(ExtractJobSpec {
+            request,
+            show_sources: false,
+        })
+        .await
+        .unwrap();
+    let tries = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&tries);
+    let options = RunnerOptions::with_item_hook(Arc::new(move |_| {
+        counter.fetch_add(1, Ordering::SeqCst);
+    }))
+    .busy_backoff(Duration::from_millis(5));
+    let running = Running::start_with(&engine, options);
+    running.notify.notify_one();
+    let row = wait_for(&engine, &id, finished).await;
+    assert_eq!(row.status, JobStatus::Failed);
     assert_eq!(tries.load(Ordering::SeqCst), 20);
     let errors = engine.job_errors(&id).await.unwrap();
     assert_eq!(errors[0].error.as_deref(), Some("browser busy"));

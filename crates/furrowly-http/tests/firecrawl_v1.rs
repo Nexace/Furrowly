@@ -328,6 +328,44 @@ async fn v1_crawl_max_depth_and_status() {
 }
 
 #[tokio::test]
+async fn v1_crawl_errors_match_v2_shape() {
+    let e = env(true).await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(html(page("Seed", &["/broken".into()])))
+        .mount(&e.site)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/broken"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&e.site)
+        .await;
+    let (_, _, started) = post(
+        &e,
+        "/v1/crawl",
+        json!({"url": e.url("/"), "ignoreSitemap": true}),
+    )
+    .await;
+    let id = started["id"].as_str().unwrap().to_owned();
+    wait_status(&e, &format!("/v1/crawl/{id}"), "completed").await;
+    let (s, headers, v) = send(&e, "GET", &format!("/v1/crawl/{id}/errors"), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(headers["x-furrowly-content"], "untrusted");
+    assert_eq!(v["robotsBlocked"], json!([]));
+    let errs = v["errors"].as_array().unwrap();
+    assert_eq!(errs.len(), 1, "{v}");
+    assert_eq!(errs[0]["url"], e.url("/broken"));
+    assert!(
+        errs[0]["id"].is_string() && errs[0]["timestamp"].is_string(),
+        "{v}"
+    );
+
+    let unknown = "00000000-0000-4000-8000-000000000000";
+    let (s, _, _) = send(&e, "GET", &format!("/v1/crawl/{unknown}/errors"), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn v1_crawl_delete_returns_cancelled() {
     let e = env(false).await;
     let (s, _, started) = post(
@@ -431,6 +469,7 @@ async fn v1_every_route_needs_the_token() {
         ("POST", "/v1/crawl".to_owned()),
         ("GET", format!("/v1/crawl/{unknown}")),
         ("DELETE", format!("/v1/crawl/{unknown}")),
+        ("GET", format!("/v1/crawl/{unknown}/errors")),
     ] {
         let resp = e
             .app

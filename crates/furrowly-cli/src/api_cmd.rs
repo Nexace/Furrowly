@@ -1,6 +1,7 @@
 //! `api`, `api token`, `jobs` and `browser` commands.
 
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use anyhow::{Result, bail};
 use clap::Subcommand;
@@ -85,6 +86,7 @@ pub async fn api(engine: Engine, config: &Config, port: Option<u16>) -> Result<(
         result = &mut server => result,
         () = crate::signal::shutdown() => {
             shutdown.cancel();
+            tokio::spawn(force_exit_on_second_signal(Arc::clone(&engine)));
             server.await
         }
     };
@@ -120,6 +122,15 @@ pub(crate) async fn run_http(
         runner.join().await;
     }
     Ok(outcome?)
+}
+
+/// A second signal during the shutdown drain (requests, jobs, webhooks) ends the process at
+/// once; the browsers still get a short chance to stop, since an exit never runs their drop.
+async fn force_exit_on_second_signal(engine: Arc<Engine>) {
+    crate::signal::shutdown().await;
+    eprintln!("second signal: exiting now");
+    let _ = tokio::time::timeout(Duration::from_secs(2), engine.browser().shutdown()).await;
+    std::process::exit(130);
 }
 
 /// A runner held by another process (its lock) is not an error: the API still serves.

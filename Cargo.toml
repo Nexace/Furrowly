@@ -24,3 +24,8 @@ opt-level = "s"
 strip = true
 # No panic = "abort": an unwinding panic in html5ever/htmd inside spawn_blocking surfaces as
 # EngineError::Join instead of killing the long-lived MCP server.
+
+# Dependencies are size-optimised ("z"); the workspace crates keep "s". Measured: the local search
+# benchmark is unchanged (median ratio 0.995 with SQLite at "s" versus "z").
+[profile.release.package."*"]
+opt-level = "z"

@@ -10,6 +10,7 @@ pub mod token;
 
 use std::convert::Infallible;
 use std::fmt;
+use std::future::IntoFuture;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
@@ -61,6 +62,8 @@ impl Drop for Busy {
         self.0.finished();
     }
 }
+/// Longest a shutdown waits for in-flight requests; the rest are dropped.
+const DRAIN: Duration = Duration::from_secs(10);
 
 /// Shared server state. Deliberately not `Debug`: it holds the API token.
 #[derive(Clone)]
@@ -361,6 +364,7 @@ pub async fn bind(port: u16) -> Result<TcpListener, HttpError> {
         })
 }
 
+/// Serves until `shutdown` fires, then waits at most [`DRAIN`] for in-flight requests.
 pub async fn serve(state: ApiState, shutdown: CancellationToken) -> Result<(), HttpError> {
     let listener = bind(state.port)
         .await?
@@ -385,8 +389,53 @@ pub async fn serve_listener(
     }
     listener.set_nonblocking(true).map_err(io)?;
     let listener = TcpListener::from_std(listener).map_err(io)?;
-    axum::serve(listener, router(state))
-        .with_graceful_shutdown(shutdown.cancelled_owned())
-        .await
-        .map_err(|e| HttpError::Io(e.kind().to_string()))
+    serve_on(listener, router(state), shutdown, DRAIN).await
+}
+
+async fn serve_on(
+    listener: TcpListener,
+    app: Router,
+    shutdown: CancellationToken,
+    drain: Duration,
+) -> Result<(), HttpError> {
+    let mut server = std::pin::pin!(
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown.clone().cancelled_owned())
+            .into_future()
+    );
+    let result = match shutdown.run_until_cancelled(&mut server).await {
+        Some(result) => result,
+        // Requests still running past the drain are dropped with the server.
+        None => tokio::time::timeout(drain, server).await.unwrap_or(Ok(())),
+    };
+    result.map_err(|e| HttpError::Io(e.kind().to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn shutdown_drain_is_bounded_for_a_request_that_never_ends() {
+        let app = Router::new().route("/slow", get(std::future::pending::<&'static str>));
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = CancellationToken::new();
+        let server = tokio::spawn(serve_on(
+            listener,
+            app,
+            shutdown.clone(),
+            Duration::from_millis(200),
+        ));
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(b"GET /slow HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        shutdown.cancel();
+        let stopped = tokio::time::timeout(Duration::from_secs(5), server).await;
+        assert!(matches!(stopped, Ok(Ok(Ok(())))), "{stopped:?}");
+    }
 }

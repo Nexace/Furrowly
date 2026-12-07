@@ -493,6 +493,17 @@ impl Store {
         Ok(u32::try_from(jobs).unwrap_or(u32::MAX))
     }
 
+    /// Completed and failed jobs with a webhook whose closing event (`max_items + 1`) was never
+    /// recorded as delivered.
+    pub fn unsent_final_events(&self) -> Result<Vec<JobRow>, StoreError> {
+        let sql = format!(
+            "SELECT {JOB_FIELDS} FROM jobs j WHERE j.status IN ('completed', 'failed')
+             AND j.webhook IS NOT NULL AND j.webhook_seq < j.max_items + 1
+             ORDER BY j.created_at, j.rowid"
+        );
+        Ok(read_jobs_lossy(self.conn(), &sql, ())?.0)
+    }
+
     /// Deletes terminal jobs past their retention deadline and fails queued jobs stale for seven
     /// days; those stay for one more day, then are deleted too. Returns the number of jobs
     /// affected.
