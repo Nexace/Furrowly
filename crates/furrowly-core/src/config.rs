@@ -71,6 +71,7 @@ pub struct Config {
     pub api: ApiConfig,
     pub browser: BrowserConfig,
     pub llm: LlmConfig,
+    pub rerank: RerankConfig,
 }
 
 impl Default for Config {
@@ -92,6 +93,7 @@ impl Default for Config {
             api: ApiConfig::default(),
             browser: BrowserConfig::default(),
             llm: LlmConfig::default(),
+            rerank: RerankConfig::default(),
         }
     }
 }
@@ -276,6 +278,30 @@ impl Default for LlmConfig {
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct RerankConfig {
+    pub enabled: bool,
+    pub model: String,
+    pub candidates: usize,
+    pub max_seq_len: usize,
+    pub idle_unload_secs: u64,
+    pub timeout_ms: u64,
+}
+
+impl Default for RerankConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            model: "minilm-l6-int8".into(),
+            candidates: 30,
+            max_seq_len: 256,
+            idle_unload_secs: 60,
+            timeout_ms: 2000,
+        }
+    }
+}
+
 impl Config {
     /// Load from `path`, or the platform config path when `None`. A missing
     /// file means defaults; `FURROWLY_DATA_DIR` overrides `data_dir`.
@@ -290,6 +316,7 @@ impl Config {
             Err(source) => return Err(ConfigError::Read { path, source }),
         };
         apply_data_dir_env(&mut config, std::env::var_os(DATA_DIR_ENV).as_deref());
+        config.rerank.candidates = config.rerank.candidates.clamp(1, 64);
         config.validate()?;
         Ok(config)
     }
@@ -874,6 +901,31 @@ model = "llama3"
                 ..Config::default()
             };
             assert!(c.validate().is_ok(), "{max_running_jobs}");
+        }
+    }
+
+    #[test]
+    fn rerank_defaults_match_plan() {
+        let r = Config::default().rerank;
+        assert!(!r.enabled);
+        assert_eq!(r.model, "minilm-l6-int8");
+        assert_eq!(
+            (
+                r.candidates,
+                r.max_seq_len,
+                r.idle_unload_secs,
+                r.timeout_ms
+            ),
+            (30, 256, 60, 2000)
+        );
+    }
+
+    #[test]
+    fn candidates_clamped_to_64() {
+        for (raw, want) in [(100, 64), (0, 1)] {
+            let (_dir, file) = write_toml(&format!("[rerank]\ncandidates = {raw}\n"));
+            let c = Config::load(Some(&file)).unwrap();
+            assert_eq!(c.rerank.candidates, want, "{raw}");
         }
     }
 }
