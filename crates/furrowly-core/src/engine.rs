@@ -115,6 +115,9 @@ pub enum EngineError {
     /// A bad schema or selector, too many URLs, or nothing to extract with.
     #[error("extract: {0}")]
     Extract(String),
+    /// A request argument the caller must fix (an empty research query).
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
 }
 
 impl EngineError {
@@ -150,6 +153,7 @@ impl EngineError {
             )
             | EngineError::Shape(_)
             | EngineError::Extract(_)
+            | EngineError::InvalidInput(_)
             | EngineError::HistoryDisabled => self.to_string(),
             // Launch and protocol messages can carry local paths and OS text.
             EngineError::Browser(B::Launch(_) | B::Cdp(_)) => {
