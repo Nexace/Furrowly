@@ -1,17 +1,20 @@
 # Phase 5 benchmarks
 
-Offline evaluation of the optional local reranker (`furrowly-rerank`, MS MARCO MiniLM-L6 int8 cross-encoder) against Furrowly's BM25 and Tantivy. Produced by `scripts/eval.sh` and `furrowly-eval`. Measured 2026-12-07/08.
+Offline evaluation of the optional local reranker (`furrowly-rerank`, MS MARCO MiniLM-L6 int8 cross-encoder) against Furrowly's BM25 and Tantivy. Produced by `scripts/eval.sh` and `furrowly-eval`, measured 2026-12-07/08. The shipped-settings rows below come from one clean end-to-end `scripts/eval.sh` run; the first run, the sweep and the earlier 10/128 runs (which measured +52.0 ms and +63.4 ms added p95; ranking is deterministic and only latency varies) are kept for the record.
 
 ## Offline results (shipped settings: 10 candidates, 128 tokens)
 
+One clean `scripts/eval.sh` run from empty indexes (the script's defaults are the shipped settings).
+
 | system | dataset | nDCG@10 | MRR@10 | R@10 | p50 ms | p95 ms | cold ms | disk MiB | peak RSS MB (10^6 bytes) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| furrowly-bm25 | nq-10k | 0.690 | 0.631 | 0.900 | 29.1 | 35.7 | n/a | 19.5 | n/a |
-| furrowly-rerank | nq-10k | 0.817 | 0.804 | 0.900 | 85.1 | 99.1 | 287 | 42.3 | 138.2 |
-| tantivy-bm25 | nq-10k | 0.680 | 0.619 | 0.889 | 0.7 | 1.0 | n/a | 3.5 | n/a |
-| furrowly-bm25 | nq-1k | 0.736 | 0.676 | 0.932 | 2.5 | 3.2 | n/a | 2.2 | n/a |
-| furrowly-rerank | nq-1k | 0.821 | 0.798 | 0.932 | 60.7 | 70.3 | 246 | 25.0 | 137.4 |
+| furrowly-bm25 | nq-10k | 0.690 | 0.631 | 0.900 | 31.6 | 38.1 | n/a | 19.5 | n/a |
+| furrowly-rerank | nq-10k | 0.817 | 0.804 | 0.900 | 84.7 | 92.3 | 250 | 42.3 | 137.4 |
+| tantivy-bm25 | nq-10k | 0.680 | 0.619 | 0.889 | 0.8 | 1.1 | n/a | 3.5 | n/a |
+| furrowly-bm25 | nq-1k | 0.736 | 0.676 | 0.932 | 2.4 | 3.1 | n/a | 2.2 | n/a |
+| furrowly-rerank | nq-1k | 0.821 | 0.798 | 0.932 | 64.4 | 68.3 | 762 | 25.0 | 137.4 |
 | tantivy-bm25 | nq-1k | 0.740 | 0.667 | 0.984 | 0.2 | 0.3 | n/a | 0.5 | n/a |
+
 nq-10k furrowly-rerank settings: candidates 10, max_seq_len 128
 nq-1k furrowly-rerank settings: candidates 10, max_seq_len 128
 
@@ -23,10 +26,10 @@ nq-1k furrowly-rerank settings: candidates 10, max_seq_len 128
 | 95% CI lower bound of that gain, nq-1k (10,000 paired resamples, seed 42) | above 0 | +0.041 |
 | nDCG@10 gain over `furrowly-bm25`, nq-10k | at least +0.030 | +0.127 |
 | 95% CI lower bound of that gain, nq-10k | above 0 | +0.112 |
-| warm p95 latency added over `furrowly-bm25`, nq-10k | at most 150 ms | +63.4 ms (99.1 vs 35.7 ms; a first run measured +52.0 ms) |
-| worker peak RSS | at most 500 MB (10^6 bytes) | 138.2 MB |
+| warm p95 latency added over `furrowly-bm25`, nq-10k | at most 150 ms | +54.2 ms (92.3 vs 38.1 ms) |
+| worker peak RSS | at most 500 MB (10^6 bytes) | 137.4 MB |
 
-Cold start (spawn, model load, first call) is reported, not gated: 246 ms on nq-1k and 287 ms on nq-10k.
+Cold start (spawn, model load, first call) is reported, not gated: 250 ms on nq-10k and 762 ms on nq-1k (it varied between 246 and 762 ms across runs, including the earlier ones).
 
 ### How the settings were chosen
 
@@ -53,14 +56,14 @@ Sweep on nq-10k (128-token cap, same index and queries):
 | 15 | 101.2 | 165.8 | +130.1 ms (thin margin) | +0.140 [0.124, 0.157] | 167 MB |
 | 10 | 72.1 | 87.7 | +52.0 ms | +0.127 [0.112, 0.142] | 138 MB |
 
-Selecting the shipped setting after seeing the sweep is a form of tuning on the evaluation set. The gate thresholds were fixed beforehand, and the live track below is the check on different queries.
+Selecting the shipped setting after seeing the sweep is a form of tuning on the evaluation set. The gate thresholds were fixed beforehand, and the live track (a later section of this document, run on different queries) is the check.
 
 ## Environment
 
 - Machine: Apple M5, 10 cores, 16 GB RAM, macOS 27.2.1 (arm64).
-- Rust 1.99.0, `cargo build --release` with the workspace profile (`lto = true`, `codegen-units = 1`, `opt-level = "s"`).
+- Rust 1.99.0, `cargo build --release` with the workspace profile (`lto = true`, `codegen-units = 1`, `opt-level = "s"`, dependencies `opt-level = "z"`).
 - Reranker: ONNX Runtime through `ort` 2.0.0-rc.15, 4 intra-op threads, int8 model `model_qint8_arm64.onnx`.
-- Datasets: BEIR Natural Questions subsets built by `furrowly-eval build-dataset` (seed 42; archive SHA-256 `2553bf7bfbab47b1436ca00a34bce57320e18e611fd00999a2a3a1b4714be752`, pinned from the first download). The committed manifests in `eval/datasets/` reproduce byte for byte: both datasets were rebuilt and matched.
+- Datasets: BEIR Natural Questions subsets built by `furrowly-eval build-dataset` (algorithm: Task 7 in [docs/plans/phase-5.md](../plans/phase-5.md); seed 42; archive SHA-256 `2553bf7bfbab47b1436ca00a34bce57320e18e611fd00999a2a3a1b4714be752`, pinned from the first download). The committed manifests in `eval/datasets/` reproduce byte for byte: both datasets were rebuilt and matched.
 - Timing: one discarded warm-up pass over all queries, then one timed pass. Only the retrieval call (plus rerank) is timed.
 
 ## Known limitations
@@ -70,4 +73,4 @@ Selecting the shipped setting after seeing the sweep is a form of tuning on the 
 - The random filler documents are easier than real web noise, and Wikipedia passages stand in for web pages.
 - The shipped setting was chosen on the same data it was measured on (see above).
 - Numbers come from one machine. Windows and Linux are not measured. The worker's 600 MiB address-space limit on Linux has not been tested with the real model.
-- p95 varies between runs (the same config measured +52.0 ms and +63.4 ms added).
+- p95 varies between runs (the same config measured +52.0, +54.2 and +63.4 ms added).
