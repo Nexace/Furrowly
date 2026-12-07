@@ -94,6 +94,9 @@ impl CrossEncoder {
     }
 
     /// One relevance score per document, in order. Higher is more relevant.
+    ///
+    /// Scores are comparable only within one request: the int8 model's scores shift
+    /// slightly with the other documents in the same batch.
     pub fn score(
         &mut self,
         query: &str,
@@ -113,24 +116,21 @@ impl CrossEncoder {
     }
 
     fn run(&mut self, pairs: Vec<(String, String)>, max_len: usize) -> Result<Vec<f32>, String> {
+        // LongestFirst never fails on a long query, and one strategy keeps every
+        // sub-batch of a request on the same truncation rule.
+        let truncation = TruncationParams {
+            max_length: max_len,
+            strategy: TruncationStrategy::LongestFirst,
+            stride: 0,
+            direction: TruncationDirection::Right,
+        };
         let tk = |e: tokenizers::Error| format!("tokenizer: {e}");
-        let mut encode = |strategy| {
-            let truncation = TruncationParams {
-                max_length: max_len,
-                strategy,
-                stride: 0,
-                direction: TruncationDirection::Right,
-            };
-            self.tokenizer.with_truncation(Some(truncation))?;
-            self.tokenizer.with_padding(Some(PaddingParams::default())); // BatchLongest
-            let inputs: Vec<EncodeInput> = pairs.iter().cloned().map(Into::into).collect();
-            self.tokenizer.encode_batch(inputs, true)
-        };
-        // OnlySecond fails when the query alone fills max_len; then trim both sides.
-        let encodings = match encode(TruncationStrategy::OnlySecond) {
-            Ok(e) => e,
-            Err(_) => encode(TruncationStrategy::LongestFirst).map_err(tk)?,
-        };
+        self.tokenizer
+            .with_truncation(Some(truncation))
+            .map_err(tk)?;
+        self.tokenizer.with_padding(Some(PaddingParams::default())); // BatchLongest
+        let inputs: Vec<EncodeInput> = pairs.into_iter().map(Into::into).collect();
+        let encodings = self.tokenizer.encode_batch(inputs, true).map_err(tk)?;
         let (batch, len) = (encodings.len(), encodings.first().map_or(0, |e| e.len()));
         let mut ids = Vec::with_capacity(batch * len);
         let mut mask = Vec::with_capacity(batch * len);
@@ -151,7 +151,7 @@ impl CrossEncoder {
             .session
             .run(inputs)
             .map_err(|e| format!("inference: {e}"))?;
-        let (_, logits) = outputs[0]
+        let (_, logits) = outputs["logits"]
             .try_extract_tensor::<f32>()
             .map_err(|e| format!("inference output: {e}"))?;
         if logits.len() != batch {

@@ -41,8 +41,8 @@ fn parse_args() -> Result<Args, String> {
             _ => return Err(format!("unknown argument: {flag}")),
         }
     }
-    if max_len < 8 || threads == 0 {
-        return Err("--max-len must be at least 8 and --threads at least 1".into());
+    if !(8..=512).contains(&max_len) || threads == 0 {
+        return Err("--max-len must be 8 to 512 and --threads at least 1".into());
     }
     Ok(Args {
         model_dir: model_dir.ok_or("--model-dir is required")?,
@@ -86,15 +86,24 @@ fn main() {
         });
     let model_load_ms = started.elapsed().as_millis() as u64;
 
-    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(1);
     std::thread::spawn(move || {
         let mut stdin = io::stdin().lock();
-        while let Ok(Some((header, _))) = read_msg(&mut stdin) {
-            if tx.send(header).is_err() {
-                return;
+        loop {
+            match read_msg(&mut stdin) {
+                Ok(Some((header, _))) => {
+                    if tx.send(header).is_err() {
+                        return;
+                    }
+                }
+                // Clean EOF drops `tx`, which ends the loop below with exit 0.
+                Ok(None) => return,
+                Err(e) => {
+                    eprintln!("furrowly-rerank: bad frame on stdin: {e}");
+                    exit(2)
+                }
             }
         }
-        // EOF or a broken frame drops `tx`, which ends the loop below.
     });
 
     let mut out = io::stdout().lock();

@@ -129,6 +129,38 @@ fn many_docs_span_sub_batches() {
 }
 
 #[test]
+fn long_query_across_sub_batches() {
+    let Some(dir) = model_dir() else { return };
+    let mut m = CrossEncoder::load(&dir, 2).unwrap();
+    let query = "how many legs does a spider have ".repeat(25); // ~825 chars, > max_len tokens
+    let docs: Vec<String> = (0..24)
+        .map(|i| format!("document {i} about spiders"))
+        .collect();
+    let s = m.score(&query, &docs, 256).unwrap();
+    assert_eq!(s.len(), 24);
+    assert!(s.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn oversized_frame_exits_2() {
+    let Some(dir) = model_dir() else { return };
+    let mut w = Worker::spawn(&dir, &[]);
+    let stdin = w.stdin.as_mut().unwrap();
+    stdin.write_all(&u32::MAX.to_le_bytes()).unwrap();
+    stdin.flush().unwrap();
+    assert_eq!(w.wait_exit(Duration::from_secs(5)), 2);
+}
+
+#[test]
+fn max_len_over_512_exits_2() {
+    let out = Command::new(env!("CARGO_BIN_EXE_furrowly-rerank"))
+        .args(["--model-dir", "/nonexistent", "--max-len", "513"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
 fn scores_non_ascii_without_error() {
     let Some(dir) = model_dir() else { return };
     let mut m = CrossEncoder::load(&dir, 2).unwrap();
@@ -224,9 +256,8 @@ fn exits_on_shutdown() {
 #[test]
 fn exits_after_idle() {
     let Some(dir) = model_dir() else { return };
-    // Load time is spent before the idle clock starts, so allow for it.
     let mut w = Worker::spawn(&dir, &["--idle-secs", "1"]);
-    assert_eq!(w.wait_exit(Duration::from_secs(10)), 0);
+    assert_eq!(w.wait_exit(Duration::from_secs(3)), 0);
 }
 
 #[test]
