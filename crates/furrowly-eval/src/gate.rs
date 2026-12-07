@@ -36,7 +36,7 @@ fn num(value: f64, decimals: usize, suffix: &str) -> String {
 
 /// Decimal MB (10^6 bytes), the unit of [`MAX_WORKER_RSS_BYTES`].
 fn mb(bytes: u64) -> String {
-    format!("{:.1}", bytes as f64 / 1e6)
+    format!("{:.3}", bytes as f64 / 1e6)
 }
 
 pub fn gate(i: &GateInputs) -> GateVerdict {
@@ -47,14 +47,14 @@ pub fn gate(i: &GateInputs) -> GateVerdict {
             None => reasons.push(format!("{dataset}: nDCG@10 comparison missing")),
             Some(b) => {
                 // Written as positive checks so a NaN fails closed.
-                if !(b.mean_delta >= MIN_NDCG_GAIN) {
+                if !(b.mean_delta.is_finite() && b.mean_delta >= MIN_NDCG_GAIN) {
                     reasons.push(format!(
                         "{dataset}: nDCG@10 gain {}; need at least {MIN_NDCG_GAIN:.3}",
                         num(b.mean_delta, 3, "")
                     ));
                 }
                 // A CI that touches zero is not evidence of a gain.
-                if !(b.ci_low > 0.0) {
+                if !(b.ci_low.is_finite() && b.ci_low > 0.0) {
                     reasons.push(format!(
                         "{dataset}: nDCG@10 CI low {}; must clear zero",
                         num(b.ci_low, 3, "")
@@ -70,7 +70,7 @@ pub fn gate(i: &GateInputs) -> GateVerdict {
     }
     match i.p95_added_ms_10k {
         None => reasons.push("nq-10k: p95 added latency not measured".to_string()),
-        Some(ms) if !(ms <= MAX_P95_ADDED_MS) => reasons.push(format!(
+        Some(ms) if !(ms.is_finite() && ms <= MAX_P95_ADDED_MS) => reasons.push(format!(
             "nq-10k: p95 added {}; must be at most {MAX_P95_ADDED_MS:.0} ms",
             num(ms, 1, " ms")
         )),
@@ -276,5 +276,16 @@ mod tests {
                 .iter()
                 .any(|r| r.contains("worker peak RSS not measured"))
         );
+    }
+
+    #[test]
+    fn gate_infinite_values_fail_closed() {
+        let mut i = passing();
+        i.ndcg.get_mut("nq-1k").unwrap().mean_delta = f64::INFINITY;
+        i.ndcg.get_mut("nq-10k").unwrap().ci_low = f64::INFINITY;
+        i.p95_added_ms_10k = Some(f64::NEG_INFINITY);
+        let v = gate(&i);
+        assert!(!v.pass);
+        assert_eq!(v.reasons.len(), 3, "{:?}", v.reasons);
     }
 }
