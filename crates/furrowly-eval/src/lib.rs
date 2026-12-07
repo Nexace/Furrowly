@@ -1,5 +1,6 @@
 //! Offline retrieval evaluation: qrels/runs I/O and IR metrics.
 
+pub mod live;
 pub mod metrics;
 
 pub use metrics::{

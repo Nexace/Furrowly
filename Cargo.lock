@@ -1573,12 +1573,15 @@ name = "furrowly-eval"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "furrowly-core",
  "rand 0.9.5",
  "rand_chacha",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
