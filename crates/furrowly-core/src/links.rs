@@ -76,7 +76,9 @@ fn tidy_anchor(anchor: &str) -> String {
         .join(" ")
         .chars()
         .take(MAX_ANCHOR_CHARS)
-        .collect()
+        .collect::<String>()
+        .trim_end()
+        .to_string()
 }
 
 #[cfg(test)]
@@ -167,5 +169,12 @@ mod tests {
         assert_eq!(links[0].anchor, "word spaced text");
         assert_eq!(links[1].anchor.len(), MAX_ANCHOR_CHARS);
         assert!(links[1].anchor.chars().all(|c| c == 'a'));
+    }
+
+    #[test]
+    fn multibyte_anchor_truncated_by_chars_without_panic() {
+        let long = "é".repeat(150);
+        let links = outbound_links(&format!("[{long}](https://example.com/a)"), &base());
+        assert_eq!(links[0].anchor.chars().count(), MAX_ANCHOR_CHARS);
     }
 }
