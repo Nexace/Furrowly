@@ -80,10 +80,10 @@ enum Cmd {
         #[arg(long)]
         model_dir: Option<PathBuf>,
         /// Rerank candidate pool size (furrowly-rerank only).
-        #[arg(long, default_value_t = 30)]
+        #[arg(long, default_value_t = 10)]
         candidates: usize,
         /// Reranker max sequence length 8..=512 (furrowly-rerank only).
-        #[arg(long, default_value_t = 256, value_parser = parse_max_seq_len)]
+        #[arg(long, default_value_t = 128, value_parser = parse_max_seq_len)]
         max_seq_len: usize,
     },
     /// Export result feedback as a qrels set (`queries.jsonl` and `qrels.tsv`).

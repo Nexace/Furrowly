@@ -283,7 +283,10 @@ impl Default for LlmConfig {
 pub struct RerankConfig {
     pub enabled: bool,
     pub model: String,
+    /// Local results reordered per search (clamped to 1-64). The default 10 is the depth that
+    /// passed the offline gate (docs/benchmarks/phase-5.md).
     pub candidates: usize,
+    /// Tokens kept per query + document pair; 128 is the gated default.
     pub max_seq_len: usize,
     pub idle_unload_secs: u64,
     pub timeout_ms: u64,
@@ -294,8 +297,8 @@ impl Default for RerankConfig {
         Self {
             enabled: false,
             model: "minilm-l6-int8".into(),
-            candidates: 30,
-            max_seq_len: 256,
+            candidates: 10,
+            max_seq_len: 128,
             idle_unload_secs: 60,
             timeout_ms: 2000,
         }
@@ -916,7 +919,7 @@ model = "llama3"
                 r.idle_unload_secs,
                 r.timeout_ms
             ),
-            (30, 256, 60, 2000)
+            (10, 128, 60, 2000)
         );
     }
 
