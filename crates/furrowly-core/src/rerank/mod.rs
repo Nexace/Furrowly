@@ -39,8 +39,8 @@ pub struct RerankerSpec {
 }
 
 impl RerankerSpec {
-    /// The worker is `FURROWLY_RERANK_BIN` if set, else `furrowly-rerank` beside this
-    /// executable. The model must be installed.
+    /// The worker is `furrowly-rerank` beside this executable; `FURROWLY_RERANK_BIN` is a
+    /// development and test override that replaces that path. The model must be installed.
     pub fn from_config(cfg: &Config) -> Result<RerankerSpec, RerankError> {
         let exe = match std::env::var_os("FURROWLY_RERANK_BIN") {
             Some(path) if !path.is_empty() => PathBuf::from(path),
@@ -75,7 +75,7 @@ pub struct RerankerStatus {
 pub enum RerankError {
     #[error("reranker not installed: {0}")]
     NotInstalled(String),
-    #[error("reranker worker not found at {}", .0.display())]
+    #[error("reranker worker not found: {}", .0.file_name().unwrap_or_default().to_string_lossy())]
     WorkerMissing(PathBuf),
     #[error("reranker timed out")]
     Timeout,

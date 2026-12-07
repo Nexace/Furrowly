@@ -540,7 +540,10 @@ impl Engine {
             Ok(ranked) => {
                 let mut ranked = ranked?;
                 // Reranking is best effort: any failure keeps the BM25 order.
-                let depth = ranked.len().min(self.config.rerank.candidates);
+                let depth = ranked
+                    .len()
+                    .min(self.config.rerank.candidates)
+                    .min(crate::rerank::proto::MAX_DOCS);
                 if depth > 1 {
                     let docs: Vec<String> =
                         ranked[..depth].iter().map(|p| p.text.clone()).collect();

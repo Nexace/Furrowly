@@ -2,7 +2,9 @@
 
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::{Duration, Instant};
 
 use chrono::DateTime;
 use rusqlite::{OptionalExtension, params};
@@ -36,6 +38,7 @@ use crate::pack::PackError;
 use crate::poller::FeedKind;
 use crate::prefs::{Prefs, RuleAction, Topic, apply_ranking_boosted};
 use crate::provider::{Provider, ProviderChain, ProviderError};
+use crate::rerank::proto::MAX_DOCS;
 use crate::rerank::{Reranker, RerankerSpec, RerankerState, RerankerStatus};
 use crate::robots::RobotsCache;
 use crate::schedule::{Clock, SystemClock, priority};
@@ -391,9 +394,18 @@ pub struct Engine {
     secrets_file: PathBuf,
     pub(crate) docs_endpoints: DocsEndpoints,
     browser: BrowserManager,
-    /// Present iff `rerank.enabled` and the model was installed when the engine opened.
-    reranker: Option<Reranker>,
+    /// Present iff `rerank.enabled` and the model is installed; see [`Engine::reranker`].
+    reranker: Mutex<RerankerSlot>,
 }
+
+/// The reranker, if built, and when its construction was last tried.
+struct RerankerSlot {
+    reranker: Option<Arc<Reranker>>,
+    tried: Instant,
+}
+
+/// How often a missing model is looked for again.
+const RERANK_RETRY: Duration = Duration::from_secs(30);
 
 /// Notice when reranking is on but the model is not installed.
 const RERANK_MISSING: &str =
@@ -407,6 +419,16 @@ struct Live {
     record_history: bool,
     browsing_integration: bool,
     http_enabled: bool,
+}
+
+/// Never spawns: the worker starts on the first rerank call.
+fn build_reranker(config: &Config) -> Option<Arc<Reranker>> {
+    if !config.rerank.enabled {
+        return None;
+    }
+    RerankerSpec::from_config(config)
+        .ok()
+        .map(|spec| Arc::new(Reranker::new(spec)))
 }
 
 fn build_providers(
@@ -509,11 +531,9 @@ impl Engine {
             config.data_dir.clone(),
             egress_policy,
         );
-        // Never spawns here: the worker starts on the first rerank call.
-        let reranker = if config.rerank.enabled {
-            RerankerSpec::from_config(&config).ok().map(Reranker::new)
-        } else {
-            None
+        let reranker = RerankerSlot {
+            reranker: build_reranker(&config),
+            tried: Instant::now(),
         };
         Ok(Engine {
             browser,
@@ -532,20 +552,39 @@ impl Engine {
             allow_private,
             secrets_file: secrets_path(&crate::config::config_dir()),
             docs_endpoints: DocsEndpoints::default(),
-            reranker,
+            reranker: Mutex::new(reranker),
         })
     }
 
-    /// Runs the reranker worker from `exe` with exactly `env` (tests). Does nothing unless
+    /// Tests only: runs the reranker worker from `exe` with exactly `env`. Does nothing unless
     /// reranking is enabled and the model is installed.
+    #[doc(hidden)]
     pub fn with_rerank_worker(mut self, exe: PathBuf, env: Vec<(String, String)>) -> Self {
-        if self.reranker.is_some()
+        let slot = self
+            .reranker
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        if slot.reranker.is_some()
             && let Ok(mut spec) = RerankerSpec::from_config(&self.config)
         {
             spec.exe = exe;
-            self.reranker = Some(Reranker::new(spec).with_env(env));
+            slot.reranker = Some(Arc::new(Reranker::new(spec).with_env(env)));
         }
         self
+    }
+
+    /// The reranker when reranking is on and the model is installed. A model installed after
+    /// the engine opened is picked up on a later call, checked at most every 30 seconds.
+    fn reranker(&self) -> Option<Arc<Reranker>> {
+        if !self.config.rerank.enabled {
+            return None;
+        }
+        let mut slot = self.reranker.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot.reranker.is_none() && slot.tried.elapsed() >= RERANK_RETRY {
+            slot.tried = Instant::now();
+            slot.reranker = build_reranker(&self.config);
+        }
+        slot.reranker.clone()
     }
 
     /// Points docs indexing at other docs.rs, sparse-index and npm registry hosts (tests).
@@ -621,12 +660,14 @@ impl Engine {
             }
             // With reranking on, the BM25 pool is `max(limit, candidates)` and the reranker picks
             // the `limit` that survive; otherwise `wide`, as before.
-            let depth = match &self.reranker {
-                Some(_) => limit.max(self.config.rerank.candidates),
-                None => wide,
+            let reranking = self.reranker().is_some();
+            let depth = if reranking {
+                limit.max(self.config.rerank.candidates)
+            } else {
+                wide
             };
             let (q, prefs) = (query.to_owned(), Arc::clone(&prefs));
-            let mut pool = self
+            let pool = self
                 .with_store(move |store| {
                     local::candidates_matching(
                         store,
@@ -638,20 +679,11 @@ impl Engine {
                     )
                 })
                 .await?;
-            let docs: Vec<String> = pool
-                .iter()
-                .map(|c| format!("{}\n{}", c.hit.title, c.passage))
-                .collect();
-            let mut notice = None;
-            if pool.len() > 1 {
-                match self.rerank_scores(query, &docs).await {
-                    Some(Ok(scores)) => {
-                        pool = local::apply_scores(pool, &scores);
-                        pool.truncate(limit);
-                    }
-                    Some(Err(text)) => notice = Some(text),
-                    None => {}
-                }
+            let (mut pool, notice) = self
+                .rerank_head(query, pool, |c| format!("{}\n{}", c.hit.title, c.passage))
+                .await;
+            if reranking {
+                pool.truncate(limit);
             }
             Ok((pool.into_iter().map(|c| c.hit).collect(), notice))
         };
@@ -935,20 +967,41 @@ impl Engine {
                 )
             })
             .await?;
-        let hits = if hits.len() > 1 {
-            let docs: Vec<String> = hits.iter().map(|h| h.text.clone()).collect();
-            match self.rerank_scores(&query, &docs).await {
-                Some(Ok(scores)) => local::apply_scores(hits, &scores),
-                Some(Err(notice)) => {
-                    eprintln!("furrowly: {notice}");
-                    hits
-                }
-                None => hits,
+        let (hits, notice) = self.rerank_head(&query, hits, |h| h.text.clone()).await;
+        if let Some(notice) = notice {
+            // Said once per process: with the model missing every call would repeat it.
+            static MISSING_SAID: AtomicBool = AtomicBool::new(false);
+            if notice != RERANK_MISSING || !MISSING_SAID.swap(true, Ordering::Relaxed) {
+                eprintln!("furrowly: {notice}");
             }
-        } else {
-            hits
-        };
+        }
         Ok(local::take_within_budget(hits, token_budget, max_passages))
+    }
+
+    /// Reorders the first `min(items.len(), candidates, 64)` items by reranker score; the rest
+    /// keep their order. Returns a notice when reranking is on but could not run, with `items`
+    /// unchanged. Off, or with fewer than 2 items, nothing happens.
+    pub(crate) async fn rerank_head<T>(
+        &self,
+        query: &str,
+        mut items: Vec<T>,
+        text: impl Fn(&T) -> String,
+    ) -> (Vec<T>, Option<String>) {
+        let head = items.len().min(self.config.rerank.candidates).min(MAX_DOCS);
+        if !self.config.rerank.enabled || head < 2 {
+            return (items, None);
+        }
+        let docs: Vec<String> = items[..head].iter().map(&text).collect();
+        match self.rerank_scores(query, &docs).await {
+            Some(Ok(scores)) => {
+                let tail = items.split_off(head);
+                items = local::apply_scores(items, &scores);
+                items.extend(tail);
+                (items, None)
+            }
+            Some(Err(notice)) => (items, Some(notice)),
+            None => (items, None),
+        }
     }
 
     /// Scores for `docs` from the reranker. `None` when reranking is off; `Some(Err(notice))`
@@ -961,7 +1014,7 @@ impl Engine {
         if !self.config.rerank.enabled {
             return None;
         }
-        let Some(reranker) = &self.reranker else {
+        let Some(reranker) = self.reranker() else {
             return Some(Err(RERANK_MISSING.to_owned()));
         };
         Some(reranker.rerank(query, docs).await.map_err(|err| {
@@ -981,7 +1034,7 @@ impl Engine {
         let mut status = self.with_store(move |store| store.status(budget)).await?;
         let rerank = &self.config.rerank;
         let installed = model_state(&models_dir(&self.config), &rerank.model);
-        let (running, disabled_reason) = match self.reranker.as_ref().map(Reranker::state) {
+        let (running, disabled_reason) = match self.reranker().map(|r| r.state()) {
             Some(RerankerState::Running { .. }) => (true, None),
             Some(RerankerState::Disabled { reason }) => (false, Some(reason)),
             _ => (false, None),

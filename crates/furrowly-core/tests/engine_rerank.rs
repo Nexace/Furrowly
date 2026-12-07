@@ -242,3 +242,86 @@ impl Env {
         search(self).await
     }
 }
+
+/// 80 pages on distinct hosts; "w-head" and "w-tail" both mention "winner" but BM25 puts
+/// "w-head" inside the first 64 results and "w-tail" outside them.
+async fn many(rerank: bool) -> Env {
+    let dir = TempDir::new().unwrap();
+    {
+        let mut store = Store::open(&dir.path().join("furrowly.db")).unwrap();
+        for i in 0..80 {
+            let text = match i {
+                30 => format!("winner {}", "async ".repeat(50)),
+                79 => format!("winner winner async {}", "lorem ".repeat(400)),
+                _ => format!("async {}", "async ".repeat(80 - i)),
+            };
+            let name = match i {
+                30 => "w-head".to_owned(),
+                79 => "w-tail".to_owned(),
+                _ => format!("p{i}"),
+            };
+            store
+                .upsert(&NewDocument {
+                    url: Url::parse(&format!("https://{name}.example/")).unwrap(),
+                    title: format!("page {i}"),
+                    markdown: text.clone(),
+                    text: text.clone(),
+                    passages: vec![text],
+                    fetched_at: 100,
+                    source: DocSource::AgentFetch,
+                })
+                .unwrap();
+        }
+    }
+    install_fake_model(dir.path());
+    let mut config = Config {
+        data_dir: dir.path().to_path_buf(),
+        ..Config::default()
+    };
+    config.rerank.enabled = rerank;
+    // Not clamped here (that happens on load): deeper than the worker accepts.
+    config.rerank.candidates = 100;
+    let engine = Engine::open_with_options(config, EngineOptions::default())
+        .await
+        .unwrap();
+    let engine = if rerank {
+        engine.with_rerank_worker(
+            FAKE.clone(),
+            vec![("FAKE_RERANK_MODE".into(), "keyword".into())],
+        )
+    } else {
+        engine
+    };
+    Env { engine, dir }
+}
+
+#[tokio::test]
+async fn pool_over_64_reranks_the_head_and_keeps_the_tail_order() {
+    let off = many(false).await;
+    let baseline = urls(&off.engine.search(QUERY, Mode::Local, 100).await.unwrap());
+    let pos = |list: &[String], name: &str| list.iter().position(|u| u.contains(name)).unwrap();
+    assert_eq!(baseline.len(), 80);
+    let (head, tail) = (pos(&baseline, "w-head"), pos(&baseline, "w-tail"));
+    assert!((1..64).contains(&head) && tail >= 64, "{head} {tail}");
+
+    let on = many(true).await;
+    let response = on.engine.search(QUERY, Mode::Local, 100).await.unwrap();
+    assert!(response.notices.is_empty(), "{:?}", response.notices);
+    let got = urls(&response);
+    let mut want = baseline.clone();
+    let winner = want.remove(head);
+    want.insert(0, winner);
+    assert_eq!(got, want);
+
+    let passages = on
+        .engine
+        .search_passages(QUERY, usize::MAX, 100)
+        .await
+        .unwrap();
+    assert!(passages[0].url.as_str().contains("w-head"));
+    assert!(
+        passages[64..]
+            .iter()
+            .any(|p| p.url.as_str().contains("w-tail"))
+    );
+}
