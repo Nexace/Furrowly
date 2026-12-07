@@ -78,15 +78,16 @@ final class SearchViewModelTests: XCTestCase {
 
     func testSupersededFailureDoesNotTouchNewerSearch() async {
         let core = FakeCore()
-        core.enqueue("search", .failure(.timeout), delay: .milliseconds(100))
-        core.enqueue("search", response(["https://new.com/"]), delay: .milliseconds(300))
+        // Wide gaps: a loaded CI runner can stall for 100 ms between the two submits.
+        core.enqueue("search", .failure(.timeout), delay: .milliseconds(600))
+        core.enqueue("search", response(["https://new.com/"]), delay: .milliseconds(1000))
         let vm = SearchViewModel(core: core)
         vm.query = "old"
         async let first: Void = vm.submit()
         try? await Task.sleep(for: .milliseconds(20))
         vm.query = "new"
         async let second: Void = vm.submit()
-        try? await Task.sleep(for: .milliseconds(150))
+        try? await Task.sleep(for: .milliseconds(750))
         XCTAssertTrue(vm.isSearching)
         XCTAssertNil(vm.errorMessage)
         await first
