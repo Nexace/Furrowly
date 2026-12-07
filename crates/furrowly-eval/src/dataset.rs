@@ -542,6 +542,16 @@ pub fn check_manifest(path: &Path, manifest: &DatasetManifest) -> Result<(), Eva
 mod tests {
     #[test]
     fn nq_zip_sha256_is_pinned_lowercase_hex() {
+        // Both committed manifests record the archive this constant pins.
+        for manifest in [
+            include_str!("../../../eval/datasets/nq-1k.manifest.json"),
+            include_str!("../../../eval/datasets/nq-10k.manifest.json"),
+        ] {
+            assert!(
+                manifest.contains(super::NQ_ZIP_SHA256),
+                "manifest source_sha256 differs"
+            );
+        }
         assert_eq!(super::NQ_ZIP_SHA256.len(), 64);
         assert!(
             super::NQ_ZIP_SHA256

@@ -66,6 +66,9 @@ pub fn render_report(
         );
     }
 
+    if results.iter().any(|r| r.rerank_candidates.is_some()) {
+        out.push('\n');
+    }
     for r in results.iter().filter(|r| r.rerank_candidates.is_some()) {
         let candidates = r.rerank_candidates.unwrap_or_default();
         let max_seq_len = r

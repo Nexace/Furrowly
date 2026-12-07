@@ -15,9 +15,8 @@
 #
 # Rerank settings default to the shipped 10 candidates / 128 tokens (override with
 # RERANK_CANDIDATES and RERANK_MAX_SEQ_LEN). Ends with `furrowly-eval gate`, writes
-# target/eval/report.md, and exits with the
-# gate's status: 0 pass, 1 fail, 2 tooling error. macOS and Linux; elsewhere the timing
-# files are skipped and the run still happens.
+# target/eval/report.md, and exits with the gate's status: 0 pass, 1 fail, 2 tooling
+# error. macOS and Linux; elsewhere the timing files are skipped and the run still happens.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -67,7 +66,7 @@ else
   echo "eval.sh: no /usr/bin/time RSS output on $(uname -s); skipping results-time" >&2
 fi
 
-mkdir -p "$results_dir" "$time_dir" docs/benchmarks
+mkdir -p "$results_dir" "$time_dir"
 # A stray .json here makes `report` fail after the whole run, so check up front.
 for f in "$results_dir"/*.json; do
   [ -e "$f" ] || continue
