@@ -13,7 +13,9 @@
 # every .json in it. The timing files are side information only; peak RSS in a result
 # comes from the rerank worker itself.
 #
-# Ends with `furrowly-eval gate`, writes docs/benchmarks/phase-5.md, and exits with the
+# Rerank settings default to the shipped 10 candidates / 128 tokens (override with
+# RERANK_CANDIDATES and RERANK_MAX_SEQ_LEN). Ends with `furrowly-eval gate`, writes
+# target/eval/report.md, and exits with the
 # gate's status: 0 pass, 1 fail, 2 tooling error. macOS and Linux; elsewhere the timing
 # files are skipped and the run still happens.
 set -euo pipefail
@@ -107,7 +109,7 @@ for dataset in "${datasets[@]}"; do
       --out "$results_dir/$dataset.$system.json"
     )
     if [ "$system" = furrowly-rerank ]; then
-      run_args+=(--model-dir "$model_dir")
+      run_args+=(--model-dir "$model_dir" --candidates "${RERANK_CANDIDATES:-10}" --max-seq-len "${RERANK_MAX_SEQ_LEN:-128}")
     fi
 
     if [ -n "$time_flag" ]; then
@@ -123,6 +125,6 @@ done
 # The report must be written even when the gate fails, so keep its status aside.
 status=0
 "$eval" gate --results-dir "$results_dir" || status=$?
-"$eval" report --results-dir "$results_dir" >docs/benchmarks/phase-5.md
-echo "eval.sh: wrote docs/benchmarks/phase-5.md; gate exit status $status" >&2
+"$eval" report --results-dir "$results_dir" >target/eval/report.md
+echo "eval.sh: wrote target/eval/report.md (docs/benchmarks/phase-5.md is edited by hand from it); gate exit status $status" >&2
 exit "$status"
