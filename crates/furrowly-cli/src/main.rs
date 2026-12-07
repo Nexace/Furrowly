@@ -6,6 +6,7 @@ mod docs_pack;
 mod imports;
 mod manage;
 mod mcp;
+mod models_cmd;
 mod serve;
 mod service;
 mod signal;
@@ -284,6 +285,11 @@ enum Command {
         #[arg(long)]
         detach: bool,
     },
+    /// List, install and remove optional downloadable models.
+    Models {
+        #[command(subcommand)]
+        action: models_cmd::ModelsAction,
+    },
     /// Internal: isolated parse worker speaking the worker protocol on stdio.
     #[command(name = "__worker", hide = true)]
     Worker,
@@ -419,6 +425,10 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
             let path = cli.config.clone().unwrap_or_else(Config::default_path);
             serve::serve(config, path, inherited).await
         };
+    }
+    if let Command::Models { action } = &cli.command {
+        let path = cli.config.clone().unwrap_or_else(Config::default_path);
+        return models_cmd::run(action, &config, &path).await;
     }
     match &cli.command {
         Command::Service { action } => return manage::service(action, &config),
@@ -574,7 +584,7 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
         Command::Browser { action } => api_cmd::browser(&engine, action).await?,
         Command::Mcp => mcp::serve(engine).await?,
         Command::Serve { .. } => anyhow::bail!("serve is dispatched before the engine opens"),
-        Command::Secret { .. } | Command::Service { .. } => {
+        Command::Secret { .. } | Command::Service { .. } | Command::Models { .. } => {
             anyhow::bail!("dispatched before the engine opens")
         }
         Command::Api {

@@ -66,3 +66,24 @@ fn bad_url_exits_nonzero_with_message() {
         stderr(&assert)
     );
 }
+
+#[test]
+fn models_list_shows_size_and_license() {
+    let dir = tempfile::tempdir().unwrap();
+    let assert = cmd(&dir).args(["models", "list"]).assert().success();
+    let out = stdout(&assert);
+    for want in ["minilm-l6-int8", "MB", "Apache-2.0", "not installed"] {
+        assert!(out.contains(want), "{want} missing: {out}");
+    }
+}
+
+#[test]
+fn install_without_yes_on_non_tty_refuses() {
+    let dir = tempfile::tempdir().unwrap();
+    let assert = cmd(&dir)
+        .args(["models", "install", "minilm-l6-int8"])
+        .assert()
+        .code(2);
+    assert!(stderr(&assert).contains("--yes"), "{}", stderr(&assert));
+    assert!(!dir.path().join("models").exists());
+}
