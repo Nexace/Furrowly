@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use furrowly_core::rerank::RerankerSpec;
 use furrowly_eval::dataset::{Dataset, Doc, Query};
-use furrowly_eval::systems::{SystemKind, ingest, run};
+use furrowly_eval::systems::{SystemKind, ingest, run, run_with};
 use tempfile::TempDir;
 
 static FAKE: LazyLock<PathBuf> = LazyLock::new(|| {
@@ -158,6 +158,19 @@ async fn rerank_top10_subset_of_bm25_top30() {
         assert!(pool.len() >= 10);
         assert_eq!(r.runs[&q.id].len(), 10);
         assert!(r.runs[&q.id].iter().all(|id| pool.contains(id)));
+    }
+}
+
+#[tokio::test]
+async fn rerank_candidates_out_of_range_is_an_error() {
+    let ds = dataset(&["shared"]);
+    let dir = built(SystemKind::FurrowlyBm25, &ds);
+    for n in [0, 65] {
+        assert!(
+            run_with(SystemKind::FurrowlyRerank, &ds, dir.path(), Some(spec()), n)
+                .await
+                .is_err()
+        );
     }
 }
 
