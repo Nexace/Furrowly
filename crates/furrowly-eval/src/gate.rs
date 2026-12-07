@@ -140,7 +140,7 @@ mod tests {
         assert!(
             v.details
                 .iter()
-                .any(|d| d == "worker peak RSS 450.0 MB (10^6 bytes)")
+                .any(|d| d == "worker peak RSS 450.000 MB (10^6 bytes)")
         );
     }
 
