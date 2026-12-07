@@ -25,6 +25,7 @@ use crate::frontier::{
     SkipReason,
 };
 use crate::governor::{FixedPower, PowerProbe, PowerState};
+use crate::graph::Related;
 use crate::imports::github::fetch_github_stars;
 use crate::imports::raindrop_api::fetch_raindrop;
 use crate::imports::{ImportError, ImportItem, ImportKind};
@@ -1097,6 +1098,18 @@ impl Engine {
             }))
         })
         .await
+    }
+
+    /// Outbound links, backlinks and co-cited pages of `url`, each capped at `limit`.
+    pub async fn related(&self, url: &str, limit: usize) -> Result<Related, EngineError> {
+        let url = canonicalize(url)?;
+        self.with_store(move |store| store.related(&url, limit))
+            .await
+    }
+
+    /// Rebuilds the link graph from every stored document. Returns the links written.
+    pub async fn rebuild_links(&self) -> Result<u64, EngineError> {
+        self.with_store(Store::rebuild_links).await
     }
 
     /// Deletes the cached documents in `scope`, keeping pinned ones and crawl approvals.

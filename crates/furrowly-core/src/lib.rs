@@ -17,6 +17,7 @@ pub mod fetch;
 pub mod filters;
 pub mod frontier;
 pub mod governor;
+pub mod graph;
 pub mod imports;
 pub mod jobs;
 pub mod links;

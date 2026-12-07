@@ -577,3 +577,33 @@ async fn votes_reorder_search_results() {
     let found = engine.search("q", Mode::Live, 5).await.unwrap();
     assert_eq!(found.results[0].title, "T0");
 }
+
+#[tokio::test]
+async fn fetch_page_records_links() {
+    let body = format!(
+        "<html><head><title>Hub</title></head><body><article><h1>Hub</h1><p>{}</p>\
+         <p>See <a href=\"https://elsewhere.test/guide\">the guide</a>.</p></article></body></html>",
+        "ownership borrowing lifetimes ".repeat(30)
+    );
+    let (_site, url) = site_with("/hub", &body).await;
+    let ddg = idle_ddg().await;
+    let (engine, _dir) = engine_with(&ddg, |_| {}).await;
+
+    engine.fetch_page(&url, true).await.unwrap();
+
+    let related = engine.related(&url, 10).await.unwrap();
+    assert!(related.indexed);
+    assert_eq!(related.outbound.len(), 1);
+    assert_eq!(
+        related.outbound[0].url.as_str(),
+        "https://elsewhere.test/guide"
+    );
+    assert_eq!(related.outbound[0].anchor, "the guide");
+    let back = engine
+        .related("https://elsewhere.test/guide", 10)
+        .await
+        .unwrap();
+    assert!(!back.indexed);
+    assert_eq!(back.inbound.len(), 1);
+    assert_eq!(engine.rebuild_links().await.unwrap(), 1);
+}
