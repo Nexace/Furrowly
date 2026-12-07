@@ -389,7 +389,8 @@ async fn run_main(cli: Cli, inherited: Option<std::net::TcpListener>) -> ExitCod
                         | EngineError::Refused(_)
                         | EngineError::Domain(_)
                         | EngineError::InvalidFilter(_)
-                        | EngineError::Extract(_) => 2,
+                        | EngineError::Extract(_)
+                        | EngineError::InvalidInput(_) => 2,
                         _ => 1,
                     };
                     ExitCode::from(code)
