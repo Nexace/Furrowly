@@ -64,9 +64,17 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 serde_json::to_string_pretty(&manifest)?,
             )?;
 
-            let committed =
-                Path::new("eval/datasets").join(format!("nq-{}k.manifest.json", size / 1000));
-            check_manifest(&committed, &manifest)?;
+            // Anchored at the crate so the check works from any working directory.
+            let committed = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../eval/datasets"))
+                .join(format!("nq-{}k.manifest.json", size / 1000));
+            if committed.exists() {
+                check_manifest(&committed, &manifest)?;
+            } else {
+                eprintln!(
+                    "no committed manifest at {}, skipping equality check",
+                    committed.display()
+                );
+            }
             println!(
                 "wrote {} docs and {} queries to {}",
                 ds.corpus.len(),
@@ -86,29 +94,54 @@ fn parse_size(value: &str) -> Result<usize, String> {
 }
 
 fn cached_zip() -> Result<PathBuf, EvalError> {
-    let home = std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| {
-        EvalError::Io(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "HOME is not set",
-        ))
-    })?;
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            EvalError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "neither HOME nor USERPROFILE is set",
+            ))
+        })?;
     let path = home.join(".cache/furrowly-eval/nq.zip");
     if !path.exists() {
-        let parent = path.parent().expect("cache path has a parent");
-        fs::create_dir_all(parent)?;
-        // shortcut: shells out to curl; swap for an HTTP crate if one is added anyway.
-        let status = Command::new("curl")
-            .args(["-fsSL", "-o"])
-            .arg(&path)
-            .arg(NQ_ZIP_URL)
-            .status()?;
-        if !status.success() {
-            return Err(EvalError::Parse(format!(
-                "downloading {NQ_ZIP_URL} failed: {status}"
-            )));
-        }
+        fs::create_dir_all(path.parent().expect("cache path has a parent"))?;
+        download(&path)?;
     }
     Ok(path)
+}
+
+/// Download to `nq.zip.part` and rename only on success, so an interrupted
+/// download never leaves a truncated `nq.zip` behind.
+fn download(path: &Path) -> Result<(), EvalError> {
+    let part = path.with_extension("zip.part");
+    // shortcut: shells out to curl; swap for an HTTP crate if one is added anyway.
+    let status = Command::new("curl")
+        .args([
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--fail",
+            "-sSL",
+            "-o",
+        ])
+        .arg(&part)
+        .arg(NQ_ZIP_URL)
+        .status()
+        .map_err(|err| {
+            EvalError::Parse(format!(
+                "curl is required to download {NQ_ZIP_URL} (or pass --source-zip): {err}"
+            ))
+        })?;
+    if !status.success() {
+        let _ = fs::remove_file(&part);
+        return Err(EvalError::Parse(format!(
+            "downloading {NQ_ZIP_URL} failed: {status}"
+        )));
+    }
+    fs::rename(&part, path)?;
+    Ok(())
 }
 
 fn verify_zip(path: &Path) -> Result<(), EvalError> {

@@ -79,18 +79,51 @@ struct RawQuery {
     text: String,
 }
 
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let mut out = String::with_capacity(64);
-    for byte in hasher.finalize() {
-        write!(out, "{byte:02x}").expect("writing to String");
+/// Untrusted-archive limits. `nq.zip` comes off the network, so every read is capped.
+#[derive(Debug, Clone, Copy)]
+struct Caps {
+    /// A single qrels or queries entry, uncompressed.
+    entry: u64,
+    /// The whole corpus entry, uncompressed.
+    corpus: u64,
+    /// One corpus JSONL line, including its newline.
+    line: u64,
+}
+
+impl Default for Caps {
+    fn default() -> Self {
+        Self {
+            entry: 64 * 1024 * 1024,
+            corpus: 8 * 1024 * 1024 * 1024,
+            line: 1024 * 1024,
+        }
     }
-    out
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    hex(Sha256::digest(bytes))
 }
 
 pub fn sha256_file(path: &Path) -> Result<String, EvalError> {
-    Ok(sha256_hex(&fs::read(path)?))
+    let mut hasher = Sha256::new();
+    let mut file = File::open(path)?;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex(hasher.finalize()))
+}
+
+fn hex(digest: impl AsRef<[u8]>) -> String {
+    let mut out = String::with_capacity(64);
+    for byte in digest.as_ref() {
+        write!(out, "{byte:02x}").expect("writing to String");
+    }
+    out
 }
 
 fn zip_err(err: zip::result::ZipError) -> EvalError {
@@ -101,17 +134,59 @@ fn json_err(err: serde_json::Error) -> EvalError {
     EvalError::Parse(format!("json: {err}"))
 }
 
+fn too_large(name: &str, size: u64, cap: u64) -> EvalError {
+    EvalError::Parse(format!(
+        "{name}: {size} bytes uncompressed exceeds the {cap} byte cap"
+    ))
+}
+
+/// Read a whole zip entry, refusing anything larger than `cap` even if the
+/// archive's declared size lies.
+fn read_capped_entry(
+    archive: &mut ZipArchive<File>,
+    name: &str,
+    cap: u64,
+) -> Result<String, EvalError> {
+    let entry = archive.by_name(name).map_err(zip_err)?;
+    if entry.size() > cap {
+        return Err(too_large(name, entry.size(), cap));
+    }
+    let mut text = String::new();
+    entry.take(cap + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > cap {
+        return Err(too_large(name, text.len() as u64, cap));
+    }
+    Ok(text)
+}
+
 fn for_each_corpus_doc(
     archive: &mut ZipArchive<File>,
+    caps: Caps,
     mut visit: impl FnMut(RawDoc) -> Result<(), EvalError>,
 ) -> Result<(), EvalError> {
     let entry = archive.by_name("nq/corpus.jsonl").map_err(zip_err)?;
+    if entry.size() > caps.corpus {
+        return Err(too_large("nq/corpus.jsonl", entry.size(), caps.corpus));
+    }
     let mut reader = BufReader::new(entry);
     let mut line = String::new();
+    let mut total = 0u64;
     loop {
         line.clear();
-        if reader.read_line(&mut line)? == 0 {
+        // Bounded read: a line longer than the cap stops at cap+1 bytes.
+        let n = reader.by_ref().take(caps.line + 1).read_line(&mut line)?;
+        if n == 0 {
             return Ok(());
+        }
+        total += n as u64;
+        if total > caps.corpus {
+            return Err(too_large("nq/corpus.jsonl", total, caps.corpus));
+        }
+        if n as u64 > caps.line {
+            return Err(EvalError::Parse(format!(
+                "nq/corpus.jsonl: a line exceeds the {} byte cap",
+                caps.line
+            )));
         }
         let line = line.trim();
         if line.is_empty() {
@@ -121,12 +196,8 @@ fn for_each_corpus_doc(
     }
 }
 
-fn read_zip_qrels(archive: &mut ZipArchive<File>) -> Result<Qrels, EvalError> {
-    let mut text = String::new();
-    archive
-        .by_name("nq/qrels/test.tsv")
-        .map_err(zip_err)?
-        .read_to_string(&mut text)?;
+fn read_zip_qrels(archive: &mut ZipArchive<File>, caps: Caps) -> Result<Qrels, EvalError> {
+    let text = read_capped_entry(archive, "nq/qrels/test.tsv", caps.entry)?;
     let mut qrels = Qrels::new();
     for (i, line) in text.lines().enumerate() {
         let line = line.trim_end();
@@ -152,12 +223,11 @@ fn read_zip_qrels(archive: &mut ZipArchive<File>) -> Result<Qrels, EvalError> {
     Ok(qrels)
 }
 
-fn read_zip_queries(archive: &mut ZipArchive<File>) -> Result<BTreeMap<String, String>, EvalError> {
-    let mut text = String::new();
-    archive
-        .by_name("nq/queries.jsonl")
-        .map_err(zip_err)?
-        .read_to_string(&mut text)?;
+fn read_zip_queries(
+    archive: &mut ZipArchive<File>,
+    caps: Caps,
+) -> Result<BTreeMap<String, String>, EvalError> {
+    let text = read_capped_entry(archive, "nq/queries.jsonl", caps.entry)?;
     let mut queries = BTreeMap::new();
     for line in text.lines() {
         let line = line.trim();
@@ -171,10 +241,19 @@ fn read_zip_queries(archive: &mut ZipArchive<File>) -> Result<BTreeMap<String, S
 }
 
 pub fn build_nq_subset(zip: &Path, size: usize, seed: u64) -> Result<Dataset, EvalError> {
+    build_nq_subset_with_caps(zip, size, seed, Caps::default())
+}
+
+fn build_nq_subset_with_caps(
+    zip: &Path,
+    size: usize,
+    seed: u64,
+    caps: Caps,
+) -> Result<Dataset, EvalError> {
     let file = File::open(zip)?;
     let mut archive = ZipArchive::new(file).map_err(zip_err)?;
-    let qrels_all = read_zip_qrels(&mut archive)?;
-    let queries_all = read_zip_queries(&mut archive)?;
+    let qrels_all = read_zip_qrels(&mut archive, caps)?;
+    let queries_all = read_zip_queries(&mut archive, caps)?;
     let judged_ids: BTreeSet<String> = qrels_all
         .values()
         .flat_map(|rels| rels.keys().cloned())
@@ -184,7 +263,7 @@ pub fn build_nq_subset(zip: &Path, size: usize, seed: u64) -> Result<Dataset, Ev
 
     // Pass 1: bodies of judged docs; they are always selected when their query is.
     let mut judged_docs: BTreeMap<String, Doc> = BTreeMap::new();
-    for_each_corpus_doc(&mut archive, |raw| {
+    for_each_corpus_doc(&mut archive, caps, |raw| {
         if judged_ids.contains(&raw.id) {
             judged_docs.insert(raw.id.clone(), raw.into_doc());
         }
@@ -196,7 +275,7 @@ pub fn build_nq_subset(zip: &Path, size: usize, seed: u64) -> Result<Dataset, Ev
     // Pass 2: first three unjudged corpus docs per judged title (corpus order).
     let mut sib_candidates: BTreeMap<String, Vec<Doc>> = BTreeMap::new();
     let mut sib_by_id: BTreeMap<String, Doc> = BTreeMap::new();
-    for_each_corpus_doc(&mut archive, |raw| {
+    for_each_corpus_doc(&mut archive, caps, |raw| {
         let doc = raw.into_doc();
         if judged_ids.contains(&doc.id) || !judged_titles.contains(&doc.title) {
             return Ok(());
@@ -275,7 +354,7 @@ pub fn build_nq_subset(zip: &Path, size: usize, seed: u64) -> Result<Dataset, Ev
     let need = size
         .checked_sub(selected.len())
         .ok_or_else(|| EvalError::Parse(format!("size {size} smaller than the judged cap")))?;
-    let fill = reservoir_sample(&mut archive, &selected, need, &mut rng)?;
+    let fill = reservoir_sample(&mut archive, &selected, need, &mut rng, caps)?;
 
     let mut corpus: Vec<Doc> = Vec::with_capacity(size);
     for docid in &selected {
@@ -319,10 +398,11 @@ fn reservoir_sample(
     selected: &BTreeSet<String>,
     k: usize,
     rng: &mut ChaCha8Rng,
+    caps: Caps,
 ) -> Result<Vec<Doc>, EvalError> {
     let mut chosen: Vec<Doc> = Vec::with_capacity(k);
     let mut seen = 0usize;
-    for_each_corpus_doc(archive, |raw| {
+    for_each_corpus_doc(archive, caps, |raw| {
         if selected.contains(&raw.id) {
             return Ok(());
         }
@@ -469,7 +549,6 @@ mod tests {
 
     /// 300 docs over 10 titles, 20 queries with 2 relevant docs each, BEIR-style layout.
     fn fixture(dir: &TempDir) -> std::path::PathBuf {
-        let path = dir.path().join("nq.zip");
         let mut corpus = String::new();
         for i in 0..300 {
             writeln!(
@@ -488,14 +567,20 @@ mod tests {
             writeln!(qrels, "q{i:02}\td{:03}\t2", i * 2).unwrap();
             writeln!(qrels, "q{i:02}\td{:03}\t1", i * 2 + 1).unwrap();
         }
+        write_zip(
+            dir.path().join("nq.zip"),
+            [
+                ("nq/corpus.jsonl", &corpus),
+                ("nq/queries.jsonl", &queries),
+                ("nq/qrels/test.tsv", &qrels),
+            ],
+        )
+    }
 
+    fn write_zip(path: std::path::PathBuf, entries: [(&str, &str); 3]) -> std::path::PathBuf {
         let file = File::create(&path).unwrap();
         let mut writer = zip::ZipWriter::new(file);
-        for (name, body) in [
-            ("nq/corpus.jsonl", &corpus),
-            ("nq/queries.jsonl", &queries),
-            ("nq/qrels/test.tsv", &qrels),
-        ] {
+        for (name, body) in entries {
             writer
                 .start_file(name, SimpleFileOptions::default())
                 .unwrap();
@@ -628,5 +713,59 @@ mod tests {
         assert_eq!(loaded.queries, ds.queries);
         assert_eq!(loaded.qrels, ds.qrels);
         assert_eq!(loaded.name, "ds");
+    }
+
+    #[test]
+    fn oversized_entry_is_rejected() {
+        let tmp = TempDir::new().unwrap();
+        let queries = "x".repeat(1000);
+        let zip = write_zip(
+            tmp.path().join("big.zip"),
+            [
+                ("nq/corpus.jsonl", ""),
+                ("nq/queries.jsonl", &queries),
+                ("nq/qrels/test.tsv", ""),
+            ],
+        );
+        let caps = Caps {
+            entry: 64,
+            corpus: 4096,
+            line: 64,
+        };
+        let err = build_nq_subset_with_caps(&zip, 1, 7, caps).unwrap_err();
+        let EvalError::Parse(msg) = err else {
+            panic!("expected a parse error, got {err}");
+        };
+        assert!(
+            msg.contains("queries.jsonl") && msg.contains("cap"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn oversized_corpus_line_is_rejected() {
+        let tmp = TempDir::new().unwrap();
+        let long = format!(r#"{{"_id":"d1","title":"t","text":"{}"}}"#, "x".repeat(200));
+        let zip = write_zip(
+            tmp.path().join("long-line.zip"),
+            [
+                ("nq/corpus.jsonl", &long),
+                ("nq/queries.jsonl", ""),
+                ("nq/qrels/test.tsv", ""),
+            ],
+        );
+        let caps = Caps {
+            entry: 4096,
+            corpus: 4096,
+            line: 64,
+        };
+        let err = build_nq_subset_with_caps(&zip, 1, 7, caps).unwrap_err();
+        let EvalError::Parse(msg) = err else {
+            panic!("expected a parse error, got {err}");
+        };
+        assert!(
+            msg.contains("corpus.jsonl") && msg.contains("line"),
+            "{msg}"
+        );
     }
 }
