@@ -59,12 +59,12 @@ fn main() {
                 std::process::exit(3)
             }
             "crash_once" => {
-                if let Ok(marker) = std::env::var("FAKE_RERANK_MARKER") {
-                    if !std::path::Path::new(&marker).exists() {
-                        let _ = std::fs::write(&marker, b"");
-                        eprintln!("boom");
-                        std::process::exit(3);
-                    }
+                if let Ok(marker) = std::env::var("FAKE_RERANK_MARKER")
+                    && !std::path::Path::new(&marker).exists()
+                {
+                    let _ = std::fs::write(&marker, b"");
+                    eprintln!("boom");
+                    std::process::exit(3);
                 }
                 score(req)
             }

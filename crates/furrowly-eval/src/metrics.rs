@@ -163,14 +163,12 @@ pub fn recall_at(run: &[String], rels: &BTreeMap<String, u8>, k: usize) -> Optio
     Some(hits as f64 / total as f64)
 }
 
+/// A per-query metric: ranked doc ids, judged relevance, cutoff → score.
+pub type Metric = fn(&[String], &BTreeMap<String, u8>, usize) -> Option<f64>;
+
 /// Per-query scores. Queries the metric cannot score are dropped; a qrels query
 /// missing from the run is scored on an empty run.
-pub fn per_query(
-    runs: &Runs,
-    qrels: &Qrels,
-    metric: fn(&[String], &BTreeMap<String, u8>, usize) -> Option<f64>,
-    k: usize,
-) -> BTreeMap<String, f64> {
+pub fn per_query(runs: &Runs, qrels: &Qrels, metric: Metric, k: usize) -> BTreeMap<String, f64> {
     let empty = Vec::new();
     qrels
         .iter()
