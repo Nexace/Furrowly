@@ -44,6 +44,7 @@ fn endpoint(dir: &TempDir) -> Endpoint {
 
 struct Server {
     activity: Arc<Activity>,
+    #[cfg_attr(windows, allow(dead_code))] // only the unix tests stop the listener
     shutdown: CancellationToken,
     task: JoinHandle<Result<(), ListenError>>,
 }

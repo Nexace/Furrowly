@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Buffers.Binary;
+using System.IO;
 
 namespace Community.PowerToys.Run.Plugin.Furrowly;
 

@@ -1,3 +1,4 @@
+using System.IO;
 using System.Buffers;
 using Community.PowerToys.Run.Plugin.Furrowly;
 
