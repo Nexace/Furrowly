@@ -1,0 +1,189 @@
+name: Release macOS
+
+# Tag pushes (v*) build a signed, notarized DMG and attach it to a draft release.
+# Everything else (workflow_dispatch, pull requests, forks, or a tag without the
+# secrets) is a dry run: ad-hoc signed, not notarized, uploaded as an artifact only.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "scripts/macos/**"
+      - ".github/workflows/release-macos.yml"
+
+permissions: {}
+
+concurrency:
+  group: release-macos-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: macos-15
+    permissions:
+      contents: read
+    # Only tag pushes enter the `release` environment (required reviewers, holds the
+    # secrets). Pull requests, including forks, and manual runs never see the secrets.
+    environment: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && 'release' || '' }}
+    outputs:
+      mode: ${{ steps.mode.outputs.mode }}
+      dmg: ${{ steps.name.outputs.dmg }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Require the tag to be on main
+        if: github.event_name == 'push'
+        run: |
+          set -euo pipefail
+          # fetch-depth: 0 already fetched origin/main.
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::tag $GITHUB_REF_NAME is not on main history; refusing to release"
+            exit 1
+          fi
+
+      - name: Choose signing mode
+        id: mode
+        env:
+          P12: ${{ secrets.MACOS_DEVELOPER_ID_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.MACOS_DEVELOPER_ID_P12_PASSWORD }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          ASC_KEY: ${{ secrets.ASC_API_KEY_P8_BASE64 }}
+          ASC_KEY_ID: ${{ secrets.ASC_API_KEY_ID }}
+          ASC_ISSUER: ${{ secrets.ASC_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          mode=adhoc
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ -n "$P12" ] && [ -n "$P12_PASSWORD" ] && [ -n "$TEAM_ID" ] \
+            && [ -n "$ASC_KEY" ] && [ -n "$ASC_KEY_ID" ] && [ -n "$ASC_ISSUER" ]; then
+            mode=developer-id
+          elif [ "$GITHUB_EVENT_NAME" = push ]; then
+            echo "::warning::signing secrets missing from the release environment; building an ad-hoc dry run, no release"
+          fi
+          echo "mode=$mode" >>"$GITHUB_OUTPUT"
+          echo "signing mode: $mode"
+
+      - name: Name the DMG
+        id: name
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF_TYPE" = tag ]; then version="${GITHUB_REF_NAME#v}"; else version="dev-${GITHUB_SHA::7}"; fi
+          [[ "$version" =~ ^[0-9A-Za-z.+-]+$ ]] || { echo "::error::unexpected version '$version'"; exit 1; }
+          echo "dmg=Furrowly-$version-macos-universal.dmg" >>"$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - run: brew install xcodegen
+
+      - name: Build universal core
+        run: scripts/macos/build-core-universal.sh
+
+      - name: Import Developer ID certificate into a temporary keychain
+        if: steps.mode.outputs.mode == 'developer-id'
+        env:
+          P12: ${{ secrets.MACOS_DEVELOPER_ID_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.MACOS_DEVELOPER_ID_P12_PASSWORD }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          ASC_KEY: ${{ secrets.ASC_API_KEY_P8_BASE64 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          kc="$RUNNER_TEMP/furrowly-signing.keychain-db"
+          kc_pw="$(openssl rand -hex 32)"
+          echo "::add-mask::$kc_pw"
+          p12="$RUNNER_TEMP/developer-id.p12"
+          printf '%s' "$P12" | base64 --decode >"$p12"
+          printf '%s' "$ASC_KEY" | base64 --decode >"$RUNNER_TEMP/AuthKey.p8"
+
+          security create-keychain -p "$kc_pw" "$kc"
+          security set-keychain-settings -lut 21600 "$kc"
+          security unlock-keychain -p "$kc_pw" "$kc"
+          security import "$p12" -k "$kc" -f pkcs12 -P "$P12_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security >/dev/null
+          rm -f "$p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$kc_pw" "$kc" >/dev/null
+          # Prepend to the user search list so codesign and xcodebuild find the identity.
+          existing=()
+          while IFS= read -r line; do existing+=("$(echo "$line" | tr -d ' "')"); done < <(security list-keychains -d user)
+          security list-keychains -d user -s "$kc" "${existing[@]}"
+
+          identity="$(security find-identity -v -p codesigning "$kc" \
+            | grep -F "Developer ID Application:" | grep -F "($TEAM_ID)" | awk 'NR==1 {print $2}')"
+          [ -n "$identity" ] || { echo "::error::no Developer ID Application identity for the team in the certificate"; exit 1; }
+          echo "FURROWLY_SIGN_IDENTITY=$identity" >>"$GITHUB_ENV"
+
+      - name: Sign app
+        env:
+          FURROWLY_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: scripts/macos/sign-notarize.sh app
+
+      - name: Make DMG
+        env:
+          DMG: ${{ steps.name.outputs.dmg }}
+        run: scripts/macos/make-dmg.sh target/macos/export/Furrowly.app "target/macos/$DMG"
+
+      - name: Notarize, staple and verify
+        if: steps.mode.outputs.mode == 'developer-id'
+        env:
+          NOTARY_KEY_ID: ${{ secrets.ASC_API_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.ASC_API_ISSUER_ID }}
+          DMG: ${{ steps.name.outputs.dmg }}
+        run: |
+          set -euo pipefail
+          NOTARY_KEY_PATH="$RUNNER_TEMP/AuthKey.p8" scripts/macos/sign-notarize.sh notarize "target/macos/$DMG"
+
+      - name: Checksum
+        working-directory: target/macos
+        env:
+          DMG: ${{ steps.name.outputs.dmg }}
+        run: |
+          set -euo pipefail
+          shasum -a 256 "$DMG" >"$DMG.sha256"
+          cat "$DMG.sha256"
+
+      - name: Delete temporary keychain and keys
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/developer-id.p12" "$RUNNER_TEMP/AuthKey.p8"
+          kc="$RUNNER_TEMP/furrowly-signing.keychain-db"
+          if [ -f "$kc" ]; then security delete-keychain "$kc"; fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: furrowly-macos-${{ steps.mode.outputs.mode }}
+          path: |
+            target/macos/*.dmg
+            target/macos/*.dmg.sha256
+            target/macos/notary-log.json
+            target/macos/notary-submit.json
+          if-no-files-found: warn
+
+  release:
+    needs: build
+    if: needs.build.outputs.mode == 'developer-id' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    # Separate job: the write token never shares a runner with the signing secrets.
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: furrowly-macos-developer-id
+          path: dist
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DMG: ${{ needs.build.outputs.dmg }}
+        run: |
+          set -euo pipefail
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+            --title "Furrowly $GITHUB_REF_NAME" --generate-notes \
+            "dist/$DMG" "dist/$DMG.sha256"
