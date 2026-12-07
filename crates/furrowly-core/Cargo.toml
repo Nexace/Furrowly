@@ -60,7 +60,9 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 
 [dev-dependencies]
 criterion = "0.5"
+escargot = "1.0.1"
 insta = "1.49.0"
+sysinfo = { version = "0.38.4", default-features = false, features = ["system"] }
 tokio = { version = "1", features = ["test-util"] }
 wiremock = "0.6"
 
