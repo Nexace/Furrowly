@@ -31,6 +31,7 @@ pub mod prefs;
 pub mod provider;
 pub mod render;
 pub mod rerank;
+pub mod research;
 pub mod robots;
 pub mod schedule;
 mod schema;
