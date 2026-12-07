@@ -110,22 +110,25 @@ impl Reranker {
         self
     }
 
-    /// One relevance score per document, in order.
+    /// One relevance score per document, in order. The query is cut to
+    /// [`MAX_QUERY_CHARS`] and each document to [`MAX_DOC_CHARS`] characters.
     pub async fn rerank(&self, query: &str, docs: &[String]) -> Result<Vec<f32>, RerankError> {
         self.check_enabled()?;
-        validate(query, docs)?;
+        if docs.len() > MAX_DOCS {
+            return Err(RerankError::InvalidInput(format!(
+                "{} documents, at most {MAX_DOCS}",
+                docs.len()
+            )));
+        }
         if docs.is_empty() {
             return Ok(Vec::new());
         }
         let request = RerankRequest::Score {
-            query: query.to_owned(),
-            docs: docs.to_vec(),
+            query: cut(query, MAX_QUERY_CHARS),
+            docs: docs.iter().map(|d| cut(d, MAX_DOC_CHARS)).collect(),
         };
-        self.request(&request, |reply| match reply {
-            RerankResponse::Scores { scores } if scores.len() == docs.len() => Some(scores),
-            _ => None,
-        })
-        .await
+        self.request(&request, |reply| scores_for(reply, docs.len()))
+            .await
     }
 
     /// The worker's process and model numbers (starts it if needed).
@@ -237,24 +240,21 @@ fn record_failure(failures: &mut VecDeque<Instant>, now: Instant) -> bool {
     failures.len() == FAILURE_LIMIT && now.duration_since(failures[0]) <= FAILURE_WINDOW
 }
 
-fn validate(query: &str, docs: &[String]) -> Result<(), RerankError> {
-    if docs.len() > MAX_DOCS {
-        return Err(RerankError::InvalidInput(format!(
-            "{} documents, at most {MAX_DOCS}",
-            docs.len()
-        )));
+/// The first `max` characters of `s`.
+fn cut(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
+}
+
+/// The scores in `reply`, if it is one finite score per document.
+fn scores_for(reply: RerankResponse, docs: usize) -> Option<Vec<f32>> {
+    match reply {
+        RerankResponse::Scores { scores }
+            if scores.len() == docs && scores.iter().all(|s| s.is_finite()) =>
+        {
+            Some(scores)
+        }
+        _ => None,
     }
-    if query.chars().count() > MAX_QUERY_CHARS {
-        return Err(RerankError::InvalidInput(format!(
-            "query longer than {MAX_QUERY_CHARS} characters"
-        )));
-    }
-    if let Some(i) = docs.iter().position(|d| d.chars().count() > MAX_DOC_CHARS) {
-        return Err(RerankError::InvalidInput(format!(
-            "document {i} longer than {MAX_DOC_CHARS} characters"
-        )));
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -274,10 +274,28 @@ mod tests {
     }
 
     #[test]
-    fn validate_limits() {
-        let long = "x".repeat(MAX_DOC_CHARS + 1);
-        assert!(validate("q", &[long]).is_err());
-        assert!(validate(&"q".repeat(MAX_QUERY_CHARS + 1), &[]).is_err());
-        assert!(validate("q", &vec![String::new(); MAX_DOCS]).is_ok());
+    fn cut_counts_chars_not_bytes() {
+        assert_eq!(cut("héllo", 2), "hé");
+        assert_eq!(cut("ab", 5), "ab");
+        assert_eq!(
+            cut(&"é".repeat(MAX_DOC_CHARS + 1), MAX_DOC_CHARS)
+                .chars()
+                .count(),
+            MAX_DOC_CHARS
+        );
+    }
+
+    #[test]
+    fn scores_must_be_finite_and_one_per_doc() {
+        let scores = |v: Vec<f32>| RerankResponse::Scores { scores: v };
+        assert_eq!(scores_for(scores(vec![1.0, 0.5]), 2), Some(vec![1.0, 0.5]));
+        assert_eq!(scores_for(scores(vec![1.0]), 2), None);
+        assert_eq!(scores_for(scores(vec![f32::NAN]), 1), None);
+        assert_eq!(scores_for(scores(vec![f32::NEG_INFINITY]), 1), None);
+        // JSON has no NaN, but an out-of-range number can still decode as infinity.
+        if let Ok(reply) = proto::decode::<RerankResponse>(br#"{"kind":"scores","scores":[1e39]}"#)
+        {
+            assert_eq!(scores_for(reply, 1), None);
+        }
     }
 }

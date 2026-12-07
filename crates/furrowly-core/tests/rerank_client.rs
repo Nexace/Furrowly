@@ -173,6 +173,20 @@ async fn too_many_docs_is_invalid_input() {
 }
 
 #[tokio::test]
+async fn long_query_and_docs_are_cut_not_rejected() {
+    let r = reranker("keyword");
+    let query = "é".repeat(5_000);
+    let docs = vec![
+        // 4,000 chars exactly: kept whole.
+        format!("{}winner", "é".repeat(3_994)),
+        // "winner" starts at char 3,999: cut to "w".
+        format!("{}winner", "é".repeat(3_999)),
+        format!("{}winner", "x".repeat(10_000)),
+    ];
+    assert_eq!(r.rerank(&query, &docs).await.unwrap(), vec![1.0, 0.0, 0.0]);
+}
+
+#[tokio::test]
 async fn missing_worker_binary() {
     let dir = tempfile::tempdir().unwrap();
     let exe = dir.path().join("no-such-worker");

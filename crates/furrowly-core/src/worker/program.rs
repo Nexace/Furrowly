@@ -198,7 +198,8 @@ impl ProgramWorker {
             kill: kill_rx,
             exited: exit_tx,
             activity: activity.clone(),
-            idle: self.idle_timeout,
+            // At least 1 s, so a zero timeout cannot spin the idle timer.
+            idle: self.idle_timeout.max(Duration::from_secs(1)),
             inner: Arc::downgrade(&self.inner),
         }));
         Ok(Running {
