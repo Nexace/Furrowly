@@ -19,6 +19,7 @@ pub mod frontier;
 pub mod governor;
 pub mod imports;
 pub mod jobs;
+pub mod links;
 pub mod local;
 pub mod map;
 pub mod merge;
