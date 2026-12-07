@@ -1,0 +1,174 @@
+//! Systems runner over a 50-doc synthetic dataset; rerank tests use `fake_rerank_worker`.
+
+use std::path::PathBuf;
+use std::sync::LazyLock;
+use std::time::Duration;
+
+use furrowly_core::rerank::RerankerSpec;
+use furrowly_eval::dataset::{Dataset, Doc, Query};
+use furrowly_eval::systems::{SystemKind, ingest, run};
+use tempfile::TempDir;
+
+static FAKE: LazyLock<PathBuf> = LazyLock::new(|| {
+    escargot::CargoBuild::new()
+        .package("furrowly-testkit")
+        .bin("fake_rerank_worker")
+        .current_release()
+        .current_target()
+        .run()
+        .expect("build fake_rerank_worker")
+        .path()
+        .to_path_buf()
+});
+
+fn spec() -> RerankerSpec {
+    RerankerSpec {
+        exe: FAKE.clone(),
+        model_dir: PathBuf::from("ignored"),
+        idle_unload: Duration::from_secs(60),
+        timeout: Duration::from_secs(10),
+        max_seq_len: 256,
+    }
+}
+
+/// 50 docs; each has a unique title word `topicN`; docs 0..20 share the body word `shared`.
+/// Doc 7 also says "winner", so the fake reranker puts it first.
+fn dataset(queries: &[&str]) -> Dataset {
+    let corpus = (0..50)
+        .map(|i| Doc {
+            id: format!("d{i}"),
+            title: format!("topic{i} guide"),
+            text: format!(
+                "{} background text about subject{i}. {}",
+                if i < 20 { "shared" } else { "other" },
+                if i == 7 { "winner winner" } else { "" }
+            ),
+        })
+        .collect();
+    Dataset {
+        name: "synthetic".into(),
+        corpus,
+        queries: queries
+            .iter()
+            .enumerate()
+            .map(|(i, q)| Query {
+                id: format!("q{i}"),
+                text: (*q).into(),
+            })
+            .collect(),
+        qrels: Default::default(),
+    }
+}
+
+fn built(kind: SystemKind, ds: &Dataset) -> TempDir {
+    let dir = TempDir::new().unwrap();
+    let stats = ingest(kind, ds, dir.path()).unwrap();
+    assert_eq!(stats.docs, 50);
+    assert!(stats.disk_bytes > 0);
+    dir
+}
+
+#[tokio::test]
+async fn bm25_finds_exact_title_match() {
+    let ds = dataset(&["topic12"]);
+    let dir = built(SystemKind::FurrowlyBm25, &ds);
+    let r = run(SystemKind::FurrowlyBm25, &ds, dir.path(), None)
+        .await
+        .unwrap();
+    assert_eq!(r.runs["q0"][0], "d12");
+}
+
+#[tokio::test]
+async fn tantivy_finds_exact_title_match() {
+    let ds = dataset(&["topic12"]);
+    let dir = built(SystemKind::TantivyBm25, &ds);
+    let r = run(SystemKind::TantivyBm25, &ds, dir.path(), None)
+        .await
+        .unwrap();
+    assert_eq!(r.runs["q0"][0], "d12");
+}
+
+#[tokio::test]
+async fn tantivy_query_never_errors() {
+    let ds = dataset(&["\"", "a*", "(x", "AND", "🔥", "東京"]);
+    for kind in [SystemKind::TantivyBm25, SystemKind::FurrowlyBm25] {
+        let dir = built(kind, &ds);
+        let r = run(kind, &ds, dir.path(), None).await.unwrap();
+        assert_eq!(r.runs.len(), 6, "{}", kind.name());
+    }
+}
+
+#[tokio::test]
+async fn runs_have_at_most_10_unique_per_query() {
+    let ds = dataset(&["shared", "guide", "topic3"]);
+    for kind in [SystemKind::FurrowlyBm25, SystemKind::TantivyBm25] {
+        let dir = built(kind, &ds);
+        let r = run(kind, &ds, dir.path(), None).await.unwrap();
+        for ids in r.runs.values() {
+            let unique: std::collections::BTreeSet<_> = ids.iter().collect();
+            assert!(ids.len() <= 10 && unique.len() == ids.len(), "{ids:?}");
+        }
+        assert_eq!(r.runs["q0"].len(), 10, "{}", kind.name());
+    }
+}
+
+#[tokio::test]
+async fn one_latency_sample_per_query() {
+    let ds = dataset(&["topic1", "topic2", "shared"]);
+    let dir = built(SystemKind::FurrowlyBm25, &ds);
+    let r = run(SystemKind::FurrowlyBm25, &ds, dir.path(), None)
+        .await
+        .unwrap();
+    assert_eq!(r.latency_ms.len(), 3);
+    assert!(r.p50_ms <= r.p95_ms);
+    assert!(r.cold_ms.is_none() && r.worker.is_none());
+}
+
+#[tokio::test]
+async fn rerank_with_fake_worker_reorders() {
+    let ds = dataset(&["shared"]);
+    let dir = built(SystemKind::FurrowlyBm25, &ds);
+    let plain = run(SystemKind::FurrowlyBm25, &ds, dir.path(), None)
+        .await
+        .unwrap();
+    let r = run(SystemKind::FurrowlyRerank, &ds, dir.path(), Some(spec()))
+        .await
+        .unwrap();
+    assert_ne!(plain.runs["q0"][0], "d7", "doc 7 must not already lead");
+    assert_eq!(r.runs["q0"][0], "d7");
+    assert!(r.cold_ms.is_some());
+    assert!(r.worker.is_some());
+}
+
+#[tokio::test]
+async fn rerank_top10_subset_of_bm25_top30() {
+    let ds = dataset(&["guide", "shared"]);
+    let dir = built(SystemKind::FurrowlyBm25, &ds);
+    let r = run(SystemKind::FurrowlyRerank, &ds, dir.path(), Some(spec()))
+        .await
+        .unwrap();
+    // The 30-candidate pool equals BM25's top 30; recompute it through the public API.
+    let store = furrowly_core::store::Store::open(&dir.path().join("furrowly.db")).unwrap();
+    for q in &ds.queries {
+        let pool: Vec<String> = furrowly_core::local::search_candidates(&store, &q.text, 30)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.hit.url.path().rsplit('/').next().unwrap().to_owned())
+            .collect();
+        assert!(pool.len() >= 10);
+        assert_eq!(r.runs[&q.id].len(), 10);
+        assert!(r.runs[&q.id].iter().all(|id| pool.contains(id)));
+    }
+}
+
+#[tokio::test]
+async fn rerank_without_spec_is_an_error() {
+    let ds = dataset(&["shared"]);
+    let dir = built(SystemKind::FurrowlyBm25, &ds);
+    assert!(
+        run(SystemKind::FurrowlyRerank, &ds, dir.path(), None)
+            .await
+            .is_err()
+    );
+    assert!(ingest(SystemKind::FurrowlyRerank, &ds, dir.path()).is_err());
+}

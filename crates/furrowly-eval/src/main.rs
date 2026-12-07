@@ -2,12 +2,16 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
+use furrowly_core::rerank::RerankerSpec;
 use furrowly_eval::dataset::{
-    NQ_ZIP_SHA256, NQ_ZIP_URL, build_nq_subset, check_manifest, sha256_file, write_dataset,
+    NQ_ZIP_SHA256, NQ_ZIP_URL, build_nq_subset, check_manifest, load_dataset, sha256_file,
+    write_dataset,
 };
 use furrowly_eval::live::{self, LiveSystem, read_queries};
+use furrowly_eval::systems::{self, SystemKind};
 use furrowly_eval::{EvalError, read_trec_run};
 
 /// Offline retrieval evaluation for Furrowly search runs.
@@ -45,6 +49,30 @@ enum Cmd {
         runs: Vec<PathBuf>,
         #[arg(long)]
         out: PathBuf,
+    },
+    /// Build one system's index over a dataset.
+    Ingest {
+        #[arg(long)]
+        dataset: PathBuf,
+        #[arg(long, value_enum)]
+        system: SystemKind,
+        #[arg(long)]
+        index_dir: PathBuf,
+    },
+    /// Run one system over a dataset's queries and write its result as JSON.
+    Run {
+        #[arg(long)]
+        dataset: PathBuf,
+        #[arg(long, value_enum)]
+        system: SystemKind,
+        #[arg(long)]
+        index_dir: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        /// Reranker model directory (furrowly-rerank only). The worker is the
+        /// `furrowly-rerank` binary next to this one.
+        #[arg(long)]
+        model_dir: Option<PathBuf>,
     },
     /// Export result feedback as a qrels set (`queries.jsonl` and `qrels.tsv`).
     ExportFeedback {
@@ -159,6 +187,39 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let judged = live::judge(&queries, &runs, &out, input.lock(), io::stdout())?;
             println!("judged {judged} pairs");
         }
+        Cmd::Ingest {
+            dataset,
+            system,
+            index_dir,
+        } => {
+            let stats = systems::ingest(system, &load_dataset(&dataset)?, &index_dir)?;
+            println!(
+                "{}: ingested {} docs in {:.1}s, {} bytes on disk",
+                system.name(),
+                stats.docs,
+                stats.seconds,
+                stats.disk_bytes
+            );
+        }
+        Cmd::Run {
+            dataset,
+            system,
+            index_dir,
+            out,
+            model_dir,
+        } => {
+            let spec = model_dir.map(rerank_spec).transpose()?;
+            let result = systems::run(system, &load_dataset(&dataset)?, &index_dir, spec).await?;
+            fs::write(&out, serde_json::to_string_pretty(&result)?)?;
+            println!(
+                "{}: {} queries, p50 {:.2} ms, p95 {:.2} ms -> {}",
+                system.name(),
+                result.runs.len(),
+                result.p50_ms,
+                result.p95_ms,
+                out.display()
+            );
+        }
         Cmd::ExportFeedback { db, out_dir } => {
             let (queries, pairs) = live::export_feedback(&db, &out_dir)?;
             println!(
@@ -168,6 +229,20 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+fn rerank_spec(model_dir: PathBuf) -> Result<RerankerSpec, EvalError> {
+    let exe = std::env::current_exe()?
+        .with_file_name("furrowly-rerank")
+        .with_extension(std::env::consts::EXE_EXTENSION);
+    Ok(RerankerSpec {
+        exe,
+        model_dir,
+        idle_unload: Duration::from_secs(600),
+        // A cold first call loads the model.
+        timeout: Duration::from_secs(30),
+        max_seq_len: 256,
+    })
 }
 
 fn parse_size(value: &str) -> Result<usize, String> {
