@@ -10,6 +10,7 @@ use serde::Serialize;
 
 use crate::cjk::segment_for_index;
 use crate::docs::{Ecosystem, PackageRef};
+use crate::links::outbound_links;
 use crate::schema;
 use crate::urlnorm::{Url, content_hash, host_key};
 
@@ -593,7 +594,6 @@ impl Store {
         &self.conn
     }
 
-    #[allow(dead_code)] // used by later Phase 2 tasks
     pub(crate) fn conn_mut(&mut self) -> &mut Connection {
         &mut self.conn
     }
@@ -1032,6 +1032,10 @@ fn upsert_in_tx(
             (id, change)
         }
     };
+    // Unchanged content has unchanged links (same base URL), so the stored rows stay valid.
+    if change != Change::Unchanged {
+        crate::graph::replace_links_in(tx, id, &outbound_links(&doc.markdown, &doc.url))?;
+    }
     Ok(UpsertOutcome { doc_id: id, change })
 }
 
@@ -1582,7 +1586,7 @@ mod tests {
         let path = dir.path().join("store.db");
         drop(Store::open(&path).unwrap());
         let store = Store::open(&path).unwrap();
-        assert_eq!(user_version(&store), 6);
+        assert_eq!(user_version(&store), 7);
     }
 
     #[test]
@@ -1613,7 +1617,7 @@ mod tests {
 
         let store = Store::open(&path).unwrap();
 
-        assert_eq!(user_version(&store), 6);
+        assert_eq!(user_version(&store), 7);
         let hits = crate::local::search_docs(&store, "タワー", 10).unwrap();
         assert_eq!(hits.len(), 1);
     }
@@ -1998,7 +2002,7 @@ mod tests {
 
         let store = Store::open(&path).unwrap();
 
-        assert_eq!(user_version(&store), 6);
+        assert_eq!(user_version(&store), 7);
         assert_eq!(doc_count(&store), 1);
         let tables: i64 = store
             .conn()
@@ -2036,7 +2040,7 @@ mod tests {
 
         let store = Store::open(&path).unwrap();
 
-        assert_eq!(user_version(&store), 6);
+        assert_eq!(user_version(&store), 7);
         assert_eq!(doc_count(&store), 2);
         let tables: i64 = store
             .conn()
