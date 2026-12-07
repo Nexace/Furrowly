@@ -71,27 +71,33 @@ pub fn read_queries(path: &Path) -> Result<Vec<(String, String)>, EvalError> {
 }
 
 /// Search every query live and index each result, simulating an agent that read them.
+///
+/// A per-URL index failure is reported and counted, not fatal, so one dead page cannot stop
+/// the seed. Counts go to stderr; the return value is the number of indexed pages.
 pub async fn seed(queries: &[(String, String)], data_dir: &Path) -> Result<u32, EvalError> {
     let engine = Engine::open(config(data_dir, LiveSystem::MetasearchBaseline))
         .await
         .map_err(engine_error)?;
     let mut indexed = 0;
+    let mut skipped = 0;
+    let mut failed = 0;
     for (_, query) in queries {
         let response = engine
             .search(query, Mode::Live, JUDGE_K)
             .await
             .map_err(engine_error)?;
         for result in response.results {
-            if engine
-                .index_url(result.url.as_str())
-                .await
-                .map_err(engine_error)?
-                == IndexOutcome::Indexed
-            {
-                indexed += 1;
+            match engine.index_url(result.url.as_str()).await {
+                Ok(IndexOutcome::Indexed) => indexed += 1,
+                Ok(_) => skipped += 1,
+                Err(error) => {
+                    eprintln!("seed: {} failed: {}", result.url, error.public_message());
+                    failed += 1;
+                }
             }
         }
     }
+    eprintln!("seed: {indexed} indexed, {skipped} skipped, {failed} failed");
     Ok(indexed)
 }
 
@@ -110,6 +116,11 @@ pub async fn run(
             .search(query, system.mode(), JUDGE_K)
             .await
             .map_err(engine_error)?;
+        if system == LiveSystem::FurrowlyHybridRerank {
+            for notice in &response.notices {
+                eprintln!("{qid}: {notice}");
+            }
+        }
         let docs = response
             .results
             .iter()
@@ -386,8 +397,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(written, 1);
-        assert_eq!(fs::read_to_string(&out_path).unwrap().lines().count(), 3);
+        let lines: Vec<String> = fs::read_to_string(&out_path)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[2], format!("L01\t{}\t1", pooled[2]));
         let display = String::from_utf8(display).unwrap();
+        assert!(!display.contains(&pooled[0]));
+        assert!(!display.contains(&pooled[1]));
         assert!(display.contains(&pooled[2]));
     }
 
