@@ -147,6 +147,7 @@ async fn lists_new_tools() {
             "map_site",
             "page_changes",
             "related_pages",
+            "research",
             "search_docs",
             "search_local_index",
             "search_passages",

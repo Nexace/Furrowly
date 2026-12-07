@@ -13,7 +13,7 @@ use furrowly_core::crawler::{CrawlReport, RunMode};
 use furrowly_core::engine::{Changes, CrawlSummary, Engine, ForgetTarget};
 use furrowly_core::prefs::{Prefs, RuleAction, Topic};
 use furrowly_core::secrets::{SecretKey, SecretsError, save_secret, secrets_path};
-use furrowly_core::tools::{ToolContent, ToolError, call_tool, untrusted_header};
+use furrowly_core::tools::{ToolContent, ToolError, ToolOutput, call_tool, untrusted_header};
 
 use crate::{ExitWith, UsageError, age, mb, outcome_label, service, unix_now};
 
@@ -451,14 +451,7 @@ pub async fn related(engine: &Engine, url: &str, limit: usize, json: bool) -> Re
         ToolError::InvalidArgs(message) => anyhow::Error::from(UsageError(message)),
         other => anyhow::anyhow!(other.to_string()),
     })?;
-    let text = output
-        .content
-        .first()
-        .and_then(|content| match content {
-            ToolContent::Text(text) => Some(text.as_str()),
-            ToolContent::Image { .. } => None,
-        })
-        .unwrap_or_default();
+    let text = first_text(&output);
     if json {
         println!("{text}");
         return Ok(());
@@ -511,6 +504,120 @@ pub async fn related(engine: &Engine, url: &str, limit: usize, json: bool) -> Re
         }
     }
     Ok(())
+}
+
+/// Gather sources, passages and comparisons for a question, as the MCP tool reports them.
+pub async fn research(
+    engine: &Engine,
+    query: &str,
+    subqueries: Vec<String>,
+    max_fetches: usize,
+    max_tokens: usize,
+    max_seconds: u64,
+    json: bool,
+) -> Result<()> {
+    let output = call_tool(
+        engine,
+        "research",
+        serde_json::json!({
+            "query": query,
+            "subqueries": subqueries,
+            "max_fetches": max_fetches,
+            "max_tokens": max_tokens,
+            "max_seconds": max_seconds,
+        }),
+    )
+    .await
+    .map_err(|error| match error {
+        ToolError::InvalidArgs(message) => anyhow::Error::from(UsageError(message)),
+        other => anyhow::anyhow!(other.to_string()),
+    })?;
+    let text = first_text(&output);
+    if json {
+        println!("{text}");
+        return Ok(());
+    }
+    let (header, _) = text.split_once("\n\n").unwrap_or((text, ""));
+    println!("{header}");
+    println!();
+    let bundle = &output.structured;
+    let empty: Vec<serde_json::Value> = Vec::new();
+    let sources = bundle["sources"].as_array().unwrap_or(&empty);
+    for source in sources {
+        println!(
+            "{}  {}  {}  {}",
+            source["id"].as_str().unwrap_or_default(),
+            status_text(&source["status"]),
+            source["url"].as_str().unwrap_or_default(),
+            source["title"].as_str().unwrap_or_default()
+        );
+    }
+    let passages = bundle["passages"].as_array().unwrap_or(&empty);
+    for source in sources {
+        let id = source["id"].as_str().unwrap_or_default();
+        let mut group = passages
+            .iter()
+            .filter(|passage| passage["source"].as_str() == Some(id));
+        let Some(first) = group.next() else { continue };
+        println!("\nPassages from {id}:");
+        for passage in std::iter::once(first).chain(group) {
+            println!("  {}", passage["text"].as_str().unwrap_or_default());
+        }
+    }
+    let comparisons = bundle["comparisons"].as_array().unwrap_or(&empty);
+    if !comparisons.is_empty() {
+        println!(
+            "\nComparisons: {}",
+            bundle["comparison_note"].as_str().unwrap_or_default()
+        );
+        for comparison in comparisons {
+            println!(
+                "  {}  {} vs {}  {}",
+                comparison["kind"].as_str().unwrap_or_default(),
+                comparison["a"]["source"].as_str().unwrap_or_default(),
+                comparison["b"]["source"].as_str().unwrap_or_default(),
+                comparison["detail"].as_str().unwrap_or_default()
+            );
+        }
+    }
+    let used = &bundle["used"];
+    println!(
+        "\nused: searches {}, fetches {}, elapsed_ms {}, est_tokens {}",
+        used["searches"], used["fetches"], used["elapsed_ms"], used["est_tokens"]
+    );
+    let limits: Vec<&str> = bundle["limits_hit"]
+        .as_array()
+        .map(|limits| limits.iter().filter_map(|limit| limit.as_str()).collect())
+        .unwrap_or_default();
+    if limits.is_empty() {
+        println!("limits_hit: none");
+    } else {
+        println!("limits_hit: {}", limits.join(", "));
+    }
+    Ok(())
+}
+
+/// A source status: a plain word, or `failed: message`.
+fn status_text(status: &serde_json::Value) -> String {
+    if let Some(word) = status.as_str() {
+        return word.to_owned();
+    }
+    match status["failed"].as_str() {
+        Some(message) => format!("failed: {message}"),
+        None => "unknown".to_owned(),
+    }
+}
+
+/// The one text block a tool result carries.
+fn first_text(output: &ToolOutput) -> &str {
+    output
+        .content
+        .first()
+        .and_then(|content| match content {
+            ToolContent::Text(text) => Some(text.as_str()),
+            ToolContent::Image { .. } => None,
+        })
+        .unwrap_or_default()
 }
 
 /// Rebuild the link graph from every stored document.

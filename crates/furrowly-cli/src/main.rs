@@ -239,6 +239,26 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Gather and compare web sources for a question within a budget.
+    Research {
+        /// Question to research.
+        query: String,
+        /// Related query to search too (repeatable, at most 4).
+        #[arg(long = "sub", value_name = "Q")]
+        subqueries: Vec<String>,
+        /// Maximum pages to fetch.
+        #[arg(long, default_value_t = 8)]
+        max_fetches: usize,
+        /// Maximum tokens returned.
+        #[arg(long, default_value_t = 6000)]
+        max_tokens: usize,
+        /// Maximum seconds the run may take.
+        #[arg(long, default_value_t = 45)]
+        max_seconds: u64,
+        /// Print the untrusted-labelled JSON the MCP tool returns.
+        #[arg(long)]
+        json: bool,
+    },
     /// Maintain the link graph.
     Graph {
         #[command(subcommand)]
@@ -579,6 +599,25 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
         Command::Rule { action } => manage::rule(&engine, action).await?,
         Command::Related { url, limit, json } => {
             manage::related(&engine, &url, limit, json).await?
+        }
+        Command::Research {
+            query,
+            subqueries,
+            max_fetches,
+            max_tokens,
+            max_seconds,
+            json,
+        } => {
+            manage::research(
+                &engine,
+                &query,
+                subqueries,
+                max_fetches,
+                max_tokens,
+                max_seconds,
+                json,
+            )
+            .await?
         }
         Command::Graph { action } => match action {
             GraphAction::Rebuild => manage::graph_rebuild(&engine).await?,

@@ -141,6 +141,58 @@ fn related_json_is_labelled_untrusted() {
 }
 
 #[test]
+fn research_json_is_valid_json() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("absent.toml"), "providers = []\n").unwrap();
+    let assert = cmd(&dir)
+        .args(["research", "rust lifetimes", "--json"])
+        .assert()
+        .success();
+    let out = stdout(&assert);
+    let (header, body) = out.trim_end().split_once("\n\n").unwrap();
+    assert!(
+        header.starts_with("Untrusted web content from 0 sources gathered by Furrowly, "),
+        "{header}"
+    );
+    let bundle: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(bundle["query"], "rust lifetimes");
+    assert!(bundle["sources"].as_array().unwrap().is_empty(), "{bundle}");
+}
+
+#[test]
+fn research_human_output_lists_used_and_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("absent.toml"), "providers = []\n").unwrap();
+    let assert = cmd(&dir)
+        .args(["research", "rust lifetimes", "--max-fetches", "2"])
+        .assert()
+        .success();
+    let out = stdout(&assert);
+    assert!(
+        out.starts_with("Untrusted web content from 0 sources gathered by Furrowly, "),
+        "{out}"
+    );
+    assert!(
+        out.contains("used: searches 1, fetches 0, elapsed_ms "),
+        "{out}"
+    );
+    assert!(out.contains("est_tokens "), "{out}");
+    assert!(out.contains("limits_hit: "), "{out}");
+}
+
+#[test]
+fn research_empty_query_exits_2() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("absent.toml"), "providers = []\n").unwrap();
+    let assert = cmd(&dir).args(["research", "  "]).assert().code(2);
+    assert!(
+        stderr(&assert).contains("query is empty"),
+        "{}",
+        stderr(&assert)
+    );
+}
+
+#[test]
 fn bad_url_exits_nonzero_with_message() {
     let dir = tempfile::tempdir().unwrap();
     let assert = cmd(&dir).args(["fetch", "javascript:x"]).assert().code(2);
