@@ -13,7 +13,7 @@ use furrowly_core::crawler::{CrawlReport, RunMode};
 use furrowly_core::engine::{Changes, CrawlSummary, Engine, ForgetTarget};
 use furrowly_core::prefs::{Prefs, RuleAction, Topic};
 use furrowly_core::secrets::{SecretKey, SecretsError, save_secret, secrets_path};
-use furrowly_core::tools::untrusted_header;
+use furrowly_core::tools::{ToolContent, ToolError, call_tool, untrusted_header};
 
 use crate::{ExitWith, UsageError, age, mb, outcome_label, service, unix_now};
 
@@ -438,6 +438,80 @@ fn create_private(path: &std::path::Path) -> std::io::Result<File> {
 }
 
 // ---- inspection ------------------------------------------------------------------------------
+
+/// One page's outbound links, backlinks and co-cited pages, as the MCP tool reports them.
+pub async fn related(engine: &Engine, url: &str, limit: usize, json: bool) -> Result<()> {
+    let output = call_tool(
+        engine,
+        "related_pages",
+        serde_json::json!({"url": url, "limit": limit}),
+    )
+    .await
+    .map_err(|error| match error {
+        ToolError::InvalidArgs(message) => anyhow::Error::from(UsageError(message)),
+        other => anyhow::anyhow!(other.to_string()),
+    })?;
+    let text = output
+        .content
+        .first()
+        .and_then(|content| match content {
+            ToolContent::Text(text) => Some(text.as_str()),
+            ToolContent::Image { .. } => None,
+        })
+        .unwrap_or_default();
+    if json {
+        println!("{text}");
+        return Ok(());
+    }
+    let (header, _) = text.split_once("\n\n").unwrap_or((text, ""));
+    println!("{header}");
+    println!();
+    let page = &output.structured;
+    if page["indexed"].as_bool() == Some(true) {
+        println!("{} (indexed)", page["url"].as_str().unwrap_or(url));
+    } else {
+        println!("{} (not indexed)", page["url"].as_str().unwrap_or(url));
+    }
+    for (label, key) in [("Outbound", "outbound"), ("Inbound", "inbound")] {
+        let links = page[key].as_array().map(Vec::as_slice).unwrap_or_default();
+        if links.is_empty() {
+            continue;
+        }
+        println!("\n{label} ({}):", links.len());
+        for link in links {
+            println!(
+                "  {}  {}  [{}]",
+                link["url"].as_str().unwrap_or_default(),
+                link["title"].as_str().unwrap_or("not indexed"),
+                link["anchor"].as_str().unwrap_or_default()
+            );
+        }
+    }
+    let cocited = page["cocited"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if !cocited.is_empty() {
+        println!("\nCo-cited ({}):", cocited.len());
+        for entry in cocited {
+            println!(
+                "  {}  {}  (shared citers: {})",
+                entry["url"].as_str().unwrap_or_default(),
+                entry["title"].as_str().unwrap_or("not indexed"),
+                entry["shared_citers"]
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Rebuild the link graph from every stored document.
+pub async fn graph_rebuild(engine: &Engine) -> Result<()> {
+    let links = engine.rebuild_links().await?;
+    let documents = engine.status().await?.documents;
+    println!("Rebuilt {links} links from {documents} documents");
+    Ok(())
+}
 
 pub async fn inspect(
     engine: &Engine,

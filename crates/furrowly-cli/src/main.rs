@@ -228,6 +228,22 @@ enum Command {
         #[command(subcommand)]
         action: RuleArg,
     },
+    /// Show pages linked to and from one page.
+    Related {
+        /// Page whose links to show.
+        url: String,
+        /// Maximum pages per list.
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+        /// Print the untrusted-labelled JSON the MCP tool returns.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Maintain the link graph.
+    Graph {
+        #[command(subcommand)]
+        action: GraphAction,
+    },
     /// Topics whose terms boost matching results.
     Topic {
         #[command(subcommand)]
@@ -293,6 +309,12 @@ enum Command {
     /// Internal: isolated parse worker speaking the worker protocol on stdio.
     #[command(name = "__worker", hide = true)]
     Worker,
+}
+
+#[derive(Subcommand)]
+enum GraphAction {
+    /// Rebuild the link graph from every stored document.
+    Rebuild,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -555,6 +577,12 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
         }
         Command::Changes { url, since, json } => manage::changes(&engine, url, since, json).await?,
         Command::Rule { action } => manage::rule(&engine, action).await?,
+        Command::Related { url, limit, json } => {
+            manage::related(&engine, &url, limit, json).await?
+        }
+        Command::Graph { action } => match action {
+            GraphAction::Rebuild => manage::graph_rebuild(&engine).await?,
+        },
         Command::Topic { action } => manage::topic(&engine, action).await?,
         Command::Prefs { action } => manage::prefs(&engine, action).await?,
         Command::Status { json } => {

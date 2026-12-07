@@ -2,7 +2,9 @@
 //! so nothing here touches the network or the real user data.
 
 use assert_cmd::Command;
+use furrowly_core::store::{DocSource, NewDocument, Store};
 use tempfile::TempDir;
+use url::Url;
 
 /// A command isolated from the user's config and data.
 fn cmd(dir: &TempDir) -> Command {
@@ -54,6 +56,52 @@ fn search_json_is_valid_json() {
         .success();
     let value: serde_json::Value = serde_json::from_str(&stdout(&assert)).unwrap();
     assert!(value["results"].is_array(), "{value}");
+}
+
+#[test]
+fn graph_rebuild_reports_count() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut store = Store::open(&dir.path().join("furrowly.db")).unwrap();
+        let page = |url: &str, title: &str, markdown: &str| NewDocument {
+            url: Url::parse(url).unwrap(),
+            title: title.to_owned(),
+            markdown: markdown.to_owned(),
+            text: title.to_owned(),
+            passages: vec![title.to_owned()],
+            fetched_at: 1_700_000_000,
+            source: DocSource::Explicit,
+        };
+        store
+            .upsert_batch(&[
+                page(
+                    "https://example.test/hub",
+                    "hub",
+                    "[out](https://example.test/out)",
+                ),
+                page("https://example.test/out", "out", "no links here"),
+            ])
+            .unwrap();
+    }
+    let assert = cmd(&dir).args(["graph", "rebuild"]).assert().success();
+    assert_eq!(stdout(&assert).trim(), "Rebuilt 1 links from 2 documents");
+}
+
+#[test]
+fn related_json_is_labelled_untrusted() {
+    let dir = tempfile::tempdir().unwrap();
+    let assert = cmd(&dir)
+        .args(["related", "https://example.test/none", "--json"])
+        .assert()
+        .success();
+    let out = stdout(&assert);
+    let (header, body) = out.trim_end().split_once("\n\n").unwrap();
+    assert!(
+        header.starts_with("Untrusted web content from 0 sources gathered by Furrowly, "),
+        "{header}"
+    );
+    let related: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(related["indexed"], false);
 }
 
 #[test]

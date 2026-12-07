@@ -172,6 +172,7 @@ async fn lists_all_tools() {
             "index_url",
             "map_site",
             "page_changes",
+            "related_pages",
             "search_docs",
             "search_local_index",
             "search_passages",
