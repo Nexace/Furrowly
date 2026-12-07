@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -10,8 +11,13 @@ use furrowly_eval::dataset::{
     NQ_ZIP_SHA256, NQ_ZIP_URL, build_nq_subset, check_manifest, load_dataset, sha256_file,
     write_dataset,
 };
+use furrowly_eval::gate::{GATE_DATASETS, GateInputs, GateVerdict, gate};
 use furrowly_eval::live::{self, LiveSystem, read_queries};
-use furrowly_eval::systems::{self, SystemKind};
+use furrowly_eval::metrics::{
+    Bootstrap, Qrels, mrr_at, ndcg_at, paired_bootstrap, per_query, recall_at,
+};
+use furrowly_eval::report::{fmt_score, mean_score, render_report};
+use furrowly_eval::systems::{self, SystemKind, SystemResult};
 use furrowly_eval::{EvalError, read_trec_run};
 
 /// Offline retrieval evaluation for Furrowly search runs.
@@ -81,6 +87,38 @@ enum Cmd {
         #[arg(long)]
         out_dir: PathBuf,
     },
+    /// Score a result file's nDCG@10, MRR@10 and recall@10 against a dataset.
+    Score {
+        #[arg(long)]
+        dataset: PathBuf,
+        #[arg(long)]
+        result: PathBuf,
+    },
+    /// Compare two result files on one dataset with a paired bootstrap.
+    Compare {
+        #[arg(long)]
+        dataset: PathBuf,
+        #[arg(long)]
+        a: PathBuf,
+        #[arg(long)]
+        b: PathBuf,
+    },
+    /// Exit 0 when every reranker gate condition holds, 1 otherwise.
+    Gate {
+        #[arg(long)]
+        results_dir: PathBuf,
+        /// Dataset directories; defaults to the results directory's parent.
+        #[arg(long)]
+        datasets_dir: Option<PathBuf>,
+    },
+    /// Print a Markdown report for every result in a directory.
+    Report {
+        #[arg(long)]
+        results_dir: PathBuf,
+        /// Dataset directories; defaults to the results directory's parent.
+        #[arg(long)]
+        datasets_dir: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -108,7 +146,7 @@ enum LiveCommand {
 #[tokio::main]
 async fn main() -> ExitCode {
     match run(Cli::parse()).await {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(err) => {
             eprintln!("furrowly-eval: {err}");
             ExitCode::FAILURE
@@ -116,7 +154,7 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
+async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
     match cli.command {
         Cmd::BuildDataset {
             size,
@@ -227,8 +265,158 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 out_dir.display()
             );
         }
+        Cmd::Score { dataset, result } => {
+            let ds = load_dataset(&dataset)?;
+            let result = read_result(&result)?;
+            println!(
+                "{} on {}: nDCG@10 {}, MRR@10 {}, R@10 {}, p50 {:.1} ms, p95 {:.1} ms",
+                result.system,
+                ds.name,
+                fmt_score(mean_score(ndcg_at, &result.runs, &ds.qrels, 10)),
+                fmt_score(mean_score(mrr_at, &result.runs, &ds.qrels, 10)),
+                fmt_score(mean_score(recall_at, &result.runs, &ds.qrels, 10)),
+                result.p50_ms,
+                result.p95_ms,
+            );
+        }
+        Cmd::Compare { dataset, a, b } => {
+            let ds = load_dataset(&dataset)?;
+            let (a, b) = (read_result(&a)?, read_result(&b)?);
+            let boot = compare(&ds.qrels, &a, &b);
+            println!(
+                "nDCG@10 {} - {} on {}: mean {:.4}, 95% CI [{:.4}, {:.4}]",
+                b.system, a.system, ds.name, boot.mean_delta, boot.ci_low, boot.ci_high
+            );
+        }
+        Cmd::Gate {
+            results_dir,
+            datasets_dir,
+        } => {
+            let datasets_dir = datasets_dir.unwrap_or_else(|| default_datasets_dir(&results_dir));
+            let qrels = gate_qrels(&datasets_dir)?;
+            let verdict = gate_verdict(&results_dir, &qrels)?;
+            println!("gate: {}", if verdict.pass { "PASS" } else { "FAIL" });
+            for reason in &verdict.reasons {
+                println!("- {reason}");
+            }
+            if !verdict.pass {
+                return Ok(ExitCode::FAILURE);
+            }
+        }
+        Cmd::Report {
+            results_dir,
+            datasets_dir,
+        } => {
+            let datasets_dir = datasets_dir.unwrap_or_else(|| default_datasets_dir(&results_dir));
+            let results = read_results(&results_dir)?;
+            let mut qrels = BTreeMap::new();
+            for result in &results {
+                if !qrels.contains_key(&result.dataset) {
+                    let dir = datasets_dir.join(&result.dataset);
+                    if !dir.exists() {
+                        return Err(EvalError::Parse(format!(
+                            "no dataset at {}; pass --datasets-dir",
+                            dir.display()
+                        ))
+                        .into());
+                    }
+                    qrels.insert(result.dataset.clone(), load_dataset(&dir)?.qrels);
+                }
+            }
+            let verdict = gate_verdict(&results_dir, &qrels)?;
+            print!("{}", render_report(&results, &qrels, &verdict));
+        }
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Read a system result written by `run`.
+fn read_result(path: &Path) -> Result<SystemResult, EvalError> {
+    serde_json::from_str(&fs::read_to_string(path)?)
+        .map_err(|err| EvalError::Parse(format!("{}: {err}", path.display())))
+}
+
+/// Every `<dataset>.<system>.json` result in `dir`, ordered by dataset then system.
+fn read_results(dir: &Path) -> Result<Vec<SystemResult>, EvalError> {
+    let mut results = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "json") {
+            results.push(read_result(&path)?);
+        }
+    }
+    results.sort_by(|a, b| {
+        a.dataset
+            .cmp(&b.dataset)
+            .then_with(|| a.system.cmp(&b.system))
+    });
+    Ok(results)
+}
+
+/// Qrels for whatever gate datasets exist under `datasets_dir`; a missing
+/// dataset is left out so the gate reports it instead of erroring.
+fn gate_qrels(datasets_dir: &Path) -> Result<BTreeMap<String, Qrels>, EvalError> {
+    let mut qrels = BTreeMap::new();
+    for dataset in GATE_DATASETS {
+        let dir = datasets_dir.join(dataset);
+        if dir.exists() {
+            qrels.insert(dataset.to_string(), load_dataset(&dir)?.qrels);
+        }
+    }
+    Ok(qrels)
+}
+
+/// Paired bootstrap of `b - a` nDCG@10 over the queries both can score.
+fn compare(qrels: &Qrels, a: &SystemResult, b: &SystemResult) -> Bootstrap {
+    let a = per_query(&a.runs, qrels, ndcg_at, 10);
+    let b = per_query(&b.runs, qrels, ndcg_at, 10);
+    let mut xs = Vec::new();
+    let mut ys = Vec::new();
+    for (qid, x) in &a {
+        if let Some(y) = b.get(qid) {
+            xs.push(*x);
+            ys.push(*y);
+        }
+    }
+    paired_bootstrap(&xs, &ys, 10_000, 42)
+}
+
+/// Build the gate inputs from the `furrowly-bm25` and `furrowly-rerank`
+/// results in `results_dir`; a missing pair leaves its comparison absent.
+fn gate_verdict(
+    results_dir: &Path,
+    qrels: &BTreeMap<String, Qrels>,
+) -> Result<GateVerdict, EvalError> {
+    let mut inputs = GateInputs {
+        ndcg: BTreeMap::new(),
+        p95_added_ms_10k: None,
+        worker_peak_rss: None,
+    };
+    for dataset in GATE_DATASETS {
+        let Some(qrels) = qrels.get(dataset) else {
+            continue;
+        };
+        let bm25 = results_dir.join(format!("{dataset}.furrowly-bm25.json"));
+        let rerank = results_dir.join(format!("{dataset}.furrowly-rerank.json"));
+        if !bm25.exists() || !rerank.exists() {
+            continue;
+        }
+        let (bm25, rerank) = (read_result(&bm25)?, read_result(&rerank)?);
+        inputs
+            .ndcg
+            .insert(dataset.to_string(), compare(qrels, &bm25, &rerank));
+        if dataset == "nq-10k" {
+            inputs.p95_added_ms_10k = Some(rerank.p95_ms - bm25.p95_ms);
+            inputs.worker_peak_rss = rerank.peak_rss_bytes;
+        }
+    }
+    Ok(gate(&inputs))
+}
+
+fn default_datasets_dir(results_dir: &Path) -> PathBuf {
+    results_dir
+        .parent()
+        .map_or_else(|| results_dir.to_path_buf(), Path::to_path_buf)
 }
 
 fn rerank_spec(model_dir: PathBuf) -> Result<RerankerSpec, EvalError> {
