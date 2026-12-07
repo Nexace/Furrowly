@@ -76,6 +76,7 @@ struct Env {
     site: MockServer,
     status: Arc<RwLock<HttpStatus>>,
     token: Arc<FakeToken>,
+    http_enabled: tokio::sync::watch::Receiver<bool>,
     _dir: TempDir,
 }
 
@@ -114,6 +115,7 @@ impl Env {
             value: Mutex::new("initial-token".into()),
             rotations: AtomicUsize::new(0),
         });
+        let http_enabled = Arc::new(tokio::sync::watch::Sender::new(true));
         let ctx = ServerContext {
             engine: engine.clone(),
             data_dir: dir.path().to_path_buf(),
@@ -121,6 +123,7 @@ impl Env {
             token: token.clone(),
             activity: Arc::new(Activity::default()),
             sampler: Arc::new(Mutex::new(ProcessSampler::new())),
+            http_enabled: http_enabled.clone(),
         };
         let dispatcher = match caps {
             Some(caps) => Dispatcher::new(ctx).with_capabilities(caps),
@@ -137,6 +140,7 @@ impl Env {
             site: MockServer::start().await,
             status,
             token,
+            http_enabled: http_enabled.subscribe(),
             _dir: dir,
         };
         env.hello = env
@@ -567,6 +571,19 @@ async fn settings_update_validation_is_invalid_params() {
         )
         .await;
     assert_eq!(e.code, code::INVALID_PARAMS);
+}
+
+#[tokio::test]
+async fn settings_update_tells_the_core_when_http_is_toggled() {
+    let mut env = Env::new().await;
+    env.http_enabled.mark_unchanged();
+    env.ok(method::SETTINGS_UPDATE, json!({"record_history": false}))
+        .await;
+    assert!(!env.http_enabled.has_changed().unwrap(), "no HTTP change");
+    env.ok(method::SETTINGS_UPDATE, json!({"http_enabled": false}))
+        .await;
+    assert!(env.http_enabled.has_changed().unwrap());
+    assert!(!*env.http_enabled.borrow_and_update());
 }
 
 #[tokio::test]

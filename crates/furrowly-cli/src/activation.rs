@@ -134,6 +134,12 @@ mod macos {
 
     /// The `http` socket from this job's launchd plist, if launchd started us with one; any
     /// error (not launched by launchd, no such socket name) means bind normally.
+    ///
+    /// The app's `dev.furrowly.core.plist` is checked in, so its socket is always
+    /// 127.0.0.1:47615 whatever `api.port` says. shortcut: with another `api.port`, `serve`
+    /// binds that port and accepts and closes connections on the launchd socket (no respawn
+    /// loop, but no wake-on-demand on the new port either); generating the plist from the
+    /// config when `SMAppService` registers it would lift this.
     pub(super) fn take() -> Option<TcpListener> {
         let mut fds: *mut c_int = std::ptr::null_mut();
         let mut count: libc::size_t = 0;

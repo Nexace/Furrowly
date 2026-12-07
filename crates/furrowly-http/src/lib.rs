@@ -37,8 +37,10 @@ pub const SMALL_BODY_LIMIT: usize = 16 * 1024;
 pub const CSP: &str = "default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 
 /// Lets an embedding process see HTTP use (`furrowly serve` keeps itself up while requests
-/// run). `started` is called for every request that passes the Host check and `finished`
-/// once its response is built, or when it is dropped (timeout, cancelled connection).
+/// run). `started` is called for every request the guard admits (a token, a same-origin form
+/// post, or a user-initiated page route; never `ping`) and `finished` once its response is
+/// built, or when it is dropped (timeout, cancelled connection). Refused and cross-site
+/// requests are not use: a web page must not be able to keep the core alive.
 pub trait RequestHook: Send + Sync {
     fn started(&self);
     fn finished(&self);
@@ -271,10 +273,9 @@ async fn guard(State(st): State<ApiState>, req: Request, next: Next) -> Response
     if !guard::host_ok(req.headers(), req.uri(), st.port) {
         return error_response(fam, StatusCode::MISDIRECTED_REQUEST, "Host not allowed");
     }
-    let _busy = st.hook.clone().map(Busy::start);
     if form {
         return match guard::form_post_check(req.headers(), req.uri(), st.port) {
-            Ok(()) => next.run(req).await,
+            Ok(()) => admitted(&st, next, req).await,
             Err((status, msg)) => error_response(fam, status, msg),
         };
     }
@@ -293,6 +294,10 @@ async fn guard(State(st): State<ApiState>, req: Request, next: Next) -> Response
             .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
         if declared.is_some_and(|n| n > SMALL_BODY_LIMIT as u64) {
             return error_response(fam, StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+        }
+        // A cross-site navigation only gets the handler's confirmation page: not use.
+        if guard::user_initiated(req.headers()) {
+            return admitted(&st, next, req).await;
         }
         return next.run(req).await;
     }
@@ -315,7 +320,7 @@ async fn guard(State(st): State<ApiState>, req: Request, next: Next) -> Response
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
     if guard::bearer(req.headers()).is_some_and(|b| guard::token_eq(b, token.as_bytes())) {
-        return next.run(req).await;
+        return admitted(&st, next, req).await;
     }
     // Older tavily-python sends the key in the JSON body; Tavily routes only.
     if fam == Family::Tavily && req.method() == Method::POST {
@@ -330,9 +335,7 @@ async fn guard(State(st): State<ApiState>, req: Request, next: Next) -> Response
             .and_then(|v| v.get("api_key")?.as_str().map(str::to_owned))
             .is_some_and(|k| guard::token_eq(k.as_bytes(), token.as_bytes()));
         if ok {
-            return next
-                .run(Request::from_parts(parts, Body::from(bytes)))
-                .await;
+            return admitted(&st, next, Request::from_parts(parts, Body::from(bytes))).await;
         }
     }
     error_response(
@@ -340,6 +343,12 @@ async fn guard(State(st): State<ApiState>, req: Request, next: Next) -> Response
         StatusCode::UNAUTHORIZED,
         "missing or invalid API token",
     )
+}
+
+/// Runs a request the guard admitted, counted by the [`RequestHook`] while it runs.
+async fn admitted(st: &ApiState, next: Next, req: Request) -> Response {
+    let _busy = st.hook.clone().map(Busy::start);
+    next.run(req).await
 }
 
 /// Binds `127.0.0.1:<port>`; there is deliberately no way to pick another address.

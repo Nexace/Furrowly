@@ -156,13 +156,14 @@ pub fn schtasks_create_args(exe: &Path, interval_mins: u32) -> Vec<String> {
     ]
 }
 
-pub fn install(interval_mins: u32, data_dir: &Path) -> Result<String> {
+/// `http_port` is the configured `api.port`, which the Linux core socket listens on.
+pub fn install(interval_mins: u32, data_dir: &Path, http_port: u16) -> Result<String> {
     if !(1..=1439).contains(&interval_mins) {
         bail!("background interval must be between 1 and 1439 minutes, got {interval_mins}");
     }
     let exe = std::env::current_exe().context("cannot locate the furrowly executable")?;
     validate_exe(&exe)?;
-    platform_install(&exe, interval_mins, data_dir)
+    platform_install(&exe, interval_mins, data_dir, http_port)
 }
 
 pub fn uninstall() -> Result<String> {
@@ -315,7 +316,12 @@ pub(crate) fn uid() -> Result<String> {
 }
 
 #[cfg(target_os = "macos")]
-fn platform_install(exe: &Path, interval_mins: u32, data_dir: &Path) -> Result<String> {
+fn platform_install(
+    exe: &Path,
+    interval_mins: u32,
+    data_dir: &Path,
+    _http_port: u16,
+) -> Result<String> {
     let plist_path = launchd_plist_path()?;
     let log_path = data_dir.join("logs").join("crawl.log");
     create_parent(&plist_path)?;
@@ -365,7 +371,12 @@ fn linux_unit_dir() -> Result<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-fn platform_install(exe: &Path, interval_mins: u32, _data_dir: &Path) -> Result<String> {
+fn platform_install(
+    exe: &Path,
+    interval_mins: u32,
+    _data_dir: &Path,
+    http_port: u16,
+) -> Result<String> {
     let unit_dir = linux_unit_dir()?;
     std::fs::create_dir_all(&unit_dir)
         .with_context(|| format!("cannot create directory {}", unit_dir.display()))?;
@@ -377,11 +388,9 @@ fn platform_install(exe: &Path, interval_mins: u32, _data_dir: &Path) -> Result<
     }
     run(Command::new("systemctl").args(["--user", "daemon-reload"]))?;
     run(Command::new("systemctl").args(["--user", "enable", "--now", UNIT_TIMER]))?;
-    // The core socket comes after the timer and is optional. Note that `furrowly serve` takes
-    // the listener systemd hands it (`LISTEN_FDS`) only once the HTTP listener exists
-    // (Task 9); until then a connection to the socket is accepted by nobody.
-    // The default port when the default config does not load: the timer is installed already.
-    let http_port = furrowly_core::config::Config::load(None).map_or(47615, |c| c.api.port);
+    // The core socket comes after the timer and is optional. It listens on `api.port` as
+    // configured now; after a later port change `serve` binds the new port and accepts and
+    // closes connections on this one until the units are installed again.
     let socket = write_core_units(&unit_dir, exe, http_port)
         .and_then(|()| run(Command::new("systemctl").args(["--user", "daemon-reload"])))
         .and_then(|()| {
@@ -429,7 +438,12 @@ fn platform_status() -> Result<String> {
 }
 
 #[cfg(target_os = "windows")]
-fn platform_install(exe: &Path, interval_mins: u32, _data_dir: &Path) -> Result<String> {
+fn platform_install(
+    exe: &Path,
+    interval_mins: u32,
+    _data_dir: &Path,
+    _http_port: u16,
+) -> Result<String> {
     run(Command::new("schtasks").args(schtasks_create_args(exe, interval_mins)))?;
     Ok(format!(
         "installed scheduled task {TASK_NAME} every {interval_mins} min"
@@ -456,7 +470,12 @@ fn platform_status() -> Result<String> {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-fn platform_install(_exe: &Path, _interval_mins: u32, _data_dir: &Path) -> Result<String> {
+fn platform_install(
+    _exe: &Path,
+    _interval_mins: u32,
+    _data_dir: &Path,
+    _http_port: u16,
+) -> Result<String> {
     bail!(
         "service install is unsupported on this OS ({})",
         std::env::consts::OS
@@ -626,8 +645,8 @@ mod tests {
     #[test]
     fn install_rejects_interval_out_of_range() {
         let data_dir = std::env::temp_dir();
-        assert!(install(0, &data_dir).is_err());
-        assert!(install(1440, &data_dir).is_err());
+        assert!(install(0, &data_dir, 47615).is_err());
+        assert!(install(1440, &data_dir, 47615).is_err());
     }
 
     #[test]
@@ -637,7 +656,7 @@ mod tests {
         let data_dir = std::env::temp_dir().join("furrowly-service-roundtrip");
         // The public install refuses cargo target paths, so a hand run drives the
         // platform layer directly; uninstall restores the machine.
-        let installed = platform_install(&exe, 15, &data_dir).expect("install");
+        let installed = platform_install(&exe, 15, &data_dir, 47615).expect("install");
         eprintln!("{installed}");
         let reported = platform_status().expect("status");
         eprintln!("{reported}");

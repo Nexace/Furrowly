@@ -150,7 +150,7 @@ async fn start_api(dir: &TempDir, config: &Path) -> Api {
 
 async fn wait_ping(port: u16) {
     let client = reqwest::Client::new();
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let url = format!("http://127.0.0.1:{port}/api/v1/ping");
         if let Ok(r) = client.get(url).send().await

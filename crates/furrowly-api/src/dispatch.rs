@@ -72,6 +72,9 @@ pub struct ServerContext {
     pub token: Arc<dyn TokenProvider>,
     pub activity: Arc<Activity>,
     pub sampler: Arc<Mutex<ProcessSampler>>,
+    /// `http_enabled` as last saved: `settings.update` sends a change here and the core starts
+    /// or stops its HTTP listener and job runner to match.
+    pub http_enabled: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
 struct Inner {
@@ -490,6 +493,11 @@ async fn call(inner: &Inner, name: &str, params: Value) -> Result<Value, RpcErro
                 parse(serde_json::to_value(patch).map_err(|_| invalid_params())?)?;
             // The returned config holds API keys: it is turned into the DTO and dropped here.
             let updated = engine.update_settings(&patch).await.map_err(engine_error)?;
+            ctx.http_enabled.send_if_modified(|on| {
+                let changed = *on != updated.http_enabled;
+                *on = updated.http_enabled;
+                changed
+            });
             reply(settings(engine, &updated).await?)
         }
         method::HTTP_TOKEN => reply(TokenDto {

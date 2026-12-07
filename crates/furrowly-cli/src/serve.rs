@@ -1,5 +1,6 @@
 //! `furrowly serve`: the per-user core. It answers the local API on the IPC socket (or pipe),
-//! serves the loopback HTTP API with its job runner when `http_enabled` (see [`start_http`]),
+//! serves the loopback HTTP API with its job runner while `http_enabled` (see
+//! [`http_supervisor`]; `settings.update` toggles it live),
 //! runs a background crawl every `crawl.background_interval_mins`, and exits when nothing has
 //! used it for [`SERVE_IDLE_TIMEOUT`]. `furrowly serve --detach` starts one in the background.
 //!
@@ -12,7 +13,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -115,6 +116,7 @@ pub async fn serve(
         token,
         activity: Arc::new(Activity::default()),
         sampler: Arc::new(Mutex::new(ProcessSampler::new())),
+        http_enabled: Arc::new(tokio::sync::watch::Sender::new(config.http_enabled)),
     };
     // Before the HTTP port and job runner: a second core must not grab them, even briefly.
     // (Two cores starting at once still race; the IPC listener below settles that.)
@@ -124,22 +126,17 @@ pub async fn serve(
     }
     let shutdown = CancellationToken::new();
     let http_busy = Arc::new(AtomicUsize::new(0));
-    let jobs: Arc<OnceLock<RunnerActivity>> = Arc::default();
-    let http = if config.http_enabled {
-        start_http(
-            &ctx,
-            live_token,
-            inherited,
-            HttpWork {
-                busy: http_busy.clone(),
-                jobs: jobs.clone(),
-            },
-            shutdown.clone(),
-        )
-        .await
-    } else {
-        None
-    };
+    let jobs: Arc<Mutex<Option<RunnerActivity>>> = Arc::default();
+    let http = tokio::spawn(http_supervisor(HttpSupervisor {
+        ctx: ctx.clone(),
+        token: live_token,
+        inherited,
+        work: HttpWork {
+            busy: http_busy.clone(),
+            jobs: jobs.clone(),
+        },
+        shutdown: shutdown.clone(),
+    }));
 
     let ticking = Arc::new(AtomicBool::new(false));
     let interval = Duration::from_secs(u64::from(config.crawl.background_interval_mins) * 60);
@@ -165,7 +162,11 @@ pub async fn serve(
         () = idle(&ctx.activity, || {
             ticking.load(Ordering::SeqCst)
                 || http_busy.load(Ordering::SeqCst) > 0
-                || jobs.get().is_some_and(RunnerActivity::busy)
+                || jobs
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .as_ref()
+                    .is_some_and(RunnerActivity::busy)
         }, idle_timeout()) => None,
         () = crate::signal::shutdown() => None,
     };
@@ -178,9 +179,8 @@ pub async fn serve(
     };
     shutdown.cancel();
     let _ = timeout(STOP_GRACE, crawl).await;
-    if let Some(http) = http {
-        let _ = timeout(STOP_GRACE, http).await;
-    }
+    // The supervisor waits up to STOP_GRACE for its own tasks.
+    let _ = timeout(STOP_GRACE * 2, http).await;
     engine.browser().shutdown().await;
     match result {
         Ok(()) => Ok(()),
@@ -190,6 +190,96 @@ pub async fn serve(
         }
         Err(error) => Err(error.into()),
     }
+}
+
+struct HttpSupervisor {
+    ctx: ServerContext,
+    token: Arc<RwLock<String>>,
+    inherited: Option<std::net::TcpListener>,
+    work: HttpWork,
+    shutdown: CancellationToken,
+}
+
+/// Runs the HTTP side while `ctx.http_enabled` is on and stops it when it goes off, until
+/// `shutdown`. The socket a service manager handed over (`inherited`) is served when HTTP is
+/// on and it is `127.0.0.1:<api.port>`; otherwise (HTTP off, or `api.port` changed since the
+/// unit was installed, when `api.port` is bound instead) its connections are accepted and
+/// closed at once. A connection left pending would make launchd or systemd start the core
+/// again after every idle exit.
+async fn http_supervisor(s: HttpSupervisor) {
+    let mut enabled = s.ctx.http_enabled.subscribe();
+    let port = s
+        .ctx
+        .http_status
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .port;
+    let inherited_fits = s
+        .inherited
+        .as_ref()
+        .and_then(|listener| listener.local_addr().ok())
+        .is_some_and(|addr| addr.port() == port);
+    loop {
+        let on = *enabled.borrow_and_update();
+        let serve_inherited = on && inherited_fits;
+        let stop = s.shutdown.child_token();
+        let mut tasks = Vec::new();
+        if on {
+            let listener = s
+                .inherited
+                .as_ref()
+                .filter(|_| serve_inherited)
+                .and_then(|listener| listener.try_clone().ok());
+            tasks.extend(
+                start_http(
+                    &s.ctx,
+                    s.token.clone(),
+                    listener,
+                    s.work.clone(),
+                    stop.clone(),
+                )
+                .await,
+            );
+        }
+        if !serve_inherited && let Some(listener) = &s.inherited {
+            tasks.extend(refuse_connections(listener, stop.clone()));
+        }
+        let again = tokio::select! {
+            changed = enabled.changed() => changed.is_ok(),
+            () = s.shutdown.cancelled() => false,
+        };
+        stop.cancel();
+        for mut task in tasks {
+            if timeout(STOP_GRACE, &mut task).await.is_err() {
+                task.abort();
+            }
+        }
+        if !again {
+            return;
+        }
+    }
+}
+
+/// Accepts and at once closes every connection on `listener` until `stop`, without counting
+/// it as activity.
+fn refuse_connections(
+    listener: &std::net::TcpListener,
+    stop: CancellationToken,
+) -> Option<JoinHandle<()>> {
+    let listener = listener.try_clone().ok()?;
+    listener.set_nonblocking(true).ok()?;
+    let listener = tokio::net::TcpListener::from_std(listener).ok()?;
+    Some(tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = stop.cancelled() => return,
+                accepted = listener.accept() => if accepted.is_err() {
+                    // Out of descriptors and the like: do not spin.
+                    sleep(Duration::from_millis(100)).await;
+                },
+            }
+        }
+    }))
 }
 
 /// Starts the loopback HTTP API and the Phase 6 job runner in this process (the same
@@ -244,9 +334,7 @@ async fn start_http(
     };
     Some(tokio::spawn(async move {
         let ready = |runner: Option<RunnerActivity>| {
-            if let Some(runner) = runner {
-                let _ = work.jobs.set(runner);
-            }
+            *work.jobs.lock().unwrap_or_else(PoisonError::into_inner) = runner;
         };
         match crate::api_cmd::run_http(state, listener, shutdown, ready).await {
             Ok(()) => set(false, port, None),
@@ -260,9 +348,10 @@ async fn start_http(
 
 /// What keeps the core up on the HTTP side: requests in flight, and the job runner once
 /// `run_http` started one.
+#[derive(Clone)]
 struct HttpWork {
     busy: Arc<AtomicUsize>,
-    jobs: Arc<OnceLock<RunnerActivity>>,
+    jobs: Arc<Mutex<Option<RunnerActivity>>>,
 }
 
 /// HTTP requests are use of the core: each touches `activity`, and `busy` keeps `idle` from
@@ -745,6 +834,135 @@ mod tests {
         )
         .await;
         assert!(up.unwrap());
+    }
+
+    /// A `serve` HTTP supervisor on `port`, over an engine in `dir`.
+    async fn supervisor(
+        dir: &Path,
+        port: u16,
+        on: bool,
+        inherited: Option<std::net::TcpListener>,
+    ) -> (ServerContext, CancellationToken, JoinHandle<()>) {
+        let token = Arc::new(FileToken::open(secrets_path(dir)).unwrap());
+        let live = token.live.clone();
+        let ctx = ServerContext {
+            engine: engine_in(dir).await,
+            data_dir: dir.to_path_buf(),
+            http_status: Arc::new(RwLock::new(HttpStatus {
+                listening: false,
+                port,
+                error: None,
+            })),
+            token,
+            activity: Arc::new(Activity::default()),
+            sampler: Arc::new(Mutex::new(ProcessSampler::new())),
+            http_enabled: Arc::new(tokio::sync::watch::Sender::new(on)),
+        };
+        let shutdown = CancellationToken::new();
+        let task = tokio::spawn(http_supervisor(HttpSupervisor {
+            ctx: ctx.clone(),
+            token: live,
+            inherited,
+            work: HttpWork {
+                busy: Arc::new(AtomicUsize::new(0)),
+                jobs: Arc::default(),
+            },
+            shutdown: shutdown.clone(),
+        }));
+        (ctx, shutdown, task)
+    }
+
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    fn listening(ctx: &ServerContext) -> bool {
+        ctx.http_status.read().unwrap().listening
+    }
+
+    /// Sends one request without a token and returns the raw reply.
+    async fn unauthenticated_get(port: u16, path: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let r =
+            format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+        s.write_all(r.as_bytes()).await.unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        out
+    }
+
+    #[tokio::test]
+    async fn http_toggles_live_and_refused_requests_are_not_activity() {
+        let dir = tempfile::tempdir().unwrap();
+        let port = free_port();
+        let (ctx, shutdown, task) = supervisor(dir.path(), port, true, None).await;
+        assert!(wait_until(Duration::from_secs(10), || listening(&ctx)).await);
+
+        let reply = unauthenticated_get(port, "/api/v1/tools").await;
+        assert!(reply.starts_with("HTTP/1.1 401"), "{reply}");
+        assert_eq!(
+            ctx.activity.since_last(),
+            None,
+            "an unauthenticated request does not keep the core up"
+        );
+
+        ctx.http_enabled.send_replace(false);
+        assert!(wait_until(Duration::from_secs(10), || !listening(&ctx)).await);
+        assert!(
+            std::net::TcpStream::connect(("127.0.0.1", port)).is_err(),
+            "HTTP off: the port is closed"
+        );
+
+        ctx.http_enabled.send_replace(true);
+        assert!(wait_until(Duration::from_secs(10), || listening(&ctx)).await);
+        assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
+        shutdown.cancel();
+        task.await.unwrap();
+    }
+
+    /// Connects to `addr` and expects the core to close the connection unanswered.
+    async fn closed_at_once(addr: std::net::SocketAddr) -> bool {
+        use tokio::io::AsyncReadExt;
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut buf = [0u8; 16];
+        // A reset or an end of stream both mean closed.
+        matches!(
+            timeout(Duration::from_secs(5), s.read(&mut buf)).await,
+            Ok(Ok(0) | Err(_))
+        )
+    }
+
+    #[tokio::test]
+    async fn an_inherited_socket_not_served_is_accepted_and_closed() {
+        // HTTP off: the service manager's socket is drained, not left pending.
+        let dir = tempfile::tempdir().unwrap();
+        let inherited = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = inherited.local_addr().unwrap();
+        let (ctx, shutdown, task) =
+            supervisor(dir.path(), addr.port(), false, Some(inherited)).await;
+        assert!(closed_at_once(addr).await);
+        assert_eq!(ctx.activity.since_last(), None);
+        shutdown.cancel();
+        task.await.unwrap();
+
+        // HTTP on, but `api.port` moved: the new port serves, the old socket is drained.
+        let dir = tempfile::tempdir().unwrap();
+        let inherited = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = inherited.local_addr().unwrap();
+        let port = free_port();
+        let (ctx, shutdown, task) = supervisor(dir.path(), port, true, Some(inherited)).await;
+        assert!(wait_until(Duration::from_secs(10), || listening(&ctx)).await);
+        assert_eq!(ctx.http_status.read().unwrap().port, port);
+        assert!(closed_at_once(addr).await);
+        shutdown.cancel();
+        task.await.unwrap();
     }
 
     #[test]

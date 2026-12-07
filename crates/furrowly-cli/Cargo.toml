@@ -19,7 +19,7 @@ rmcp = { version = "2.2.0", features = ["server", "transport-io", "macros"] }
 schemars = "1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "net", "sync", "io-util"] }
 tokio-util = "0.7"
 
 [target.'cfg(unix)'.dependencies]

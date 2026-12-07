@@ -150,9 +150,11 @@ pub fn secret(action: &SecretAction) -> Result<()> {
 
 pub fn service(action: &ServiceAction, config: &Config) -> Result<()> {
     let message = match action {
-        ServiceAction::Install => {
-            service::install(config.crawl.background_interval_mins, &config.data_dir)?
-        }
+        ServiceAction::Install => service::install(
+            config.crawl.background_interval_mins,
+            &config.data_dir,
+            config.api.port,
+        )?,
         ServiceAction::Uninstall => service::uninstall()?,
         ServiceAction::Status => service::status()?,
     };

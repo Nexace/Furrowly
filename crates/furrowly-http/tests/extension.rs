@@ -526,13 +526,27 @@ impl RequestHook for Counter {
 }
 
 #[tokio::test]
-async fn hook_sees_every_request_past_the_host_check() {
+async fn hook_sees_only_requests_the_guard_admits() {
     let (mut st, _d) = state_with(PORT, false, false).await;
     let counter = Arc::new(Counter::default());
     st.hook = Some(counter.clone());
     let app = router_with(st, page_routes());
-    send(&app, empty(req("GET", "/search"))).await;
-    send(&app, empty(req("GET", "/api/v1/tools"))).await; // 401 still counts
+    send(&app, empty(req("GET", "/search"))).await; // a typed page URL counts
+    send(&app, empty(authed("GET", "/api/v1/tools"))).await; // a token counts
+    // None of these may keep the core alive: no token, a cross-site fetch or navigation,
+    // a foreign Origin, a foreign Host, the unauthenticated ping.
+    send(&app, empty(req("GET", "/api/v1/tools"))).await;
+    send(
+        &app,
+        empty(req("GET", "/").header("sec-fetch-site", "cross-site")),
+    )
+    .await;
+    send(
+        &app,
+        empty(req("GET", "/search").header("origin", "https://evil.example")),
+    )
+    .await;
+    send(&app, empty(req("GET", "/api/v1/ping"))).await;
     send(
         &app,
         empty(req("GET", "/search").header("host", "evil.example")),
