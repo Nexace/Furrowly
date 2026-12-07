@@ -61,7 +61,7 @@ pub enum RerankerState {
     Disabled { reason: String },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WorkerStats {
     pub pid: u32,
     pub rss_bytes: u64,
