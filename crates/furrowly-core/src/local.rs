@@ -122,7 +122,7 @@ pub fn apply_scores<T>(items: Vec<T>, scores: &[f32]) -> Vec<T> {
         .zip(scores.iter().copied())
         .collect::<Vec<_>>();
     scored.sort_by(|a, b| match (a.1.is_nan(), b.1.is_nan()) {
-        (false, false) => b.1.total_cmp(&a.1),
+        (false, false) => b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal),
         (true, false) => std::cmp::Ordering::Greater,
         (false, true) => std::cmp::Ordering::Less,
         (true, true) => std::cmp::Ordering::Equal,
@@ -195,10 +195,12 @@ pub fn search_docs_matching(
     blocked: &dyn Fn(&str) -> bool,
     count_access: bool,
 ) -> Result<Vec<LocalHit>, StoreError> {
-    Ok(candidates_matching(store, query, limit, f, blocked, count_access)?
-        .into_iter()
-        .map(|candidate| candidate.hit)
-        .collect())
+    Ok(
+        candidates_matching(store, query, limit, f, blocked, count_access)?
+            .into_iter()
+            .map(|candidate| candidate.hit)
+            .collect(),
+    )
 }
 
 fn candidates_matching(
@@ -391,6 +393,8 @@ fn passage_hits(
     let touched = hits
         .iter()
         .filter_map(|hit| ids.get(&hit.url).copied())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
         .collect::<Vec<_>>();
     touch(store, &touched, count_access);
     Ok(hits)
@@ -1260,7 +1264,10 @@ mod tests {
         let taken = take_within_budget(hits, 6, 10);
 
         assert_eq!(
-            taken.iter().map(|hit| hit.text.as_str()).collect::<Vec<_>>(),
+            taken
+                .iter()
+                .map(|hit| hit.text.as_str())
+                .collect::<Vec<_>>(),
             ["aaaa ", "cccc cc"]
         );
     }
@@ -1283,7 +1290,10 @@ mod tests {
 
     #[test]
     fn apply_scores_len_mismatch_returns_unchanged() {
-        assert_eq!(apply_scores(vec!['a', 'b', 'c'], &[0.1]), vec!['a', 'b', 'c']);
+        assert_eq!(
+            apply_scores(vec!['a', 'b', 'c'], &[0.1]),
+            vec!['a', 'b', 'c']
+        );
     }
 
     #[test]
@@ -1310,8 +1320,8 @@ mod tests {
     fn document_passages_unknown_url_none() {
         let store = seeded_store();
 
-        let doc = document_passages(&store, &Url::parse("https://example.com/missing").unwrap())
-            .unwrap();
+        let doc =
+            document_passages(&store, &Url::parse("https://example.com/missing").unwrap()).unwrap();
 
         assert!(doc.is_none());
     }
