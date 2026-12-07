@@ -229,6 +229,10 @@ pub struct IndexStatus {
     /// Stored job results, which the storage budget does not govern.
     pub job_bytes: u64,
     pub budget_bytes: u64,
+    /// Installed model files; the storage budget does not govern them.
+    pub model_bytes: u64,
+    /// Filled in by `Engine::status`; the store knows nothing about the reranker.
+    pub reranker: crate::rerank::RerankerStatus,
 }
 
 impl IndexStatus {
@@ -582,6 +586,8 @@ impl Store {
             db_bytes: db_bytes(self.conn())?,
             job_bytes: job_bytes(self.conn())?,
             budget_bytes: budget,
+            model_bytes: 0,
+            reranker: crate::rerank::RerankerStatus::default(),
         })
     }
 

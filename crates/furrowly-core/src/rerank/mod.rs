@@ -12,6 +12,8 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use crate::config::Config;
+use crate::models::{ModelState, model_state, models_dir};
 use crate::worker::WorkerError;
 use crate::worker::program::ProgramWorker;
 use proto::{MAX_DOC_CHARS, MAX_DOCS, MAX_QUERY_CHARS, RerankRequest, RerankResponse};
@@ -34,6 +36,39 @@ pub struct RerankerSpec {
     pub idle_unload: Duration,
     pub timeout: Duration,
     pub max_seq_len: usize,
+}
+
+impl RerankerSpec {
+    /// The worker is `FURROWLY_RERANK_BIN` if set, else `furrowly-rerank` beside this
+    /// executable. The model must be installed.
+    pub fn from_config(cfg: &Config) -> Result<RerankerSpec, RerankError> {
+        let exe = match std::env::var_os("FURROWLY_RERANK_BIN") {
+            Some(path) if !path.is_empty() => PathBuf::from(path),
+            _ => std::env::current_exe()
+                .map_err(|_| RerankError::WorkerMissing(PathBuf::from("furrowly-rerank")))?
+                .with_file_name(format!("furrowly-rerank{}", std::env::consts::EXE_SUFFIX)),
+        };
+        let ModelState::Installed { dir, .. } = model_state(&models_dir(cfg), &cfg.rerank.model)
+        else {
+            return Err(RerankError::NotInstalled(cfg.rerank.model.clone()));
+        };
+        Ok(RerankerSpec {
+            exe,
+            model_dir: dir,
+            idle_unload: Duration::from_secs(cfg.rerank.idle_unload_secs),
+            timeout: Duration::from_millis(cfg.rerank.timeout_ms),
+            max_seq_len: cfg.rerank.max_seq_len,
+        })
+    }
+}
+
+/// What `index_status` reports about the reranker.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct RerankerStatus {
+    pub enabled: bool,
+    pub installed: bool,
+    pub running: bool,
+    pub disabled_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

@@ -614,6 +614,11 @@ async fn index_status_returns_counts() {
     assert_eq!(status["passages"], 0);
     assert!(status["db_bytes"].is_u64());
     assert!(status["budget_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(status["model_bytes"], 0);
+    assert_eq!(
+        status["reranker"],
+        json!({"enabled": false, "installed": false, "running": false, "disabled_reason": null})
+    );
     client.cancel().await.unwrap();
 }
 

@@ -534,15 +534,35 @@ impl Engine {
         // `late`. The input to `compare` is at most 3 passages per source over at most 50
         // sources. The clones let a timed-out step fall back without its moved input.
         let fallback = passages.clone();
-        let ranking = join_blocking(move || {
-            select_passages(
-                bm25_rank(&rank_query, passages),
-                max_tokens,
-                PASSAGES_PER_SOURCE,
-            )
-        });
+        let rerank_query = rank_query.clone();
+        let ranking = join_blocking(move || bm25_rank(&rank_query, passages));
         let passages = match timeout_at(late, ranking).await {
-            Ok(selected) => selected?,
+            Ok(ranked) => {
+                let mut ranked = ranked?;
+                // Reranking is best effort: any failure keeps the BM25 order.
+                let depth = ranked.len().min(self.config.rerank.candidates);
+                if depth > 1 {
+                    let docs: Vec<String> =
+                        ranked[..depth].iter().map(|p| p.text.clone()).collect();
+                    match timeout_at(late, self.rerank_scores(&rerank_query, &docs)).await {
+                        Ok(Some(Ok(scores))) => {
+                            let tail = ranked.split_off(depth);
+                            ranked = local::apply_scores(ranked, &scores);
+                            ranked.extend(tail);
+                        }
+                        Ok(Some(Err(text))) => notice(&mut notices, &text),
+                        Ok(None) => {}
+                        Err(_) => {
+                            hit(&mut limits, Limit::Time);
+                            notice(
+                                &mut notices,
+                                "Reranker unavailable (out of time); showing keyword ranking.",
+                            );
+                        }
+                    }
+                }
+                select_passages(ranked, max_tokens, PASSAGES_PER_SOURCE)
+            }
             Err(_) => {
                 hit(&mut limits, Limit::Time);
                 notice(

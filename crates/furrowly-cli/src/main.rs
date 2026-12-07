@@ -642,6 +642,19 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
                 if status.job_bytes > 0 {
                     println!("{} MB of job results (not counted)", mb(status.job_bytes));
                 }
+                if status.model_bytes > 0 {
+                    println!("{} MB of models (not counted)", mb(status.model_bytes));
+                }
+                let r = &status.reranker;
+                if r.enabled {
+                    let state = match (&r.disabled_reason, r.installed, r.running) {
+                        (Some(why), _, _) => format!("disabled ({why})"),
+                        (None, false, _) => "model not installed".to_owned(),
+                        (None, true, true) => "running".to_owned(),
+                        (None, true, false) => "idle".to_owned(),
+                    };
+                    println!("reranker: {state}");
+                }
                 manage::print_crawl_status(&crawl);
             }
         }

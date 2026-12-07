@@ -1,7 +1,8 @@
 //! `Engine::research`: budgets, dedupe, origin caps, cache use, sanitizing and the envelope.
 //! Wiremock DuckDuckGo plus one wiremock page server per origin; no real network.
 
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use furrowly_core::config::Config;
@@ -510,4 +511,97 @@ async fn empty_query_is_invalid_input() {
         .await
         .unwrap_err();
     assert!(matches!(err, EngineError::InvalidInput(_)), "{err:?}");
+}
+
+static FAKE: LazyLock<PathBuf> = LazyLock::new(|| {
+    escargot::CargoBuild::new()
+        .package("furrowly-testkit")
+        .bin("fake_rerank_worker")
+        .current_release()
+        .current_target()
+        .run()
+        .expect("build fake_rerank_worker")
+        .path()
+        .to_path_buf()
+});
+
+/// Two pages: BM25 prefers the first (many "async"); the fake reranker prefers the second
+/// ("winner"). Returns the first passage's source URL and the notices.
+async fn first_passage_source(mode: &str) -> (String, Vec<String>) {
+    let strong = site(&[(
+        "/a",
+        article("Async", "async async async async tasks and async executors"),
+    )])
+    .await;
+    let winner = site(&[("/b", article("Notes", "the winner uses async once"))]).await;
+    let urls = [format!("{}/a", strong.uri()), format!("{}/b", winner.uri())];
+    let ddg = ddg(&urls).await;
+    let dir = TempDir::new().unwrap();
+    let model = dir.path().join("models").join("minilm-l6-int8");
+    std::fs::create_dir_all(&model).unwrap();
+    std::fs::write(model.join("model.onnx"), b"").unwrap();
+    std::fs::write(
+        model.join("manifest.sha256"),
+        format!("{}  model.onnx\n", "0".repeat(64)),
+    )
+    .unwrap();
+    let mut config = Config {
+        data_dir: dir.path().to_path_buf(),
+        ddg_min_interval_secs: 0,
+        ..Config::default()
+    };
+    config.rerank.enabled = mode != "off";
+    let engine = Engine::open_with_options(
+        config,
+        EngineOptions {
+            limits: FetchLimits {
+                allow_private: true,
+                timeout: Duration::from_secs(30),
+                ..FetchLimits::default()
+            },
+            provider_base_override: Some(Url::parse(&format!("{}/html/", ddg.uri())).unwrap()),
+            isolation: Isolation::InProcess,
+            ..EngineOptions::default()
+        },
+    )
+    .await
+    .unwrap()
+    .with_rerank_worker(FAKE.clone(), vec![("FAKE_RERANK_MODE".into(), mode.into())]);
+    let bundle = engine
+        .research(ResearchRequest {
+            query: "async".to_owned(),
+            subqueries: Vec::new(),
+            budget: ResearchBudget::default(),
+        })
+        .await
+        .unwrap();
+    let id = &bundle.passages[0].source;
+    let url = bundle
+        .sources
+        .iter()
+        .find(|s| &s.id == id)
+        .unwrap()
+        .url
+        .to_string();
+    (url, bundle.notices)
+}
+
+#[tokio::test]
+async fn research_reranks_passages_after_bm25() {
+    let (off, notices) = first_passage_source("off").await;
+    assert!(off.ends_with("/a"), "{off}");
+    assert!(notices.is_empty(), "{notices:?}");
+    let (on, notices) = first_passage_source("keyword").await;
+    assert!(on.ends_with("/b"), "{on}");
+    assert!(notices.is_empty(), "{notices:?}");
+}
+
+#[tokio::test]
+async fn research_keeps_bm25_order_when_the_reranker_fails() {
+    let (first, notices) = first_passage_source("crash").await;
+    assert!(first.ends_with("/a"), "{first}");
+    assert!(
+        notices.iter().any(|n| n.contains("keyword ranking")),
+        "{notices:?}"
+    );
 }

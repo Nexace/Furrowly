@@ -31,10 +31,12 @@ use crate::imports::raindrop_api::fetch_raindrop;
 use crate::imports::{ImportError, ImportItem, ImportKind};
 use crate::local::{self, LocalFilter, PassageHit};
 use crate::merge::{Origin, SearchResult, rrf_merge};
+use crate::models::{ModelState, model_state, models_dir};
 use crate::pack::PackError;
 use crate::poller::FeedKind;
 use crate::prefs::{Prefs, RuleAction, Topic, apply_ranking_boosted};
 use crate::provider::{Provider, ProviderChain, ProviderError};
+use crate::rerank::{Reranker, RerankerSpec, RerankerState, RerankerStatus};
 use crate::robots::RobotsCache;
 use crate::schedule::{Clock, SystemClock, priority};
 use crate::scrape::{RenderMode, ScrapeOptions};
@@ -389,7 +391,13 @@ pub struct Engine {
     secrets_file: PathBuf,
     pub(crate) docs_endpoints: DocsEndpoints,
     browser: BrowserManager,
+    /// Present iff `rerank.enabled` and the model was installed when the engine opened.
+    reranker: Option<Reranker>,
 }
+
+/// Notice when reranking is on but the model is not installed.
+const RERANK_MISSING: &str =
+    "Reranker enabled but model not installed; run: furrowly models install minilm-l6-int8";
 
 /// The live-mutable part of the settings; everything else in `config` needs a restart.
 struct Live {
@@ -501,6 +509,12 @@ impl Engine {
             config.data_dir.clone(),
             egress_policy,
         );
+        // Never spawns here: the worker starts on the first rerank call.
+        let reranker = if config.rerank.enabled {
+            RerankerSpec::from_config(&config).ok().map(Reranker::new)
+        } else {
+            None
+        };
         Ok(Engine {
             browser,
             config: Arc::new(config),
@@ -518,7 +532,20 @@ impl Engine {
             allow_private,
             secrets_file: secrets_path(&crate::config::config_dir()),
             docs_endpoints: DocsEndpoints::default(),
+            reranker,
         })
+    }
+
+    /// Runs the reranker worker from `exe` with exactly `env` (tests). Does nothing unless
+    /// reranking is enabled and the model is installed.
+    pub fn with_rerank_worker(mut self, exe: PathBuf, env: Vec<(String, String)>) -> Self {
+        if self.reranker.is_some()
+            && let Ok(mut spec) = RerankerSpec::from_config(&self.config)
+        {
+            spec.exe = exe;
+            self.reranker = Some(Reranker::new(spec).with_env(env));
+        }
+        self
     }
 
     /// Points docs indexing at other docs.rs, sparse-index and npm registry hosts (tests).
@@ -590,20 +617,43 @@ impl Engine {
         let prefs = Arc::new(self.prefs().await?);
         let local = async {
             if mode == Mode::Live {
-                return Ok(Vec::new());
+                return Ok::<_, EngineError>((Vec::new(), None));
             }
-            let (query, prefs) = (query.to_owned(), Arc::clone(&prefs));
-            self.with_store(move |store| {
-                local::search_docs_matching(
-                    store,
-                    &query,
-                    wide,
-                    &local_filter,
-                    &|host| prefs.is_blocked(host),
-                    personalize,
-                )
-            })
-            .await
+            // With reranking on, the BM25 pool is `max(limit, candidates)` and the reranker picks
+            // the `limit` that survive; otherwise `wide`, as before.
+            let depth = match &self.reranker {
+                Some(_) => limit.max(self.config.rerank.candidates),
+                None => wide,
+            };
+            let (q, prefs) = (query.to_owned(), Arc::clone(&prefs));
+            let mut pool = self
+                .with_store(move |store| {
+                    local::candidates_matching(
+                        store,
+                        &q,
+                        depth,
+                        &local_filter,
+                        &|host| prefs.is_blocked(host),
+                        personalize,
+                    )
+                })
+                .await?;
+            let docs: Vec<String> = pool
+                .iter()
+                .map(|c| format!("{}\n{}", c.hit.title, c.passage))
+                .collect();
+            let mut notice = None;
+            if pool.len() > 1 {
+                match self.rerank_scores(query, &docs).await {
+                    Some(Ok(scores)) => {
+                        pool = local::apply_scores(pool, &scores);
+                        pool.truncate(limit);
+                    }
+                    Some(Err(text)) => notice = Some(text),
+                    None => {}
+                }
+            }
+            Ok((pool.into_iter().map(|c| c.hit).collect(), notice))
         };
         let live = async {
             if matches!(mode, Mode::Local | Mode::Offline) {
@@ -613,10 +663,16 @@ impl Engine {
         };
         let (local, live) = tokio::join!(local, live);
         let mut notices = Vec::new();
-        let local = local.unwrap_or_else(|err| {
-            notices.push(format!("local index: {}", err.public_message()));
-            Vec::new()
-        });
+        let local = match local {
+            Ok((hits, notice)) => {
+                notices.extend(notice);
+                hits
+            }
+            Err(err) => {
+                notices.push(format!("local index: {}", err.public_message()));
+                Vec::new()
+            }
+        };
         let mut offline = false;
         let (web, provider) = match live {
             Some(chain) => {
@@ -850,22 +906,96 @@ impl Engine {
         let query = query.to_owned();
         let prefs = self.prefs().await?;
         let personalize = self.config.ranking.personalize;
-        self.with_store(move |store| {
-            local::search_passages_with(
-                store,
-                &query,
-                token_budget,
-                max_passages,
-                &|host| prefs.is_blocked(host),
-                personalize,
-            )
-        })
-        .await
+        if !self.config.rerank.enabled {
+            return self
+                .with_store(move |store| {
+                    local::search_passages_with(
+                        store,
+                        &query,
+                        token_budget,
+                        max_passages,
+                        &|host| prefs.is_blocked(host),
+                        personalize,
+                    )
+                })
+                .await;
+        }
+        // Rerank a BM25 pool, then apply the budget to the reranked order.
+        let depth = max_passages.max(self.config.rerank.candidates);
+        let q = query.clone();
+        let hits = self
+            .with_store(move |store| {
+                local::search_passages_with(
+                    store,
+                    &q,
+                    usize::MAX,
+                    depth,
+                    &|host| prefs.is_blocked(host),
+                    personalize,
+                )
+            })
+            .await?;
+        let hits = if hits.len() > 1 {
+            let docs: Vec<String> = hits.iter().map(|h| h.text.clone()).collect();
+            match self.rerank_scores(&query, &docs).await {
+                Some(Ok(scores)) => local::apply_scores(hits, &scores),
+                Some(Err(notice)) => {
+                    eprintln!("furrowly: {notice}");
+                    hits
+                }
+                None => hits,
+            }
+        } else {
+            hits
+        };
+        Ok(local::take_within_budget(hits, token_budget, max_passages))
+    }
+
+    /// Scores for `docs` from the reranker. `None` when reranking is off; `Some(Err(notice))`
+    /// when it is on but cannot run, in which case the caller keeps the BM25 order.
+    pub(crate) async fn rerank_scores(
+        &self,
+        query: &str,
+        docs: &[String],
+    ) -> Option<Result<Vec<f32>, String>> {
+        if !self.config.rerank.enabled {
+            return None;
+        }
+        let Some(reranker) = &self.reranker else {
+            return Some(Err(RERANK_MISSING.to_owned()));
+        };
+        Some(reranker.rerank(query, docs).await.map_err(|err| {
+            let reason: String = redact_urls(&err.to_string())
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(200)
+                .collect();
+            format!("Reranker unavailable ({reason}); showing keyword ranking.")
+        }))
     }
 
     pub async fn status(&self) -> Result<IndexStatus, EngineError> {
         let budget = self.storage_budget();
-        self.with_store(move |store| store.status(budget)).await
+        let mut status = self.with_store(move |store| store.status(budget)).await?;
+        let rerank = &self.config.rerank;
+        let installed = model_state(&models_dir(&self.config), &rerank.model);
+        let (running, disabled_reason) = match self.reranker.as_ref().map(Reranker::state) {
+            Some(RerankerState::Running { .. }) => (true, None),
+            Some(RerankerState::Disabled { reason }) => (false, Some(reason)),
+            _ => (false, None),
+        };
+        status.reranker = RerankerStatus {
+            enabled: rerank.enabled,
+            installed: matches!(installed, ModelState::Installed { .. }),
+            running,
+            disabled_reason,
+        };
+        if let ModelState::Installed { bytes, .. } = installed {
+            status.model_bytes = bytes;
+        }
+        Ok(status)
     }
 
     // ---- imports -------------------------------------------------------------------------

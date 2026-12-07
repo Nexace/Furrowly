@@ -203,7 +203,8 @@ pub fn search_docs_matching(
     )
 }
 
-fn candidates_matching(
+/// [`search_candidates`] under a metadata filter, a host block list and the access-count setting.
+pub fn candidates_matching(
     store: &Store,
     query: &str,
     limit: usize,
