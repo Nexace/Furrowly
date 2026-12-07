@@ -1,0 +1,66 @@
+name: Measure UI memory
+
+on:
+  workflow_dispatch:
+    inputs:
+      no_gpu:
+        description: Apply the GPU-compositing mitigation (WEBKIT_DISABLE_COMPOSITING_MODE=1 / --disable-gpu)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  NO_GPU: ${{ inputs.no_gpu }}
+
+jobs:
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: furrowly-tauri-spike/src-tauri
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev xvfb xdotool
+      - run: cargo install tauri-cli --version "^2" --locked
+      - name: Build the spike
+        working-directory: furrowly-tauri-spike
+        run: cargo tauri build --no-bundle
+      - name: Measure
+        run: |
+          set -euo pipefail
+          args=()
+          if [ "$NO_GPU" = true ]; then args+=(--no-gpu); fi
+          xvfb-run -a scripts/measure-ui-memory.sh "${args[@]}" | tee measure-ui-linux.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ui-memory-linux
+          path: measure-ui-linux.md
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: furrowly-tauri-spike/src-tauri
+      - run: cargo install tauri-cli --version "^2" --locked
+      - name: Build the spike
+        working-directory: furrowly-tauri-spike
+        run: cargo tauri build --no-bundle
+      - name: Measure
+        shell: pwsh
+        run: |
+          $gateArgs = @()
+          if ($env:NO_GPU -eq 'true') { $gateArgs += '-NoGpu' }
+          & scripts/measure-ui-memory.ps1 @args | Tee-Object -FilePath measure-ui-windows.md | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ui-memory-windows
+          path: measure-ui-windows.md
