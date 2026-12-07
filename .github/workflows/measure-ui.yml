@@ -1,6 +1,9 @@
 name: Measure UI memory
 
 on:
+  # GitHub only dispatches workflows that exist on the default branch, so this file also runs when it changes.
+  push:
+    paths: ['.github/workflows/measure-ui.yml']
   workflow_dispatch:
     inputs:
       no_gpu:
