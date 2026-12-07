@@ -13,7 +13,7 @@ const K1: f32 = 1.2;
 const B: f32 = 0.75;
 
 /// One passage of a research bundle, with its relevance score.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct BundlePassage {
     pub source: String,
     pub text: String,

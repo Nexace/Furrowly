@@ -33,6 +33,8 @@ const SUBQUERY_CHARS: usize = 300;
 /// Comparison sentences, comparison details, titles and notices.
 const SHORT_CHARS: usize = 300;
 const CACHE_FRESH_SECS: i64 = 7 * 86_400;
+/// How long the store lookup, ranking and comparison may run past the deadline in total.
+const POST_DEADLINE_GRACE: Duration = Duration::from_millis(500);
 
 /// Caller limits for one research run. Clamp with [`ResearchBudget::clamped`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -228,6 +230,17 @@ impl ResearchBundle {
             self.queries.pop();
             return true;
         }
+        // Last resort: a query heavy in JSON escapes can outgrow the budget on its own.
+        // The query starts trimmed, so a non-empty prefix is never blank.
+        let chars = self.query.chars().count();
+        if chars > 1 {
+            let keep = chars - (chars / 8).max(1);
+            self.query = self.query.chars().take(keep).collect();
+            if let Some(first) = self.queries.first_mut() {
+                first.clone_from(&self.query);
+            }
+            return true;
+        }
         false
     }
 
@@ -365,20 +378,24 @@ impl Engine {
         let now = self.clock.now();
         let urls: Vec<Url> = candidates.iter().map(|c| c.url.clone()).collect();
         let count = urls.len();
-        let cached = match self
-            .with_store(move |store| {
-                urls.iter()
-                    .map(|url| cached_doc(store, url, now))
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .await
-        {
-            Ok(cached) => cached,
-            Err(err) => {
+        let late = deadline + POST_DEADLINE_GRACE;
+        let lookup = self.with_store(move |store| {
+            urls.iter()
+                .map(|url| cached_doc(store, url, now))
+                .collect::<Result<Vec<_>, _>>()
+        });
+        let cached = match timeout_at(late, lookup).await {
+            Ok(Ok(cached)) => cached,
+            Ok(Err(err)) => {
                 notice(
                     &mut notices,
                     &format!("local index: {}", err.public_message()),
                 );
+                (0..count).map(|_| None).collect()
+            }
+            Err(_) => {
+                hit(&mut limits, Limit::Time);
+                notice(&mut notices, "cache lookup skipped: out of time");
                 (0..count).map(|_| None).collect()
             }
         };
@@ -505,29 +522,55 @@ impl Engine {
             .collect();
         let rank_query = queries.join(" ");
         let max_tokens = budget.max_tokens;
-        // BM25 and comparison are CPU-bound; keep them off the async workers. The input to
-        // `compare` is at most 3 passages per source over at most 50 sources.
-        let (passages, comparisons, token_limited) = join_blocking(move || {
-            let mut per_source: HashMap<&str, usize> = HashMap::new();
-            for p in &passages {
-                *per_source.entry(p.source.as_str()).or_default() += 1;
+        let mut per_source: HashMap<&str, usize> = HashMap::new();
+        for p in &passages {
+            *per_source.entry(p.source.as_str()).or_default() += 1;
+        }
+        let capped: usize = per_source
+            .values()
+            .map(|n| (*n).min(PASSAGES_PER_SOURCE))
+            .sum();
+        // BM25 and comparison are CPU-bound: they run off the async workers and stop at
+        // `late`. The input to `compare` is at most 3 passages per source over at most 50
+        // sources. The clones let a timed-out step fall back without its moved input.
+        let fallback = passages.clone();
+        let ranking = join_blocking(move || {
+            select_passages(
+                bm25_rank(&rank_query, passages),
+                max_tokens,
+                PASSAGES_PER_SOURCE,
+            )
+        });
+        let passages = match timeout_at(late, ranking).await {
+            Ok(selected) => selected?,
+            Err(_) => {
+                hit(&mut limits, Limit::Time);
+                notice(
+                    &mut notices,
+                    "ranking skipped: out of time; passages in source order",
+                );
+                select_passages(fallback, max_tokens, PASSAGES_PER_SOURCE)
             }
-            let capped: usize = per_source
-                .values()
-                .map(|n| (*n).min(PASSAGES_PER_SOURCE))
-                .sum();
-            let ranked = bm25_rank(&rank_query, passages);
-            let selected = select_passages(ranked, max_tokens, PASSAGES_PER_SOURCE);
-            let mut comparisons = compare(&selected, &origin_of);
+        };
+        let token_limited = passages.len() < capped;
+        let input = passages.clone();
+        let comparing = join_blocking(move || {
+            let mut comparisons = compare(&input, &origin_of);
             for c in &mut comparisons {
                 c.a.text = clean(&c.a.text, SHORT_CHARS);
                 c.b.text = clean(&c.b.text, SHORT_CHARS);
                 c.detail = clean(&c.detail, SHORT_CHARS);
             }
-            let token_limited = selected.len() < capped;
-            (selected, comparisons, token_limited)
-        })
-        .await?;
+            comparisons
+        });
+        let comparisons = match timeout_at(late, comparing).await {
+            Ok(comparisons) => comparisons?,
+            Err(_) => {
+                hit(&mut limits, Limit::Time);
+                notice(&mut notices, "comparisons skipped: out of time");
+                Vec::new()
+            }
+        };
         if token_limited {
             hit(&mut limits, Limit::Tokens);
         }
@@ -611,12 +654,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn fit_reaches_the_floor_with_maximal_queries() {
-        let query = "q".repeat(QUERY_CHARS);
+    /// A bundle with no sources: only the query, subqueries and notices to shrink.
+    fn bare(query: String, subqueries: Vec<String>, notices: Vec<String>) -> ResearchBundle {
         let mut queries = vec![query.clone()];
-        queries.extend((0..MAX_SUBQUERIES).map(|i| format!("{i}").repeat(SUBQUERY_CHARS)));
-        let mut bundle = ResearchBundle {
+        queries.extend(subqueries);
+        ResearchBundle {
             query,
             queries,
             sources: Vec::new(),
@@ -624,19 +666,58 @@ mod tests {
             comparisons: Vec::new(),
             comparison_note: COMPARE_NOTE,
             cites: Vec::new(),
-            budget: ResearchBudget::default().clamped(),
+            budget: ResearchBudget {
+                max_tokens: 500,
+                ..ResearchBudget::default()
+            },
             used: BudgetUsed::default(),
             limits_hit: vec![Limit::Fetches, Limit::Time],
-            notices: vec!["n".repeat(SHORT_CHARS); 20],
+            notices,
             gathered_at: 0,
-        };
-        bundle.budget.max_tokens = 500;
+        }
+    }
+
+    /// The invariant holds and the text is still the header, a blank line and one JSON line.
+    fn assert_fits(bundle: &mut ResearchBundle) {
         bundle.fit();
-        assert!(est_tokens(&bundle.to_agent_text()) <= 500);
-        assert_eq!(bundle.used.est_tokens, est_tokens(&bundle.to_agent_text()));
+        let text = bundle.to_agent_text();
+        assert!(est_tokens(&text) <= 500, "{}", est_tokens(&text));
+        assert_eq!(bundle.used.est_tokens, est_tokens(&text));
+        let (head, body) = text.split_once("\n\n").unwrap();
+        assert_eq!(head, untrusted_header(0, 0));
+        assert!(!body.contains('\n'));
+        let json: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert!(!json["query"].as_str().unwrap().is_empty());
+        assert_eq!(json["queries"][0], json["query"]);
+    }
+
+    #[test]
+    fn fit_reaches_the_floor_with_maximal_queries() {
+        let mut bundle = bare(
+            "q".repeat(QUERY_CHARS),
+            (0..MAX_SUBQUERIES)
+                .map(|i| format!("{i}").repeat(SUBQUERY_CHARS))
+                .collect(),
+            vec!["n".repeat(SHORT_CHARS); 20],
+        );
+        assert_fits(&mut bundle);
         assert!(bundle.limits_hit.contains(&Limit::Tokens));
         assert!(bundle.notices.is_empty());
         assert!(bundle.queries.len() < 1 + MAX_SUBQUERIES);
-        assert_eq!(bundle.queries[0], bundle.query);
+        // Plain queries fit without being cut.
+        assert_eq!(bundle.query.chars().count(), QUERY_CHARS);
+    }
+
+    #[test]
+    fn fit_cuts_escape_heavy_queries() {
+        for query in [
+            "\"".repeat(QUERY_CHARS),
+            format!("a{}a", "\n".repeat(QUERY_CHARS - 2)),
+        ] {
+            let mut bundle = bare(query.clone(), vec!["\\".repeat(SUBQUERY_CHARS)], Vec::new());
+            assert_fits(&mut bundle);
+            assert!(bundle.query.chars().count() < query.chars().count());
+            assert!(query.starts_with(&bundle.query));
+        }
     }
 }
