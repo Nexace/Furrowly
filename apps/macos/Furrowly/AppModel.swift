@@ -2,14 +2,12 @@ import Foundation
 import FurrowlyKit
 import Observation
 
-enum AppRoute: Equatable {
-    case search(String)
-    case read(URL)
-}
-
 @MainActor
 @Observable
 final class AppModel {
+    /// The running app's model, for App Intents that have no view hierarchy to read it from.
+    static weak var current: AppModel?
+
     let core: CoreClient
     var connection: ConnectionState = .connecting
     var pendingRoute: AppRoute?
@@ -24,6 +22,7 @@ final class AppModel {
 
     init(core: CoreClient) {
         self.core = core
+        Self.current = self
         Task { [weak self] in
             guard let self else { return }
             for await state in self.core.state {

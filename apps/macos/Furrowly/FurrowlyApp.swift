@@ -32,6 +32,7 @@ struct FurrowlyApp: App {
                 SearchView(model: search)
             }
             .environment(model)
+            .onOpenURL { model.pendingRoute = AppRouteParser.parse($0) }
         }
         .commands {
             CommandGroup(after: .newItem) {

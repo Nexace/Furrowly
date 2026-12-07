@@ -43,13 +43,31 @@ struct SearchView: View {
         .onAppear {
             searchFocused = true
             appModel?.searchMode = model.mode
+            consumePendingRoute()
             StartupProbe.reportOnceAndExit()
         }
         .onChange(of: model.mode) { _, mode in
             appModel?.searchMode = mode
         }
+        .onChange(of: appModel?.pendingRoute) { _, _ in
+            consumePendingRoute()
+        }
         .onReceive(NotificationCenter.default.publisher(for: .furrowlyFocusSearch)) { _ in
             searchFocused = true
+        }
+    }
+
+    /// Takes a route set by `onOpenURL` or an App Intent and does only what that route names.
+    private func consumePendingRoute() {
+        guard let appModel, let route = appModel.pendingRoute else { return }
+        appModel.pendingRoute = nil
+        switch route {
+        case .search(let query):
+            model.query = query
+            searchFocused = true
+            Task { await model.submit() }
+        case .read(let url):
+            openWindow(id: "reader", value: url)
         }
     }
 
