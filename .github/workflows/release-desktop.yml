@@ -23,31 +23,71 @@ env:
   IS_TAG: ${{ github.ref_type == 'tag' }}
 
 jobs:
-  windows:
-    runs-on: windows-latest
-    env:
-      # Signing is skipped when these are absent (forks, release candidates).
-      AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-      AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-      AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
-      AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
-      AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
-      AZURE_SIGNING_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE }}
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      desktop: ${{ steps.p.outputs.desktop }}
+      version: ${{ steps.p.outputs.version }}
+      tag: ${{ steps.p.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check for apps/desktop, resolve version, require main
+        id: p
+        shell: bash
+        env:
+          DESKTOP: ${{ hashFiles('apps/desktop/package.json') != '' }}
+          PUBLISH: ${{ github.ref_type == 'tag' || inputs.publish_draft }}
+        run: |
+          set -euo pipefail
+          echo "desktop=$DESKTOP" >> "$GITHUB_OUTPUT"
+          if [[ $DESKTOP != true ]]; then
+            # TAURI-DEPENDENT (Task 24 gate): nothing to build until apps/desktop exists.
+            echo "::notice::apps/desktop/package.json is absent; skipping the Windows and Linux desktop builds"
+            exit 0
+          fi
+          if [[ $IS_TAG == true ]]; then v=${REF_NAME#v}; else v=$INPUT_VERSION; fi
+          [[ $v =~ ^[0-9]+\.[0-9]+\.[0-9]+([.+-][0-9A-Za-z.+-]+)?$ ]] || { echo "bad version: $v" >&2; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "tag=v$v" >> "$GITHUB_OUTPUT"
+          if [[ $PUBLISH == true ]] && ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$GITHUB_SHA is not on main history; refusing to release"
+            exit 1
+          fi
+
+  windows:
+    needs: prepare
+    if: needs.prepare.outputs.desktop == 'true'
+    runs-on: windows-latest
+    # Only tag pushes enter the `release` environment (required reviewers, holds the
+    # signing secrets). Secrets reach only the `with:` inputs of the signing steps.
+    environment: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && 'release' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-node@v4
         with:
           node-version: 22
 
-      - name: Resolve version
-        id: v
+      - name: Choose signing mode
+        id: mode
         shell: bash
+        env:
+          # A boolean only; no secret value enters the environment.
+          HAS_SECRETS: ${{ secrets.AZURE_TENANT_ID != '' && secrets.AZURE_CLIENT_ID != '' && secrets.AZURE_CLIENT_SECRET != '' && secrets.AZURE_SIGNING_ENDPOINT != '' && secrets.AZURE_SIGNING_ACCOUNT != '' && secrets.AZURE_SIGNING_PROFILE != '' }}
         run: |
-          if [[ $IS_TAG == true ]]; then v=${REF_NAME#v}; else v=$INPUT_VERSION; fi
-          [[ $v =~ ^[0-9]+\.[0-9]+\.[0-9]+([.+-][0-9A-Za-z.+-]+)?$ ]] || { echo "bad version: $v" >&2; exit 1; }
-          echo "version=$v" >> "$GITHUB_OUTPUT"
+          sign=false
+          if [[ $GITHUB_EVENT_NAME == push && $HAS_SECRETS == true ]]; then
+            sign=true
+          elif [[ $GITHUB_EVENT_NAME == push ]]; then
+            echo "::warning::Azure Trusted Signing secrets are absent; building unsigned Windows artifacts"
+          fi
+          echo "sign=$sign" >> "$GITHUB_OUTPUT"
 
       - name: Build furrowly (sidecar)
         shell: bash
@@ -57,7 +97,7 @@ jobs:
           cp target/release/furrowly.exe sign-sidecar/
 
       - name: Sign furrowly.exe (before it is bundled)
-        if: ${{ env.AZURE_CLIENT_ID != '' && env.AZURE_CLIENT_SECRET != '' && env.AZURE_TENANT_ID != '' }}
+        if: steps.mode.outputs.sign == 'true'
         uses: azure/trusted-signing-action@v0
         with:
           azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -91,7 +131,7 @@ jobs:
       - name: Collect bundles
         shell: bash
         env:
-          V: ${{ steps.v.outputs.version }}
+          V: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
           mkdir -p dist stage/furrowly
@@ -105,7 +145,7 @@ jobs:
           dotnet publish apps/powertoys/Community.PowerToys.Run.Plugin.Furrowly -c Release -o stage/furrowly/PowerToysRunPlugin
 
       - name: Sign installers
-        if: ${{ env.AZURE_CLIENT_ID != '' && env.AZURE_CLIENT_SECRET != '' && env.AZURE_TENANT_ID != '' }}
+        if: steps.mode.outputs.sign == 'true'
         uses: azure/trusted-signing-action@v0
         with:
           azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -119,8 +159,18 @@ jobs:
           file-digest: SHA256
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
+      # Sign only Furrowly-owned files (never third-party DLLs from dotnet publish).
+      # furrowly.exe was signed before bundling.
+      - name: Stage Furrowly-owned zip files for signing
+        if: steps.mode.outputs.sign == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p sign-zip
+          cp stage/furrowly/furrowly-desktop.exe sign-zip/
+          cp stage/furrowly/PowerToysRunPlugin/Community.PowerToys.Run.Plugin.Furrowly.dll sign-zip/
       - name: Sign zip contents
-        if: ${{ env.AZURE_CLIENT_ID != '' && env.AZURE_CLIENT_SECRET != '' && env.AZURE_TENANT_ID != '' }}
+        if: steps.mode.outputs.sign == 'true'
         uses: azure/trusted-signing-action@v0
         with:
           azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -129,17 +179,23 @@ jobs:
           endpoint: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
           trusted-signing-account-name: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
           certificate-profile-name: ${{ secrets.AZURE_SIGNING_PROFILE }}
-          files-folder: stage/furrowly
+          files-folder: sign-zip
           files-folder-filter: exe,dll
-          files-folder-recurse: true
           file-digest: SHA256
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
+      - name: Put signed files back
+        if: steps.mode.outputs.sign == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp sign-zip/furrowly-desktop.exe stage/furrowly/
+          cp sign-zip/Community.PowerToys.Run.Plugin.Furrowly.dll stage/furrowly/PowerToysRunPlugin/
 
       - name: Zip
         shell: bash
         env:
-          V: ${{ steps.v.outputs.version }}
+          V: ${{ needs.prepare.outputs.version }}
         run: (cd stage && 7z a -tzip "../dist/Furrowly-$V-windows-x64.zip" furrowly)
 
       - name: Checksums
@@ -152,21 +208,18 @@ jobs:
           path: dist/*
 
   linux:
+    needs: prepare
+    if: needs.prepare.outputs.desktop == 'true'
     runs-on: ubuntu-22.04 # older glibc for AppImage reach
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-
-      - name: Resolve version
-        id: v
-        run: |
-          if [[ $IS_TAG == true ]]; then v=${REF_NAME#v}; else v=$INPUT_VERSION; fi
-          [[ $v =~ ^[0-9]+\.[0-9]+\.[0-9]+([.+-][0-9A-Za-z.+-]+)?$ ]] || { echo "bad version: $v" >&2; exit 1; }
-          echo "version=$v" >> "$GITHUB_OUTPUT"
 
       - name: System dependencies
         run: |
@@ -192,7 +245,7 @@ jobs:
 
       - name: Collect bundles and tarball
         env:
-          V: ${{ steps.v.outputs.version }}
+          V: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
           out=dist; mkdir -p "$out"
@@ -225,23 +278,34 @@ jobs:
           path: dist/*
 
   release:
-    needs: [windows, linux]
+    needs: [prepare, windows, linux]
     if: ${{ github.ref_type == 'tag' || inputs.publish_draft }}
     runs-on: ubuntu-latest
     permissions:
       contents: write # create/update the draft release
+    # Shared with release-macos.yml: one draft per tag, created by whichever job runs first.
+    concurrency:
+      group: draft-release-${{ needs.prepare.outputs.tag }}
+      cancel-in-progress: false
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
-      - name: Resolve tag
-        id: t
+      - name: Create the draft if missing, then upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
         run: |
-          if [[ $IS_TAG == true ]]; then t=$REF_NAME; else t=v$INPUT_VERSION; fi
-          echo "tag=$t" >> "$GITHUB_OUTPUT"
-      - uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.t.outputs.tag }}
-          draft: true
-          files: dist/*
+          set -euo pipefail
+          # Keep in sync with release-macos.yml.
+          # `gh release view <tag>` cannot find a draft, so list releases (drafts included) instead.
+          if draft=$(gh release list --limit 200 --json tagName,isDraft --jq 'map(select(.tagName==$ENV.TAG))[0].isDraft | select(. != null)') && [[ -n $draft ]]; then
+            [[ $draft == true ]] || { echo "::error::release $TAG is already published"; exit 1; }
+          else
+            verify=(); [[ $GITHUB_REF_TYPE == tag ]] && verify=(--verify-tag)
+            gh release create "$TAG" --draft "${verify[@]}" --target "$GITHUB_SHA" \
+              --title "Furrowly $TAG" --generate-notes
+          fi
+          gh release upload "$TAG" --clobber dist/*

@@ -173,17 +173,29 @@ jobs:
     # Separate job: the write token never shares a runner with the signing secrets.
     permissions:
       contents: write
+    # Shared with release-desktop.yml: one draft per tag, created by whichever job runs first.
+    concurrency:
+      group: draft-release-${{ github.ref_name }}
+      cancel-in-progress: false
     steps:
       - uses: actions/download-artifact@v4
         with:
           name: furrowly-macos-developer-id
           path: dist
-      - name: Create draft release
+      - name: Create the draft if missing, then upload
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
           DMG: ${{ needs.build.outputs.dmg }}
         run: |
           set -euo pipefail
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
-            --title "Furrowly $GITHUB_REF_NAME" --generate-notes \
-            "dist/$DMG" "dist/$DMG.sha256"
+          # Keep in sync with release-desktop.yml.
+          # `gh release view <tag>` cannot find a draft, so list releases (drafts included) instead.
+          if draft=$(gh release list --limit 200 --json tagName,isDraft --jq 'map(select(.tagName==$ENV.TAG))[0].isDraft | select(. != null)') && [[ -n $draft ]]; then
+            [[ $draft == true ]] || { echo "::error::release $TAG is already published"; exit 1; }
+          else
+            gh release create "$TAG" --draft --verify-tag --target "$GITHUB_SHA" \
+              --title "Furrowly $TAG" --generate-notes
+          fi
+          gh release upload "$TAG" --clobber "dist/$DMG" "dist/$DMG.sha256"
