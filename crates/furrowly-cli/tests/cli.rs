@@ -83,8 +83,44 @@ fn graph_rebuild_reports_count() {
             ])
             .unwrap();
     }
+    // The rebuild must do real work, so empty the link table first.
+    {
+        let conn = rusqlite::Connection::open(dir.path().join("furrowly.db")).unwrap();
+        conn.execute("DELETE FROM links", []).unwrap();
+    }
     let assert = cmd(&dir).args(["graph", "rebuild"]).assert().success();
     assert_eq!(stdout(&assert).trim(), "Rebuilt 1 links from 2 documents");
+}
+
+#[test]
+fn related_with_no_links_reports_rebuild_hint() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut store = Store::open(&dir.path().join("furrowly.db")).unwrap();
+        store
+            .upsert_batch(&[NewDocument {
+                url: Url::parse("https://example.test/quiet").unwrap(),
+                title: "quiet".to_owned(),
+                markdown: "no links here".to_owned(),
+                text: "no links here".to_owned(),
+                passages: vec!["no links here".to_owned()],
+                fetched_at: 1_700_000_000,
+                source: DocSource::Explicit,
+            }])
+            .unwrap();
+    }
+    let assert = cmd(&dir)
+        .args(["related", "https://example.test/quiet"])
+        .assert()
+        .success();
+    let out = stdout(&assert);
+    assert!(out.contains("(indexed)"), "{out}");
+    assert!(
+        out.contains(
+            "no links recorded; run 'furrowly graph rebuild' if this page was indexed before link tracking."
+        ),
+        "{out}"
+    );
 }
 
 #[test]

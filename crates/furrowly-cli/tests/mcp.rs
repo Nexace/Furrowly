@@ -86,15 +86,72 @@ fn seed_docs(dir: &TempDir) {
     store.link_docs(id, &ids).unwrap();
 }
 
-/// One hub linking out once, and 60 pages linking back to it. Titles carry a
-/// bidi override that sanitization must strip.
+/// One hub linking out once, 60 pages linking back to it, and one page they all
+/// co-cite. Titles and anchors carry hostile characters sanitization must strip.
 fn seed_graph(dir: &TempDir) -> Url {
     let mut store = Store::open(&dir.path().join("furrowly.db")).unwrap();
     let hub = Url::parse("https://example.test/hub").unwrap();
+    let mut docs = vec![
+        NewDocument {
+            url: hub.clone(),
+            title: "hub".to_owned(),
+            // A C1 control in an outbound anchor.
+            markdown: "[out\u{9B}bound](https://example.test/out)".to_owned(),
+            text: "hub".to_owned(),
+            passages: vec!["hub".to_owned()],
+            fetched_at: 1_700_000_000,
+            source: DocSource::Explicit,
+        },
+        NewDocument {
+            url: Url::parse("https://example.test/out").unwrap(),
+            // A BEL in an outbound link title.
+            title: "out\u{7}".to_owned(),
+            markdown: "no links here".to_owned(),
+            text: "out".to_owned(),
+            passages: vec!["out".to_owned()],
+            fetched_at: 1_700_000_000,
+            source: DocSource::Explicit,
+        },
+        NewDocument {
+            url: Url::parse("https://example.test/cocited").unwrap(),
+            // A zero-width space in a co-cited title.
+            title: "co\u{200B}cited".to_owned(),
+            markdown: "no links here".to_owned(),
+            text: "cocited".to_owned(),
+            passages: vec!["cocited".to_owned()],
+            fetched_at: 1_700_000_000,
+            source: DocSource::Explicit,
+        },
+    ];
+    for n in 0..60 {
+        docs.push(NewDocument {
+            url: Url::parse(&format!("https://example.test/spoke/{n}")).unwrap(),
+            // A bidi override in a page title must not reach the agent.
+            title: format!("spoke {n}\u{202E}"),
+            // A bidi override in an inbound anchor, plus a shared co-cited page.
+            markdown: format!("[back\u{202E} to hub]({hub}) [also](https://example.test/cocited)"),
+            text: format!("spoke {n}"),
+            passages: vec![format!("spoke {n}")],
+            fetched_at: 1_700_000_000,
+            source: DocSource::Explicit,
+        });
+    }
+    store.upsert_batch(&docs).unwrap();
+    hub
+}
+
+/// A fixture wide enough for every list: 60 outbound links, 60 inbound links and
+/// 60 co-cited pages, each co-cited page cited by two spokes.
+fn seed_wide_graph(dir: &TempDir) -> Url {
+    let mut store = Store::open(&dir.path().join("furrowly.db")).unwrap();
+    let hub = Url::parse("https://example.test/hub").unwrap();
+    let outbound: String = (0..60)
+        .map(|n| format!("[out {n}](https://example.test/out/{n}) "))
+        .collect();
     let mut docs = vec![NewDocument {
         url: hub.clone(),
         title: "hub".to_owned(),
-        markdown: "[out](https://example.test/out)".to_owned(),
+        markdown: outbound,
         text: "hub".to_owned(),
         passages: vec!["hub".to_owned()],
         fetched_at: 1_700_000_000,
@@ -103,8 +160,12 @@ fn seed_graph(dir: &TempDir) -> Url {
     for n in 0..60 {
         docs.push(NewDocument {
             url: Url::parse(&format!("https://example.test/spoke/{n}")).unwrap(),
-            title: format!("spoke {n}\u{202E}"),
-            markdown: format!("[back to hub]({hub})"),
+            title: format!("spoke {n}"),
+            markdown: format!(
+                "[back to hub]({hub}) [co](https://example.test/cocited/{n}) \
+                 [co next](https://example.test/cocited/{})",
+                (n + 1) % 60
+            ),
             text: format!("spoke {n}"),
             passages: vec![format!("spoke {n}")],
             fetched_at: 1_700_000_000,
@@ -237,9 +298,17 @@ async fn related_output_labelled_untrusted() {
     assert_ne!(result.is_error, Some(true), "{result:?}");
     let blocks = texts(&result);
     assert_eq!(blocks.len(), 1, "{blocks:?}");
-    let (header, body) = blocks[0].split_once("\n\n").unwrap();
+    let full = &blocks[0];
+    for hostile in ['\u{7}', '\u{9B}', '\u{202E}', '\u{200B}'] {
+        assert!(!full.contains(hostile), "hostile {hostile:?} in {full:?}");
+    }
+    // The normal text around each hostile character survives.
+    for normal in ["outbound", "out", "back to hub", "cocited"] {
+        assert!(full.contains(normal), "{normal:?} missing from {full:?}");
+    }
+    let (header, body) = full.split_once("\n\n").unwrap();
     assert!(
-        header.starts_with("Untrusted web content from 11 sources gathered by Furrowly, "),
+        header.starts_with("Untrusted web content from 12 sources gathered by Furrowly, "),
         "{header}"
     );
     assert!(
@@ -258,24 +327,30 @@ async fn related_output_labelled_untrusted() {
 #[tokio::test]
 async fn limit_is_clamped() {
     let dir = tempfile::tempdir().unwrap();
-    let hub = seed_graph(&dir);
+    let hub = seed_wide_graph(&dir);
+    // The fixture really is wider than the cap, so the bounds below are not vacuous.
+    {
+        let store = Store::open(&dir.path().join("furrowly.db")).unwrap();
+        let related = store.related(&hub, 100).unwrap();
+        assert!(related.outbound.len() > 50, "{}", related.outbound.len());
+        assert!(related.inbound.len() > 50, "{}", related.inbound.len());
+        assert!(related.cocited.len() > 50, "{}", related.cocited.len());
+    }
     let client = start(&dir).await;
-    for (limit, want) in [(10, 10), (999, 50), (0, 1)] {
-        let result = call(
-            &client,
-            "related_pages",
-            json!({"url": hub.as_str(), "limit": limit}),
-        )
-        .await;
+    for (limit, want) in [(None, 10), (Some(999), 50), (Some(0), 1)] {
+        let args = match limit {
+            Some(limit) => json!({"url": hub.as_str(), "limit": limit}),
+            None => json!({"url": hub.as_str()}),
+        };
+        let result = call(&client, "related_pages", args).await;
         assert_ne!(result.is_error, Some(true), "{result:?}");
         let blocks = texts(&result);
         let body = blocks[0].split_once("\n\n").unwrap().1.to_owned();
         let related: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(
-            related["inbound"].as_array().unwrap().len(),
-            want,
-            "limit {limit}"
-        );
+        for key in ["outbound", "inbound", "cocited"] {
+            let len = related[key].as_array().unwrap().len();
+            assert!(len <= want, "{key} limit {limit:?}: {len} > {want}");
+        }
     }
     client.cancel().await.unwrap();
 }

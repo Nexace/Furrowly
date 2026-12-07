@@ -469,6 +469,14 @@ pub async fn related(engine: &Engine, url: &str, limit: usize, json: bool) -> Re
     let page = &output.structured;
     if page["indexed"].as_bool() == Some(true) {
         println!("{} (indexed)", page["url"].as_str().unwrap_or(url));
+        let no_links = ["outbound", "inbound", "cocited"]
+            .iter()
+            .all(|key| page[key].as_array().is_none_or(Vec::is_empty));
+        if no_links {
+            println!(
+                "no links recorded; run 'furrowly graph rebuild' if this page was indexed before link tracking."
+            );
+        }
     } else {
         println!("{} (not indexed)", page["url"].as_str().unwrap_or(url));
     }

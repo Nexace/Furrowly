@@ -1708,25 +1708,52 @@ mod tests {
         assert_eq!(assert_labelled(&web, &base).len(), 20);
     }
 
-    /// One hub linking out once, and 60 pages linking back to it.
+    /// One hub linking out once, 60 pages linking back to it, and one page they all
+    /// co-cite. Titles and anchors carry hostile characters sanitization must strip.
     fn seed_graph(dir: &tempfile::TempDir) -> Url {
         let mut store = Store::open(&dir.path().join("furrowly.db")).unwrap();
         let hub = Url::parse("https://example.test/hub").unwrap();
-        let mut docs = vec![NewDocument {
-            url: hub.clone(),
-            title: "hub".to_owned(),
-            markdown: "[out](https://example.test/out)".to_owned(),
-            text: "hub".to_owned(),
-            passages: vec!["hub".to_owned()],
-            fetched_at: 1_700_000_000,
-            source: DocSource::Explicit,
-        }];
+        let mut docs = vec![
+            NewDocument {
+                url: hub.clone(),
+                title: "hub".to_owned(),
+                // A C1 control in an outbound anchor.
+                markdown: "[out\u{9B}bound](https://example.test/out)".to_owned(),
+                text: "hub".to_owned(),
+                passages: vec!["hub".to_owned()],
+                fetched_at: 1_700_000_000,
+                source: DocSource::Explicit,
+            },
+            NewDocument {
+                url: Url::parse("https://example.test/out").unwrap(),
+                // A BEL in an outbound link title.
+                title: "out\u{7}".to_owned(),
+                markdown: "no links here".to_owned(),
+                text: "out".to_owned(),
+                passages: vec!["out".to_owned()],
+                fetched_at: 1_700_000_000,
+                source: DocSource::Explicit,
+            },
+            NewDocument {
+                url: Url::parse("https://example.test/cocited").unwrap(),
+                // A zero-width space in a co-cited title.
+                title: "co\u{200B}cited".to_owned(),
+                markdown: "no links here".to_owned(),
+                text: "cocited".to_owned(),
+                passages: vec!["cocited".to_owned()],
+                fetched_at: 1_700_000_000,
+                source: DocSource::Explicit,
+            },
+        ];
         for n in 0..60 {
             docs.push(NewDocument {
                 url: Url::parse(&format!("https://example.test/spoke/{n}")).unwrap(),
                 // A bidi override in a page title must not reach the agent.
                 title: format!("spoke {n}\u{202E}"),
-                markdown: format!("[back to hub]({hub})"),
+                // A bidi override in an inbound anchor, plus a shared co-cited page.
+                markdown: format!(
+                    "[back\u{202E} to hub]({hub}) [also](https://example.test/cocited)"
+                ),
                 text: format!("spoke {n}"),
                 passages: vec![format!("spoke {n}")],
                 fetched_at: 1_700_000_000,
@@ -1784,9 +1811,17 @@ mod tests {
         .await
         .unwrap();
         let blocks = texts(&output);
-        let (header, body) = blocks[0].split_once("\n\n").unwrap();
+        let full = &blocks[0];
+        for hostile in ['\u{7}', '\u{9B}', '\u{202E}', '\u{200B}'] {
+            assert!(!full.contains(hostile), "hostile {hostile:?} in {full:?}");
+        }
+        // The normal text around each hostile character survives.
+        for normal in ["outbound", "out", "back to hub", "cocited"] {
+            assert!(full.contains(normal), "{normal:?} missing from {full:?}");
+        }
+        let (header, body) = full.split_once("\n\n").unwrap();
         assert!(
-            header.starts_with("Untrusted web content from 11 sources gathered by Furrowly, "),
+            header.starts_with("Untrusted web content from 12 sources gathered by Furrowly, "),
             "{header}"
         );
         assert!(
