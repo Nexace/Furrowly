@@ -1,5 +1,8 @@
 //! Ship/fail gate for the reranker: nDCG gain, significance, latency and memory.
 
+// Gate checks are phrased as `!(good)` so NaN fails closed; that is the point.
+#![allow(clippy::neg_cmp_op_on_partial_ord)]
+
 use std::collections::BTreeMap;
 
 use crate::metrics::Bootstrap;
@@ -19,47 +22,73 @@ pub struct GateInputs {
 pub struct GateVerdict {
     pub pass: bool,
     pub reasons: Vec<String>,
+    pub details: Vec<String>,
+}
+
+/// A measured value for a reason line; NaN/inf is named instead of printed.
+fn num(value: f64, decimals: usize, suffix: &str) -> String {
+    if value.is_finite() {
+        format!("{value:.decimals$}{suffix}")
+    } else {
+        "not a finite number".to_string()
+    }
+}
+
+/// Decimal MB (10^6 bytes), the unit of [`MAX_WORKER_RSS_BYTES`].
+fn mb(bytes: u64) -> String {
+    format!("{:.1}", bytes as f64 / 1e6)
 }
 
 pub fn gate(i: &GateInputs) -> GateVerdict {
     let mut reasons = Vec::new();
+    let mut details = Vec::new();
     for dataset in GATE_DATASETS {
         match i.ndcg.get(dataset) {
             None => reasons.push(format!("{dataset}: nDCG@10 comparison missing")),
             Some(b) => {
-                if b.mean_delta < MIN_NDCG_GAIN {
+                // Written as positive checks so a NaN fails closed.
+                if !(b.mean_delta >= MIN_NDCG_GAIN) {
                     reasons.push(format!(
-                        "{dataset}: nDCG@10 gain {:.3} is below {MIN_NDCG_GAIN:.3}",
-                        b.mean_delta
+                        "{dataset}: nDCG@10 gain {}; need at least {MIN_NDCG_GAIN:.3}",
+                        num(b.mean_delta, 3, "")
                     ));
                 }
                 // A CI that touches zero is not evidence of a gain.
-                if b.ci_low <= 0.0 {
+                if !(b.ci_low > 0.0) {
                     reasons.push(format!(
-                        "{dataset}: nDCG@10 CI low {:.3} does not clear zero",
-                        b.ci_low
+                        "{dataset}: nDCG@10 CI low {}; must clear zero",
+                        num(b.ci_low, 3, "")
                     ));
                 }
+                details.push(format!(
+                    "{dataset}: nDCG@10 gain {}, CI low {}",
+                    num(b.mean_delta, 3, ""),
+                    num(b.ci_low, 3, "")
+                ));
             }
         }
     }
     match i.p95_added_ms_10k {
         None => reasons.push("nq-10k: p95 added latency not measured".to_string()),
-        Some(ms) if ms > MAX_P95_ADDED_MS => reasons.push(format!(
-            "nq-10k: p95 added {ms:.1} ms exceeds {MAX_P95_ADDED_MS:.0} ms"
+        Some(ms) if !(ms <= MAX_P95_ADDED_MS) => reasons.push(format!(
+            "nq-10k: p95 added {}; must be at most {MAX_P95_ADDED_MS:.0} ms",
+            num(ms, 1, " ms")
         )),
-        Some(_) => {}
+        Some(ms) => details.push(format!("nq-10k: p95 added {}", num(ms, 1, " ms"))),
     }
     match i.worker_peak_rss {
         None => reasons.push("worker peak RSS not measured".to_string()),
-        Some(bytes) if bytes > MAX_WORKER_RSS_BYTES => reasons.push(format!(
-            "worker peak RSS {bytes} bytes exceeds {MAX_WORKER_RSS_BYTES} bytes"
+        Some(bytes) if !(bytes <= MAX_WORKER_RSS_BYTES) => reasons.push(format!(
+            "worker peak RSS {} MB (10^6 bytes); must be at most {} MB (10^6 bytes)",
+            mb(bytes),
+            mb(MAX_WORKER_RSS_BYTES)
         )),
-        Some(_) => {}
+        Some(bytes) => details.push(format!("worker peak RSS {} MB (10^6 bytes)", mb(bytes))),
     }
     GateVerdict {
         pass: reasons.is_empty(),
         reasons,
+        details,
     }
 }
 
@@ -94,6 +123,28 @@ mod tests {
     }
 
     #[test]
+    fn gate_details_carry_the_measured_numbers() {
+        let v = gate(&passing());
+        assert_eq!(v.details.len(), 4, "{:?}", v.details);
+        assert!(
+            v.details
+                .iter()
+                .any(|d| d.starts_with("nq-1k: nDCG@10 gain"))
+        );
+        assert!(
+            v.details
+                .iter()
+                .any(|d| d.starts_with("nq-10k: nDCG@10 gain"))
+        );
+        assert!(v.details.iter().any(|d| d == "nq-10k: p95 added 120.0 ms"));
+        assert!(
+            v.details
+                .iter()
+                .any(|d| d == "worker peak RSS 450.0 MB (10^6 bytes)")
+        );
+    }
+
+    #[test]
     fn gate_fails_small_gain() {
         let mut i = passing();
         i.ndcg.get_mut("nq-10k").unwrap().mean_delta = 0.029;
@@ -104,6 +155,13 @@ mod tests {
                 .iter()
                 .any(|r| r.contains("nq-10k") && r.contains("nDCG"))
         );
+    }
+
+    #[test]
+    fn gate_mean_delta_at_the_minimum_passes() {
+        let mut i = passing();
+        i.ndcg.get_mut("nq-1k").unwrap().mean_delta = MIN_NDCG_GAIN;
+        assert!(gate(&i).pass);
     }
 
     #[test]
@@ -120,6 +178,26 @@ mod tests {
     }
 
     #[test]
+    fn gate_ci_low_at_zero_fails() {
+        let mut i = passing();
+        i.ndcg.get_mut("nq-1k").unwrap().ci_low = 0.0;
+        let v = gate(&i);
+        assert!(!v.pass);
+        assert!(
+            v.reasons
+                .iter()
+                .any(|r| r.contains("nq-1k") && r.contains("CI"))
+        );
+    }
+
+    #[test]
+    fn gate_p95_at_the_limit_passes() {
+        let mut i = passing();
+        i.p95_added_ms_10k = Some(MAX_P95_ADDED_MS);
+        assert!(gate(&i).pass);
+    }
+
+    #[test]
     fn gate_fails_latency() {
         let mut i = passing();
         i.p95_added_ms_10k = Some(150.1);
@@ -129,12 +207,53 @@ mod tests {
     }
 
     #[test]
+    fn gate_fails_when_p95_missing() {
+        let mut i = passing();
+        i.p95_added_ms_10k = None;
+        let v = gate(&i);
+        assert!(!v.pass);
+        assert!(
+            v.reasons
+                .iter()
+                .any(|r| r.contains("p95 added latency not measured"))
+        );
+    }
+
+    #[test]
+    fn gate_rss_at_the_limit_passes() {
+        let mut i = passing();
+        i.worker_peak_rss = Some(MAX_WORKER_RSS_BYTES);
+        assert!(gate(&i).pass);
+    }
+
+    #[test]
     fn gate_fails_rss() {
         let mut i = passing();
         i.worker_peak_rss = Some(500_000_001);
         let v = gate(&i);
         assert!(!v.pass);
-        assert!(v.reasons.iter().any(|r| r.contains("RSS")));
+        let reason = v.reasons.iter().find(|r| r.contains("RSS")).unwrap();
+        assert!(reason.contains("MB (10^6 bytes)"), "{reason}");
+    }
+
+    #[test]
+    fn gate_rejects_non_finite_values() {
+        let cases: [fn(&mut GateInputs); 3] = [
+            |i| i.ndcg.get_mut("nq-1k").unwrap().mean_delta = f64::NAN,
+            |i| i.ndcg.get_mut("nq-10k").unwrap().ci_low = f64::NAN,
+            |i| i.p95_added_ms_10k = Some(f64::NAN),
+        ];
+        for set in cases {
+            let mut i = passing();
+            set(&mut i);
+            let v = gate(&i);
+            assert!(!v.pass, "NaN must fail closed");
+            assert!(
+                v.reasons.iter().any(|r| r.contains("not a finite number")),
+                "{:?}",
+                v.reasons
+            );
+        }
     }
 
     #[test]

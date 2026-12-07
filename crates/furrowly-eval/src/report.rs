@@ -24,6 +24,11 @@ fn mib(bytes: u64) -> f64 {
     bytes as f64 / (1024.0 * 1024.0)
 }
 
+/// Decimal MB (10^6 bytes), matching the gate's RSS limit unit.
+fn mb(bytes: u64) -> f64 {
+    bytes as f64 / 1e6
+}
+
 pub fn render_report(
     results: &[SystemResult],
     qrels: &BTreeMap<String, Qrels>,
@@ -33,7 +38,7 @@ pub fn render_report(
 
     let mut out = String::new();
     out.push_str(
-        "| system | dataset | nDCG@10 | MRR@10 | R@10 | p50 ms | p95 ms | cold ms | disk MiB | peak RSS MiB |\n",
+        "| system | dataset | nDCG@10 | MRR@10 | R@10 | p50 ms | p95 ms | cold ms | disk MiB | peak RSS MB (10^6 bytes) |\n",
     );
     out.push_str("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n");
     for r in results {
@@ -46,7 +51,7 @@ pub fn render_report(
             .map_or_else(|| "n/a".to_string(), |ms| format!("{ms:.0}"));
         let rss = r
             .peak_rss_bytes
-            .map_or_else(|| "n/a".to_string(), |bytes| format!("{:.1}", mib(bytes)));
+            .map_or_else(|| "n/a".to_string(), |bytes| format!("{:.1}", mb(bytes)));
         let _ = writeln!(
             out,
             "| {} | {} | {} | {} | {} | {:.1} | {:.1} | {cold} | {:.1} | {rss} |",
@@ -110,6 +115,7 @@ mod tests {
         let verdict = GateVerdict {
             pass: true,
             reasons: Vec::new(),
+            details: Vec::new(),
         };
 
         let md = render_report(&results, &qrels, &verdict);

@@ -103,7 +103,7 @@ enum Cmd {
         #[arg(long)]
         b: PathBuf,
     },
-    /// Exit 0 when every reranker gate condition holds, 1 otherwise.
+    /// Exit 0 when every reranker gate condition holds, 1 on FAIL, 2 on error.
     Gate {
         #[arg(long)]
         results_dir: PathBuf,
@@ -149,7 +149,8 @@ async fn main() -> ExitCode {
         Ok(code) => code,
         Err(err) => {
             eprintln!("furrowly-eval: {err}");
-            ExitCode::FAILURE
+            // 1 is reserved for a gate FAIL; tooling/IO/parse errors are 2.
+            ExitCode::from(2)
         }
     }
 }
@@ -296,6 +297,9 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             let qrels = gate_qrels(&datasets_dir)?;
             let verdict = gate_verdict(&results_dir, &qrels)?;
             println!("gate: {}", if verdict.pass { "PASS" } else { "FAIL" });
+            for detail in &verdict.details {
+                println!("  {detail}");
+            }
             for reason in &verdict.reasons {
                 println!("- {reason}");
             }
@@ -336,13 +340,34 @@ fn read_result(path: &Path) -> Result<SystemResult, EvalError> {
         .map_err(|err| EvalError::Parse(format!("{}: {err}", path.display())))
 }
 
+/// Read a `<dataset>.<system>.json` result and require the fields inside to
+/// match the names the file implies.
+fn read_result_named(path: &Path) -> Result<SystemResult, EvalError> {
+    let result = read_result(path)?;
+    let implied = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .and_then(|stem| stem.split_once('.'));
+    if let Some((dataset, system)) = implied
+        && (result.dataset != dataset || result.system != system)
+    {
+        return Err(EvalError::Parse(format!(
+            "{}: contains dataset {:?} / system {:?}, filename implies {dataset:?} / {system:?}",
+            path.display(),
+            result.dataset,
+            result.system
+        )));
+    }
+    Ok(result)
+}
+
 /// Every `<dataset>.<system>.json` result in `dir`, ordered by dataset then system.
 fn read_results(dir: &Path) -> Result<Vec<SystemResult>, EvalError> {
     let mut results = Vec::new();
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
         if path.extension().is_some_and(|ext| ext == "json") {
-            results.push(read_result(&path)?);
+            results.push(read_result_named(&path)?);
         }
     }
     results.sort_by(|a, b| {
@@ -392,24 +417,39 @@ fn gate_verdict(
         p95_added_ms_10k: None,
         worker_peak_rss: None,
     };
+    // Peak RSS is the max over both datasets' rerank runs; a missing one
+    // leaves the gate input unmeasured so the gate fails.
+    let mut peaks: Vec<Option<u64>> = Vec::new();
     for dataset in GATE_DATASETS {
+        let bm25 = results_dir.join(format!("{dataset}.furrowly-bm25.json"));
+        let rerank = results_dir.join(format!("{dataset}.furrowly-rerank.json"));
+        let rerank = if rerank.exists() {
+            Some(read_result_named(&rerank)?)
+        } else {
+            None
+        };
+        peaks.push(rerank.as_ref().and_then(|r| r.peak_rss_bytes));
         let Some(qrels) = qrels.get(dataset) else {
             continue;
         };
-        let bm25 = results_dir.join(format!("{dataset}.furrowly-bm25.json"));
-        let rerank = results_dir.join(format!("{dataset}.furrowly-rerank.json"));
-        if !bm25.exists() || !rerank.exists() {
+        let Some(rerank) = rerank else {
+            continue;
+        };
+        if !bm25.exists() {
             continue;
         }
-        let (bm25, rerank) = (read_result(&bm25)?, read_result(&rerank)?);
+        let bm25 = read_result_named(&bm25)?;
         inputs
             .ndcg
             .insert(dataset.to_string(), compare(qrels, &bm25, &rerank));
         if dataset == "nq-10k" {
             inputs.p95_added_ms_10k = Some(rerank.p95_ms - bm25.p95_ms);
-            inputs.worker_peak_rss = rerank.peak_rss_bytes;
         }
     }
+    inputs.worker_peak_rss = peaks
+        .into_iter()
+        .collect::<Option<Vec<u64>>>()
+        .and_then(|v| v.into_iter().max());
     Ok(gate(&inputs))
 }
 
