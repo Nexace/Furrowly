@@ -60,14 +60,15 @@ struct SearchView: View {
     /// Takes a route set by `onOpenURL` or an App Intent and does only what that route names.
     private func consumePendingRoute() {
         guard let appModel, let route = appModel.pendingRoute else { return }
+        let source = appModel.pendingSource
         appModel.pendingRoute = nil
+        appModel.pendingSource = .url
         switch route {
         case .search(let query):
-            model.query = query
             searchFocused = true
-            Task { await model.submit() }
+            Task { await model.apply(query: query, from: source) }
         case .read(let url):
-            openWindow(id: "reader", value: url)
+            openWindow(id: "reader", value: ReaderTarget(url: url, untrusted: source == .url))
         }
     }
 
@@ -125,7 +126,7 @@ struct SearchView: View {
                     onVote: { vote in Task { await model.vote(result, vote) } },
                     onRead: {
                         if let url = ResultCard.webURL(result.url) {
-                            openWindow(id: "reader", value: url)
+                            openWindow(id: "reader", value: ReaderTarget(url: url, untrusted: false))
                         }
                     }
                 )

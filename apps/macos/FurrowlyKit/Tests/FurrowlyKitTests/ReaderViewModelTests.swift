@@ -41,6 +41,48 @@ final class ReaderViewModelTests: XCTestCase {
         XCTAssertFalse(vm.isTruncated)
     }
 
+    func testUntrustedProbeIsCacheOnlyAndDoesNotIndex() async throws {
+        let core = FakeCore()
+        core.responses["page.get"] = page()
+        let vm = ReaderViewModel(core: core, url: url, offline: false, untrusted: true)
+        await vm.load()
+        let expected: NSDictionary = ["url": "https://a.com/x", "cache_only": true, "index": false, "format": "markdown"]
+        XCTAssertEqual(try params(core), expected)
+        XCTAssertEqual(vm.page?.title, "Title")
+        XCTAssertFalse(vm.needsFetchConfirmation)
+    }
+
+    func testUntrustedNotCachedAsksBeforeFetching() async throws {
+        let core = FakeCore()
+        core.responses["page.get"] = .failure(.rpc(code: -32003, message: "not cached"))
+        let vm = ReaderViewModel(core: core, url: url, offline: false, untrusted: true)
+        await vm.load()
+        XCTAssertTrue(vm.needsFetchConfirmation)
+        XCTAssertNil(vm.errorMessage)
+        XCTAssertNil(vm.page)
+        XCTAssertEqual(vm.targetAddress, "https://a.com/x")
+        XCTAssertEqual(core.calls.count, 1)
+
+        core.responses["page.get"] = page()
+        await vm.confirmFetch()
+        XCTAssertFalse(vm.needsFetchConfirmation)
+        XCTAssertEqual(core.calls.count, 2)
+        let expected: NSDictionary = ["url": "https://a.com/x", "cache_only": false, "index": true, "format": "markdown"]
+        XCTAssertEqual(try params(core), expected)
+        XCTAssertEqual(vm.page?.title, "Title")
+    }
+
+    func testUntrustedOfflineNeverFetchesEvenAfterConfirm() async throws {
+        let core = FakeCore()
+        core.responses["page.get"] = .failure(.rpc(code: -32003, message: "not cached"))
+        let vm = ReaderViewModel(core: core, url: url, offline: true, untrusted: true)
+        await vm.load()
+        XCTAssertFalse(vm.needsFetchConfirmation)
+        XCTAssertEqual(vm.errorMessage, "This page isn't in your index. Turn off Offline to fetch it.")
+        await vm.confirmFetch()
+        XCTAssertEqual(try params(core)["cache_only"] as? Bool, true)
+    }
+
     func testOfflineUsesCacheOnly() async throws {
         let (_, core) = await loaded(page(), offline: true)
         XCTAssertEqual(try params(core)["cache_only"] as? Bool, true)

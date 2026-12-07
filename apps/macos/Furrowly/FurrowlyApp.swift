@@ -32,7 +32,10 @@ struct FurrowlyApp: App {
                 SearchView(model: search)
             }
             .environment(model)
-            .onOpenURL { model.pendingRoute = AppRouteParser.parse($0) }
+            .onOpenURL {
+                model.pendingSource = .url
+                model.pendingRoute = AppRouteParser.parse($0)
+            }
         }
         .commands {
             CommandGroup(after: .newItem) {
@@ -51,9 +54,12 @@ struct FurrowlyApp: App {
                 .keyboardShortcut("d", modifiers: [.command, .shift])
             }
         }
-        WindowGroup(id: "reader", for: URL.self) { $url in
-            if let url {
-                ReaderWindow(url: url, core: model.core, offline: model.searchMode == .offline)
+        WindowGroup(id: "reader", for: ReaderTarget.self) { $target in
+            if let target {
+                ReaderWindow(
+                    url: target.url, core: model.core, offline: model.searchMode == .offline,
+                    untrusted: target.untrusted
+                )
                     .environment(model)
             } else {
                 Text("No page open")

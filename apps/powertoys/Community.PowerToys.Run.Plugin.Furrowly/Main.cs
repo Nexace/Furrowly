@@ -21,22 +21,25 @@ public class Main : IPlugin, IDelayedExecutionPlugin, IDisposable
 
     public List<Result> Query(Query query) => Query(query, false);
 
-    /// <summary>Immediate pass: local index only, no history. Delayed pass: hybrid, recorded in history.</summary>
+    /// <summary>
+    /// Both passes search the local index only, with no history, so partial typing never reaches a web provider.
+    /// The web is one explicit result: it opens the app with the query filled in, and the user submits it.
+    /// </summary>
     public List<Result> Query(Query query, bool delayedExecution)
     {
         var text = query.Search?.Trim() ?? "";
         if (text.Length == 0) return [];
 
-        var args = delayedExecution
-            ? new SearchParams(text, "hybrid", Limit, true)
-            : new SearchParams(text, "local", Limit, false);
+        var args = new SearchParams(text, "local", Limit, false);
         try
         {
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(delayedExecution ? 10 : 3));
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
             _client ??= PipeClient.ForCurrentUser();
             var client = _client;
             var response = Task.Run(() => client.CallAsync<SearchResponse>("search", args, cts.Token)).GetAwaiter().GetResult();
-            return Map(response);
+            var results = Map(response);
+            results.Add(WebResult(text));
+            return results;
         }
         catch (CoreException e)
         {
@@ -46,6 +49,19 @@ public class Main : IPlugin, IDelayedExecutionPlugin, IDisposable
         {
             return [Failure(CoreException.Timeout().Message)];
         }
+    }
+
+    /// <summary>"Search the web" for the query: the app's link only fills its search box.</summary>
+    public static Result WebResult(string text)
+    {
+        var link = "furrowly://search?q=" + Uri.EscapeDataString(text);
+        return new Result
+        {
+            Title = $"Search the web for \"{Labels.Clean(text)}\"",
+            SubTitle = "Opens Furrowly with this query; press Enter there to search",
+            IcoPath = Icon,
+            Action = _ => Open(link),
+        };
     }
 
     /// <summary>One result per http(s) hit. Everything from the page is shown as plain text.</summary>

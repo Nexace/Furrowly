@@ -22,6 +22,8 @@ struct ReaderView: View {
             if let page = model.page {
                 header(page, now: now)
                 content
+            } else if model.needsFetchConfirmation {
+                fetchConfirmation
             } else if model.errorMessage == nil {
                 ProgressView("Loading…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -47,6 +49,24 @@ struct ReaderView: View {
             contentType: .plainText,
             defaultFilename: model.suggestedFilename
         ) { _ in }
+    }
+
+    private var fetchConfirmation: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Fetch and save this page?")
+                .font(.title2)
+            Text("A link asked Furrowly to open this address. It is not in your index yet.")
+                .foregroundStyle(.secondary)
+            Text(verbatim: model.targetAddress)
+                .textSelection(.enabled)
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
+            Button("Fetch and save this page") { Task { await model.confirmFetch() } }
+                .keyboardShortcut(.defaultAction)
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
     @ViewBuilder private var status: some View {
@@ -189,13 +209,19 @@ struct MarkdownDocument: FileDocument {
     }
 }
 
+/// The reader window's value. `untrusted` marks a page a `furrowly://` link asked for: cache only until the user confirms.
+struct ReaderTarget: Hashable, Codable {
+    var url: URL
+    var untrusted: Bool
+}
+
 /// Builds the reader state from the window's URL and the search mode that opened it.
 @MainActor
 struct ReaderWindow: View {
     @State private var model: ReaderViewModel
 
-    init(url: URL, core: any CoreAPI, offline: Bool) {
-        _model = State(initialValue: ReaderViewModel(core: core, url: url, offline: offline))
+    init(url: URL, core: any CoreAPI, offline: Bool, untrusted: Bool = false) {
+        _model = State(initialValue: ReaderViewModel(core: core, url: url, offline: offline, untrusted: untrusted))
     }
 
     var body: some View {

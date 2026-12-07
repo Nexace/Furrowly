@@ -6,6 +6,13 @@ public enum AppRoute: Equatable, Sendable {
     case read(URL)
 }
 
+/// Where a route came from. Only `.intent` (the user ran Spotlight or Siri) may act without a further click;
+/// `.url` comes from a `furrowly://` link, which any web page can trigger, so it never fetches or submits.
+public enum RouteSource: Equatable, Sendable {
+    case url
+    case intent
+}
+
 /// Parses `furrowly://` links.
 ///
 /// Only the hosts documented in the plan are accepted, with exactly one known query parameter, no path,

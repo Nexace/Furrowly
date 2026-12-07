@@ -18,6 +18,7 @@ struct SearchFurrowlyIntent: AppIntent {
     func perform() async throws -> some IntentResult {
         let query = query
         await MainActor.run {
+            AppModel.current?.pendingSource = .intent
             AppModel.current?.pendingRoute = .search(query)
         }
         return .result()

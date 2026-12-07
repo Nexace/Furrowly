@@ -31,6 +31,24 @@ final class SearchViewModelTests: XCTestCase {
         XCTAssertFalse(vm.isSearching)
     }
 
+    func testLinkRouteFillsQueryWithoutSearching() async {
+        let core = FakeCore()
+        core.responses["search"] = response(["https://a.com/"])
+        let vm = SearchViewModel(core: core)
+        await vm.apply(query: "poison", from: .url)
+        XCTAssertEqual(vm.query, "poison")
+        XCTAssertTrue(core.calls.isEmpty)
+    }
+
+    func testIntentRouteSubmits() async {
+        let core = FakeCore()
+        core.responses["search"] = response(["https://a.com/"])
+        let vm = SearchViewModel(core: core)
+        await vm.apply(query: "rust", from: .intent)
+        XCTAssertEqual(core.calls.map(\.method), ["search"])
+        XCTAssertEqual(vm.results.count, 1)
+    }
+
     func testEmptyOrWhitespaceQueryDoesNothing() async {
         let core = FakeCore()
         let vm = SearchViewModel(core: core)

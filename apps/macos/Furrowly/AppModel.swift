@@ -11,6 +11,8 @@ final class AppModel {
     let core: CoreClient
     var connection: ConnectionState = .connecting
     var pendingRoute: AppRoute?
+    /// Set before `pendingRoute`; `.url` for `furrowly://` links, `.intent` for Spotlight and Siri.
+    var pendingSource: RouteSource = .url
     /// The search screen's mode, so a new reader window knows whether it may fetch.
     var searchMode: SearchMode = .hybrid
 

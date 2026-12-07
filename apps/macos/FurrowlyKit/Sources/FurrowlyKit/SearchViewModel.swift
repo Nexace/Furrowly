@@ -42,6 +42,12 @@ public final class SearchViewModel {
         await task.value
     }
 
+    /// Applies a search route. A link (`.url`) only fills the query; the user submits it. An intent submits.
+    public func apply(query text: String, from source: RouteSource) async {
+        query = text
+        if source == .intent { await submit() }
+    }
+
     private func runSearch(_ params: SearchParams, token: Int) async {
         do {
             let response: SearchResponseDTO = try await core.call("search", params)

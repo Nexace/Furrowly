@@ -15,20 +15,36 @@ public final class ReaderViewModel {
     public private(set) var blocks: [MDBlock] = []
     public private(set) var errorMessage: String?
     public private(set) var isLoading = false
+    /// True when the page is not cached and was opened from an untrusted link: the view must ask before fetching.
+    public private(set) var needsFetchConfirmation = false
 
     @ObservationIgnored private let core: any CoreAPI
     @ObservationIgnored private let url: URL
     @ObservationIgnored private let offline: Bool
+    @ObservationIgnored private let untrusted: Bool
+    @ObservationIgnored private var confirmed = false
     @ObservationIgnored private var loadToken = 0
     @ObservationIgnored private var loadTask: Task<Void, Never>?
 
     /// Core error code for "the page is not in the index".
     private static let notCachedCode = -32003
 
-    public init(core: any CoreAPI, url: URL, offline: Bool) {
+    /// `untrusted` means a `furrowly://` link opened this page: it reads the cache only, until `confirmFetch()`.
+    public init(core: any CoreAPI, url: URL, offline: Bool, untrusted: Bool = false) {
         self.core = core
         self.url = url
         self.offline = offline
+        self.untrusted = untrusted
+    }
+
+    /// The full address the confirmation shows, so the user sees what would be fetched.
+    public var targetAddress: String { url.absoluteString }
+
+    /// The user clicked "Fetch and save": the one action that lets an untrusted link fetch and index.
+    public func confirmFetch() async {
+        confirmed = true
+        needsFetchConfirmation = false
+        await load()
     }
 
     /// True when the core cut the page at its size limit, so the view can say so.
@@ -47,7 +63,8 @@ public final class ReaderViewModel {
     }
 
     private func run(token: Int) async {
-        let params = PageParams(url: url.absoluteString, cacheOnly: offline, index: true, format: .markdown)
+        let probe = untrusted && !confirmed
+        let params = PageParams(url: url.absoluteString, cacheOnly: offline || probe, index: !probe, format: .markdown)
         do {
             let result: PageDTO = try await core.call("page.get", params)
             // Parsing costs real time on a big page; keep it off the main actor, and stop it when superseded.
@@ -64,7 +81,9 @@ public final class ReaderViewModel {
                 isLoading = false
                 return
             }
-            if offline, case CoreError.rpc(let code, _) = error, code == Self.notCachedCode {
+            if case CoreError.rpc(let code, _) = error, code == Self.notCachedCode, probe, !offline {
+                needsFetchConfirmation = true
+            } else if offline, case CoreError.rpc(let code, _) = error, code == Self.notCachedCode {
                 errorMessage = "This page isn't in your index. Turn off Offline to fetch it."
             } else {
                 errorMessage = (error as? CoreError)?.userMessage ?? "Something went wrong."
