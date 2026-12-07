@@ -25,7 +25,7 @@ use crate::metrics::{EvalError, Runs, percentile};
 
 /// Documents kept per query.
 const TOP_K: usize = 10;
-/// Candidates the reranker rescoring starts from.
+/// Candidates the reranker rescoring starts from unless the caller overrides it.
 const RERANK_CANDIDATES: usize = 30;
 /// Tantivy writer heap (its documented minimum is per indexing thread; this fits three).
 const TANTIVY_HEAP: usize = 50_000_000;
@@ -68,6 +68,11 @@ pub struct SystemResult {
     pub disk_bytes: u64,
     pub worker: Option<WorkerStats>,
     pub peak_rss_bytes: Option<u64>,
+    /// Reranker settings; `None` for systems without a reranker.
+    #[serde(default)]
+    pub rerank_candidates: Option<usize>,
+    #[serde(default)]
+    pub rerank_max_seq_len: Option<usize>,
 }
 
 fn engine<E: std::fmt::Display>(err: E) -> EvalError {
@@ -148,7 +153,7 @@ fn tantivy_schema() -> (
 /// One query's top ids, best first.
 enum Searcher {
     Furrowly(Store),
-    Rerank(Store, Box<Reranker>),
+    Rerank(Store, Box<Reranker>, usize),
     Tantivy {
         searcher: tantivy::Searcher,
         parser: QueryParser,
@@ -163,8 +168,8 @@ impl Searcher {
                 let hits = search_candidates(store, query, TOP_K).map_err(engine)?;
                 hits.iter().map(candidate_id).collect()
             }
-            Self::Rerank(store, reranker) => {
-                let cands = search_candidates(store, query, RERANK_CANDIDATES).map_err(engine)?;
+            Self::Rerank(store, reranker, candidates) => {
+                let cands = search_candidates(store, query, *candidates).map_err(engine)?;
                 let docs: Vec<String> = cands
                     .iter()
                     .map(|c| format!("{}\n{}", c.hit.title, c.passage))
@@ -213,7 +218,24 @@ pub async fn run(
     index_dir: &Path,
     rerank: Option<RerankerSpec>,
 ) -> Result<SystemResult, EvalError> {
+    run_with(kind, ds, index_dir, rerank, RERANK_CANDIDATES).await
+}
+
+/// [`run`] with an explicit rerank candidate pool (1..=64).
+pub async fn run_with(
+    kind: SystemKind,
+    ds: &Dataset,
+    index_dir: &Path,
+    rerank: Option<RerankerSpec>,
+    candidates: usize,
+) -> Result<SystemResult, EvalError> {
+    if !(1..=64).contains(&candidates) {
+        return Err(EvalError::Parse(format!(
+            "rerank candidates must be 1..=64, got {candidates}"
+        )));
+    }
     let mut disk_bytes = dir_size(index_dir);
+    let mut rerank_settings = None;
     let searcher = match kind {
         SystemKind::FurrowlyBm25 => {
             Searcher::Furrowly(Store::open(&index_dir.join(FURROWLY_DB)).map_err(engine)?)
@@ -222,10 +244,12 @@ pub async fn run(
             let spec = rerank.ok_or_else(|| {
                 EvalError::Rerank("furrowly-rerank needs a reranker spec (--model-dir)".into())
             })?;
+            rerank_settings = Some((candidates, spec.max_seq_len));
             disk_bytes += dir_size(&spec.model_dir);
             Searcher::Rerank(
                 Store::open(&index_dir.join(FURROWLY_DB)).map_err(engine)?,
                 Box::new(Reranker::new(spec)),
+                candidates,
             )
         }
         SystemKind::TantivyBm25 => {
@@ -265,7 +289,7 @@ pub async fn run(
     }
 
     let worker = match &searcher {
-        Searcher::Rerank(_, reranker) => reranker.stats().await.ok(),
+        Searcher::Rerank(_, reranker, _) => reranker.stats().await.ok(),
         _ => None,
     };
     let mut sorted = latency_ms.clone();
@@ -281,6 +305,8 @@ pub async fn run(
         disk_bytes,
         peak_rss_bytes: worker.as_ref().and_then(|w| w.peak_rss_bytes),
         worker,
+        rerank_candidates: rerank_settings.map(|(candidates, _)| candidates),
+        rerank_max_seq_len: rerank_settings.map(|(_, max_seq_len)| max_seq_len),
     })
 }
 
@@ -341,5 +367,13 @@ mod tests {
             let url = Url::parse(&format!("{DOC_URL_PREFIX}{}", encode_id(id))).unwrap();
             assert_eq!(decode_id(&url).unwrap(), id);
         }
+    }
+
+    #[test]
+    fn result_without_rerank_settings_still_parses() {
+        let json = r#"{"system":"furrowly-bm25","dataset":"nq-1k","runs":{},"latency_ms":[],"p50_ms":0.0,"p95_ms":0.0,"cold_ms":null,"disk_bytes":0,"worker":null,"peak_rss_bytes":null}"#;
+        let result: SystemResult = serde_json::from_str(json).unwrap();
+        assert_eq!(result.rerank_candidates, None);
+        assert_eq!(result.rerank_max_seq_len, None);
     }
 }

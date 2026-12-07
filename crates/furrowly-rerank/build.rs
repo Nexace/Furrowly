@@ -10,7 +10,9 @@ fn main() {
         .arg("--print-resource-dir")
         .output()
     else {
-        println!("cargo:warning=clang not found; the release link may miss ___isPlatformVersionAtLeast");
+        println!(
+            "cargo:warning=clang not found; the release link may miss ___isPlatformVersionAtLeast"
+        );
         return;
     };
     let dir = String::from_utf8_lossy(&out.stdout);

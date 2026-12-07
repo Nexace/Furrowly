@@ -66,6 +66,18 @@ pub fn render_report(
         );
     }
 
+    for r in results.iter().filter(|r| r.rerank_candidates.is_some()) {
+        let candidates = r.rerank_candidates.unwrap_or_default();
+        let max_seq_len = r
+            .rerank_max_seq_len
+            .map_or_else(|| "n/a".to_string(), |n| n.to_string());
+        let _ = writeln!(
+            out,
+            "{} {} settings: candidates {candidates}, max_seq_len {max_seq_len}",
+            r.dataset, r.system
+        );
+    }
+
     out.push_str("\n## Reranker gate\n\n");
     let _ = writeln!(out, "{}", if verdict.pass { "PASS" } else { "FAIL" });
     for reason in &verdict.reasons {
@@ -90,6 +102,8 @@ mod tests {
             disk_bytes: 1_048_576,
             worker: None,
             peak_rss_bytes: Some(104_857_600),
+            rerank_candidates: None,
+            rerank_max_seq_len: None,
         }
     }
 
@@ -101,10 +115,12 @@ mod tests {
                 docs.iter().map(|d| d.to_string()).collect::<Vec<_>>(),
             )])
         };
-        let results = [
+        let mut results = [
             result("furrowly-bm25", runs(&["d1", "d2"]), None),
             result("furrowly-rerank", runs(&["d1", "d2"]), Some(900.0)),
         ];
+        results[1].rerank_candidates = Some(30);
+        results[1].rerank_max_seq_len = Some(256);
         let qrels = BTreeMap::from([(
             "nq-1k".to_string(),
             BTreeMap::from([(
@@ -130,6 +146,10 @@ mod tests {
         // d1 is the only relevant doc and ranks first: nDCG@10 = 1.
         assert!(rows[0].contains("1.000"), "{}", rows[0]);
         assert!(rows[1].contains("900"), "cold ms column in {}", rows[1]);
+        assert!(
+            md.contains("nq-1k furrowly-rerank settings: candidates 30, max_seq_len 256"),
+            "{md}"
+        );
         assert!(md.contains("PASS"));
     }
 }

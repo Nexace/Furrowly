@@ -79,6 +79,12 @@ enum Cmd {
         /// `furrowly-rerank` binary next to this one.
         #[arg(long)]
         model_dir: Option<PathBuf>,
+        /// Rerank candidate pool size (furrowly-rerank only).
+        #[arg(long, default_value_t = 30)]
+        candidates: usize,
+        /// Reranker max sequence length 8..=512 (furrowly-rerank only).
+        #[arg(long, default_value_t = 256, value_parser = parse_max_seq_len)]
+        max_seq_len: usize,
     },
     /// Export result feedback as a qrels set (`queries.jsonl` and `qrels.tsv`).
     ExportFeedback {
@@ -246,9 +252,20 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             index_dir,
             out,
             model_dir,
+            candidates,
+            max_seq_len,
         } => {
-            let spec = model_dir.map(rerank_spec).transpose()?;
-            let result = systems::run(system, &load_dataset(&dataset)?, &index_dir, spec).await?;
+            let spec = model_dir
+                .map(|dir| rerank_spec(dir, max_seq_len))
+                .transpose()?;
+            let result = systems::run_with(
+                system,
+                &load_dataset(&dataset)?,
+                &index_dir,
+                spec,
+                candidates,
+            )
+            .await?;
             fs::write(&out, serde_json::to_string_pretty(&result)?)?;
             println!(
                 "{}: {} queries, p50 {:.2} ms, p95 {:.2} ms -> {}",
@@ -459,7 +476,7 @@ fn default_datasets_dir(results_dir: &Path) -> PathBuf {
         .map_or_else(|| results_dir.to_path_buf(), Path::to_path_buf)
 }
 
-fn rerank_spec(model_dir: PathBuf) -> Result<RerankerSpec, EvalError> {
+fn rerank_spec(model_dir: PathBuf, max_seq_len: usize) -> Result<RerankerSpec, EvalError> {
     let exe = std::env::current_exe()?
         .with_file_name("furrowly-rerank")
         .with_extension(std::env::consts::EXE_EXTENSION);
@@ -469,8 +486,15 @@ fn rerank_spec(model_dir: PathBuf) -> Result<RerankerSpec, EvalError> {
         idle_unload: Duration::from_secs(600),
         // A cold first call loads the model.
         timeout: Duration::from_secs(30),
-        max_seq_len: 256,
+        max_seq_len,
     })
+}
+
+fn parse_max_seq_len(value: &str) -> Result<usize, String> {
+    match value.parse::<usize>() {
+        Ok(n @ 8..=512) => Ok(n),
+        _ => Err("max-seq-len must be 8..=512".to_string()),
+    }
 }
 
 fn parse_size(value: &str) -> Result<usize, String> {

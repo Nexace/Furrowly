@@ -17,8 +17,8 @@ use crate::metrics::{EvalError, Qrels};
 
 pub const NQ_ZIP_URL: &str =
     "https://public.ukp.informatik.tu-darmstadt.de/thakur/BEIR/datasets/nq.zip";
-/// Pinned by the coordinator after the first download; empty disables verification.
-pub const NQ_ZIP_SHA256: &str = "";
+/// Pinned from the first download (trust on first use) of 498,307,926 bytes; empty disables verification.
+pub const NQ_ZIP_SHA256: &str = "2553bf7bfbab47b1436ca00a34bce57320e18e611fd00999a2a3a1b4714be752";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Doc {
@@ -540,6 +540,16 @@ pub fn check_manifest(path: &Path, manifest: &DatasetManifest) -> Result<(), Eva
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn nq_zip_sha256_is_pinned_lowercase_hex() {
+        assert_eq!(super::NQ_ZIP_SHA256.len(), 64);
+        assert!(
+            super::NQ_ZIP_SHA256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
+    }
+
     use std::io::Write;
 
     use tempfile::TempDir;
