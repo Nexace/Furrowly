@@ -21,6 +21,7 @@ use crate::answer::{ANSWER_HEADER, Answer, AnswerDepth};
 use crate::browser::session::{Action, ActionOutcome, Snapshot};
 use crate::browser::{BrowserError, Screenshot, Target, WaitFor};
 use crate::dataset::DatasetSpec;
+use crate::dataset::rows::Dataset;
 use crate::docs::{Ecosystem, PackageSpec, validate_package_name};
 use crate::engine::{Changes, Engine, EngineError, IndexOutcome, Mode};
 use crate::fetch::{Body, Validators};
@@ -1896,6 +1897,28 @@ async fn dataset_cancel(
     Ok(output(Vec::new(), json!({"cancelled": cancelled})))
 }
 
+/// Longest string cell `dataset_get` returns, in characters.
+const DATASET_CELL_CHARS: usize = 2_000;
+/// Rows stop being added to a `dataset_get` result at about this many serialized bytes.
+const DATASET_OUTPUT_BYTES: usize = 256 * 1024;
+
+/// Sanitizes the cells, cuts long ones and drops rows past the byte budget (sizes counted
+/// with sources: an upper bound). True when rows were dropped.
+fn bound_dataset(ds: &mut Dataset) -> bool {
+    crate::dataset::export::sanitize_capped(ds, Some(DATASET_CELL_CHARS));
+    let (mut bytes, mut keep) = (0usize, 0usize);
+    for row in &ds.rows {
+        bytes = bytes.saturating_add(serde_json::to_vec(row).map_or(usize::MAX, |v| v.len()));
+        if bytes > DATASET_OUTPUT_BYTES {
+            break;
+        }
+        keep += 1;
+    }
+    let truncated = keep < ds.rows.len();
+    ds.rows.truncate(keep);
+    truncated
+}
+
 /// Rows are page-derived: sanitized, cut to `max_rows_returned` and labelled untrusted. CSV
 /// is returned as text through the exporter (formula guard); source URLs are already
 /// percent-encoded by the URL parser.
@@ -1918,8 +1941,14 @@ async fn dataset_get(
     let mut ds = view.dataset;
     let total_rows = ds.rows.len();
     ds.rows.truncate(args.max_rows_returned);
-    crate::dataset::export::sanitize(&mut ds);
-    let mut meta = json!({
+    let truncated = bound_dataset(&mut ds);
+    let sources: BTreeSet<&str> = ds
+        .rows
+        .iter()
+        .flat_map(|r| r.sources.values().map(|s| s.url.as_str()))
+        .collect();
+    let header = crate::research::untrusted_header(sources.len(), unix_now());
+    let meta = json!({
         "id": view.id,
         "status": view.status,
         "fetched": view.fetched,
@@ -1929,14 +1958,15 @@ async fn dataset_get(
         "notices": view.notices.iter().map(|n| crate::research::sanitize(n)).collect::<Vec<_>>(),
         "total_rows": total_rows,
         "rows_returned": ds.rows.len(),
+        "truncated": truncated,
         "dropped_without_key": ds.dropped_without_key,
     });
-    let header = crate::research::untrusted_header(ds.rows.len(), unix_now());
     match args.format {
         DatasetFormat::Json => {
-            meta["dataset"] = crate::dataset::export::json_value(&ds, args.with_sources);
+            let mut full = meta.clone();
+            full["dataset"] = crate::dataset::export::json_value(&ds, args.with_sources);
             Ok(ToolOutput {
-                content: vec![ToolContent::Text(format!("{header}\n\n{meta}"))],
+                content: vec![ToolContent::Text(format!("{header}\n\n{full}"))],
                 structured: meta,
             })
         }
@@ -2450,6 +2480,45 @@ mod tests {
         let mut bad = id;
         bad["max_rows_returned"] = json!(1001);
         assert!(matches!(get(a, bad).await, Err(ToolError::InvalidArgs(_))));
+    }
+
+    use crate::dataset::Row;
+
+    fn big_dataset(rows: usize, cell: usize) -> Dataset {
+        Dataset {
+            columns: vec!["name".into(), "note".into()],
+            dropped_without_key: 0,
+            rows: (0..rows)
+                .map(|i| Row {
+                    key: String::new(),
+                    values: serde_json::from_value(
+                        json!({"name": format!("n{i}"), "note": "x".repeat(cell)}),
+                    )
+                    .unwrap(),
+                    sources: BTreeMap::new(),
+                    conflicts: Vec::new(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn dataset_output_is_bounded() {
+        let mut one = big_dataset(1, 1 << 20);
+        assert!(!bound_dataset(&mut one));
+        let note = one.rows[0].values["note"].as_str().unwrap();
+        assert_eq!(note.chars().count(), DATASET_CELL_CHARS + 1);
+        assert!(note.ends_with('…'));
+
+        let mut many = big_dataset(1000, 5_000);
+        assert!(bound_dataset(&mut many));
+        let bytes: usize = many
+            .rows
+            .iter()
+            .map(|r| serde_json::to_vec(r).unwrap().len())
+            .sum();
+        assert!(!many.rows.is_empty() && many.rows.len() < 1000);
+        assert!(bytes <= DATASET_OUTPUT_BYTES, "{bytes}");
     }
 
     #[tokio::test]

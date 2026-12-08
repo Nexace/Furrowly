@@ -5,6 +5,7 @@
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::Duration;
 
 use assert_cmd::Command as Cli;
 use rmcp::ServiceExt;
@@ -240,7 +241,7 @@ fn cancel_stops_a_queued_dataset() {
 #[cfg(unix)]
 mod serve_core {
     use std::process::Stdio;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     use wiremock::matchers::{method, path, path_regex};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -326,7 +327,9 @@ mod serve_core {
         let started = cmd(&dir)
             .args(["dataset", "start", "companies and cities", "--key", "name"])
             .args(["--field", "name:string", "--field", "city:string"])
-            .args(["--seed", &list, "--max-fetches", "20", "--wait"])
+            .args(["--seed", &list, "--max-fetches", "20", "--max-time", "1m"])
+            .arg("--wait")
+            .timeout(Duration::from_secs(90))
             .assert()
             .success();
         let out = stdout(&started);
@@ -366,7 +369,12 @@ async fn mcp_dataset_get_has_untrusted_header() {
     let transport = TokioChildProcess::new(tokio::process::Command::new(bin).configure(|cmd| {
         cmd.env("FURROWLY_DATA_DIR", dir.path())
             .env("FURROWLY_CONFIG_DIR", dir.path().join("cfg"))
+            .env("FURROWLY_SOCKET", dir.path().join("run").join("core.sock"))
+            .env("HOME", dir.path().join("home"))
+            .env("USERPROFILE", dir.path().join("home"))
             .env("FURROWLY_TEST_ALLOW_PRIVATE", "1")
+            .env("FURROWLY_TEST_NO_SERVICE_MANAGER", "1")
+            .env("FURROWLY_TEST_NO_DETACH", "1")
             .arg("--config")
             .arg(config)
             .arg("mcp");
@@ -445,4 +453,39 @@ async fn mcp_dataset_get_has_untrusted_header() {
     let meta: Value = serde_json::from_str(text(&cancelled).last().unwrap()).unwrap();
     assert_eq!(meta["cancelled"], true);
     client.cancel().await.unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn export_force_refuses_a_symlink_and_files_are_private() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let id = queue(&dir, &[]);
+    let target = dir.path().join("target.txt");
+    std::fs::write(&target, "keep").unwrap();
+    let link = dir.path().join("link.csv");
+    symlink(&target, &link).unwrap();
+    for force in [false, true] {
+        let mut c = cmd(&dir);
+        c.args(["dataset", "export", &id, "--out"]).arg(&link);
+        if force {
+            c.arg("--force");
+        }
+        c.assert().code(2);
+    }
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+    let file = dir.path().join("out.csv");
+    cmd(&dir)
+        .args(["dataset", "export", &id, "--out"])
+        .arg(&file)
+        .assert()
+        .success();
+    let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    // A path that cannot be created is a usage error too.
+    cmd(&dir)
+        .args(["dataset", "export", &id, "--out"])
+        .arg(dir.path().join("no-such-dir").join("x.csv"))
+        .assert()
+        .code(2);
 }

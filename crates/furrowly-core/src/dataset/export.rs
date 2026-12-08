@@ -7,20 +7,47 @@ use serde_json::Value;
 
 use super::rows::Dataset;
 
-fn sanitize_value(value: &mut Value) {
+/// Sanitizes every string and object key; a string over `cap` chars is cut and gets `…`.
+fn clean_value(value: &mut Value, cap: Option<usize>) {
     match value {
-        Value::String(s) => *s = crate::research::sanitize(s),
-        Value::Array(items) => items.iter_mut().for_each(sanitize_value),
-        Value::Object(map) => map.values_mut().for_each(sanitize_value),
+        Value::String(s) => {
+            *s = crate::research::sanitize(s);
+            if let Some(cap) = cap
+                && let Some((end, _)) = s.char_indices().nth(cap)
+            {
+                s.truncate(end);
+                s.push('…');
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|v| clean_value(v, cap)),
+        Value::Object(map) => {
+            *map = std::mem::take(map)
+                .into_iter()
+                .map(|(k, mut v)| {
+                    clean_value(&mut v, cap);
+                    (crate::research::sanitize(&k), v)
+                })
+                .collect();
+        }
         _ => {}
     }
 }
 
-/// Strips control, bidi and zero-width characters from every page-derived string, for output
-/// to an agent or a terminal. Source URLs are already percent-encoded by the URL parser.
+/// Strips control, bidi and zero-width characters from every page-derived string and object
+/// key, for output to an agent or a terminal. Source URLs are already percent-encoded by the
+/// URL parser.
 pub fn sanitize(ds: &mut Dataset) {
+    sanitize_capped(ds, None);
+}
+
+/// [`sanitize`], and cuts each string cell to `max_chars` characters (with a trailing `…`).
+pub fn sanitize_capped(ds: &mut Dataset, max_chars: Option<usize>) {
     for row in &mut ds.rows {
-        row.values.values_mut().for_each(sanitize_value);
+        let mut values = Value::Object(std::mem::take(&mut row.values));
+        clean_value(&mut values, max_chars);
+        if let Value::Object(map) = values {
+            row.values = map;
+        }
         for c in &mut row.conflicts {
             *c = crate::research::sanitize(c);
         }
@@ -135,6 +162,19 @@ mod tests {
         assert_eq!(d.rows[0].values["name"], json!("AB"));
         assert_eq!(d.rows[0].values["tags"], json!(["xy"]));
         assert_eq!(d.rows[0].conflicts, ["name"]);
+    }
+
+    #[test]
+    fn sanitize_cleans_object_keys_and_caps_cells() {
+        let mut d = ds(vec![vec![("name", json!({"k\u{202e}ey": "v"}))]]);
+        d.rows[0]
+            .values
+            .insert("note".into(), json!("\u{200b}=1+1 and a long tail"));
+        sanitize_capped(&mut d, Some(5));
+        assert_eq!(d.rows[0].values["name"], json!({"key": "v"}));
+        assert_eq!(d.rows[0].values["note"], json!("=1+1 …"));
+        // The formula guard runs on the sanitized text.
+        assert_eq!(csv_cell(&d.rows[0].values["note"]), "'=1+1 …");
     }
 
     fn csv_of(ds: &Dataset, src: bool) -> String {

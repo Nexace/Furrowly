@@ -2,7 +2,7 @@
 //! in the core (`furrowly serve`); these commands queue it, read the table and cancel it.
 
 use std::fs::{File, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -252,8 +252,15 @@ async fn finish(engine: &Engine, id: &str, wait: bool, max_seconds: u64) -> Resu
         }
         match view.status {
             JobStatus::Queued | JobStatus::Running => {}
-            JobStatus::Failed => bail!("the dataset job failed"),
-            JobStatus::Completed | JobStatus::Cancelled => {
+            JobStatus::Failed => {
+                let notices: Vec<String> = view.notices.iter().map(|n| clean(n)).collect();
+                bail!("the dataset job failed: {}", notices.join("; "));
+            }
+            JobStatus::Cancelled => bail!(
+                "the dataset was cancelled after {} rows",
+                view.dataset.rows.len()
+            ),
+            JobStatus::Completed => {
                 println!(
                     "Dataset {id} {}: {} rows",
                     view.status.as_str(),
@@ -279,8 +286,8 @@ async fn export(engine: &Engine, args: ExportArgs) -> Result<()> {
     sanitize(&mut dataset);
     let with_sources = !args.no_sources;
     let mut out: Box<dyn Write> = match &args.out {
-        Some(path) => Box::new(open_out(path, args.force)?),
-        None => Box::new(std::io::stdout().lock()),
+        Some(path) => Box::new(BufWriter::new(open_out(path, args.force)?)),
+        None => Box::new(BufWriter::new(std::io::stdout().lock())),
     };
     match args.format {
         Format::Csv => write_csv(&dataset, with_sources, &mut out)?,
@@ -293,11 +300,16 @@ async fn export(engine: &Engine, args: ExportArgs) -> Result<()> {
     Ok(())
 }
 
-/// Creates the file; an existing path is refused unless `force` and it is a regular file
-/// (never a symlink or directory).
+/// Creates the file (mode 0600 on unix); an existing path is refused unless `force` and it is
+/// a regular file. On unix the open itself refuses a symlink, so a swap after the check loses.
 fn open_out(path: &Path, force: bool) -> Result<File> {
     let mut options = OpenOptions::new();
     options.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
     match std::fs::symlink_metadata(path) {
         Ok(meta) if force && meta.file_type().is_file() => options.truncate(true),
         Ok(_) => {
@@ -309,9 +321,8 @@ fn open_out(path: &Path, force: bool) -> Result<File> {
         }
         Err(_) => options.create_new(true),
     };
-    options.open(path).map_err(|error| match error.kind() {
-        ErrorKind::AlreadyExists => UsageError(format!("{} exists", path.display())).into(),
-        _ => anyhow::Error::from(error),
+    options.open(path).map_err(|error| {
+        UsageError(format!("cannot write {}: {}", path.display(), error.kind())).into()
     })
 }
 
