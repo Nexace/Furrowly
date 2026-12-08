@@ -8,6 +8,7 @@
 pub mod arxiv;
 pub mod gate;
 pub mod github;
+pub mod hackernews;
 pub mod openalex;
 
 use std::collections::HashSet;
