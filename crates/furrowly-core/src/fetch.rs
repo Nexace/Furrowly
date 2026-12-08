@@ -26,12 +26,15 @@ use reqwest::redirect;
 use url::{Host, Url};
 
 use crate::feeds::MAX_SITEMAP_DECOMPRESSED;
+use crate::office::OfficeKind;
 use crate::prefs::Prefs;
 use crate::urlpolicy::is_crawlable;
 
 const USER_AGENT: &str = "Furrowly/0.1";
 const META_SNIFF_BYTES: usize = 1024;
 const PDF_MAGIC: &[u8] = b"%PDF-";
+/// Local file header of a zip: the first entry of any Office file.
+const ZIP_MAGIC: &[u8] = b"PK\x03\x04";
 const FEED_TYPES: [&str; 8] = [
     "application/rss+xml",
     "application/atom+xml",
@@ -43,7 +46,7 @@ const FEED_TYPES: [&str; 8] = [
     "application/x-gzip",
 ];
 
-/// Cap on a PDF body.
+/// Cap on a PDF or Office body.
 pub const PDF_MAX_BYTES: usize = 20 * 1024 * 1024;
 /// Cap on a feed or sitemap as sent on the wire.
 pub const FEED_MAX_BYTES: usize = 10 * 1024 * 1024;
@@ -114,6 +117,11 @@ pub enum Body {
     Html(String),
     Text(String),
     Pdf(Vec<u8>),
+    /// A zip that is (or must prove to be) a Word, Excel or PowerPoint file; not yet opened.
+    Office {
+        kind: OfficeKind,
+        bytes: Vec<u8>,
+    },
     /// Feed or sitemap bytes, still undecoded (XML, JSON Feed or gzip).
     Xml(Vec<u8>),
 }
@@ -300,7 +308,10 @@ impl Fetcher {
 
     /// HTML, XHTML or plain text. PDFs and feeds are rejected as `UnsupportedType`.
     pub async fn fetch(&self, url: &Url) -> Result<FetchedPage, FetchError> {
-        let outcome = match self.fetch_inner(url, &FetchOptions::default(), false).await {
+        let outcome = match self
+            .fetch_inner(url, &FetchOptions::default(), false, false)
+            .await
+        {
             Ok(outcome) => outcome,
             Err(FetchError::Interrupted { cause, .. }) => return Err(*cause),
             Err(e) => return Err(e),
@@ -325,9 +336,9 @@ impl Fetcher {
         }
     }
 
-    /// Conditional fetch of a page (with PDFs) or a feed, through the same guarded client.
+    /// Conditional fetch of a page (with PDFs and Office files) or a feed, through the same guarded client.
     ///
-    /// Size caps, all on decoded bytes: HTML/text `FetchLimits::max_bytes`, PDF
+    /// Size caps, all on decoded bytes: HTML/text `FetchLimits::max_bytes`, PDF and Office
     /// [`PDF_MAX_BYTES`], feeds [`FEED_MAX_BYTES`], each lowered by `opts.max_bytes`.
     /// A feed body that reqwest decoded from gzip/brotli (so no `Content-Length` is left to
     /// check against the wire cap) may instead reach `MAX_SITEMAP_DECOMPRESSED` (50 MiB);
@@ -339,7 +350,7 @@ impl Fetcher {
         url: &Url,
         opts: &FetchOptions,
     ) -> Result<FetchOutcome, FetchError> {
-        self.fetch_inner(url, opts, true).await
+        self.fetch_inner(url, opts, true, true).await
     }
 
     /// Any body, verbatim (no content-type filter, no charset decoding, and no gzip/brotli
@@ -407,25 +418,33 @@ impl Fetcher {
         url: &Url,
         opts: &FetchOptions,
         allow_pdf: bool,
+        allow_office: bool,
     ) -> Result<FetchOutcome, FetchError> {
         let url = self.guarded_url(url)?;
 
         let request_origin = url.origin();
-        let mut req = self.client.get(url).header(
-            ACCEPT,
-            match opts.accept {
-                Accept::Page if allow_pdf => {
-                    "text/html, application/xhtml+xml, text/plain, application/pdf"
+        let request_path = url.path().to_owned();
+        let accept = match opts.accept {
+            Accept::Page => {
+                let mut accept = String::from("text/html, application/xhtml+xml, text/plain");
+                if allow_pdf {
+                    accept.push_str(", application/pdf");
                 }
-                Accept::Page => "text/html, application/xhtml+xml, text/plain",
-                Accept::Robots => "text/plain, text/html;q=0.5, */*;q=0.1",
-                Accept::Feed => {
-                    "application/rss+xml, application/atom+xml, application/feed+json, \
-                     application/json, application/xml, text/xml, application/gzip, \
-                     application/x-gzip"
+                if allow_office {
+                    for kind in OFFICE_KINDS {
+                        accept.push_str(", ");
+                        accept.push_str(kind.mime());
+                    }
                 }
-            },
-        );
+                accept
+            }
+            Accept::Robots => "text/plain, text/html;q=0.5, */*;q=0.1".to_owned(),
+            Accept::Feed => "application/rss+xml, application/atom+xml, application/feed+json, \
+                 application/json, application/xml, text/xml, application/gzip, \
+                 application/x-gzip"
+                .to_owned(),
+        };
+        let mut req = self.client.get(url).header(ACCEPT, accept);
         let mut conditional = false;
         for (name, value) in [
             (IF_NONE_MATCH, &opts.validators.etag),
@@ -481,13 +500,18 @@ impl Fetcher {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
         let (content_type, charset) = parse_content_type(header);
-        let (kind, mut sniff_pdf) = classify(opts.accept, allow_pdf, &content_type)
-            .ok_or_else(|| FetchError::UnsupportedType(content_type.clone()))?;
+        // The extension of the URL asked for or of the one served (after redirects).
+        let named = [request_path.as_str(), final_url.path()]
+            .into_iter()
+            .find_map(OfficeKind::from_path);
+        let (kind, mut sniff) =
+            classify(opts.accept, allow_pdf, allow_office, named, &content_type)
+                .ok_or_else(|| FetchError::UnsupportedType(content_type.clone()))?;
 
         let content_length = resp.content_length();
         let normal = match kind {
             Kind::Html | Kind::Text => self.limits.max_bytes,
-            Kind::Pdf => PDF_MAX_BYTES,
+            Kind::Pdf | Kind::Office(_) => PDF_MAX_BYTES,
             // No Content-Length left means reqwest decoded the body (or it is chunked).
             Kind::Feed if content_length.is_none() => MAX_SITEMAP_DECOMPRESSED,
             Kind::Feed => FEED_MAX_BYTES,
@@ -515,15 +539,15 @@ impl Fetcher {
                 return Err(too_large(total as u64, total > normal));
             }
             bytes.extend_from_slice(&chunk);
-            // An octet-stream body must prove to be a PDF before we keep downloading it.
-            if sniff_pdf && bytes.len() >= PDF_MAGIC.len() {
-                if !bytes.starts_with(PDF_MAGIC) {
+            // An untyped body must prove to be what its name says before we keep downloading it.
+            if let Some(magic) = sniff.filter(|m| bytes.len() >= m.len()) {
+                if !bytes.starts_with(magic) {
                     return Err(FetchError::UnsupportedType(content_type).after_bytes(bytes.len()));
                 }
-                sniff_pdf = false;
+                sniff = None;
             }
         }
-        if sniff_pdf {
+        if sniff.is_some() {
             return Err(FetchError::UnsupportedType(content_type).after_bytes(bytes.len()));
         }
 
@@ -534,6 +558,7 @@ impl Fetcher {
             Kind::Html => Body::Html(decode(&bytes, charset.as_deref())),
             Kind::Text => Body::Text(decode(&bytes, charset.as_deref())),
             Kind::Pdf => Body::Pdf(bytes),
+            Kind::Office(kind) => Body::Office { kind, bytes },
             Kind::Feed => Body::Xml(bytes),
         };
         Ok(FetchOutcome::Fetched(RawPage {
@@ -582,18 +607,36 @@ enum Kind {
     Html,
     Text,
     Pdf,
+    Office(OfficeKind),
     Feed,
 }
 
-/// The body kind for a content type, and whether it still has to prove to be a PDF.
-fn classify(accept: Accept, allow_pdf: bool, content_type: &str) -> Option<(Kind, bool)> {
+const OFFICE_KINDS: [OfficeKind; 3] = [OfficeKind::Docx, OfficeKind::Xlsx, OfficeKind::Pptx];
+
+/// The body kind for a content type, and the magic bytes it must still start with (a type that
+/// says nothing about the file). `named` is the Office kind the URL's extension names.
+fn classify(
+    accept: Accept,
+    allow_pdf: bool,
+    allow_office: bool,
+    named: Option<OfficeKind>,
+    content_type: &str,
+) -> Option<(Kind, Option<&'static [u8]>)> {
+    if allow_office && matches!(accept, Accept::Page) {
+        let untyped = matches!(content_type, "application/octet-stream" | "application/zip");
+        if let Some(kind) = OfficeKind::from_mime(content_type).or(named.filter(|_| untyped)) {
+            return Some((Kind::Office(kind), Some(ZIP_MAGIC)));
+        }
+    }
     match (accept, content_type) {
-        (Accept::Page, "text/html" | "application/xhtml+xml") => Some((Kind::Html, false)),
-        (Accept::Page, "text/plain") => Some((Kind::Text, false)),
-        (Accept::Page, "application/pdf") if allow_pdf => Some((Kind::Pdf, false)),
-        (Accept::Page, "application/octet-stream") if allow_pdf => Some((Kind::Pdf, true)),
-        (Accept::Feed, t) if FEED_TYPES.contains(&t) => Some((Kind::Feed, false)),
-        (Accept::Robots, t) if !cannot_hold_robots_rules(t) => Some((Kind::Text, false)),
+        (Accept::Page, "text/html" | "application/xhtml+xml") => Some((Kind::Html, None)),
+        (Accept::Page, "text/plain") => Some((Kind::Text, None)),
+        (Accept::Page, "application/pdf") if allow_pdf => Some((Kind::Pdf, None)),
+        (Accept::Page, "application/octet-stream") if allow_pdf => {
+            Some((Kind::Pdf, Some(PDF_MAGIC)))
+        }
+        (Accept::Feed, t) if FEED_TYPES.contains(&t) => Some((Kind::Feed, None)),
+        (Accept::Robots, t) if !cannot_hold_robots_rules(t) => Some((Kind::Text, None)),
         _ => None,
     }
 }
@@ -822,7 +865,10 @@ mod tests {
             "application/octet-stream",
             "application/x-robots",
         ] {
-            assert!(classify(Accept::Robots, true, read).is_some(), "{read:?}");
+            assert!(
+                classify(Accept::Robots, true, false, None, read).is_some(),
+                "{read:?}"
+            );
         }
         for skip in [
             "application/json",
@@ -831,8 +877,38 @@ mod tests {
             "video/mp4",
             "application/zip",
         ] {
-            assert!(classify(Accept::Robots, true, skip).is_none(), "{skip}");
+            assert!(
+                classify(Accept::Robots, true, false, None, skip).is_none(),
+                "{skip}"
+            );
         }
+    }
+
+    #[test]
+    fn classify_office_by_type_or_extension() {
+        let docx = Some(OfficeKind::Docx);
+        let office = |named, t| classify(Accept::Page, true, true, named, t);
+        let kind = |r: Option<(Kind, Option<&'static [u8]>)>| match r {
+            Some((Kind::Office(k), Some(magic))) => Some((k, magic == ZIP_MAGIC)),
+            _ => None,
+        };
+        // Its own type needs no extension; a zip or untyped body needs one, and a zip signature.
+        assert_eq!(
+            kind(office(None, OfficeKind::Xlsx.mime())),
+            Some((OfficeKind::Xlsx, true))
+        );
+        for t in ["application/octet-stream", "application/zip"] {
+            assert_eq!(kind(office(docx, t)), Some((OfficeKind::Docx, true)));
+            assert_eq!(kind(office(None, t)), None, "{t}");
+        }
+        // Untyped without a name stays the PDF candidate; with Office off nothing changes.
+        assert!(matches!(
+            office(None, "application/octet-stream"),
+            Some((Kind::Pdf, Some(m))) if m == PDF_MAGIC
+        ));
+        assert!(classify(Accept::Page, true, false, docx, "application/zip").is_none());
+        assert!(classify(Accept::Page, true, false, None, OfficeKind::Docx.mime()).is_none());
+        assert!(classify(Accept::Feed, true, true, docx, "application/zip").is_none());
     }
 
     #[test]

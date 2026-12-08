@@ -6,7 +6,10 @@
 use serde::{Deserialize, Serialize};
 
 use quick_xml::events::Event;
+use url::Url;
 
+use crate::extract::Extracted;
+use crate::fetch::PDF_MAX_BYTES;
 use crate::pdf::MAX_PDF_TEXT_BYTES;
 
 pub mod docx;
@@ -23,6 +26,48 @@ pub enum OfficeKind {
     Docx,
     Xlsx,
     Pptx,
+}
+
+impl OfficeKind {
+    /// The media type of the file itself (not of its main part).
+    pub fn mime(self) -> &'static str {
+        match self {
+            OfficeKind::Docx => {
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            }
+            OfficeKind::Xlsx => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            OfficeKind::Pptx => {
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            }
+        }
+    }
+
+    /// How the store records documents of this kind.
+    pub fn content_kind(self) -> crate::store::ContentKind {
+        use crate::store::ContentKind;
+        match self {
+            OfficeKind::Docx => ContentKind::Docx,
+            OfficeKind::Xlsx => ContentKind::Xlsx,
+            OfficeKind::Pptx => ContentKind::Pptx,
+        }
+    }
+
+    pub fn from_mime(mime: &str) -> Option<Self> {
+        [Self::Docx, Self::Xlsx, Self::Pptx]
+            .into_iter()
+            .find(|k| k.mime() == mime)
+    }
+
+    /// The kind a URL path names by its file extension (`.docx`, `.xlsx`, `.pptx`, any case).
+    pub fn from_path(path: &str) -> Option<Self> {
+        let (_, ext) = path.rsplit_once('.')?;
+        match ext.to_ascii_lowercase().as_str() {
+            "docx" => Some(Self::Docx),
+            "xlsx" => Some(Self::Xlsx),
+            "pptx" => Some(Self::Pptx),
+            _ => None,
+        }
+    }
 }
 
 /// Messages never contain file contents (entry names are cut to 64 chars).
@@ -51,6 +96,50 @@ pub struct OfficeText {
     pub title: Option<String>,
     /// Output hit `MAX_PDF_TEXT_BYTES` or a reader cap (rows, cells, slides, sheets).
     pub truncated: bool,
+}
+
+/// Text of an Office document, plus notices for anything cut. `url` supplies the title when
+/// the document has none. Input over `PDF_MAX_BYTES` is refused before it is opened.
+pub fn extract_office(bytes: &[u8], url: &Url) -> Result<(Extracted, Vec<String>), OfficeError> {
+    extract_office_kind(bytes, url).map(|(extracted, notices, _)| (extracted, notices))
+}
+
+/// [`extract_office`] and the kind the package declares (the worker reports it).
+pub fn extract_office_kind(
+    bytes: &[u8],
+    url: &Url,
+) -> Result<(Extracted, Vec<String>, OfficeKind), OfficeError> {
+    if bytes.len() > PDF_MAX_BYTES {
+        return Err(OfficeError::TooLarge("input"));
+    }
+    let mut pkg = Package::open(bytes)?;
+    let kind = pkg.kind()?;
+    let text = match kind {
+        OfficeKind::Docx => docx::docx_to_markdown(&mut pkg),
+        OfficeKind::Xlsx => xlsx::xlsx_to_markdown(&mut pkg),
+        OfficeKind::Pptx => pptx::pptx_to_markdown(&mut pkg),
+    }?;
+    let title = text.title.unwrap_or_else(|| {
+        url.path_segments()
+            .and_then(|mut s| s.next_back())
+            .filter(|s| !s.is_empty())
+            .or(url.host_str())
+            .unwrap_or("document")
+            .chars()
+            .take(200)
+            .collect()
+    });
+    let notices = if text.truncated {
+        vec!["document text truncated (2 MiB, row or cell limit)".to_owned()]
+    } else {
+        Vec::new()
+    };
+    let extracted = Extracted {
+        title,
+        text: text.markdown.clone(),
+        markdown: text.markdown,
+    };
+    Ok((extracted, notices, kind))
 }
 
 /// Output blocks joined by a blank line, cut at `MAX_PDF_TEXT_BYTES` on a char boundary.

@@ -102,7 +102,14 @@ str_enum! {
 
 str_enum! {
     /// How the stored content was fetched and parsed.
-    ContentKind { Html => "html", Pdf => "pdf", Text => "text" }
+    ContentKind {
+        Html => "html",
+        Pdf => "pdf",
+        Text => "text",
+        Docx => "docx",
+        Xlsx => "xlsx",
+        Pptx => "pptx",
+    }
 }
 
 str_enum! {

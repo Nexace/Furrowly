@@ -15,6 +15,7 @@ use crate::engine::{
 };
 use crate::extract::{Shape, ShapeError, shaped_extract};
 use crate::fetch::{Body, Validators};
+use crate::office::OfficeKind;
 use crate::store::{ContentKind, DocSource};
 use crate::urlnorm::{Url, canonicalize};
 
@@ -288,6 +289,7 @@ impl Engine {
                 _ => None,
             };
             let parsed = self.parse(raw, &final_url).await?;
+            notices.extend(parsed.notices.iter().cloned());
             let thin =
                 is_html && parsed.extracted.text.chars().count() < AUTO_RENDER_MIN_TEXT_CHARS;
             let mut page = Page {
@@ -433,6 +435,9 @@ impl Engine {
                 ContentKind::Html => "text/html",
                 ContentKind::Pdf => "application/pdf",
                 ContentKind::Text => "text/plain",
+                ContentKind::Docx => OfficeKind::Docx.mime(),
+                ContentKind::Xlsx => OfficeKind::Xlsx.mime(),
+                ContentKind::Pptx => OfficeKind::Pptx.mime(),
             }
             .to_owned(),
             title: doc.title,

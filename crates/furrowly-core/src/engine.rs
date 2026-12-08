@@ -269,11 +269,11 @@ pub struct FetchOutput {
 /// Everything `Engine::open_with_options` can inject (tests, the CLI and the MCP server).
 pub struct EngineOptions {
     pub limits: FetchLimits,
-    /// Where untrusted HTML and PDF bytes are parsed.
+    /// Where untrusted HTML, PDF and Office bytes are parsed.
     pub isolation: Isolation,
     pub power: Arc<dyn PowerProbe>,
     pub clock: Arc<dyn Clock>,
-    /// Test-only: parse PDFs in this process when the pool is not isolated. PDF parsers can
+    /// Test-only: parse PDF and Office files in this process when the pool is not isolated. PDF parsers can
     /// overflow the stack on hostile input, so production leaves this off.
     pub allow_in_process_pdf: bool,
     /// Test-only: addresses the browser's egress proxy may reach beyond the public internet.
@@ -1667,7 +1667,7 @@ impl Engine {
         }
     }
 
-    /// Downloads `url` (HTML, text or PDF) with the guarded fetcher.
+    /// Downloads `url` (HTML, text, PDF or Office) with the guarded fetcher.
     pub(crate) async fn fetch_raw(&self, url: &Url) -> Result<(Url, RawPage), EngineError> {
         let outcome = self
             .fetcher
@@ -1688,7 +1688,7 @@ impl Engine {
         }
     }
 
-    /// Parses fetched bytes through the worker pool. PDFs are never parsed in this process.
+    /// Parses fetched bytes through the worker pool. PDF and Office files are never parsed in this process.
     pub(crate) async fn parse(&self, page: RawPage, base: &Url) -> Result<Parsed, EngineError> {
         let RawPage {
             body, validators, ..
@@ -1716,6 +1716,15 @@ impl Engine {
                 bytes,
                 base: base.clone(),
             },
+            Body::Office { .. } if !self.workers.is_isolated() && !self.allow_in_process_pdf => {
+                return Err(EngineError::Unsupported(
+                    "Office files need isolated workers (resources.isolate_workers)".to_owned(),
+                ));
+            }
+            Body::Office { bytes, .. } => Job::ExtractOffice {
+                bytes,
+                base: base.clone(),
+            },
             Body::Text(text) => {
                 return Ok(Parsed {
                     extracted: Extracted {
@@ -1729,10 +1738,12 @@ impl Engine {
                     published_at: None,
                     links: Vec::new(),
                     description: None,
+                    notices: Vec::new(),
                 });
             }
             Body::Xml(_) => return Err(FetchError::UnsupportedType("xml".to_owned()).into()),
         };
+        let mut notices = Vec::new();
         let (extracted, kind, signals) = match self.workers.run(job).await? {
             JobOutput::Html { extracted, signals } => (extracted, ContentKind::Html, signals),
             JobOutput::Pdf { extracted } => (
@@ -1740,6 +1751,18 @@ impl Engine {
                 ContentKind::Pdf,
                 crate::extract::PageSignals::default(),
             ),
+            JobOutput::Office {
+                extracted,
+                kind,
+                notices: found,
+            } => {
+                notices = found;
+                (
+                    extracted,
+                    kind.content_kind(),
+                    crate::extract::PageSignals::default(),
+                )
+            }
         };
         Ok(Parsed {
             extracted,
@@ -1749,6 +1772,7 @@ impl Engine {
             published_at: signals.published_at,
             links: signals.links,
             description: signals.description,
+            notices,
         })
     }
 
@@ -1870,6 +1894,8 @@ pub(crate) struct Parsed {
     pub(crate) published_at: Option<i64>,
     pub(crate) links: Vec<Url>,
     pub(crate) description: Option<String>,
+    /// What the parser cut (Office files); the scrape result passes them on.
+    pub(crate) notices: Vec<String>,
 }
 
 /// Runs bounded CPU work on a blocking thread; a panic becomes an error, not a crash.

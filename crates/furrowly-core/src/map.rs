@@ -384,7 +384,9 @@ impl Engine {
                     .filter_map(|l| canonicalize(l.as_str()).ok())
                     .collect(),
             }),
-            Ok(JobOutput::Pdf { .. }) => Err("unexpected PDF result".into()),
+            Ok(JobOutput::Pdf { .. } | JobOutput::Office { .. }) => {
+                Err("unexpected document result".into())
+            }
             Err(_) => Err("could not parse the page".into()),
         }
     }
