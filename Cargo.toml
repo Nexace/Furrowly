@@ -9,6 +9,7 @@ members = [
     "crates/furrowly-testkit",
     "crates/furrowly-eval",
     "crates/furrowly-rerank",
+    "crates/furrowly-vecdot",
 ]
 
 [workspace.package]
@@ -32,3 +33,9 @@ strip = true
 # benchmark is unchanged (median ratio 0.995 with SQLite at "s" versus "z").
 [profile.release.package."*"]
 opt-level = "z"
+
+# The vector-scan kernel (furrowly-vecdot). Measured (see benches/vector_scan.rs): with the
+# release profile's fat LTO the final crate's opt-level "s" decides the vectorization, so this
+# override alone did NOT speed the scan up; only `furrowly-core` at level 3 did (+2.3 MB binary).
+[profile.release.package.furrowly-vecdot]
+opt-level = 3

@@ -1,0 +1,10 @@
+[package]
+name = "furrowly-vecdot"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+# No dependencies: this crate exists so the scan kernel can be built at `opt-level = 3` (see the
+# root Cargo.toml) without growing the rest of the workspace, which is size-optimised.
+[dependencies]

@@ -15,10 +15,23 @@
 //! | 5 | 30000 x 10 | f32 norm, 3 | 96 / 130 | 62 / 63 | 30 / 38 | 48 / 54 | 18 / 25 |
 //! | 6 | 30000 x 10 | f32 norm, "s" (committed) | 310 / 580 | 161 / 143 | 115 / 142 | 39 / 44 | 16 / 18 |
 //!
-//! Finding: the workspace `opt-level = "s"` leaves the scoring loop about 4x slower than at
-//! opt-level 3 (standalone kernel: 103 ms vs 25 ms per 300k vectors); no safe source rewrite
-//! closed that gap. Row streaming is the second cost; `mmap_size` roughly halves it but is not
-//! enabled (another process truncating the file while mapped can SIGBUS).
+//! | 7 | 30000 x 10 | kernel-only crate `furrowly-vecdot` at 3, core "s" (load 8.9) | 140 / 221 | 195 / 148 | 101 / 106 | 58 / 60 | 21 / 23 |
+//! | 8 | 30000 x 10 | scan loop + kernel in `furrowly-vecdot` at 3, core "s" (load 25-33) | 138 / 141 | 152 / 135 | 97 / 121 | 39 / 58 | 16 / 17 |
+//! | 9 | 30000 x 10 | as 8 plus furrowly-core at 3 (load 5.7) | 65 / 70 | 65 / 65 | 22 / 22 | 44 / 46 | 17 / 18 |
+//! | 10 | 30000 x 10 | as 8 (committed; load 7.6) | 145 / 218 | 154 / 132 | 92 / 123 | 43 / 59 | 18 / 26 |
+//! | 11 | 300000 x 1 | as 8 (committed; load 5.8) | 170 / 251 | 251 / 320 | 140 / 152 | 121 / 280 | 86 / 229 |
+//!
+//! Release `furrowly` size: 16,069,712 B before; 16,086,256 B with the kernel-only crate (+16.5 KB);
+//! 18,369,808 B with furrowly-core at opt-level 3 (+2.30 MB).
+//!
+//! Finding: with the release profile's fat LTO, the final crate's opt-level ("s") decides how the
+//! merged module is vectorized, so a speed-optimised leaf crate does not help (rows 7, 8, 10, 11
+//! vs 9; a standalone rustc harness reproduces it: leaf at 3, binary at "s" or "2" with LTO is 92
+//! ms per 300k vectors, binary at 3 is 22 ms). Only furrowly-core at level 3 (row 9) made the scan
+//! fast, at +2.3 MB. The scoring loop at "s" costs ~4x the speed-optimised build (standalone
+//! kernel: 103 ms vs 25 ms per 300k vectors); no safe source rewrite closed that gap. Row
+//! streaming is the second cost; `mmap_size` roughly halves it but is not enabled (another
+//! process truncating the file while mapped can SIGBUS).
 //!
 //! Plain `main` (no Criterion): it prints p50/p95 of the warm per-query scan time. The data is
 //! synthetic and seeded, so every run scans the same vectors.

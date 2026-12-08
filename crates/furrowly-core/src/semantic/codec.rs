@@ -61,45 +61,10 @@ pub fn unit_query(query: &[f32]) -> Option<Vec<f32>> {
     (norm > 0.0 && norm.is_finite()).then(|| query.iter().map(|x| x / norm).collect())
 }
 
-/// Cosine of one record's int8 payload against a unit query; 0 for an all-zero vector.
-fn cosine(q: &[u8], unit: &[f32]) -> f32 {
-    const LANES: usize = 16;
-    let mut dot = [0.0_f32; LANES];
-    let mut sq = [0.0_f32; LANES];
-    // Fixed-size chunks with independent accumulators let the compiler vectorize this. The int8
-    // values go through f32 once: squares stay exact (127^2 * 384 < 2^24), and the f32-only loop
-    // vectorizes best under the workspace's `opt-level = "s"`.
-    for (qc, xc) in q
-        .as_chunks::<LANES>()
-        .0
-        .iter()
-        .zip(unit.as_chunks::<LANES>().0)
-    {
-        for i in 0..LANES {
-            let v = f32::from(qc[i] as i8);
-            dot[i] += v * xc[i];
-            sq[i] += v * v;
-        }
-    }
-    let norm = sq.iter().sum::<f32>();
-    if norm == 0.0 {
-        0.0
-    } else {
-        dot.iter().sum::<f32>() / norm.sqrt()
-    }
-}
-
 /// Best cosine and its index over a packed blob, against an already normalized query.
 fn best_of(packed: &[u8], unit: &[f32]) -> Option<(usize, f32)> {
-    vector_count(packed).filter(|n| *n > 0)?;
-    let mut best = (0, f32::NEG_INFINITY);
-    for (i, rec) in packed.as_chunks::<BYTES_PER_VECTOR>().0.iter().enumerate() {
-        let s = cosine(&rec[4..], unit);
-        if s > best.1 {
-            best = (i, s);
-        }
-    }
-    Some(best)
+    vector_count(packed)?;
+    furrowly_vecdot::best_record(packed, 4, unit)
 }
 
 /// Best passage index and cosine for `query`; `None` for a malformed or empty blob or query.
