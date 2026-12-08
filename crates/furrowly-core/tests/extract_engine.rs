@@ -84,6 +84,7 @@ fn request(url: String, schema: Option<Value>) -> ExtractRequest {
         include_subdomains: false,
         use_sitemap: true,
         index: true,
+        use_llm: true,
     }
 }
 
