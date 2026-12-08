@@ -100,7 +100,7 @@ impl Github {
             value.set_sensitive(true);
             rb = rb.header(AUTHORIZATION, value);
         }
-        let _permit = self.gate.acquire().await?;
+        let _permit = self.gate.acquire_within(super::MAX_GATE_WAIT).await?;
         let results = note_limit(&self.gate, fetch(rb, limit).await)?;
         Ok(ProviderSearch {
             results,

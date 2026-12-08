@@ -75,7 +75,7 @@ impl Hackernews {
                 pairs.append_pair("numericFilters", numeric);
             }
         }
-        let _permit = self.gate.acquire().await?;
+        let _permit = self.gate.acquire_within(super::MAX_GATE_WAIT).await?;
         let results = note_limit(&self.gate, self.fetch(url, limit).await)?;
         Ok(ProviderSearch {
             results,

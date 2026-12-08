@@ -88,12 +88,40 @@ impl RateGate {
     /// The count lands on the day the request actually starts, after any sleep.
     pub async fn acquire(&self) -> Result<GatePermit<'_>, ProviderError> {
         let slot = self.slot.lock().await;
+        self.start(slot, None).await
+    }
+
+    /// Like [`RateGate::acquire`], but never waits longer than `max` in all: a longer wait
+    /// (a busy slot, an interval or a back-off that far away) is `RateLimited` at once, so a
+    /// search is never held up by a slow source.
+    pub async fn acquire_within(&self, max: Duration) -> Result<GatePermit<'_>, ProviderError> {
+        let slot = tokio::time::timeout(max, self.slot.lock())
+            .await
+            .map_err(|_| ProviderError::RateLimited { retry_after: max })?;
+        self.start(slot, Some(max)).await
+    }
+
+    async fn start<'a>(
+        &'a self,
+        slot: tokio::sync::MutexGuard<'a, ()>,
+        max: Option<Duration>,
+    ) -> Result<GatePermit<'a>, ProviderError> {
         self.check_day(&mut self.state())?;
         // `back_off` can move the start while we sleep, so re-read until it has passed.
         loop {
             let next = self.state().next_start;
             match next {
-                Some(at) if at > Instant::now() => tokio::time::sleep_until(at).await,
+                Some(at) if at > Instant::now() => {
+                    let wait = at - Instant::now();
+                    if max.is_some_and(|max| wait > max) {
+                        return Err(ProviderError::RateLimited {
+                            retry_after: Duration::from_secs(
+                                wait.as_secs() + u64::from(wait.subsec_nanos() > 0),
+                            ),
+                        });
+                    }
+                    tokio::time::sleep_until(at).await;
+                }
                 _ => break,
             }
         }
@@ -143,6 +171,33 @@ mod tests {
             }
             other => panic!("expected RateLimited, got {:?}", other.map(|_| ())),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn acquire_within_refuses_long_waits_at_once() {
+        let gate = RateGate::new(Duration::from_secs(1), None);
+        gate.back_off(Duration::from_secs(30));
+        let start = Instant::now();
+        match gate.acquire_within(Duration::from_secs(2)).await {
+            Err(ProviderError::RateLimited { retry_after }) => {
+                assert_eq!(retry_after, Duration::from_secs(30));
+            }
+            other => panic!("expected RateLimited, got {:?}", other.map(|_| ())),
+        }
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        // A short wait is still served, and a busy slot gives up after `max`.
+        let gate = RateGate::new(Duration::from_secs(1), None);
+        let held = gate.acquire_within(Duration::from_secs(2)).await.unwrap();
+        let start = Instant::now();
+        assert!(matches!(
+            gate.acquire_within(Duration::from_secs(2)).await,
+            Err(ProviderError::RateLimited { .. })
+        ));
+        assert_eq!(start.elapsed(), Duration::from_secs(2));
+        drop(held);
+        let permit = gate.acquire_within(Duration::from_secs(2)).await.unwrap();
+        assert_eq!(start.elapsed(), Duration::from_secs(2));
+        drop(permit);
     }
 
     #[tokio::test(start_paused = true)]

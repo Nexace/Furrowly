@@ -21,11 +21,14 @@ use serde::{Deserialize, Serialize};
 pub use gate::{GatePermit, RateGate};
 
 use super::{ProviderError, ProviderSearch, WebResult, web_result};
+use crate::config::SpecialistsConfig;
 use crate::fetch::parse_retry_after;
 use crate::filters::{Category, SearchFilters};
 use crate::research::sanitize;
 use crate::urlnorm;
 
+/// The longest a search waits for a specialist's gate; a longer wait is `RateLimited`.
+pub(crate) const MAX_GATE_WAIT: Duration = Duration::from_secs(2);
 /// Largest response any adapter reads.
 pub(crate) const MAX_BODY: usize = 2 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -37,7 +40,7 @@ pub(crate) const MAX_QUERY_CHARS: usize = 256;
 pub(crate) const TITLE_MAX: usize = 300;
 pub(crate) const SNIPPET_MAX: usize = 500;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum SourceName {
     Arxiv,
@@ -315,6 +318,98 @@ pub fn interleave(lists: Vec<Vec<WebResult>>, limit: usize) -> Vec<WebResult> {
         if !any {
             break;
         }
+    }
+    out
+}
+
+/// One configured specialist source. Built once per engine, so each adapter's rate gate
+/// holds across calls.
+pub enum Specialist {
+    Arxiv(arxiv::Arxiv),
+    Openalex(openalex::Openalex),
+    Github(github::Github),
+    Hackernews(hackernews::Hackernews),
+    Wikipedia(wikipedia::Wikipedia),
+    Stackexchange(stackexchange::Stackexchange),
+}
+
+impl Specialist {
+    pub fn name(&self) -> SourceName {
+        match self {
+            Specialist::Arxiv(_) => SourceName::Arxiv,
+            Specialist::Openalex(_) => SourceName::Openalex,
+            Specialist::Github(_) => SourceName::Github,
+            Specialist::Hackernews(_) => SourceName::Hackernews,
+            Specialist::Wikipedia(_) => SourceName::Wikipedia,
+            Specialist::Stackexchange(_) => SourceName::Stackexchange,
+        }
+    }
+
+    pub async fn search_with(
+        &self,
+        query: &str,
+        limit: usize,
+        f: &SearchFilters,
+    ) -> Result<ProviderSearch, ProviderError> {
+        match self {
+            Specialist::Arxiv(s) => s.search_with(query, limit, f).await,
+            Specialist::Openalex(s) => s.search_with(query, limit, f).await,
+            Specialist::Github(s) => s.search_with(query, limit, f).await,
+            Specialist::Hackernews(s) => s.search_with(query, limit, f).await,
+            Specialist::Wikipedia(s) => s.search_with(query, limit, f).await,
+            Specialist::Stackexchange(s) => s.search_with(query, limit, f).await,
+        }
+    }
+}
+
+/// The sources `[specialists]` leaves on (none when `enabled = false`), each on its own gate.
+/// `[specialists].bases` overrides an endpoint; the keys come from the secrets file and
+/// `specialists.stackexchange_key` and appear in no log or notice.
+pub fn build(
+    cfg: &SpecialistsConfig,
+    github_token: Option<String>,
+    openalex_key: Option<String>,
+) -> Vec<Specialist> {
+    if !cfg.enabled {
+        return Vec::new();
+    }
+    let client = specialist_client();
+    let base = |name: SourceName, default: &str| {
+        cfg.bases
+            .get(name.as_str())
+            .map_or_else(|| default.to_owned(), Clone::clone)
+    };
+    let mut out = Vec::new();
+    if cfg.arxiv {
+        let b = base(SourceName::Arxiv, arxiv::DEFAULT_BASE);
+        out.push(Specialist::Arxiv(arxiv::Arxiv::new(client.clone(), b)));
+    }
+    if cfg.openalex {
+        let b = base(SourceName::Openalex, openalex::DEFAULT_BASE);
+        let s = openalex::Openalex::new(client.clone(), b, openalex_key);
+        out.push(Specialist::Openalex(s));
+    }
+    if cfg.github {
+        let b = base(SourceName::Github, github::DEFAULT_BASE);
+        let s = github::Github::new(client.clone(), b, github_token);
+        out.push(Specialist::Github(s));
+    }
+    if cfg.hackernews {
+        let b = base(SourceName::Hackernews, hackernews::DEFAULT_BASE);
+        out.push(Specialist::Hackernews(hackernews::Hackernews::new(
+            client.clone(),
+            b,
+        )));
+    }
+    if cfg.wikipedia {
+        let b = base(SourceName::Wikipedia, wikipedia::DEFAULT_BASE);
+        let s = wikipedia::Wikipedia::new(client.clone(), b, cfg.contact.clone());
+        out.push(Specialist::Wikipedia(s));
+    }
+    if cfg.stackexchange {
+        let b = base(SourceName::Stackexchange, stackexchange::DEFAULT_BASE);
+        let s = stackexchange::Stackexchange::new(client, b, cfg.stackexchange_key.clone());
+        out.push(Specialist::Stackexchange(s));
     }
     out
 }

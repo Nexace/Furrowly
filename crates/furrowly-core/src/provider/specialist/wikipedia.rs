@@ -115,7 +115,7 @@ impl Wikipedia {
             .append_pair("format", "json")
             .append_pair("utf8", "1")
             .append_pair("maxlag", "5");
-        let _permit = self.gate.acquire().await?;
+        let _permit = self.gate.acquire_within(super::MAX_GATE_WAIT).await?;
         let results = note_limit(&self.gate, self.fetch(url, agent, &lang, limit).await)?;
         Ok(ProviderSearch {
             results,
@@ -341,6 +341,8 @@ mod tests {
             w.search_with("default", 5, &f).await,
             Err(ProviderError::RateLimited { retry_after }) if retry_after == Duration::from_secs(5)
         ));
+        // The first limit parked `w`'s gate; a fresh adapter shows the header's value.
+        let w = wiki(&server, Some("c"));
         assert!(matches!(
             w.search_with("header", 5, &f).await,
             Err(ProviderError::RateLimited { retry_after }) if retry_after == Duration::from_secs(9)
