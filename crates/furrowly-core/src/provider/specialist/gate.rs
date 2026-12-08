@@ -1,7 +1,7 @@
 //! Per-source request spacing: one request in flight, a minimum gap between request
 //! starts, and an optional daily cap (UTC day, kept in memory).
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::time::Instant;
@@ -21,6 +21,8 @@ pub struct RateGate {
     daily_cap: Option<u32>,
     slot: tokio::sync::Mutex<()>,
     state: Mutex<State>,
+    /// Unix seconds; injectable so tests can cross midnight.
+    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
 /// Held while one request is in flight; dropping it lets the next caller wait out the interval.
@@ -41,7 +43,16 @@ fn secs_to_midnight(unix: u64) -> u64 {
 
 impl RateGate {
     pub fn new(min_interval: Duration, daily_cap: Option<u32>) -> RateGate {
+        Self::with_clock(min_interval, daily_cap, Arc::new(unix_now))
+    }
+
+    pub(crate) fn with_clock(
+        min_interval: Duration,
+        daily_cap: Option<u32>,
+        clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    ) -> RateGate {
         RateGate {
+            clock,
             min_interval,
             daily_cap,
             slot: tokio::sync::Mutex::new(()),
@@ -57,23 +68,27 @@ impl RateGate {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Rolls the day counter over and fails when the daily cap is used up.
+    fn check_day(&self, state: &mut State) -> Result<(), ProviderError> {
+        let now = (self.clock)();
+        let day = now / DAY_SECS;
+        if state.day != day {
+            state.day = day;
+            state.used = 0;
+        }
+        if self.daily_cap.is_some_and(|cap| state.used >= cap) {
+            return Err(ProviderError::RateLimited {
+                retry_after: Duration::from_secs(secs_to_midnight(now)),
+            });
+        }
+        Ok(())
+    }
+
     /// Waits for the slot and the interval, then counts one request against the daily cap.
+    /// The count lands on the day the request actually starts, after any sleep.
     pub async fn acquire(&self) -> Result<GatePermit<'_>, ProviderError> {
         let slot = self.slot.lock().await;
-        let now_unix = unix_now();
-        {
-            let mut state = self.state();
-            let day = now_unix / DAY_SECS;
-            if state.day != day {
-                state.day = day;
-                state.used = 0;
-            }
-            if self.daily_cap.is_some_and(|cap| state.used >= cap) {
-                return Err(ProviderError::RateLimited {
-                    retry_after: Duration::from_secs(secs_to_midnight(now_unix)),
-                });
-            }
-        }
+        self.check_day(&mut self.state())?;
         // `back_off` can move the start while we sleep, so re-read until it has passed.
         loop {
             let next = self.state().next_start;
@@ -83,6 +98,7 @@ impl RateGate {
             }
         }
         let mut state = self.state();
+        self.check_day(&mut state)?;
         state.next_start = Some(Instant::now() + self.min_interval);
         state.used = state.used.saturating_add(1);
         drop(state);
@@ -148,5 +164,68 @@ mod tests {
         assert_eq!(secs_to_midnight(0), DAY_SECS);
         assert_eq!(secs_to_midnight(DAY_SECS - 5), 5);
         assert_eq!(secs_to_midnight(DAY_SECS * 3 + 86_399), 1);
+    }
+
+    fn day_used(gate: &RateGate) -> (u64, u32) {
+        let state = gate.state();
+        (state.day, state.used)
+    }
+
+    fn clock_from(start: Instant, base: u64) -> Arc<dyn Fn() -> u64 + Send + Sync> {
+        Arc::new(move || base + start.elapsed().as_secs())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropped_acquire_mid_sleep_costs_nothing() {
+        let gate = RateGate::new(Duration::from_secs(3), Some(2));
+        let start = Instant::now();
+        drop(gate.acquire().await.unwrap());
+        // Gives up after 1 s of the 3 s wait; the slot must come back and nothing is counted.
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), gate.acquire())
+                .await
+                .is_err()
+        );
+        drop(gate.acquire().await.unwrap());
+        assert_eq!(start.elapsed().as_secs(), 3);
+        assert!(matches!(
+            gate.acquire().await,
+            Err(ProviderError::RateLimited { .. })
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn day_rollover_resets_the_cap() {
+        let now = Arc::new(std::sync::atomic::AtomicU64::new(DAY_SECS - 1));
+        let clock = {
+            let now = Arc::clone(&now);
+            Arc::new(move || now.load(std::sync::atomic::Ordering::SeqCst))
+        };
+        let gate = RateGate::with_clock(Duration::from_secs(1), Some(1), clock);
+        drop(gate.acquire().await.unwrap());
+        match gate.acquire().await {
+            Err(ProviderError::RateLimited { retry_after }) => {
+                assert_eq!(retry_after, Duration::from_secs(1));
+            }
+            other => panic!("expected RateLimited, got {:?}", other.map(|_| ())),
+        }
+        now.store(DAY_SECS, std::sync::atomic::Ordering::SeqCst);
+        drop(gate.acquire().await.unwrap());
+        assert_eq!(gate.state().day, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn request_after_a_sleep_counts_on_the_new_day() {
+        let start = Instant::now();
+        let gate = RateGate::with_clock(
+            Duration::from_secs(10),
+            Some(2),
+            clock_from(start, DAY_SECS - 5),
+        );
+        drop(gate.acquire().await.unwrap());
+        assert_eq!(day_used(&gate), (0, 1));
+        // The 10 s wait crosses midnight: this request belongs to day 1.
+        drop(gate.acquire().await.unwrap());
+        assert_eq!(day_used(&gate), (1, 1));
     }
 }

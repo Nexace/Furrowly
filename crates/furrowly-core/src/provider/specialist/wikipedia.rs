@@ -12,13 +12,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use reqwest::header::{ACCEPT, HeaderMap, HeaderValue, RETRY_AFTER, USER_AGENT};
+use reqwest::header::{ACCEPT, HeaderValue, USER_AGENT};
 use serde::Deserialize;
 use url::Url;
 
 use super::{
-    MAX_BODY, RateGate, clamp_limit, get_capped_raw, make_result, parse_json, status_error,
-    strip_html,
+    MAX_BODY, RateGate, clamp_limit, empty_search, get_capped_raw, make_result, note_limit,
+    parse_json, prepare_query, retry_delay, status_error, strip_html,
 };
 use crate::filters::{FilterKind, SearchFilters};
 use crate::provider::{ProviderError, ProviderSearch, WebResult};
@@ -70,9 +70,7 @@ impl Wikipedia {
         Wikipedia {
             client,
             base: base.into(),
-            contact: contact
-                .map(|c| c.trim().to_owned())
-                .filter(|c| !c.is_empty()),
+            contact: contact.map(|c| ascii_contact(&c)).filter(|c| !c.is_empty()),
             gate: Arc::new(RateGate::new(MIN_INTERVAL, None)),
         }
     }
@@ -89,6 +87,9 @@ impl Wikipedia {
                 unapplied: Vec::new(),
                 notes: vec![NOTE_NO_CONTACT.to_owned()],
             });
+        };
+        let Some(query) = prepare_query(query) else {
+            return Ok(empty_search());
         };
         let limit = clamp_limit(limit);
         let (lang, mut unapplied) = pick_language(f);
@@ -109,12 +110,27 @@ impl Wikipedia {
         url.query_pairs_mut()
             .append_pair("action", "query")
             .append_pair("list", "search")
-            .append_pair("srsearch", query)
+            .append_pair("srsearch", &query)
             .append_pair("srlimit", &limit.to_string())
             .append_pair("format", "json")
             .append_pair("utf8", "1")
             .append_pair("maxlag", "5");
         let _permit = self.gate.acquire().await?;
+        let results = note_limit(&self.gate, self.fetch(url, agent, &lang, limit).await)?;
+        Ok(ProviderSearch {
+            results,
+            unapplied,
+            notes: Vec::new(),
+        })
+    }
+
+    async fn fetch(
+        &self,
+        url: Url,
+        agent: HeaderValue,
+        lang: &str,
+        limit: usize,
+    ) -> Result<Vec<WebResult>, ProviderError> {
         let rb = self
             .client
             .get(url)
@@ -128,7 +144,7 @@ impl Wikipedia {
             .and_then(|e| e.code.as_deref());
         if code == Some("maxlag") {
             return Err(ProviderError::RateLimited {
-                retry_after: maxlag_retry(&headers),
+                retry_after: retry_delay(&headers, MAXLAG_RETRY),
             });
         }
         status_error(status, &headers)?;
@@ -136,38 +152,37 @@ impl Wikipedia {
             Some(parsed) if parsed.error.is_none() => parsed,
             _ => return Err(ProviderError::Parse("unexpected API response".to_owned())),
         };
-        let results = parsed
+        Ok(parsed
             .query
             .map(|q| q.search)
             .unwrap_or_default()
             .into_iter()
-            .filter_map(|hit| map_hit(hit, &lang))
+            .filter_map(|hit| map_hit(hit, lang))
             .take(limit)
-            .collect();
-        Ok(ProviderSearch {
-            results,
-            unapplied,
-            notes: Vec::new(),
-        })
+            .collect())
     }
 }
 
-fn maxlag_retry(headers: &HeaderMap) -> Duration {
-    headers
-        .get(RETRY_AFTER)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .map_or(MAXLAG_RETRY, Duration::from_secs)
+/// The contact as it may appear in a header: printable ASCII only, no parentheses (they
+/// delimit it in the User-Agent), trimmed. Empty means "not set".
+fn ascii_contact(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| (c.is_ascii_graphic() || *c == ' ') && !matches!(c, '(' | ')'))
+        .collect::<String>()
+        .trim()
+        .to_owned()
 }
 
-/// `^[a-z]{2,3}(-[a-z]+)?$`; anything else is English plus an unapplied Language filter.
+/// `^[a-z]{2,3}(-[a-z]{1,8})?$`; anything else is English plus an unapplied Language filter.
 fn valid_language(code: &str) -> bool {
     let (head, tail) = match code.split_once('-') {
         Some((head, tail)) => (head, Some(tail)),
         None => (code, None),
     };
-    let lower = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase());
-    (2..=3).contains(&head.len()) && lower(head) && tail.is_none_or(lower)
+    let lower = |s: &str, max: usize| {
+        (1..=max).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase())
+    };
+    lower(head, 3) && head.len() >= 2 && tail.is_none_or(|t| lower(t, 8))
 }
 
 fn pick_language(f: &SearchFilters) -> (String, Vec<FilterKind>) {
@@ -349,5 +364,76 @@ mod tests {
             found.results[1].url.as_str(),
             "https://en.wikipedia.org/wiki/C_&_Rust_interop%2FFFI"
         );
+    }
+
+    #[tokio::test]
+    async fn hostile_query_stays_in_one_param_and_limit_clamps() {
+        use super::super::test_util::{HOSTILE, names, pairs, value};
+        let server = serve().await;
+        let f = SearchFilters::default();
+        wiki(&server, Some("c"))
+            .search_with(HOSTILE, 999, &f)
+            .await
+            .unwrap();
+        wiki(&server, Some("c"))
+            .search_with("x", 0, &f)
+            .await
+            .unwrap();
+        wiki(&server, Some("c"))
+            .search_with("  ", 5, &f)
+            .await
+            .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        let first = pairs(&requests[0]);
+        assert_eq!(
+            names(&first),
+            [
+                "action", "list", "srsearch", "srlimit", "format", "utf8", "maxlag"
+            ]
+        );
+        assert_eq!(value(&first, "srsearch"), HOSTILE);
+        assert_eq!(value(&first, "srlimit"), "50");
+        assert_eq!(value(&pairs(&requests[1]), "srlimit"), "1");
+    }
+
+    #[test]
+    fn language_tail_is_one_to_eight_letters() {
+        for (code, ok) in [
+            ("zh-yue", true),
+            ("en-simple", true),
+            ("en-abcdefgh", true),
+            ("en-abcdefghi", false),
+            ("en-a-b", false),
+            ("en-1", false),
+            ("a-bc", false),
+            ("abcd", false),
+        ] {
+            assert_eq!(valid_language(code), ok, "{code}");
+        }
+    }
+
+    #[tokio::test]
+    async fn non_ascii_contact_is_stripped_or_disables() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(header("user-agent", "Furrowly/0.1 (m@example.com) bot"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(BODY, "application/json"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let f = SearchFilters::default();
+        wiki(&server, Some("mé\n@exa(mple).com ü"))
+            .search_with("rust", 5, &f)
+            .await
+            .unwrap();
+        server.verify().await;
+        let found = wiki(&server, Some("éü\u{200b}"))
+            .search_with("rust", 5, &f)
+            .await
+            .unwrap();
+        assert!(found.results.is_empty());
+        assert_eq!(found.notes, [NOTE_NO_CONTACT]);
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 }

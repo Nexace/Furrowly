@@ -10,7 +10,10 @@ use std::time::Duration;
 use chrono::NaiveDate;
 use reqwest::header::{ACCEPT, HeaderValue};
 
-use super::{MAX_BODY, RateGate, clamp_limit, clean_text, date_window, get_capped, make_result};
+use super::{
+    MAX_BODY, RateGate, clamp_limit, clean_text, date_window, empty_search, get_capped,
+    make_result, note_limit, prepare_query,
+};
 use crate::filters::{FilterKind, SearchFilters};
 use crate::provider::{ProviderError, ProviderSearch, WebResult, endpoint, today};
 
@@ -39,8 +42,11 @@ impl Arxiv {
         limit: usize,
         f: &SearchFilters,
     ) -> Result<ProviderSearch, ProviderError> {
+        let Some(query) = prepare_query(query) else {
+            return Ok(empty_search());
+        };
         let limit = clamp_limit(limit);
-        let (search_query, unapplied) = build_query(query, f, today());
+        let (search_query, unapplied) = build_query(&query, f, today());
         let Some(search_query) = search_query else {
             return Ok(ProviderSearch {
                 results: Vec::new(),
@@ -55,17 +61,21 @@ impl Arxiv {
             .append_pair("max_results", &limit.to_string())
             .append_pair("sortBy", "relevance");
         let _permit = self.gate.acquire().await?;
-        let rb = self
-            .client
-            .get(url)
-            .header(ACCEPT, HeaderValue::from_static("application/atom+xml"));
-        let (_, _, body) = get_capped(rb, MAX_BODY).await?;
-        let results = parse_atom(&body, limit)?;
+        let results = note_limit(&self.gate, self.fetch(url, limit).await)?;
         Ok(ProviderSearch {
             results,
             unapplied,
             notes: Vec::new(),
         })
+    }
+
+    async fn fetch(&self, url: url::Url, limit: usize) -> Result<Vec<WebResult>, ProviderError> {
+        let rb = self
+            .client
+            .get(url)
+            .header(ACCEPT, HeaderValue::from_static("application/atom+xml"));
+        let (_, _, body) = get_capped(rb, MAX_BODY).await?;
+        parse_atom(&body, limit)
     }
 }
 
@@ -82,8 +92,11 @@ fn build_query(
     if f.country.is_some() {
         unapplied.push(FilterKind::Country);
     }
+    // Quotes, parentheses and colons would let a term inject fields or grouping.
     let terms: Vec<String> = query
         .split_whitespace()
+        .map(|term| term.replace(['"', '(', ')', ':'], ""))
+        .filter(|term| !term.is_empty())
         .map(|term| format!("all:{term}"))
         .collect();
     if terms.is_empty() {
@@ -249,6 +262,43 @@ mod tests {
         assert_eq!(
             abs_url("http://arxiv.org/abs/hep-th/9901001v1").as_deref(),
             Some("https://arxiv.org/abs/hep-th/9901001v1")
+        );
+    }
+
+    #[tokio::test]
+    async fn hostile_query_stays_in_one_param_and_limit_clamps() {
+        use super::super::test_util::{HOSTILE, names, pairs, value};
+        let server = serve(EMPTY).await;
+        let f = SearchFilters::default();
+        arxiv(&server).search_with(HOSTILE, 999, &f).await.unwrap();
+        arxiv(&server).search_with("x", 0, &f).await.unwrap();
+        arxiv(&server).search_with("  ", 5, &f).await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        let first = pairs(&requests[0]);
+        assert_eq!(
+            names(&first),
+            ["search_query", "start", "max_results", "sortBy"]
+        );
+        assert_eq!(value(&first, "search_query"), "all:a&b=c#d AND all:é");
+        assert_eq!(value(&first, "max_results"), "50");
+        assert_eq!(value(&pairs(&requests[1]), "max_results"), "1");
+    }
+
+    #[test]
+    fn field_injection_stripped_from_terms() {
+        let (q, _) = build_query(
+            "foo\" OR all:bar (x):y \"\" ()",
+            &SearchFilters::default(),
+            today(),
+        );
+        assert_eq!(
+            q.as_deref(),
+            Some("all:foo AND all:OR AND all:allbar AND all:xy")
+        );
+        assert_eq!(
+            build_query("\"():", &SearchFilters::default(), today()).0,
+            None
         );
     }
 }

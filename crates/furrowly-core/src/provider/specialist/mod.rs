@@ -15,12 +15,13 @@ use std::time::Duration;
 
 use chrono::NaiveDate;
 use reqwest::StatusCode;
-use reqwest::header::HeaderMap;
+use reqwest::header::{HeaderMap, RETRY_AFTER};
 use serde::{Deserialize, Serialize};
 
 pub use gate::{GatePermit, RateGate};
 
-use super::{ProviderError, WebResult, retry_after, web_result};
+use super::{ProviderError, ProviderSearch, WebResult, web_result};
+use crate::fetch::parse_retry_after;
 use crate::filters::{Category, SearchFilters};
 use crate::research::sanitize;
 use crate::urlnorm;
@@ -28,6 +29,11 @@ use crate::urlnorm;
 /// Largest response any adapter reads.
 pub(crate) const MAX_BODY: usize = 2 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(10);
+/// No specialist may park its gate longer than this, whatever a header claims.
+pub(crate) const MAX_RETRY: Duration = Duration::from_secs(3600);
+const DEFAULT_RETRY: Duration = Duration::from_secs(60);
+/// Longest query any adapter sends, in characters.
+pub(crate) const MAX_QUERY_CHARS: usize = 256;
 pub(crate) const TITLE_MAX: usize = 300;
 pub(crate) const SNIPPET_MAX: usize = 500;
 
@@ -104,11 +110,59 @@ pub(crate) async fn get_capped(
     Ok((status, headers, body))
 }
 
+/// `Retry-After` as seconds or an HTTP-date, `default` when absent or unreadable, at most [`MAX_RETRY`].
+pub(crate) fn retry_delay(headers: &HeaderMap, default: Duration) -> Duration {
+    headers
+        .get(RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_retry_after)
+        .unwrap_or(default)
+        .min(MAX_RETRY)
+}
+
+/// Parks the gate for a rate-limit error, so the next request waits it out too.
+pub(crate) fn note_limit<T>(
+    gate: &RateGate,
+    result: Result<T, ProviderError>,
+) -> Result<T, ProviderError> {
+    if let Err(ProviderError::RateLimited { retry_after }) = &result {
+        gate.back_off((*retry_after).min(MAX_RETRY));
+    }
+    result
+}
+
+/// A client for the specialist APIs: fixed public hosts, so no redirects are followed (a
+/// 3xx is an error), 10 s timeout, `Furrowly/0.1` agent.
+pub fn specialist_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .user_agent("Furrowly/0.1")
+        .timeout(TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        // Only fails when the TLS backend cannot initialise.
+        .unwrap_or_default()
+}
+
+/// The query as every adapter sends it: trimmed, at most [`MAX_QUERY_CHARS`] characters
+/// (cut on a char boundary); `None` when nothing is left, which means no request at all.
+pub(crate) fn prepare_query(query: &str) -> Option<String> {
+    let query = query.trim();
+    (!query.is_empty()).then(|| query.chars().take(MAX_QUERY_CHARS).collect())
+}
+
+pub(crate) fn empty_search() -> ProviderSearch {
+    ProviderSearch {
+        results: Vec::new(),
+        unapplied: Vec::new(),
+        notes: Vec::new(),
+    }
+}
+
 pub(crate) fn status_error(status: StatusCode, headers: &HeaderMap) -> Result<(), ProviderError> {
     match status.as_u16() {
         200..=299 => Ok(()),
         429 | 503 => Err(ProviderError::RateLimited {
-            retry_after: retry_after(headers),
+            retry_after: retry_delay(headers, DEFAULT_RETRY),
         }),
         code => Err(ProviderError::Http(code)),
     }
@@ -266,6 +320,31 @@ pub fn interleave(lists: Vec<Vec<WebResult>>, limit: usize) -> Vec<WebResult> {
 }
 
 #[cfg(test)]
+pub(crate) mod test_util {
+    /// The query pairs of a received request, decoded, in order.
+    pub fn pairs(req: &wiremock::Request) -> Vec<(String, String)> {
+        req.url
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect()
+    }
+
+    pub fn names(pairs: &[(String, String)]) -> Vec<&str> {
+        pairs.iter().map(|(k, _)| k.as_str()).collect()
+    }
+
+    pub fn value<'a>(pairs: &'a [(String, String)], key: &str) -> &'a str {
+        pairs
+            .iter()
+            .find(|(k, _)| k == key)
+            .map_or("", |(_, v)| v.as_str())
+    }
+
+    /// A query full of URL syntax: it must stay inside one parameter.
+    pub const HOSTILE: &str = "a&b=c#d é";
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use wiremock::matchers::method;
@@ -368,5 +447,128 @@ mod tests {
             get_capped(get("/boom"), 1024).await,
             Err(ProviderError::Http(500))
         ));
+    }
+
+    #[test]
+    fn retry_delay_reads_seconds_and_dates_and_clamps() {
+        let with = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(RETRY_AFTER, value.parse().unwrap());
+            headers
+        };
+        let default = Duration::from_secs(60);
+        assert_eq!(retry_delay(&with("7"), default), Duration::from_secs(7));
+        assert_eq!(
+            retry_delay(&with(&u64::MAX.to_string()), default),
+            MAX_RETRY
+        );
+        assert_eq!(retry_delay(&with("soon"), default), default);
+        assert_eq!(retry_delay(&HeaderMap::new(), default), default);
+        let at = httpdate::fmt_http_date(std::time::SystemTime::now() + Duration::from_secs(120));
+        let d = retry_delay(&with(&at), default);
+        assert!((110..=120).contains(&d.as_secs()), "{d:?}");
+        let far = httpdate::fmt_http_date(
+            std::time::SystemTime::now() + Duration::from_secs(10 * 24 * 3600),
+        );
+        assert_eq!(retry_delay(&with(&far), default), MAX_RETRY);
+        assert_eq!(
+            retry_delay(&with("Thu, 01 Jan 1970 00:00:01 GMT"), default),
+            Duration::ZERO
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rate_limit_parks_the_gate() {
+        let gate = RateGate::new(Duration::from_secs(1), None);
+        let start = tokio::time::Instant::now();
+        drop(gate.acquire().await.unwrap());
+        let limited: Result<(), _> = Err(ProviderError::RateLimited {
+            retry_after: Duration::from_secs(20),
+        });
+        assert!(note_limit(&gate, limited).is_err());
+        drop(gate.acquire().await.unwrap());
+        assert_eq!(start.elapsed().as_secs(), 20);
+        // Other errors and successes leave the gate alone; huge values are clamped.
+        assert!(note_limit(&gate, Err::<(), _>(ProviderError::Http(500))).is_err());
+        let huge: Result<(), _> = Err(ProviderError::RateLimited {
+            retry_after: Duration::from_secs(u64::MAX / 4),
+        });
+        let _ = note_limit(&gate, huge);
+        drop(gate.acquire().await.unwrap());
+        assert_eq!(start.elapsed().as_secs(), 20 + 3600);
+    }
+
+    #[test]
+    fn prepare_query_trims_and_cuts_on_a_char_boundary() {
+        assert_eq!(prepare_query("   \n\t "), None);
+        assert_eq!(prepare_query("  rust  ").as_deref(), Some("rust"));
+        let long = "é".repeat(MAX_QUERY_CHARS + 50);
+        let cut = prepare_query(&long).unwrap();
+        assert_eq!(cut.chars().count(), MAX_QUERY_CHARS);
+        assert!(cut.chars().all(|c| c == 'é'));
+    }
+
+    #[test]
+    fn limit_clamps() {
+        assert_eq!(
+            (clamp_limit(0), clamp_limit(7), clamp_limit(999)),
+            (1, 7, 50)
+        );
+    }
+
+    #[tokio::test]
+    async fn redirects_are_not_followed() {
+        let target = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+            .mount(&target)
+            .await;
+        let origin = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(302).insert_header("location", target.uri().as_str()),
+            )
+            .mount(&origin)
+            .await;
+        let client = specialist_client();
+        assert!(matches!(
+            get_capped(client.get(origin.uri()), 1024).await,
+            Err(ProviderError::Http(302))
+        ));
+        assert!(target.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn streamed_body_without_length_is_capped() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n")
+                .await;
+            let chunk = vec![b'x'; 64 * 1024];
+            // 3 MiB in total; the reader must stop at 2 MiB (writes fail once it hangs up).
+            for _ in 0..48 {
+                let head = format!("{:x}\r\n", chunk.len());
+                if socket.write_all(head.as_bytes()).await.is_err()
+                    || socket.write_all(&chunk).await.is_err()
+                    || socket.write_all(b"\r\n").await.is_err()
+                {
+                    return;
+                }
+            }
+            let _ = socket.write_all(b"0\r\n\r\n").await;
+        });
+        let rb = reqwest::Client::new().get(format!("http://{addr}/"));
+        match get_capped_raw(rb, MAX_BODY).await {
+            Err(ProviderError::Parse(message)) => assert_eq!(message, "response too large"),
+            other => panic!("expected too large, got {:?}", other.map(|r| r.2.len())),
+        }
     }
 }

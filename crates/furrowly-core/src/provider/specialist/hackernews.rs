@@ -11,8 +11,8 @@ use reqwest::header::{ACCEPT, HeaderValue};
 use serde::Deserialize;
 
 use super::{
-    MAX_BODY, RateGate, clamp_limit, date_window, day_end, day_start, get_capped, make_result,
-    parse_json,
+    MAX_BODY, RateGate, clamp_limit, date_window, day_end, day_start, empty_search, get_capped,
+    make_result, note_limit, parse_json, prepare_query,
 };
 use crate::filters::{FilterKind, SearchFilters};
 use crate::provider::{ProviderError, ProviderSearch, WebResult, endpoint, today};
@@ -59,13 +59,16 @@ impl Hackernews {
         limit: usize,
         f: &SearchFilters,
     ) -> Result<ProviderSearch, ProviderError> {
+        let Some(query) = prepare_query(query) else {
+            return Ok(empty_search());
+        };
         let limit = clamp_limit(limit);
         let (numeric, unapplied) = build_filters(f, today());
         let mut url = endpoint(&self.base, "api/v1/search")?;
         {
             let mut pairs = url.query_pairs_mut();
             pairs
-                .append_pair("query", query)
+                .append_pair("query", &query)
                 .append_pair("tags", "story")
                 .append_pair("hitsPerPage", &limit.to_string());
             if let Some(numeric) = &numeric {
@@ -73,23 +76,27 @@ impl Hackernews {
             }
         }
         let _permit = self.gate.acquire().await?;
+        let results = note_limit(&self.gate, self.fetch(url, limit).await)?;
+        Ok(ProviderSearch {
+            results,
+            unapplied,
+            notes: Vec::new(),
+        })
+    }
+
+    async fn fetch(&self, url: url::Url, limit: usize) -> Result<Vec<WebResult>, ProviderError> {
         let rb = self
             .client
             .get(url)
             .header(ACCEPT, HeaderValue::from_static("application/json"));
         let (_, _, body) = get_capped(rb, MAX_BODY).await?;
         let parsed: Response = parse_json(&body)?;
-        let results = parsed
+        Ok(parsed
             .hits
             .into_iter()
             .filter_map(map_hit)
             .take(limit)
-            .collect();
-        Ok(ProviderSearch {
-            results,
-            unapplied,
-            notes: Vec::new(),
-        })
+            .collect())
     }
 }
 
@@ -234,5 +241,45 @@ mod tests {
             created_at_i: None,
         };
         assert!(map_hit(hit).is_none());
+    }
+
+    #[tokio::test]
+    async fn hostile_query_stays_in_one_param_and_limit_clamps() {
+        use super::super::test_util::{HOSTILE, names, pairs, value};
+        let server = serve().await;
+        let f = SearchFilters::default();
+        hn(&server).search_with(HOSTILE, 999, &f).await.unwrap();
+        hn(&server).search_with("x", 0, &f).await.unwrap();
+        hn(&server).search_with("", 5, &f).await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        let first = pairs(&requests[0]);
+        assert_eq!(names(&first), ["query", "tags", "hitsPerPage"]);
+        assert_eq!(value(&first, "query"), HOSTILE);
+        assert_eq!(value(&first, "hitsPerPage"), "50");
+        assert_eq!(value(&pairs(&requests[1]), "hitsPerPage"), "1");
+    }
+
+    // Real time: a paused clock would fire reqwest's request timeout at once.
+    #[tokio::test]
+    async fn rate_limited_response_parks_the_gate() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "2"))
+            .mount(&server)
+            .await;
+        let adapter = hn(&server);
+        let f = SearchFilters::default();
+        let started = std::time::Instant::now();
+        assert!(matches!(
+            adapter.search_with("a", 5, &f).await,
+            Err(ProviderError::RateLimited { .. })
+        ));
+        let _ = adapter.search_with("a", 5, &f).await;
+        assert!(
+            started.elapsed() >= Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
     }
 }

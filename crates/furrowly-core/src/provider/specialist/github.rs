@@ -16,11 +16,11 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue, USER_AGENT}
 use serde::Deserialize;
 
 use super::{
-    MAX_BODY, RateGate, clamp_limit, clean_text, date_window, get_capped_raw, make_result,
-    parse_json, status_error,
+    MAX_BODY, MAX_RETRY, RateGate, clamp_limit, clean_text, date_window, empty_search,
+    get_capped_raw, make_result, note_limit, parse_json, prepare_query, retry_delay, status_error,
 };
 use crate::filters::{FilterKind, SearchFilters};
-use crate::provider::{ProviderError, ProviderSearch, endpoint, parse_date, retry_after, today};
+use crate::provider::{ProviderError, ProviderSearch, WebResult, endpoint, parse_date, today};
 
 pub const DEFAULT_BASE: &str = "https://api.github.com";
 const INTERVAL_ANON: Duration = Duration::from_secs(6);
@@ -73,8 +73,11 @@ impl Github {
         limit: usize,
         f: &SearchFilters,
     ) -> Result<ProviderSearch, ProviderError> {
+        let Some(query) = prepare_query(query) else {
+            return Ok(empty_search());
+        };
         let limit = clamp_limit(limit);
-        let (q, unapplied) = build_query(query, f, today());
+        let (q, unapplied) = build_query(&query, f, today());
         let mut url = endpoint(&self.base, "search/repositories")?;
         url.query_pairs_mut()
             .append_pair("q", &q)
@@ -98,27 +101,31 @@ impl Github {
             rb = rb.header(AUTHORIZATION, value);
         }
         let _permit = self.gate.acquire().await?;
-        let (status, headers, body) = get_capped_raw(rb, MAX_BODY).await?;
-        if let Some(error) = limit_error(status, &headers, now_unix()) {
-            return Err(error);
-        }
-        if status == StatusCode::UNAUTHORIZED {
-            return Err(ProviderError::NotConfigured);
-        }
-        status_error(status, &headers)?;
-        let parsed: Response = parse_json(&body)?;
-        let results = parsed
-            .items
-            .into_iter()
-            .filter_map(map_repo)
-            .take(limit)
-            .collect();
+        let results = note_limit(&self.gate, fetch(rb, limit).await)?;
         Ok(ProviderSearch {
             results,
             unapplied,
             notes: Vec::new(),
         })
     }
+}
+
+async fn fetch(rb: reqwest::RequestBuilder, limit: usize) -> Result<Vec<WebResult>, ProviderError> {
+    let (status, headers, body) = get_capped_raw(rb, MAX_BODY).await?;
+    if let Some(error) = limit_error(status, &headers, now_unix()) {
+        return Err(error);
+    }
+    if status == StatusCode::UNAUTHORIZED {
+        return Err(ProviderError::NotConfigured);
+    }
+    status_error(status, &headers)?;
+    let parsed: Response = parse_json(&body)?;
+    Ok(parsed
+        .items
+        .into_iter()
+        .filter_map(map_repo)
+        .take(limit)
+        .collect())
 }
 
 fn now_unix() -> u64 {
@@ -138,12 +145,12 @@ fn limit_error(status: StatusCode, headers: &HeaderMap, now: u64) -> Option<Prov
         && let Some(reset) = header(RESET_HEADER)
     {
         return Some(ProviderError::RateLimited {
-            retry_after: Duration::from_secs(reset.saturating_sub(now).max(1)),
+            retry_after: Duration::from_secs(reset.saturating_sub(now).max(1)).min(MAX_RETRY),
         });
     }
     (status.as_u16() == 429 || headers.contains_key("retry-after")).then(|| {
         ProviderError::RateLimited {
-            retry_after: retry_after(headers),
+            retry_after: retry_delay(headers, Duration::from_secs(60)),
         }
     })
 }
@@ -172,7 +179,7 @@ fn build_query(query: &str, f: &SearchFilters, today: NaiveDate) -> (String, Vec
     (q, unapplied)
 }
 
-fn map_repo(repo: Repo) -> Option<crate::provider::WebResult> {
+fn map_repo(repo: Repo) -> Option<WebResult> {
     let mut parts = Vec::new();
     if let Some(description) = repo.description.as_deref().filter(|d| !d.trim().is_empty()) {
         parts.push(clean_text(description, 300));
@@ -336,5 +343,63 @@ mod tests {
             .await
             .unwrap();
         server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn hostile_query_stays_in_one_param_and_limit_clamps() {
+        use super::super::test_util::{HOSTILE, names, pairs, value};
+        let server = serve().await;
+        let f = SearchFilters::default();
+        github(&server, None)
+            .search_with(HOSTILE, 999, &f)
+            .await
+            .unwrap();
+        github(&server, None).search_with("x", 0, &f).await.unwrap();
+        github(&server, None)
+            .search_with("\n", 5, &f)
+            .await
+            .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        let first = pairs(&requests[0]);
+        assert_eq!(names(&first), ["q", "per_page"]);
+        assert_eq!(value(&first, "q"), HOSTILE);
+        assert_eq!(value(&first, "per_page"), "50");
+        assert_eq!(value(&pairs(&requests[1]), "per_page"), "1");
+    }
+
+    #[tokio::test]
+    async fn errors_never_contain_the_token() {
+        let dead = Github::new(
+            reqwest::Client::new(),
+            "http://127.0.0.1:1",
+            Some("ghp_secret".into()),
+        );
+        let error = dead
+            .search_with("a", 5, &SearchFilters::default())
+            .await
+            .unwrap_err();
+        assert!(!format!("{error:?} {error}").contains("ghp_secret"));
+    }
+
+    #[tokio::test]
+    async fn primary_limit_parks_the_gate() {
+        let server = MockServer::start().await;
+        let reset = now_unix() + 2;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .insert_header("x-ratelimit-remaining", "0")
+                    .insert_header("x-ratelimit-reset", reset.to_string().as_str()),
+            )
+            .mount(&server)
+            .await;
+        // Token: 2 s interval, so only the park can make the wait longer than that.
+        let gh = github(&server, Some("t"));
+        let started = std::time::Instant::now();
+        let f = SearchFilters::default();
+        assert!(gh.search_with("a", 5, &f).await.is_err());
+        assert!(gh.search_with("a", 5, &f).await.is_err());
+        assert!(started.elapsed() >= Duration::from_secs(2));
     }
 }

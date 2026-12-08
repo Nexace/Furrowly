@@ -18,11 +18,12 @@ use reqwest::header::{ACCEPT, HeaderValue};
 use serde::Deserialize;
 
 use super::{
-    MAX_BODY, RateGate, clamp_limit, clean_text, date_window, day_end, day_start, get_capped_raw,
-    make_result, parse_json, status_error, strip_html,
+    MAX_BODY, RateGate, clamp_limit, clean_text, date_window, day_end, day_start, empty_search,
+    get_capped_raw, make_result, note_limit, parse_json, prepare_query, retry_delay, status_error,
+    strip_html,
 };
 use crate::filters::{FilterKind, SearchFilters};
-use crate::provider::{ProviderError, ProviderSearch, WebResult, endpoint, retry_after, today};
+use crate::provider::{ProviderError, ProviderSearch, WebResult, endpoint, today};
 
 pub const DEFAULT_BASE: &str = "https://api.stackexchange.com";
 const MIN_INTERVAL: Duration = Duration::from_secs(1);
@@ -81,6 +82,9 @@ impl Stackexchange {
         limit: usize,
         f: &SearchFilters,
     ) -> Result<ProviderSearch, ProviderError> {
+        let Some(query) = prepare_query(query) else {
+            return Ok(empty_search());
+        };
         let limit = clamp_limit(limit);
         let mut unapplied = Vec::new();
         if f.language.is_some() {
@@ -93,7 +97,7 @@ impl Stackexchange {
         {
             let mut pairs = url.query_pairs_mut();
             pairs
-                .append_pair("q", query)
+                .append_pair("q", &query)
                 .append_pair("site", "stackoverflow")
                 .append_pair("order", "desc")
                 .append_pair("sort", "relevance")
@@ -111,15 +115,28 @@ impl Stackexchange {
             }
         }
         let _permit = self.gate.acquire().await?;
+        let results = note_limit(&self.gate, self.fetch(url, limit).await)?;
+        Ok(ProviderSearch {
+            results,
+            unapplied,
+            notes: Vec::new(),
+        })
+    }
+
+    async fn fetch(&self, url: url::Url, limit: usize) -> Result<Vec<WebResult>, ProviderError> {
         let rb = self
             .client
             .get(url)
             .header(ACCEPT, HeaderValue::from_static("application/json"));
         let (status, headers, body) = get_capped_raw(rb, MAX_BODY).await?;
         let parsed: Option<Response> = parse_json(&body).ok();
-        if let Some(backoff) = parsed.as_ref().and_then(|r| r.backoff).filter(|&b| b > 0) {
-            self.gate
-                .back_off(Duration::from_secs(backoff.min(MAX_BACKOFF_SECS)));
+        let backoff = parsed
+            .as_ref()
+            .and_then(|r| r.backoff)
+            .filter(|&b| b > 0)
+            .map(|b| Duration::from_secs(b.min(MAX_BACKOFF_SECS)));
+        if let Some(backoff) = backoff {
+            self.gate.back_off(backoff);
         }
         let throttled = parsed
             .as_ref()
@@ -127,23 +144,19 @@ impl Stackexchange {
             .is_some_and(|name| name == "throttle_violation");
         if throttled {
             return Err(ProviderError::RateLimited {
-                retry_after: retry_after(&headers),
+                retry_after: retry_delay(&headers, Duration::from_secs(60))
+                    .max(backoff.unwrap_or_default()),
             });
         }
         status_error(status, &headers)?;
         let parsed =
             parsed.ok_or_else(|| ProviderError::Parse("unexpected response".to_owned()))?;
-        let results = parsed
+        Ok(parsed
             .items
             .into_iter()
             .filter_map(map_question)
             .take(limit)
-            .collect();
-        Ok(ProviderSearch {
-            results,
-            unapplied,
-            notes: Vec::new(),
-        })
+            .collect())
     }
 }
 
@@ -326,5 +339,68 @@ mod tests {
             .unwrap();
         se(&server, None).search_with("a", 5, &f).await.unwrap();
         server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn hostile_query_stays_in_one_param_and_limit_clamps() {
+        use super::super::test_util::{HOSTILE, names, pairs, value};
+        let server = serve_body(BODY, 200).await;
+        let f = SearchFilters::default();
+        se(&server, None)
+            .search_with(HOSTILE, 999, &f)
+            .await
+            .unwrap();
+        se(&server, None).search_with("x", 0, &f).await.unwrap();
+        se(&server, None).search_with(" ", 5, &f).await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        let first = pairs(&requests[0]);
+        assert_eq!(
+            names(&first),
+            ["q", "site", "order", "sort", "pagesize", "filter"]
+        );
+        assert_eq!(value(&first, "q"), HOSTILE);
+        assert_eq!(value(&first, "pagesize"), "50");
+        assert_eq!(value(&pairs(&requests[1]), "pagesize"), "1");
+    }
+
+    #[tokio::test]
+    async fn errors_never_contain_the_key() {
+        let dead = Stackexchange::new(
+            reqwest::Client::new(),
+            "http://127.0.0.1:1",
+            Some("app-key-123".into()),
+        );
+        let error = dead
+            .search_with("a", 5, &SearchFilters::default())
+            .await
+            .unwrap_err();
+        assert!(!format!("{error:?} {error}").contains("app-key-123"));
+    }
+
+    #[tokio::test]
+    async fn throttle_retry_after_date_is_honoured_and_clamped() {
+        let body = r#"{"error_name": "throttle_violation"}"#;
+        let server = MockServer::start().await;
+        let far = httpdate::fmt_http_date(
+            std::time::SystemTime::now() + Duration::from_secs(10 * 24 * 3600),
+        );
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(400)
+                    .insert_header("retry-after", far.as_str())
+                    .set_body_raw(body, "application/json"),
+            )
+            .mount(&server)
+            .await;
+        match se(&server, None)
+            .search_with("a", 5, &SearchFilters::default())
+            .await
+        {
+            Err(ProviderError::RateLimited { retry_after }) => {
+                assert_eq!(retry_after, super::super::MAX_RETRY);
+            }
+            other => panic!("expected RateLimited, got {:?}", other.map(|_| ())),
+        }
     }
 }

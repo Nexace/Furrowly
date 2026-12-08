@@ -7,7 +7,6 @@
 //! The optional API key goes in the `api_key` query parameter and is never logged or put in
 //! an error (network errors are stripped of their URL).
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,10 +15,11 @@ use reqwest::header::{ACCEPT, HeaderValue};
 use serde::Deserialize;
 
 use super::{
-    MAX_BODY, RateGate, clamp_limit, clean_text, date_window, get_capped, make_result, parse_json,
+    MAX_BODY, RateGate, clamp_limit, clean_text, date_window, empty_search, get_capped,
+    make_result, note_limit, parse_json, prepare_query,
 };
 use crate::filters::{FilterKind, SearchFilters};
-use crate::provider::{ProviderError, ProviderSearch, endpoint, parse_date, today};
+use crate::provider::{ProviderError, ProviderSearch, WebResult, endpoint, parse_date, today};
 
 pub const DEFAULT_BASE: &str = "https://api.openalex.org";
 const MIN_INTERVAL: Duration = Duration::from_millis(200);
@@ -35,8 +35,9 @@ pub struct Openalex {
 
 #[derive(Deserialize)]
 struct Response {
+    /// Parsed per work, so one odd entry cannot fail the response.
     #[serde(default)]
-    results: Vec<Work>,
+    results: Vec<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -49,7 +50,8 @@ struct Work {
     primary_location: Option<Location>,
     #[serde(default)]
     authorships: Vec<Authorship>,
-    abstract_inverted_index: Option<BTreeMap<String, Vec<u32>>>,
+    /// Kept loose: word -> positions, with bad entries skipped when it is read.
+    abstract_inverted_index: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -87,13 +89,16 @@ impl Openalex {
         limit: usize,
         f: &SearchFilters,
     ) -> Result<ProviderSearch, ProviderError> {
+        let Some(query) = prepare_query(query) else {
+            return Ok(empty_search());
+        };
         let limit = clamp_limit(limit);
         let (filter, unapplied) = build_filter(f, today());
         let mut url = endpoint(&self.base, "works")?;
         {
             let mut pairs = url.query_pairs_mut();
             pairs
-                .append_pair("search", query)
+                .append_pair("search", &query)
                 .append_pair("per_page", &limit.to_string());
             if !filter.is_empty() {
                 pairs.append_pair("filter", &filter);
@@ -103,23 +108,28 @@ impl Openalex {
             }
         }
         let _permit = self.gate.acquire().await?;
+        let results = note_limit(&self.gate, self.fetch(url, limit).await)?;
+        Ok(ProviderSearch {
+            results,
+            unapplied,
+            notes: Vec::new(),
+        })
+    }
+
+    async fn fetch(&self, url: url::Url, limit: usize) -> Result<Vec<WebResult>, ProviderError> {
         let rb = self
             .client
             .get(url)
             .header(ACCEPT, HeaderValue::from_static("application/json"));
         let (_, _, body) = get_capped(rb, MAX_BODY).await?;
         let parsed: Response = parse_json(&body)?;
-        let results = parsed
+        Ok(parsed
             .results
             .into_iter()
+            .filter_map(|value| serde_json::from_value::<Work>(value).ok())
             .filter_map(map_work)
             .take(limit)
-            .collect();
-        Ok(ProviderSearch {
-            results,
-            unapplied,
-            notes: Vec::new(),
-        })
+            .collect())
     }
 }
 
@@ -149,11 +159,20 @@ fn build_filter(f: &SearchFilters, today: NaiveDate) -> (String, Vec<FilterKind>
     (parts.join(","), unapplied)
 }
 
-/// Words placed by position; gaps are skipped.
-fn rebuild_abstract(index: &BTreeMap<String, Vec<u32>>) -> String {
-    let mut placed: Vec<(u32, &str)> = index
+/// Words placed by position; gaps and malformed entries (non-integer, negative) are skipped.
+fn rebuild_abstract(index: &serde_json::Value) -> String {
+    let Some(index) = index.as_object() else {
+        return String::new();
+    };
+    let mut placed: Vec<(u64, &str)> = index
         .iter()
-        .flat_map(|(word, positions)| positions.iter().map(move |p| (*p, word.as_str())))
+        .filter_map(|(word, positions)| Some((word.as_str(), positions.as_array()?)))
+        .flat_map(|(word, positions)| {
+            positions
+                .iter()
+                .filter_map(serde_json::Value::as_u64)
+                .map(move |p| (p, word))
+        })
         .collect();
     placed.sort_unstable();
     placed
@@ -163,13 +182,14 @@ fn rebuild_abstract(index: &BTreeMap<String, Vec<u32>>) -> String {
         .join(" ")
 }
 
-fn map_work(work: Work) -> Option<crate::provider::WebResult> {
-    let url = work
-        .doi
-        .filter(|d| !d.is_empty())
-        .or_else(|| work.primary_location.and_then(|l| l.landing_page_url))
-        .filter(|u| !u.is_empty())
-        .or(work.id)?;
+fn map_work(work: Work) -> Option<WebResult> {
+    let candidates = [
+        work.doi.clone(),
+        work.primary_location
+            .as_ref()
+            .and_then(|l| l.landing_page_url.clone()),
+        work.id.clone(),
+    ];
     let names: Vec<String> = work
         .authorships
         .iter()
@@ -200,12 +220,15 @@ fn map_work(work: Work) -> Option<crate::provider::WebResult> {
         snippet.push_str(&abstract_text);
     }
     let published = work.publication_date.as_deref().and_then(parse_date);
-    make_result(
-        &url,
-        work.display_name.as_deref().unwrap_or_default(),
-        &snippet,
-        published,
-    )
+    // The first of DOI, landing page, id that is a usable http(s) URL.
+    candidates.iter().flatten().find_map(|url| {
+        make_result(
+            url,
+            work.display_name.as_deref().unwrap_or_default(),
+            &snippet,
+            published,
+        )
+    })
 }
 
 #[cfg(test)]
@@ -331,5 +354,58 @@ mod tests {
             .await
             .unwrap_err();
         assert!(!format!("{error:?} {error}").contains("secret-key"));
+    }
+
+    #[tokio::test]
+    async fn hostile_query_stays_in_one_param_and_limit_clamps() {
+        use super::super::test_util::{HOSTILE, names, pairs, value};
+        let server = serve().await;
+        let f = SearchFilters::default();
+        openalex(&server, None)
+            .search_with(HOSTILE, 999, &f)
+            .await
+            .unwrap();
+        openalex(&server, None)
+            .search_with("x", 0, &f)
+            .await
+            .unwrap();
+        openalex(&server, None)
+            .search_with(" ", 5, &f)
+            .await
+            .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        let first = pairs(&requests[0]);
+        assert_eq!(names(&first), ["search", "per_page"]);
+        assert_eq!(value(&first, "search"), HOSTILE);
+        assert_eq!(value(&first, "per_page"), "50");
+        assert_eq!(value(&pairs(&requests[1]), "per_page"), "1");
+    }
+
+    #[tokio::test]
+    async fn odd_entries_do_not_fail_the_response() {
+        let body = r#"{"results": [
+            {"id": "https://openalex.org/W1", "doi": "not a url",
+             "primary_location": {"landing_page_url": "https://example.org/ok"},
+             "display_name": "Odd positions",
+             "abstract_inverted_index": {"a": [0, -1, "x", 1.5, null], "b": "oops", "c": [2]}},
+            {"id": 12, "display_name": 5},
+            "junk",
+            {"id": "ftp://x", "doi": "mailto:a@b", "display_name": "No usable URL",
+             "primary_location": {"landing_page_url": "javascript:1"}},
+            {"id": "https://openalex.org/W9", "display_name": "Fine", "abstract_inverted_index": "str"}
+        ]}"#;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "application/json"))
+            .mount(&server)
+            .await;
+        let found = openalex(&server, None)
+            .search_with("x", 5, &SearchFilters::default())
+            .await
+            .unwrap();
+        let urls: Vec<&str> = found.results.iter().map(|r| r.url.as_str()).collect();
+        assert_eq!(urls, ["https://example.org/ok", "https://openalex.org/W9"]);
+        assert_eq!(found.results[0].snippet, "a c");
     }
 }
