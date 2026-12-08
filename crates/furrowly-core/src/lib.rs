@@ -1,5 +1,6 @@
 //! Core library for Furrowly.
 
+pub mod answer;
 pub mod archive;
 pub mod browser;
 pub mod budget;
