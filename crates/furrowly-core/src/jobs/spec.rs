@@ -371,6 +371,7 @@ impl Engine {
             request: Self::request_value(&spec)?,
             webhook,
             max_items: spec.limit,
+            owner: None,
         };
         self.create_job(job, Vec::new()).await
     }
@@ -388,6 +389,7 @@ impl Engine {
             request: Self::request_value(&spec)?,
             webhook,
             max_items: u32::try_from(spec.urls.len()).unwrap_or(u32::MAX),
+            owner: None,
         };
         self.create_job(job, items).await
     }
@@ -412,6 +414,7 @@ impl Engine {
             })?,
             webhook: None,
             max_items: u32::try_from(urls.len()).unwrap_or(u32::MAX),
+            owner: None,
         };
         let items = urls.into_iter().map(|u| (u, 0)).collect();
         self.create_job(job, items).await

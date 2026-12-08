@@ -1592,7 +1592,7 @@ mod tests {
         let path = dir.path().join("store.db");
         drop(Store::open(&path).unwrap());
         let store = Store::open(&path).unwrap();
-        assert_eq!(user_version(&store), 7);
+        assert_eq!(user_version(&store), 8);
     }
 
     #[test]
@@ -1623,7 +1623,7 @@ mod tests {
 
         let store = Store::open(&path).unwrap();
 
-        assert_eq!(user_version(&store), 7);
+        assert_eq!(user_version(&store), 8);
         let hits = crate::local::search_docs(&store, "タワー", 10).unwrap();
         assert_eq!(hits.len(), 1);
     }
@@ -2008,7 +2008,7 @@ mod tests {
 
         let store = Store::open(&path).unwrap();
 
-        assert_eq!(user_version(&store), 7);
+        assert_eq!(user_version(&store), 8);
         assert_eq!(doc_count(&store), 1);
         let tables: i64 = store
             .conn()
@@ -2019,6 +2019,152 @@ mod tests {
             )
             .unwrap();
         assert_eq!(tables, 2);
+    }
+
+    fn fk_enabled_conn(path: &std::path::Path) -> Connection {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        conn
+    }
+
+    #[test]
+    fn migration_keeps_jobs_and_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db");
+        let mut conn = fk_enabled_conn(&path);
+        schema::migrate_to(&mut conn, 7).unwrap();
+        assert_eq!(
+            conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            7
+        );
+        conn.execute(
+            "INSERT INTO jobs (id, kind, status, request, webhook, max_items, error, webhook_seq,
+                               result_bytes, created_at, updated_at, finished_at, expires_at)
+             VALUES ('j1', 'crawl', 'running', '{\"a\":1}', '{\"u\":2}', 9, 'e', 4, 77, 10, 11, 12, 13)",
+            [],
+        )
+        .unwrap();
+        for (seq, url, status) in [
+            (0, "https://a.test/0", "done"),
+            (1, "https://a.test/1", "pending"),
+            (2, "https://a.test/2", "failed"),
+        ] {
+            conn.execute(
+                "INSERT INTO job_items (job_id, seq, url, depth, status, result, error, bytes)
+                 VALUES ('j1', ?1, ?2, 1, ?3, 'r', NULL, 5)",
+                params![seq, url, status],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let mut store = Store::open(&path).unwrap();
+
+        assert_eq!(user_version(&store), 8);
+        let row: (String, String, i64, i64, i64, Option<String>) = store
+            .conn()
+            .query_row(
+                "SELECT kind, request, webhook_seq, result_bytes, expires_at, owner FROM jobs WHERE id = 'j1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .unwrap();
+        assert_eq!(row, ("crawl".into(), "{\"a\":1}".into(), 4, 77, 13, None));
+        let items = |store: &Store| -> i64 {
+            store
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM job_items WHERE job_id = 'j1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(items(&store), 3);
+        // The foreign key still points at the renamed parent: deleting the job cascades.
+        store
+            .conn_mut()
+            .execute("DELETE FROM jobs WHERE id = 'j1'", [])
+            .unwrap();
+        assert_eq!(items(&store), 0);
+    }
+
+    #[test]
+    fn foreign_key_targets_renamed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("store.db")).unwrap();
+        let sql: String = store
+            .conn()
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE name = 'job_items'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            sql.contains("\"jobs\"(id)") || sql.contains("jobs(id)"),
+            "{sql}"
+        );
+        assert!(!sql.contains("jobs_m"), "{sql}");
+        let leftovers: i64 = store
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_schema WHERE name LIKE '%\\_m' ESCAPE '\\'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(leftovers, 0);
+    }
+
+    #[test]
+    fn deleting_document_cascades_vectors() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("store.db")).unwrap();
+        let id = store.upsert(&doc("https://a.test/", "body", 1)).unwrap();
+        store
+            .conn()
+            .execute(
+                "INSERT INTO doc_vectors (doc_id, model, content_hash, dims, count, vecs)
+                 VALUES (?1, 'm', 'h', 384, 1, X'00')",
+                [id],
+            )
+            .unwrap();
+        store
+            .conn_mut()
+            .execute("DELETE FROM documents WHERE id = ?1", [id])
+            .unwrap();
+        let n: i64 = store
+            .conn()
+            .query_row("SELECT COUNT(*) FROM doc_vectors", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn deleting_monitor_cascades_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("store.db")).unwrap();
+        let conn = store.conn();
+        conn.execute(
+            "INSERT INTO monitors (id, kind, url, interval_secs, min_change_chars, notify_desktop,
+                                   next_check_at, created_at)
+             VALUES ('m1', 'page', 'https://a.test/', 3600, 20, 1, 0, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO monitor_events (monitor_id, at, kind, summary) VALUES ('m1', 1, 'baseline', 's')",
+            [],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM monitors WHERE id = 'm1'", [])
+            .unwrap();
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM monitor_events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
     }
 
     #[test]
@@ -2046,7 +2192,7 @@ mod tests {
 
         let store = Store::open(&path).unwrap();
 
-        assert_eq!(user_version(&store), 7);
+        assert_eq!(user_version(&store), 8);
         assert_eq!(doc_count(&store), 2);
         let tables: i64 = store
             .conn()

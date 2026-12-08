@@ -21,7 +21,8 @@ j.result_bytes, j.created_at, j.updated_at, j.finished_at, j.expires_at, \
 (SELECT COUNT(*) FROM job_items i WHERE i.job_id = j.id AND i.status = 'running'), \
 (SELECT COUNT(*) FROM job_items i WHERE i.job_id = j.id AND i.status = 'done'), \
 (SELECT COUNT(*) FROM job_items i WHERE i.job_id = j.id AND i.status = 'failed'), \
-(SELECT COUNT(*) FROM job_items i WHERE i.job_id = j.id AND i.status = 'skipped')";
+(SELECT COUNT(*) FROM job_items i WHERE i.job_id = j.id AND i.status = 'skipped'), \
+j.owner";
 
 fn to_limit(n: usize) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
@@ -49,6 +50,7 @@ struct RawJob {
     finished_at: Option<i64>,
     expires_at: Option<i64>,
     counts: [i64; 5],
+    owner: Option<String>,
 }
 
 fn raw_job(row: &Row<'_>) -> rusqlite::Result<RawJob> {
@@ -73,6 +75,7 @@ fn raw_job(row: &Row<'_>) -> rusqlite::Result<RawJob> {
             row.get(16)?,
             row.get(17)?,
         ],
+        owner: row.get(18)?,
     })
 }
 
@@ -104,6 +107,7 @@ impl RawJob {
                 failed: count(self.counts[3]),
                 skipped: count(self.counts[4]),
             },
+            owner: self.owner,
         })
     }
 }
@@ -179,9 +183,9 @@ impl Store {
         let request = serde_json::to_string(&j.request)?;
         let webhook = j.webhook.as_ref().map(serde_json::to_string).transpose()?;
         self.conn().execute(
-            "INSERT INTO jobs (id, kind, status, request, webhook, max_items, created_at, updated_at)
-             VALUES (?1, ?2, 'queued', ?3, ?4, ?5, ?6, ?6)",
-            params![&id, j.kind.as_str(), request, webhook, i64::from(j.max_items), now],
+            "INSERT INTO jobs (id, kind, status, request, webhook, max_items, created_at, updated_at, owner)
+             VALUES (?1, ?2, 'queued', ?3, ?4, ?5, ?6, ?6, ?7)",
+            params![&id, j.kind.as_str(), request, webhook, i64::from(j.max_items), now, j.owner],
         )?;
         Ok(id)
     }
@@ -579,6 +583,7 @@ mod tests {
                     request: json!({ "url": "https://a.test/" }),
                     webhook: Some(json!({ "url": "https://hook.test/" })),
                     max_items,
+                    owner: None,
                 },
                 NOW,
             )
@@ -591,6 +596,26 @@ mod tests {
             .map(|url| (Url::parse(url).unwrap(), 0))
             .collect();
         store.add_job_items(id, &items).unwrap()
+    }
+
+    #[test]
+    fn dataset_kind_accepted_and_owner_stored() {
+        let (_dir, mut store) = open();
+        let id = store
+            .create_job(
+                &NewJob {
+                    kind: JobKind::Dataset,
+                    request: json!({}),
+                    webhook: None,
+                    max_items: 1,
+                    owner: Some("key1".into()),
+                },
+                NOW,
+            )
+            .unwrap();
+        let row = store.job(&id).unwrap().unwrap();
+        assert_eq!(row.kind, JobKind::Dataset);
+        assert_eq!(row.owner.as_deref(), Some("key1"));
     }
 
     #[test]
@@ -1029,6 +1054,7 @@ mod tests {
                     request: json!({}),
                     webhook: None,
                     max_items: 1,
+                    owner: None,
                 },
                 NOW - 8 * 86_400,
             )

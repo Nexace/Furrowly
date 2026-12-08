@@ -535,6 +535,10 @@ impl Plan {
                     _ => Err(JobsError::Invalid("invalid job request".into())),
                 }
             }
+            // Task 16 replaces this arm.
+            JobKind::Dataset => Err(JobsError::Invalid(
+                "dataset jobs not implemented yet".into(),
+            )),
         }
     }
 
@@ -610,8 +614,13 @@ async fn run_job(ctx: Arc<Ctx>, row: JobRow) -> Result<(), JobsError> {
     let id = row.id.clone();
     let plan = match Plan::from_row(&row) {
         Ok(plan) => Arc::new(plan),
-        Err(_) => {
-            ctx.fail(&id, "invalid job request").await;
+        Err(e) => {
+            let message = if row.kind == JobKind::Dataset {
+                e.to_string()
+            } else {
+                "invalid job request".to_owned()
+            };
+            ctx.fail(&id, &message).await;
             return Ok(());
         }
     };

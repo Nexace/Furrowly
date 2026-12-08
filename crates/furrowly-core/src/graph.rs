@@ -358,7 +358,7 @@ mod tests {
             .conn()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 7);
+        assert_eq!(v, 8);
         let docs: i64 = store
             .conn()
             .query_row("SELECT COUNT(*) FROM documents", [], |r| r.get(0))
