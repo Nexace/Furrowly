@@ -13,9 +13,11 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
-use furrowly_core::tools::{ToolContent, ToolError, call_tool, tool_specs};
+use furrowly_core::team::{Caller, tool_scope};
+use furrowly_core::tools::{ToolContent, ToolError, call_tool_as, tool_specs};
 use serde_json::{Value, json};
 
+use crate::team::{Who, with_target};
 use crate::{ApiState, Family, error_response};
 
 /// Tools whose whole result is counts or a closed flag, never text from a page.
@@ -27,9 +29,11 @@ pub fn routes() -> Router<ApiState> {
         .route("/api/v1/tools/{name}", post(call))
 }
 
-async fn list() -> Json<Value> {
+/// Every tool for the local user; on the team listener only those the key's scope allows.
+async fn list(Who(caller): Who) -> Json<Value> {
     let tools: Vec<Value> = tool_specs()
         .into_iter()
+        .filter(|spec| !caller.remote || tool_scope(spec.name).is_some_and(|s| caller.scope >= s))
         .map(|spec| {
             json!({
                 "name": spec.name,
@@ -43,6 +47,7 @@ async fn list() -> Json<Value> {
 
 async fn call(
     State(st): State<ApiState>,
+    Who(caller): Who,
     Path(name): Path<String>,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
@@ -66,11 +71,17 @@ async fn call(
             }
         }
     };
-    match call_tool(&st.engine, &name, args).await {
+    let url = args.get("url").and_then(Value::as_str).map(str::to_owned);
+    let response = run(&st, &name, args, &caller).await;
+    with_target(response, url.as_deref())
+}
+
+async fn run(st: &ApiState, name: &str, args: Value, caller: &Caller) -> Response {
+    match call_tool_as(&st.engine, name, args, caller).await {
         Ok(output) => {
             // Page text sits in labelled blocks, but the metadata of most tools carries
             // page-derived text too (titles, domains, notices): only these two never do.
-            let untrusted = output.content.len() > 1 || !PAGE_FREE_TOOLS.contains(&name.as_str());
+            let untrusted = output.content.len() > 1 || !PAGE_FREE_TOOLS.contains(&name);
             let content: Vec<Value> = output
                 .content
                 .into_iter()

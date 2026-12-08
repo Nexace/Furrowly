@@ -109,7 +109,8 @@ pub(crate) async fn bind_loopback(port: u16) -> Result<std::net::TcpListener, Ht
 /// jobs dropped, the job and monitor runners started, `ready` called (with the job runner's
 /// activity probe and the monitor runner's "any enabled monitor" flag, each when one started),
 /// then the API served until `shutdown` (or a server error), after which the runners are
-/// stopped and joined.
+/// stopped and joined. With `team.bind` set the team listener runs beside it; one that cannot
+/// start is logged and the API still serves.
 pub(crate) async fn run_http(
     state: ApiState,
     listener: std::net::TcpListener,
@@ -130,12 +131,24 @@ pub(crate) async fn run_http(
             return Err(error);
         }
     };
+    let team = state.engine.team_config().bind.is_some().then(|| {
+        let cfg = state.engine.team_config().clone();
+        let (state, stop) = (state.clone(), shutdown.clone());
+        tokio::spawn(async move {
+            if let Err(error) = furrowly_http::team::serve_team(state, cfg, stop).await {
+                eprintln!("furrowly: team listener stopped: {error}");
+            }
+        })
+    });
     ready(
         runner.as_ref().map(JobRunner::activity),
         monitors.as_ref().map(MonitorRunner::active),
     );
     let outcome = furrowly_http::serve_listener(state, listener, shutdown.clone()).await;
     shutdown.cancel();
+    if let Some(team) = team {
+        let _ = team.await;
+    }
     if let Some(runner) = runner {
         runner.join().await;
     }

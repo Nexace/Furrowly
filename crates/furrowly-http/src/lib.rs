@@ -6,6 +6,7 @@ pub mod pages;
 pub mod tavily;
 
 pub mod guard;
+pub mod team;
 pub mod token;
 
 use std::convert::Infallible;
@@ -66,7 +67,7 @@ impl Drop for Busy {
     }
 }
 /// Longest a shutdown waits for in-flight requests; the rest are dropped.
-const DRAIN: Duration = Duration::from_secs(10);
+pub(crate) const DRAIN: Duration = Duration::from_secs(10);
 
 /// Shared server state. Deliberately not `Debug`: it holds the API token.
 #[derive(Clone)]
@@ -125,6 +126,8 @@ pub fn error_response(f: Family, status: StatusCode, msg: &str) -> Response {
 pub enum HttpError {
     PortInUse(u16),
     Io(String),
+    /// The team listener could not start (bind, certificate, key file); fixed text.
+    Team(String),
 }
 
 impl fmt::Display for HttpError {
@@ -132,6 +135,7 @@ impl fmt::Display for HttpError {
         match self {
             HttpError::PortInUse(p) => write!(f, "port {p} on 127.0.0.1 is already in use"),
             HttpError::Io(e) => write!(f, "HTTP server I/O error: {e}"),
+            HttpError::Team(e) => write!(f, "team listener: {e}"),
         }
     }
 }
@@ -147,23 +151,37 @@ pub fn router(state: ApiState) -> Router {
             .merge(tavily::routes::routes())
             .merge(native::routes())
             .merge(api::routes())
-            .merge(pages::routes()),
+            .merge(pages::routes())
+            .merge(team::admin::routes()),
     )
 }
 
 /// `router` plus extra routes that sit behind the same guard (tests, Phase 4 mounting).
 /// Routes must be mounted here, never merged onto a finished `router()`: that skips the guard.
 pub fn router_with(state: ApiState, routes: Router<ApiState>) -> Router {
+    let guarded = from_fn_with_state(state.clone(), guard);
+    assemble(state, routes, |r| r.layer(guarded))
+}
+
+/// What every listener shares around its guard: `ping`, the not-found fallback, the body
+/// limit and `outer` (in-flight cap, timeout, security headers). `guard` adds the listener's
+/// own guard layer to the routed app.
+pub(crate) fn assemble(
+    state: ApiState,
+    routes: Router<ApiState>,
+    guard: impl FnOnce(Router<ApiState>) -> Router<ApiState>,
+) -> Router {
     let in_flight = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
-    Router::new()
-        .route("/api/v1/ping", get(ping))
-        .merge(routes)
-        .fallback(not_found)
-        .layer(from_fn_with_state(state.clone(), guard))
-        // Outside the guard so the Tavily body-key read is limited too.
-        .layer(DefaultBodyLimit::max(BODY_LIMIT))
-        .layer(from_fn_with_state(in_flight, outer))
-        .with_state(state)
+    guard(
+        Router::new()
+            .route("/api/v1/ping", get(ping))
+            .merge(routes)
+            .fallback(not_found),
+    )
+    // Outside the guard so the Tavily body-key read is limited too.
+    .layer(DefaultBodyLimit::max(BODY_LIMIT))
+    .layer(from_fn_with_state(in_flight, outer))
+    .with_state(state)
 }
 
 async fn ping() -> Json<serde_json::Value> {
@@ -173,7 +191,7 @@ async fn ping() -> Json<serde_json::Value> {
     }))
 }
 
-async fn not_found(method: Method, uri: Uri) -> Response {
+pub(crate) async fn not_found(method: Method, uri: Uri) -> Response {
     let path = uri.path();
     let msg = format!("Not supported by Furrowly: {path}");
     error_response(family_of(&method, path), StatusCode::NOT_FOUND, &msg)
@@ -352,7 +370,7 @@ async fn guard(State(st): State<ApiState>, req: Request, next: Next) -> Response
 }
 
 /// Runs a request the guard admitted, counted by the [`RequestHook`] while it runs.
-async fn admitted(st: &ApiState, next: Next, req: Request) -> Response {
+pub(crate) async fn admitted(st: &ApiState, next: Next, req: Request) -> Response {
     let _busy = st.hook.clone().map(Busy::start);
     next.run(req).await
 }

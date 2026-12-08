@@ -29,6 +29,7 @@ use super::dto::{
 };
 use super::v2::{Fail, bad, check_url, decode, join, json_object, to_scrape_options, untrusted};
 use crate::ApiState;
+use crate::team::with_target;
 use furrowly_core::scrape::ScrapeOptions;
 
 /// One status page: at most this many items and bytes (Global Constraints).
@@ -150,6 +151,8 @@ fn link(st: &ApiState, path: &str, id: &str) -> String {
     format!("http://127.0.0.1:{}/v2/{path}/{id}", st.port)
 }
 
+/// Task 38 hook (job ownership): the team guard puts the key's `Caller` in the request
+/// extensions (`team::Who`); a remote caller's job lookups are to be filtered by owner here.
 async fn load(st: &ApiState, id: &str, kind: JobKind) -> Result<JobRow, Fail> {
     if !is_uuid(id) {
         return Err(not_found());
@@ -264,7 +267,12 @@ async fn start_crawl(
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, Fail> {
     let req: CrawlRequestDto = decode(json_object(body)?)?;
-    Ok(Json(crawl_json(&st, req).await?).into_response())
+    let url = req.url.clone();
+    let resp = match crawl_json(&st, req).await {
+        Ok(started) => Json(started).into_response(),
+        Err(fail) => fail.into_response(),
+    };
+    Ok(with_target(resp, Some(&url)))
 }
 
 /// Starts a crawl from an already-decoded request (shared with the v1 mapper).

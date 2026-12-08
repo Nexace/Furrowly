@@ -9,6 +9,8 @@ use std::str::FromStr;
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use serde::{Deserialize, Serialize};
 
+use crate::config::TeamConfig;
+use crate::engine::{Engine, EngineError};
 use crate::scrape::ScrapeOptions;
 use crate::store::{ParseEnumError, str_enum};
 
@@ -57,6 +59,62 @@ impl Caller {
     /// May add pages to the shared index.
     pub fn may_index(&self) -> bool {
         self.scope >= Scope::Index
+    }
+}
+
+/// The key and audit store through the engine (blocking work off the async threads).
+impl Engine {
+    pub fn team_config(&self) -> &TeamConfig {
+        &self.config.team
+    }
+
+    pub async fn create_api_key(
+        &self,
+        name: String,
+        scope: Scope,
+        rate_per_min: Option<u32>,
+    ) -> Result<NewKey, EngineError> {
+        let now = self.clock.now();
+        self.with_store(move |s| s.create_api_key(&name, scope, rate_per_min, now))
+            .await
+    }
+
+    pub async fn verify_api_key(
+        &self,
+        presented: String,
+    ) -> Result<Option<ApiKeyInfo>, EngineError> {
+        let now = self.clock.now();
+        self.with_store(move |s| s.verify_api_key(&presented, now))
+            .await
+    }
+
+    pub async fn list_api_keys(&self) -> Result<Vec<ApiKeyInfo>, EngineError> {
+        self.with_store(|s| s.list_api_keys()).await
+    }
+
+    pub async fn revoke_api_key(&self, id: String) -> Result<bool, EngineError> {
+        let now = self.clock.now();
+        self.with_store(move |s| s.revoke_api_key(&id, now)).await
+    }
+
+    /// Writes `entry` with `at` set to now.
+    pub async fn audit(&self, mut entry: AuditEntry) -> Result<(), EngineError> {
+        entry.at = self.clock.now();
+        self.with_store(move |s| s.audit(&entry)).await
+    }
+
+    pub async fn audit_since(
+        &self,
+        since: i64,
+        limit: usize,
+    ) -> Result<Vec<AuditEntry>, EngineError> {
+        self.with_store(move |s| s.audit_since(since, limit)).await
+    }
+
+    /// Deletes audit entries older than `max_age_secs`.
+    pub async fn prune_audit(&self, max_age_secs: i64) -> Result<u64, EngineError> {
+        let before = self.clock.now().saturating_sub(max_age_secs);
+        self.with_store(move |s| s.prune_audit(before)).await
     }
 }
 

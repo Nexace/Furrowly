@@ -5,7 +5,7 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
 use axum::extract::{Path, RawQuery, State};
-use axum::response::{Json, Response};
+use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -14,6 +14,7 @@ use super::dto::{CrawlRequestDto, FormatSpec, ScrapeRequestDto, ScrapeResponseDt
 use super::jobs::{self, Which};
 use super::v2::{self, Fail, decode, json_object, untrusted};
 use crate::ApiState;
+use crate::team::{Who, with_target};
 
 pub fn routes() -> Router<ApiState> {
     Router::new()
@@ -52,6 +53,7 @@ fn v1_links(v: &mut Value) {
 
 async fn scrape(
     State(st): State<ApiState>,
+    Who(caller): Who,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, Fail> {
     let mut v = json_object(body)?;
@@ -71,7 +73,7 @@ async fn scrape(
             };
         }
     }
-    let data = v2::scrape_document(&st.engine, &req.url, &req.opts).await?;
+    let data = v2::scrape_document(&st.engine, &req.url, &req.opts, &caller).await?;
     Ok(untrusted(Json(ScrapeResponseDto {
         success: true,
         data,
@@ -117,9 +119,15 @@ async fn start_crawl(
         }
     }
     let req: CrawlRequestDto = decode(v)?;
-    let mut started = jobs::crawl_json(&st, req).await?;
-    v1_links(&mut started);
-    Ok(untrusted(Json(started)))
+    let url = req.url.clone();
+    let resp = match jobs::crawl_json(&st, req).await {
+        Ok(mut started) => {
+            v1_links(&mut started);
+            untrusted(Json(started))
+        }
+        Err(fail) => fail.into_response(),
+    };
+    Ok(with_target(resp, Some(&url)))
 }
 
 async fn crawl_status(
