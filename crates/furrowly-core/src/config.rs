@@ -305,8 +305,9 @@ pub struct RerankConfig {
     /// Local results reordered per search (clamped to 1-64). The default 10 is the depth that
     /// passed the offline gate (docs/benchmarks/phase-5.md).
     pub candidates: usize,
-    /// Tokens kept per query + document pair; 128 is the gated default.
+    /// Tokens kept per query + document pair (clamped to 8-512); 128 is the gated default.
     pub max_seq_len: usize,
+    /// Seconds without a request before the worker unloads (at least 1).
     pub idle_unload_secs: u64,
     pub timeout_ms: u64,
 }
@@ -339,6 +340,10 @@ impl Config {
         };
         apply_data_dir_env(&mut config, std::env::var_os(DATA_DIR_ENV).as_deref());
         config.rerank.candidates = config.rerank.candidates.clamp(1, 64);
+        // The worker refuses --max-len outside 8..=512, and an idle limit of 0 would unload it
+        // between every request.
+        config.rerank.max_seq_len = config.rerank.max_seq_len.clamp(8, 512);
+        config.rerank.idle_unload_secs = config.rerank.idle_unload_secs.max(1);
         config.validate()?;
         Ok(config)
     }
@@ -1054,6 +1059,23 @@ model = "llama3"
             let (_dir, file) = write_toml(&format!("[rerank]\ncandidates = {raw}\n"));
             let c = Config::load(Some(&file)).unwrap();
             assert_eq!(c.rerank.candidates, want, "{raw}");
+        }
+    }
+
+    #[test]
+    fn max_seq_len_and_idle_unload_clamped() {
+        for (len, idle, want_len, want_idle) in
+            [(0, 0, 8, 1), (4096, 5, 512, 5), (128, 60, 128, 60)]
+        {
+            let (_dir, file) = write_toml(&format!(
+                "[rerank]\nmax_seq_len = {len}\nidle_unload_secs = {idle}\n"
+            ));
+            let c = Config::load(Some(&file)).unwrap();
+            assert_eq!(
+                (c.rerank.max_seq_len, c.rerank.idle_unload_secs),
+                (want_len, want_idle),
+                "{len} {idle}"
+            );
         }
     }
 }
