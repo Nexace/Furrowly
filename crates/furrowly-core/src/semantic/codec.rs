@@ -65,8 +65,10 @@ pub fn unit_query(query: &[f32]) -> Option<Vec<f32>> {
 fn cosine(q: &[u8], unit: &[f32]) -> f32 {
     const LANES: usize = 16;
     let mut dot = [0.0_f32; LANES];
-    let mut sq = [0_i32; LANES];
-    // Fixed-size chunks with independent accumulators let the compiler vectorize this.
+    let mut sq = [0.0_f32; LANES];
+    // Fixed-size chunks with independent accumulators let the compiler vectorize this. The int8
+    // values go through f32 once: squares stay exact (127^2 * 384 < 2^24), and the f32-only loop
+    // vectorizes best under the workspace's `opt-level = "s"`.
     for (qc, xc) in q
         .as_chunks::<LANES>()
         .0
@@ -74,12 +76,12 @@ fn cosine(q: &[u8], unit: &[f32]) -> f32 {
         .zip(unit.as_chunks::<LANES>().0)
     {
         for i in 0..LANES {
-            let b = i32::from(qc[i] as i8);
-            dot[i] += b as f32 * xc[i];
-            sq[i] += b * b;
+            let v = f32::from(qc[i] as i8);
+            dot[i] += v * xc[i];
+            sq[i] += v * v;
         }
     }
-    let norm = sq.iter().sum::<i32>() as f32;
+    let norm = sq.iter().sum::<f32>();
     if norm == 0.0 {
         0.0
     } else {

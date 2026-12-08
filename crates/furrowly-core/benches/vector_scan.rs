@@ -1,19 +1,45 @@
-//! Brute-force int8 vector scan: top 50 over 300,000 single-passage vectors in a temp SQLite DB.
+//! Brute-force int8 vector scan: top 50 over 300,000 vectors in a temp SQLite DB
+//! (BENCH_DOCS x BENCH_PASSAGES env vars; default 300,000 single-passage documents).
+//!
+//! Run history (Apple M5, 10 cores, release/bench profile; a loaded machine: load average 15-30
+//! from parallel builds, so single numbers are noisy; "again" is a repeat of the same search later
+//! in the same run). Times are ms, p50 / p95. `loop` = scoring over one in-memory blob, `stream` =
+//! row streaming without scoring (default pragmas / mmap_size 512M + cache 64M).
+//!
+//! | # | shape (docs x passages) | kernel, opt-level of furrowly-core | search | again | loop | stream | stream mmap |
+//! |---|---|---|---|---|---|---|---|
+//! | 1 | 300000 x 1 | i32 norm, "s" | 187 / 393 | | | | |
+//! | 2 | 300000 x 1 | i32 norm, "s" (load 32) | 734 / 1043 | | 714 / 892 | 373 / 547 | |
+//! | 3 | 300000 x 1 | f32 norm, "s" | 228 / 277 | | 163 / 209 | 178 / 387 | 138 / 766 |
+//! | 4 | 300000 x 1 | f32 norm, 3 (load 30) | 216 / 425 | | 27 / 32 | 75 / 112 | 53 / 85 |
+//! | 5 | 30000 x 10 | f32 norm, 3 | 96 / 130 | 62 / 63 | 30 / 38 | 48 / 54 | 18 / 25 |
+//! | 6 | 30000 x 10 | f32 norm, "s" (committed) | 310 / 580 | 161 / 143 | 115 / 142 | 39 / 44 | 16 / 18 |
+//!
+//! Finding: the workspace `opt-level = "s"` leaves the scoring loop about 4x slower than at
+//! opt-level 3 (standalone kernel: 103 ms vs 25 ms per 300k vectors); no safe source rewrite
+//! closed that gap. Row streaming is the second cost; `mmap_size` roughly halves it but is not
+//! enabled (another process truncating the file while mapped can SIGBUS).
 //!
 //! Plain `main` (no Criterion): it prints p50/p95 of the warm per-query scan time. The data is
 //! synthetic and seeded, so every run scans the same vectors.
 
 use std::time::Instant;
 
-use furrowly_core::semantic::codec::{DIMS, pack};
+use furrowly_core::semantic::codec::{DIMS, pack, score_packed};
 use furrowly_core::store::Store;
 use rusqlite::{Connection, params};
 
-const VECTORS: usize = 300_000;
 const QUERIES: usize = 60;
 const WARMUP: usize = 5;
 const TOP_K: usize = 50;
 const MODEL: &str = "bench";
+
+fn env(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
 
 struct Lcg(u64);
 
@@ -37,6 +63,11 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
 }
 
 fn main() {
+    // BENCH_DOCS x BENCH_PASSAGES vectors; defaults are 300,000 single-passage documents.
+    let docs = env("BENCH_DOCS", 300_000);
+    let passages = env("BENCH_PASSAGES", 1);
+    let vectors = docs * passages;
+    let mut all = Vec::new();
     let target = std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| "target".to_owned());
     let tmp = std::path::Path::new(&target).join("tmp");
     std::fs::create_dir_all(&tmp).expect("create tmp dir");
@@ -62,11 +93,12 @@ fn main() {
                  VALUES (?1, ?2, ?3, ?4, 1, ?5)",
             )
             .expect("prepare vec");
-        for id in 1..=VECTORS as i64 {
+        for id in 1..=docs as i64 {
             let hash = format!("h{id}");
             doc.execute(params![id, format!("https://b.test/{id}"), hash])
                 .expect("insert doc");
-            let blob = pack(&[rng.vector()]);
+            let blob = pack(&(0..passages).map(|_| rng.vector()).collect::<Vec<_>>());
+            all.extend_from_slice(&blob);
             vec.execute(params![id, MODEL, hash, DIMS as i64, blob])
                 .expect("insert vectors");
         }
@@ -76,6 +108,8 @@ fn main() {
 
     let store = Store::open(&path).expect("reopen store");
     let mut times = Vec::new();
+    let mut loop_times = Vec::new();
+    let mut queries = Vec::new();
     for i in 0..WARMUP + QUERIES {
         let query = rng.vector();
         let start = Instant::now();
@@ -83,15 +117,81 @@ fn main() {
             .vector_search(MODEL, &query, TOP_K, None)
             .expect("vector search");
         let ms = start.elapsed().as_secs_f64() * 1000.0;
-        assert_eq!(top.len(), TOP_K);
+        assert_eq!(top.len(), TOP_K.min(docs));
         if i >= WARMUP {
             times.push(ms);
+            queries.push(query);
         }
     }
-    times.sort_by(f64::total_cmp);
+    // Breakdown: the scoring loop alone over one in-memory blob, and row streaming alone.
+    for q in queries.iter().take(20) {
+        let start = Instant::now();
+        std::hint::black_box(score_packed(&all, q));
+        loop_times.push(start.elapsed().as_secs_f64() * 1000.0);
+    }
+    // The same search again, after the other passes, to separate machine noise from the code.
+    let mut again = Vec::new();
+    for q in queries.iter().take(20) {
+        let start = Instant::now();
+        std::hint::black_box(store.vector_search(MODEL, q, TOP_K, None).expect("search"));
+        again.push(start.elapsed().as_secs_f64() * 1000.0);
+    }
+    let conn = Connection::open(&path).expect("open sqlite");
+    let mut stream_times = Vec::new();
+    let mut mmap_times = Vec::new();
+    for round in 0..20 {
+        let mmap = round % 2 == 1;
+        conn.execute_batch(if mmap {
+            "PRAGMA mmap_size = 536870912; PRAGMA cache_size = -65536;"
+        } else {
+            "PRAGMA mmap_size = 0; PRAGMA cache_size = -2000;"
+        })
+        .expect("pragma");
+        let start = Instant::now();
+        let mut stmt = conn
+            .prepare("SELECT doc_id, vecs FROM doc_vectors WHERE model = ?1")
+            .expect("prepare");
+        let mut rows = stmt.query([MODEL]).expect("query");
+        let mut bytes = 0;
+        while let Some(row) = rows.next().expect("row") {
+            bytes += row
+                .get_ref(1)
+                .expect("col")
+                .as_blob()
+                .map_or(0, <[u8]>::len);
+        }
+        std::hint::black_box(bytes);
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        if mmap {
+            &mut mmap_times
+        } else {
+            &mut stream_times
+        }
+        .push(ms);
+    }
+    for t in [
+        &mut times,
+        &mut loop_times,
+        &mut stream_times,
+        &mut mmap_times,
+    ] {
+        t.sort_by(f64::total_cmp);
+    }
     println!(
-        "vector_scan: {VECTORS} vectors, top {TOP_K}, {QUERIES} warm queries: p50 {:.1} ms, p95 {:.1} ms",
-        percentile(&times, 0.50),
-        percentile(&times, 0.95)
+        "vector_scan: {docs} docs x {passages} passages = {vectors} vectors, top {TOP_K}, {} warm queries",
+        times.len()
     );
+    for (name, t) in [
+        ("store.vector_search", &times),
+        ("store.vector_search again (20)", &again),
+        ("score loop only (in memory)", &loop_times),
+        ("row streaming only (default pragmas)", &stream_times),
+        ("row streaming only (mmap 512M, cache 64M)", &mmap_times),
+    ] {
+        println!(
+            "  {name}: p50 {:.1} ms, p95 {:.1} ms",
+            percentile(t, 0.50),
+            percentile(t, 0.95)
+        );
+    }
 }
