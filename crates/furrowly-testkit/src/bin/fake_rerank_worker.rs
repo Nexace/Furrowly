@@ -28,7 +28,14 @@ fn main() {
             "--idle-secs" => {
                 idle = Duration::from_secs(args.next().and_then(|v| v.parse().ok()).unwrap_or(600));
             }
-            "--task" => embed = args.next().as_deref() == Some("embed"),
+            "--task" => match args.next().as_deref() {
+                Some("embed") => embed = true,
+                Some("rerank") => embed = false,
+                other => {
+                    eprintln!("--task must be rerank or embed, not {other:?}");
+                    std::process::exit(2)
+                }
+            },
             // Accepted for CLI compatibility; the fake ignores these.
             "--model-dir" | "--max-len" | "--threads" => {
                 args.next();

@@ -283,3 +283,9 @@ fn rerank_mode_refuses_embed() {
     assert_eq!(r, RerankResponse::Scores { scores: vec![1.0] });
     shutdown(&mut child);
 }
+
+#[test]
+fn unknown_task_exits_2() {
+    let mut child = spawn("keyword", &["--task", "bogus"]);
+    assert_eq!(wait(&mut child, Duration::from_secs(3)).code(), Some(2));
+}

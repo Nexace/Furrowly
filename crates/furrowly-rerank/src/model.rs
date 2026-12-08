@@ -146,6 +146,9 @@ pub(crate) fn load_session(dir: &Path, threads: usize) -> Result<(Session, Token
 impl CrossEncoder {
     pub fn load(dir: &Path, threads: usize) -> Result<CrossEncoder, String> {
         let (session, tokenizer) = load_session(dir, threads)?;
+        if !session.outputs().iter().any(|o| o.name() == "logits") {
+            return Err("model has no `logits` output: not a cross-encoder".into());
+        }
         Ok(CrossEncoder { session, tokenizer })
     }
 

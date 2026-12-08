@@ -19,46 +19,61 @@ const OUTPUT: &str = "last_hidden_state";
 pub struct Embedder {
     session: Session,
     tokenizer: Tokenizer,
+    /// The token limit currently set on the tokenizer (0: none yet).
+    max_len: usize,
 }
 
 impl Embedder {
     /// Loads the model in `dir`; fails if it is not a token-embedding model (a cross-encoder has
     /// no `last_hidden_state` output), so a wrong directory is caught at start-up.
     pub fn load(dir: &Path, threads: usize) -> Result<Embedder, String> {
-        let (session, tokenizer) = load_session(dir, threads)?;
+        let (session, mut tokenizer) = load_session(dir, threads)?;
         if !session.outputs().iter().any(|o| o.name() == OUTPUT) {
             return Err(format!(
                 "model has no `{OUTPUT}` output: not an embedding model"
             ));
         }
-        Ok(Embedder { session, tokenizer })
+        tokenizer.with_padding(Some(PaddingParams::default())); // BatchLongest
+        Ok(Embedder {
+            session,
+            tokenizer,
+            max_len: 0,
+        })
     }
 
     /// One unit vector per text, in order. Texts are cut to [`MAX_DOC_CHARS`] characters, then
     /// to `max_len` tokens.
     pub fn embed(&mut self, texts: &[String], max_len: usize) -> Result<Vec<Vec<f32>>, String> {
+        self.set_max_len(max_len)?;
         let mut vectors = Vec::with_capacity(texts.len());
         for chunk in texts.chunks(SUB_BATCH) {
             let cut = chunk
                 .iter()
                 .map(|t| t.chars().take(MAX_DOC_CHARS).collect::<String>());
-            vectors.extend(self.run(cut.collect(), max_len)?);
+            vectors.extend(self.run(cut.collect())?);
         }
         Ok(vectors)
     }
 
-    fn run(&mut self, texts: Vec<String>, max_len: usize) -> Result<Vec<Vec<f32>>, String> {
-        let truncation = TruncationParams {
-            max_length: max_len,
-            strategy: TruncationStrategy::LongestFirst,
-            stride: 0,
-            direction: TruncationDirection::Right,
-        };
+    /// Sets the token limit only when it changes; the worker uses one value for its lifetime.
+    fn set_max_len(&mut self, max_len: usize) -> Result<(), String> {
+        if self.max_len != max_len {
+            let truncation = TruncationParams {
+                max_length: max_len,
+                strategy: TruncationStrategy::LongestFirst,
+                stride: 0,
+                direction: TruncationDirection::Right,
+            };
+            self.tokenizer
+                .with_truncation(Some(truncation))
+                .map_err(|e| format!("tokenizer: {e}"))?;
+            self.max_len = max_len;
+        }
+        Ok(())
+    }
+
+    fn run(&mut self, texts: Vec<String>) -> Result<Vec<Vec<f32>>, String> {
         let tk = |e: tokenizers::Error| format!("tokenizer: {e}");
-        self.tokenizer
-            .with_truncation(Some(truncation))
-            .map_err(tk)?;
-        self.tokenizer.with_padding(Some(PaddingParams::default())); // BatchLongest
         let inputs: Vec<EncodeInput> = texts.into_iter().map(Into::into).collect();
         let encodings = self.tokenizer.encode_batch(inputs, true).map_err(tk)?;
         let (batch, len) = (encodings.len(), encodings.first().map_or(0, |e| e.len()));

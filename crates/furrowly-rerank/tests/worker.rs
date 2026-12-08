@@ -491,3 +491,48 @@ fn embed_mode_exits_on_shutdown() {
     stdin.flush().unwrap();
     assert_eq!(w.wait_exit(Duration::from_secs(5)), 0);
 }
+
+#[test]
+fn embed_peak_rss_under_500mb() {
+    let Some(dir) = embed_model_dir() else { return };
+    let mut w = Worker::spawn(&dir, &["--task", "embed"]);
+    let texts: Vec<String> = (0..64)
+        .map(|i| {
+            format!("{i} spiders have eight legs. ")
+                .chars()
+                .cycle()
+                .take(4000)
+                .collect()
+        })
+        .collect();
+    // Default --max-len (256) in the worker, as the client would run it.
+    let r = w.call(&RerankRequest::Embed { texts });
+    assert!(
+        matches!(r, RerankResponse::Vectors { ref vectors, .. } if vectors.len() == 64),
+        "{r:?}"
+    );
+    match w.call(&RerankRequest::Stats) {
+        RerankResponse::Stats {
+            peak_rss_bytes,
+            model_load_ms,
+            ..
+        } => {
+            println!("embed model_load_ms={model_load_ms} peak_rss={peak_rss_bytes:?}");
+            if cfg!(unix) {
+                let peak = peak_rss_bytes.expect("peak on unix");
+                assert!(peak < 500_000_000, "peak rss {peak}");
+            }
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn rerank_mode_exits_3_on_an_embedding_directory() {
+    // The embed model has no `logits` output; the cross-encoder model is not needed.
+    let Some(dir) = embed_model_dir() else { return };
+    assert!(CrossEncoder::load(&dir, 1).is_err_and(|e| e.contains("logits")));
+    let (code, stderr) = run_args(&[], &dir);
+    assert_eq!(code, Some(3), "{stderr}");
+    assert!(stderr.contains("logits"), "{stderr}");
+}
