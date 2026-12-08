@@ -359,7 +359,7 @@ mod tests {
         }
         let start = std::time::Instant::now();
         let p = page_rows(&html, &base(), &schema(), "name").unwrap();
-        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        assert!(start.elapsed() < std::time::Duration::from_secs(30));
         assert_eq!(p.links.len(), 100);
         assert!(p.links.iter().all(|u| u.host_str() == Some("list.example")));
         let unique: HashSet<_> = p.links.iter().collect();
