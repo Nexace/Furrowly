@@ -110,7 +110,7 @@ impl CdpConn {
                             let _ = events.send(CdpEvent {
                                 session: Some(sid.to_owned()),
                                 method: OVERSIZED.to_owned(),
-                                params: Value::Null,
+                                params: json!({"requestId": v["requestId"].take()}),
                             });
                         } else {
                             // Not tied to a call or a page: a lost browser-level event (an
@@ -362,8 +362,9 @@ fn payload_len(h: &[u8]) -> Option<u64> {
 }
 
 /// The note for a skipped message: its call id when it starts `{"id":N` (a response), else
-/// the `sessionId` when it ends with one (a target's message). Page text inside the JSON is
-/// escaped, so it cannot forge either; the browser writes both ends.
+/// the `sessionId` when it ends with one (a target's message), plus the `requestId` of a
+/// paused request. Page text inside the JSON is escaped, so it cannot forge any of them; the
+/// browser writes both ends.
 fn note(head: &[u8], tail: &[u8]) -> Vec<u8> {
     let id = head
         .strip_prefix(b"{\"id\":")
@@ -380,7 +381,17 @@ fn note(head: &[u8], tail: &[u8]) -> Vec<u8> {
         (!sid.is_empty() && sid.iter().all(u8::is_ascii_alphanumeric))
             .then(|| String::from_utf8_lossy(sid).into_owned())
     });
-    json!({ NOTE: true, "id": id, "sessionId": sid })
+    // A paused request's id is its first param, ahead of any page text.
+    let request = head
+        .strip_prefix(br#"{"method":"Fetch.requestPaused","params":{"requestId":""#)
+        .and_then(|rest| {
+            let r = &rest[..rest.iter().position(|&b| b == b'"')?];
+            (!r.is_empty()
+                && r.iter()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(b)))
+            .then(|| String::from_utf8_lossy(r).into_owned())
+        });
+    json!({ NOTE: true, "id": id, "sessionId": sid, "requestId": request })
         .to_string()
         .into_bytes()
 }
