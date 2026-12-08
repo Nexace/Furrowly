@@ -32,6 +32,7 @@ pub enum SecretName {
     Raindrop,
     Github,
     Llm,
+    Openalex,
 }
 
 #[derive(Subcommand)]
@@ -110,6 +111,7 @@ pub fn secret(action: &SecretAction) -> Result<()> {
         SecretName::Raindrop => (SecretKey::Raindrop, "raindrop"),
         SecretName::Github => (SecretKey::Github, "github"),
         SecretName::Llm => (SecretKey::LlmApiKey, "llm"),
+        SecretName::Openalex => (SecretKey::OpenalexApiKey, "openalex"),
     };
     if std::io::stdin().is_terminal() {
         return Err(UsageError(

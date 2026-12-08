@@ -1,7 +1,9 @@
 //! Configuration: defaults, TOML file and environment overrides.
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fmt;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -90,6 +92,10 @@ pub struct Config {
     pub browser: BrowserConfig,
     pub llm: LlmConfig,
     pub rerank: RerankConfig,
+    pub monitors: MonitorConfig,
+    pub semantic: SemanticConfig,
+    pub specialists: SpecialistsConfig,
+    pub team: TeamConfig,
 }
 
 impl Default for Config {
@@ -111,6 +117,10 @@ impl Default for Config {
             browser: BrowserConfig::default(),
             llm: LlmConfig::default(),
             rerank: RerankConfig::default(),
+            monitors: MonitorConfig::default(),
+            semantic: SemanticConfig::default(),
+            specialists: SpecialistsConfig::default(),
+            team: TeamConfig::default(),
         }
     }
 }
@@ -325,6 +335,124 @@ impl Default for RerankConfig {
     }
 }
 
+/// Whether the semantic search evaluation gate passed (docs/benchmarks/phase-7.md). Task 22
+/// sets this from the gate verdict; until then `semantic.enabled = true` is refused.
+pub const SEMANTIC_GATE_PASSED: bool = false;
+
+/// Page and search monitors (file-only section).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct MonitorConfig {
+    pub desktop_notifications: bool,
+    /// At most 200 per data dir (clamped on load).
+    pub max_monitors: u32,
+    /// Checks running at once (at least 1).
+    pub max_concurrent_checks: usize,
+}
+
+impl Default for MonitorConfig {
+    fn default() -> Self {
+        Self {
+            desktop_notifications: true,
+            max_monitors: 200,
+            max_concurrent_checks: 2,
+        }
+    }
+}
+
+/// Opt-in semantic (vector) search; see [`SEMANTIC_GATE_PASSED`].
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct SemanticConfig {
+    pub enabled: bool,
+    pub model: String,
+    /// Documents taken from the vector scan, 1..=200 (an error outside the range).
+    pub candidates: usize,
+    pub timeout_ms: u64,
+    /// Seconds without a request before the worker unloads (at least 1).
+    pub idle_unload_secs: u64,
+    pub backlog_docs_per_tick: usize,
+}
+
+impl Default for SemanticConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            model: "minilm-l6-embed-int8".into(),
+            candidates: 50,
+            timeout_ms: 2000,
+            idle_unload_secs: 60,
+            backlog_docs_per_tick: 16,
+        }
+    }
+}
+
+/// Specialist sources: arXiv, OpenAlex, GitHub, Hacker News, Wikipedia, Stack Exchange.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct SpecialistsConfig {
+    pub enabled: bool,
+    pub arxiv: bool,
+    pub openalex: bool,
+    pub github: bool,
+    pub hackernews: bool,
+    pub wikipedia: bool,
+    pub stackexchange: bool,
+    /// An email or URL for the User-Agent; Wikipedia stays off until it is set.
+    pub contact: Option<String>,
+    pub stackexchange_key: Option<String>,
+    /// Test/advanced seam, file-only: base URL per source (keys in [`SPECIALIST_BASE_KEYS`]).
+    pub bases: BTreeMap<String, String>,
+}
+
+impl Default for SpecialistsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            arxiv: true,
+            openalex: true,
+            github: true,
+            hackernews: true,
+            wikipedia: true,
+            stackexchange: true,
+            contact: None,
+            stackexchange_key: None,
+            bases: BTreeMap::new(),
+        }
+    }
+}
+
+const SPECIALIST_BASE_KEYS: [&str; 6] = [
+    "arxiv",
+    "openalex",
+    "github",
+    "hackernews",
+    "wikipedia",
+    "stackexchange",
+];
+
+/// Team listener (file-only section). Unset `bind` keeps the API on loopback.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct TeamConfig {
+    pub bind: Option<SocketAddr>,
+    pub tls_cert: Option<PathBuf>,
+    pub tls_key: Option<PathBuf>,
+    pub public_hosts: Vec<String>,
+}
+
+/// `host` or `host:port`: no scheme, path, query, fragment or userinfo.
+fn valid_public_host(entry: &str) -> bool {
+    if entry.is_empty()
+        || entry.contains(['/', '?', '#', '@', '\\'])
+        || entry.contains(char::is_whitespace)
+    {
+        return false;
+    }
+    Url::parse(&format!("http://{entry}"))
+        .is_ok_and(|url| url.host_str().is_some() && url.path() == "/")
+}
+
 impl Config {
     /// Load from `path`, or the platform config path when `None`. A missing
     /// file means defaults; `FURROWLY_DATA_DIR` overrides `data_dir`.
@@ -344,6 +472,9 @@ impl Config {
         // between every request.
         config.rerank.max_seq_len = config.rerank.max_seq_len.clamp(8, 512);
         config.rerank.idle_unload_secs = config.rerank.idle_unload_secs.max(1);
+        config.semantic.idle_unload_secs = config.semantic.idle_unload_secs.max(1);
+        config.monitors.max_monitors = config.monitors.max_monitors.min(200);
+        config.monitors.max_concurrent_checks = config.monitors.max_concurrent_checks.max(1);
         config.validate()?;
         Ok(config)
     }
@@ -423,6 +554,55 @@ impl Config {
                 return Err(ConfigError::Invalid(
                     "llm.model must be set when llm.base_url is set".into(),
                 ));
+            }
+        }
+        if !(1..=200).contains(&self.semantic.candidates) {
+            return Err(ConfigError::Invalid(format!(
+                "semantic.candidates must be 1..=200, got {}",
+                self.semantic.candidates
+            )));
+        }
+        if self.semantic.enabled && !SEMANTIC_GATE_PASSED {
+            return Err(ConfigError::Invalid(
+                "semantic search did not pass its evaluation gate; see docs/benchmarks/phase-7.md"
+                    .into(),
+            ));
+        }
+        if let Some(contact) = &self.specialists.contact
+            && (contact.chars().count() > 200 || contact.chars().any(char::is_control))
+        {
+            return Err(ConfigError::Invalid(
+                "specialists.contact must be at most 200 characters with no control characters"
+                    .into(),
+            ));
+        }
+        for (name, base) in &self.specialists.bases {
+            let ok_url = Url::parse(base).is_ok_and(|url| {
+                matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
+            });
+            if !SPECIALIST_BASE_KEYS.contains(&name.as_str()) || !ok_url {
+                return Err(ConfigError::Invalid(format!(
+                    "specialists.bases.{name} must name a known source ({}) with an http(s) URL",
+                    SPECIALIST_BASE_KEYS.join(", ")
+                )));
+            }
+        }
+        if let Some(bind) = self.team.bind
+            && !bind.ip().is_loopback()
+            && (self.team.tls_cert.is_none()
+                || self.team.tls_key.is_none()
+                || self.team.public_hosts.is_empty())
+        {
+            return Err(ConfigError::Invalid(
+                "team.bind off loopback needs team.tls_cert, team.tls_key and team.public_hosts"
+                    .into(),
+            ));
+        }
+        for host in &self.team.public_hosts {
+            if !valid_public_host(host) {
+                return Err(ConfigError::Invalid(format!(
+                    "team.public_hosts entry {host:?} must be host or host:port, without scheme or path"
+                )));
             }
         }
         Ok(())
@@ -1076,6 +1256,117 @@ model = "llama3"
                 (want_len, want_idle),
                 "{len} {idle}"
             );
+        }
+    }
+
+    fn team(bind: &str, cert: bool, hosts: &[&str]) -> Config {
+        Config {
+            team: TeamConfig {
+                bind: Some(bind.parse().unwrap()),
+                tls_cert: cert.then(|| "cert.pem".into()),
+                tls_key: cert.then(|| "key.pem".into()),
+                public_hosts: hosts.iter().map(ToString::to_string).collect(),
+            },
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn phase7_defaults() {
+        let c = Config::default();
+        assert!(!c.semantic.enabled);
+        assert_eq!(c.semantic.candidates, 50);
+        assert_eq!(c.semantic.model, "minilm-l6-embed-int8");
+        assert!(c.monitors.desktop_notifications);
+        assert_eq!(
+            (c.monitors.max_monitors, c.monitors.max_concurrent_checks),
+            (200, 2)
+        );
+        assert!(c.team.bind.is_none());
+        assert!(c.specialists.enabled && c.specialists.wikipedia && c.specialists.stackexchange);
+        assert!(c.specialists.bases.is_empty());
+        assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn team_non_loopback_needs_tls_and_hosts() {
+        assert!(team("0.0.0.0:47616", false, &[]).validate().is_err());
+        assert!(team("0.0.0.0:47616", true, &[]).validate().is_err());
+        assert!(team("0.0.0.0:47616", false, &["a.lan"]).validate().is_err());
+        assert!(team("0.0.0.0:47616", true, &["a.lan"]).validate().is_ok());
+        assert!(team("127.0.0.1:47616", false, &[]).validate().is_ok());
+    }
+
+    #[test]
+    fn public_hosts_reject_scheme_and_path() {
+        for bad in [
+            "https://a.lan",
+            "a.lan/x",
+            "",
+            "a.lan:99999",
+            "u@a.lan",
+            "a lan",
+        ] {
+            assert!(
+                team("127.0.0.1:1", false, &[bad]).validate().is_err(),
+                "{bad}"
+            );
+        }
+        for ok in ["a.lan", "a.lan:8443", "[::1]:8443"] {
+            assert!(team("127.0.0.1:1", false, &[ok]).validate().is_ok(), "{ok}");
+        }
+    }
+
+    #[test]
+    fn semantic_enable_refused_until_gate_passes() {
+        let mut c = Config::default();
+        c.semantic.enabled = true;
+        let result = c.validate();
+        if SEMANTIC_GATE_PASSED {
+            assert!(result.is_ok());
+        } else {
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("docs/benchmarks/phase-7.md"), "{err}");
+        }
+    }
+
+    #[test]
+    fn semantic_candidates_range_and_load_clamps() {
+        for (n, ok) in [(0, false), (1, true), (200, true), (201, false)] {
+            let mut c = Config::default();
+            c.semantic.candidates = n;
+            assert_eq!(c.validate().is_ok(), ok, "{n}");
+        }
+        let (_dir, file) = write_toml(
+            "[semantic]\nidle_unload_secs = 0\n[monitors]\nmax_monitors = 9999\nmax_concurrent_checks = 0\n",
+        );
+        let c = Config::load(Some(&file)).unwrap();
+        assert_eq!(c.semantic.idle_unload_secs, 1);
+        assert_eq!(
+            (c.monitors.max_monitors, c.monitors.max_concurrent_checks),
+            (200, 1)
+        );
+    }
+
+    #[test]
+    fn specialists_contact_and_bases_validated() {
+        let mut c = Config::default();
+        c.specialists.contact = Some("x".repeat(201));
+        assert!(c.validate().is_err());
+        c.specialists.contact = Some("me@example.org\n".into());
+        assert!(c.validate().is_err());
+        c.specialists.contact = Some("me@example.org".into());
+        assert!(c.validate().is_ok());
+        let (_dir, file) = write_toml("[specialists.bases]\narxiv = \"http://127.0.0.1:9\"\n");
+        let c = Config::load(Some(&file)).unwrap();
+        assert_eq!(c.specialists.bases["arxiv"], "http://127.0.0.1:9");
+        for toml in [
+            "[specialists.bases]\narxiv = \"ftp://x\"\n",
+            "[specialists.bases]\narxiv = \"nope\"\n",
+            "[specialists.bases]\nbing = \"http://x\"\n",
+        ] {
+            let (_dir, file) = write_toml(toml);
+            assert!(Config::load(Some(&file)).is_err(), "{toml}");
         }
     }
 }
