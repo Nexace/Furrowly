@@ -439,11 +439,12 @@ pub struct SettingsDto {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SettingsPatchDto {
-    /// An empty list turns live search off. A `duckduckgo` entry (a removed provider) is
-    /// accepted and dropped so older clients keep working.
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "furrowly_core::config::de_opt_provider_list"
+    /// An empty list turns live search off. On the server a `duckduckgo` entry (a removed
+    /// provider) is accepted and dropped so older clients keep working.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "server",
+        serde(deserialize_with = "furrowly_core::config::de_opt_provider_list")
     )]
     pub providers: Option<Vec<ProviderPatch>>,
     #[serde(skip_serializing_if = "Option::is_none")]

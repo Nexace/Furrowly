@@ -171,6 +171,19 @@ fn defaults_and_caps_are_declared() {
 }
 
 #[test]
+fn settings_with_no_providers_parse() {
+    // A variant of the settings fixture; a new fixture file would break the one-per-method count.
+    let text = fs::read_to_string(fixtures_dir().join("settings.get.response.json")).unwrap();
+    let response: Response = serde_json::from_str(&text).unwrap();
+    let mut result = response.result.expect("result present");
+    result["providers"] = json!([]);
+    assert_result_parses(method::SETTINGS_GET, &result);
+    assert_result_parses(method::SETTINGS_UPDATE, &result);
+    let patch = json!({"providers": []});
+    assert_eq!(params_roundtrip(method::SETTINGS_UPDATE, &patch), patch);
+}
+
+#[test]
 fn provider_dto_has_no_key_field() {
     let value = serde_json::to_value(ProviderDto::Brave { key_set: true }).unwrap();
     assert_eq!(value, json!({"type": "brave", "key_set": true}));

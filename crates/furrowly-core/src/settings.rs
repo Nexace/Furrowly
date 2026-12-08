@@ -180,8 +180,14 @@ impl Config {
                 });
             }
         };
-        let providers = self.providers.iter().map(provider_value).collect();
-        let _ = table.insert("providers".to_owned(), toml::Value::Array(providers));
+        // No providers is the default, so the key is left out: an inline `providers = []`
+        // would clash with a `[[providers]]` block the user appends later.
+        if self.providers.is_empty() {
+            let _ = table.remove("providers");
+        } else {
+            let providers = self.providers.iter().map(provider_value).collect();
+            let _ = table.insert("providers".to_owned(), toml::Value::Array(providers));
+        }
         let budget = i64::try_from(self.storage_budget_bytes).map_err(|_| {
             ConfigError::Invalid(format!(
                 "storage_budget_bytes {} is too large to save",
@@ -527,6 +533,33 @@ mod tests {
         assert_eq!(loaded.record_history, config.record_history);
         assert_eq!(loaded.browsing_integration, config.browsing_integration);
         assert_eq!(loaded.http_enabled, config.http_enabled);
+    }
+
+    #[test]
+    fn saved_empty_providers_accept_an_appended_providers_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("furrowly.toml");
+        write_config(&path, "[[providers]]\ntype = \"brave\"\napi_key = \"b\"\n");
+        Config::default().save(&path).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains("providers"), "{saved}");
+        assert!(Config::load(Some(&path)).unwrap().providers.is_empty());
+
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        std::io::Write::write_all(
+            &mut file,
+            b"\n[[providers]]\ntype = \"searxng\"\nbase_url = \"http://localhost:8888\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            Config::load(Some(&path)).unwrap().providers,
+            vec![ProviderConfig::Searxng {
+                base_url: "http://localhost:8888".into()
+            }]
+        );
     }
 
     #[test]

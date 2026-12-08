@@ -62,14 +62,28 @@ fn tavily_key_file() -> Option<PathBuf> {
 }
 
 /// Furrowly configures no provider by default, so the live track brings its own: Tavily, keyed
-/// from `key_file`. The key is never printed.
+/// from `key_file`. A missing or empty file means no provider; a file that exists but cannot be
+/// read is its own error. The key is never printed.
 fn tavily_provider(key_file: Option<&Path>) -> Result<ProviderConfig, EvalError> {
-    key_file
-        .and_then(|path| fs::read_to_string(path).ok())
-        .map(|key| key.trim().to_owned())
-        .filter(|key| !key.is_empty())
-        .map(|api_key| ProviderConfig::Tavily { api_key })
-        .ok_or(EvalError::NoProvider)
+    let Some(path) = key_file else {
+        return Err(EvalError::NoProvider);
+    };
+    let key = match fs::read_to_string(path) {
+        Ok(key) => key.trim().to_owned(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(EvalError::NoProvider);
+        }
+        Err(error) => {
+            return Err(EvalError::KeyFileUnreadable {
+                path: path.display().to_string(),
+                reason: error.kind().to_string(),
+            });
+        }
+    };
+    if key.is_empty() {
+        return Err(EvalError::NoProvider);
+    }
+    Ok(ProviderConfig::Tavily { api_key: key })
 }
 
 /// Fails fast without a provider, rather than seeding or scoring zero live results.
@@ -512,10 +526,16 @@ mod tests {
                 api_key: "tvly-test".into()
             }
         );
-        assert_eq!(
-            EvalError::NoProvider.to_string(),
-            "no search provider: put a Tavily API key in ~/.config/furrowly-eval/tavily.key"
+        assert!(
+            EvalError::NoProvider
+                .to_string()
+                .contains("FURROWLY_EVAL_TAVILY_KEY_FILE")
         );
+        // A directory exists but cannot be read as a key file.
+        assert!(matches!(
+            tavily_provider(Some(dir.path())),
+            Err(EvalError::KeyFileUnreadable { .. })
+        ));
     }
 
     #[tokio::test]
