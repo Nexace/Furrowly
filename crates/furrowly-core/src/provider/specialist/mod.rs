@@ -5,6 +5,7 @@
 // The shared helpers below are used by the adapters added in the following commits.
 #![allow(dead_code)]
 
+pub mod arxiv;
 pub mod gate;
 
 use std::collections::HashSet;
