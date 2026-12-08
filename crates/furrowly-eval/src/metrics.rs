@@ -23,6 +23,8 @@ pub enum EvalError {
     Engine(String),
     #[error("rerank: {0}")]
     Rerank(String),
+    #[error("no search provider: put a Tavily API key in ~/.config/furrowly-eval/tavily.key")]
+    NoProvider,
 }
 
 /// Read a TREC qrels file (`qid iter docid rel`). The iterator column is ignored.
