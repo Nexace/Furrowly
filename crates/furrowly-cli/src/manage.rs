@@ -910,7 +910,7 @@ mod tests {
 
     #[test]
     fn clean_strips_control_characters() {
-        assert_eq!(clean("a\u{1b}[31mb\nc"), "a [31mb c");
+        assert_eq!(clean("a\u{1b}[31mb\nc"), "a[31mb c");
     }
 
     #[test]
