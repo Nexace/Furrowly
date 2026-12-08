@@ -7,6 +7,7 @@
 
 pub mod arxiv;
 pub mod gate;
+pub mod openalex;
 
 use std::collections::HashSet;
 use std::time::Duration;
