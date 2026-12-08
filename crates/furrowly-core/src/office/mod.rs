@@ -5,9 +5,15 @@
 
 use serde::{Deserialize, Serialize};
 
+use quick_xml::events::Event;
+
+use crate::pdf::MAX_PDF_TEXT_BYTES;
+
+pub mod docx;
 pub mod package;
 
 pub use package::Package;
+use package::{next_event, push_text, xml_reader};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -34,6 +40,104 @@ pub enum OfficeError {
     Zip(String),
     #[error("Office document is truncated")]
     Truncated,
+}
+
+/// The text of one document.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OfficeText {
+    pub markdown: String,
+    pub title: Option<String>,
+    /// Output hit `MAX_PDF_TEXT_BYTES` or a reader cap (rows, cells, slides, sheets).
+    pub truncated: bool,
+}
+
+/// Output blocks joined by a blank line, cut at `MAX_PDF_TEXT_BYTES` on a char boundary.
+#[derive(Default)]
+pub(crate) struct Sink {
+    text: String,
+    pub(crate) truncated: bool,
+}
+
+impl Sink {
+    pub(crate) fn block(&mut self, block: &str) {
+        if self.truncated || block.is_empty() {
+            return;
+        }
+        let sep = if self.text.is_empty() { "" } else { "\n\n" };
+        let room = MAX_PDF_TEXT_BYTES.saturating_sub(self.text.len() + sep.len());
+        if room == 0 {
+            self.truncated = true;
+            return;
+        }
+        self.text.push_str(sep);
+        let mut end = block.len().min(room);
+        while !block.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.text.push_str(&block[..end]);
+        self.truncated = end < block.len();
+    }
+
+    pub(crate) fn finish(self, title: Option<String>) -> OfficeText {
+        OfficeText {
+            markdown: self.text,
+            title,
+            truncated: self.truncated,
+        }
+    }
+}
+
+/// A Markdown table: the first row is the header, short rows are padded, `|` is escaped
+/// and line breaks inside a cell become spaces.
+pub(crate) fn table_md(rows: &[Vec<String>]) -> String {
+    let Some((head, rest)) = rows.split_first() else {
+        return String::new();
+    };
+    let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if cols == 0 {
+        return String::new();
+    }
+    let line = |row: &[String]| {
+        let cells: Vec<String> = (0..cols)
+            .map(|i| {
+                let cell = row.get(i).map_or("", |c| c.trim());
+                cell.replace(['\r', '\n'], " ").replace('|', "\\|")
+            })
+            .collect();
+        format!("| {} |", cells.join(" | "))
+    };
+    let mut out = line(head);
+    out.push_str("\n|");
+    out.push_str(&" --- |".repeat(cols));
+    for row in rest {
+        out.push('\n');
+        out.push_str(&line(row));
+    }
+    out
+}
+
+/// `dc:title` of `docProps/core.xml`, if the part exists and is well formed. A DOCTYPE or
+/// a size limit is still an error.
+pub(crate) fn core_title(pkg: &mut Package) -> Result<Option<String>, OfficeError> {
+    let Some(xml) = pkg.read_opt("docProps/core.xml")? else {
+        return Ok(None);
+    };
+    let mut r = xml_reader(&xml)?;
+    let (mut in_title, mut title) = (false, String::new());
+    loop {
+        match next_event(&mut r) {
+            Ok(Event::Start(e)) if e.local_name().as_ref() == "title" => in_title = true,
+            Ok(Event::End(e)) if e.local_name().as_ref() == "title" => break,
+            Ok(Event::Eof) | Err(OfficeError::Xml(_)) => break,
+            Ok(ev) if in_title => {
+                push_text(&ev, &mut title);
+            }
+            Ok(_) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let title: String = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    Ok((!title.is_empty()).then(|| title.chars().take(200).collect()))
 }
 
 /// A zip with the given parts (stored, so the ratio cap never trips) and a
