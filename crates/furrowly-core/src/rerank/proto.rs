@@ -15,7 +15,14 @@ pub const MAX_QUERY_CHARS: usize = 1000;
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum RerankRequest {
-    Score { query: String, docs: Vec<String> },
+    Score {
+        query: String,
+        docs: Vec<String>,
+    },
+    /// Sentence embeddings (worker started with `--task embed`); at most [`MAX_DOCS`] texts.
+    Embed {
+        texts: Vec<String>,
+    },
     Stats,
     Shutdown,
 }
@@ -25,6 +32,11 @@ pub enum RerankRequest {
 pub enum RerankResponse {
     Scores {
         scores: Vec<f32>,
+    },
+    /// One unit vector of `dims` floats per text, in request order.
+    Vectors {
+        dims: usize,
+        vectors: Vec<Vec<f32>>,
     },
     Stats {
         pid: u32,
@@ -75,6 +87,26 @@ mod tests {
             decode::<RerankResponse>(br#"{"kind":"scores","scores":[1.0,0.0]}"#).unwrap(),
             RerankResponse::Scores {
                 scores: vec![1.0, 0.0]
+            }
+        );
+    }
+
+    #[test]
+    fn embed_json_shape() {
+        let r = RerankRequest::Embed {
+            texts: vec!["a".into(), "b".into()],
+        };
+        assert_eq!(
+            String::from_utf8(encode(&r)).unwrap(),
+            r#"{"op":"embed","texts":["a","b"]}"#
+        );
+        assert_eq!(decode::<RerankRequest>(&encode(&r)).unwrap(), r);
+        assert_eq!(
+            decode::<RerankResponse>(br#"{"kind":"vectors","dims":2,"vectors":[[1.0,0.0]]}"#)
+                .unwrap(),
+            RerankResponse::Vectors {
+                dims: 2,
+                vectors: vec![vec![1.0, 0.0]]
             }
         );
     }

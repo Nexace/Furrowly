@@ -1952,6 +1952,7 @@ dependencies = [
 name = "furrowly-testkit"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "furrowly-core",
  "serde_json",
  "wiremock",

@@ -43,6 +43,19 @@ const WORKER_MISSING: &str = "the furrowly-rerank worker is not installed next t
 (it is not part of the release downloads yet); build it with: \
 cargo build --release -p furrowly-rerank";
 
+/// What to print after an install: how to turn the model on.
+fn enable_hint(model: &str, installed: &Path, config_path: &Path) -> String {
+    let (installed, config) = (installed.display(), config_path.display());
+    if model == "minilm-l6-embed-int8" {
+        format!(
+            "Installed to {installed}. Enable with [semantic] enabled = true in {config}. \
+Semantic search stays off until the evaluation gate passes."
+        )
+    } else {
+        format!("Installed to {installed}. Enable with [rerank] enabled = true in {config}.")
+    }
+}
+
 fn worker_present() -> bool {
     worker_exe().is_some_and(|exe| exe.is_file())
 }
@@ -135,11 +148,7 @@ pub async fn run(action: &ModelsAction, config: &Config, config_path: &Path) -> 
                 ModelError::UnsupportedArch(_) => anyhow::Error::from(UsageError(e.to_string())),
                 e => anyhow::anyhow!("{e}"),
             })?;
-            println!(
-                "Installed to {}. Enable with [rerank] enabled = true in {}.",
-                installed.display(),
-                config_path.display()
-            );
+            println!("{}", enable_hint(name, &installed, config_path));
         }
         ModelsAction::Remove { name } => {
             find(name)?;
@@ -152,4 +161,20 @@ pub async fn run(action: &ModelsAction, config: &Config, config_path: &Path) -> 
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_message_names_the_right_switch() {
+        let (dir, cfg) = (Path::new("/m/x"), Path::new("/c/furrowly.toml"));
+        let rerank = enable_hint("minilm-l6-int8", dir, cfg);
+        assert!(rerank.contains("[rerank] enabled = true"), "{rerank}");
+        let embed = enable_hint("minilm-l6-embed-int8", dir, cfg);
+        assert!(embed.contains("[semantic] enabled = true"), "{embed}");
+        assert!(embed.contains("evaluation gate"), "{embed}");
+        assert!(!embed.contains("[rerank]"), "{embed}");
+    }
 }

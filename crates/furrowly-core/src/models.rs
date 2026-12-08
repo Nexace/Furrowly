@@ -293,17 +293,37 @@ mod tests {
 
     #[test]
     fn each_supported_arch_gets_one_model_and_tokenizer() {
-        let m = manifest("minilm-l6-int8").unwrap();
-        for arch in ["aarch64", "x86_64"] {
-            let paths: Vec<_> = m.files_for(arch).iter().map(|f| f.path.as_str()).collect();
-            assert_eq!(paths.iter().filter(|p| **p == "model.onnx").count(), 1);
-            assert_eq!(paths.iter().filter(|p| **p == "tokenizer.json").count(), 1);
+        for name in ["minilm-l6-int8", "minilm-l6-embed-int8"] {
+            let m = manifest(name).unwrap();
+            for arch in ["aarch64", "x86_64"] {
+                let paths: Vec<_> = m.files_for(arch).iter().map(|f| f.path.as_str()).collect();
+                assert_eq!(paths.iter().filter(|p| **p == "model.onnx").count(), 1);
+                assert_eq!(paths.iter().filter(|p| **p == "tokenizer.json").count(), 1);
+            }
+            assert!(
+                m.files_for("riscv64")
+                    .iter()
+                    .all(|f| f.path != "model.onnx")
+            );
+            assert_eq!(m.license, "Apache-2.0");
         }
-        assert!(
-            m.files_for("riscv64")
-                .iter()
-                .all(|f| f.path != "model.onnx")
-        );
-        assert_eq!(m.license, "Apache-2.0");
+    }
+
+    #[test]
+    fn embed_manifest_is_one_pinned_revision() {
+        let m = manifest("minilm-l6-embed-int8").unwrap();
+        let revisions: std::collections::HashSet<_> = m
+            .files
+            .iter()
+            .map(|f| {
+                f.url
+                    .split("/resolve/")
+                    .nth(1)
+                    .and_then(|r| r.split('/').next())
+            })
+            .collect();
+        assert_eq!(revisions.len(), 1, "{revisions:?}");
+        assert_eq!(m.download_size("aarch64"), 466_247 + 23_026_053);
+        assert_eq!(m.download_size("x86_64"), 466_247 + 23_046_789);
     }
 }
