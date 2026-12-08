@@ -6,12 +6,12 @@ use std::fmt::Display;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use url::Url;
 
 use crate::filters::SearchFilters;
 use crate::scrape::RenderMode;
 use crate::structured::jschema::{ExtractSchema, FieldType};
 use crate::structured::mapping::{MAX_SELECTOR_BYTES, MAX_SELECTORS};
+use crate::urlnorm::canonicalize;
 
 pub mod export;
 pub mod listpage;
@@ -23,6 +23,7 @@ pub const MAX_DESCRIPTION_CHARS: usize = 500;
 pub const MAX_QUERIES: usize = 5;
 pub const MAX_QUERY_CHARS: usize = 300;
 pub const MAX_SEED_URLS: usize = 100;
+pub const MAX_SEED_URL_BYTES: usize = 2_048;
 pub const MAX_TOP_LEVEL_FIELDS: usize = 30;
 pub const DEFAULT_MAX_ROWS: u32 = 100;
 pub const DEFAULT_MAX_FETCHES: u32 = 200;
@@ -116,19 +117,22 @@ impl DatasetSpec {
         if self.seed_urls.len() > MAX_SEED_URLS {
             return Err(invalid(format!("at most {MAX_SEED_URLS} seed_urls")));
         }
+        let mut seeds: Vec<String> = Vec::new();
         for (i, raw) in self.seed_urls.iter().enumerate() {
-            let ok = Url::parse(raw).is_ok_and(|u| {
-                matches!(u.scheme(), "http" | "https")
-                    && u.has_host()
-                    && u.username().is_empty()
-                    && u.password().is_none()
-            });
-            if !ok {
+            let url = (raw.len() <= MAX_SEED_URL_BYTES)
+                .then(|| canonicalize(raw).ok())
+                .flatten()
+                .filter(|u| u.has_host() && u.username().is_empty() && u.password().is_none());
+            let Some(url) = url else {
                 return Err(invalid(format!(
-                    "seed_urls[{i}] must be an http(s) URL without credentials"
+                    "seed_urls[{i}] must be an http(s) URL of at most {MAX_SEED_URL_BYTES} bytes without credentials"
                 )));
+            };
+            if !seeds.iter().any(|s| s == url.as_str()) {
+                seeds.push(url.into());
             }
         }
+        self.seed_urls = seeds;
         let schema =
             ExtractSchema::parse(&self.schema).map_err(|e| invalid(format!("schema: {e}")))?;
         let top = self

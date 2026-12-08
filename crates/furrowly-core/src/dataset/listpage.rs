@@ -28,18 +28,39 @@ const NOT_LISTS: &[&str] = &[
 /// `None` when the page has no list shape (the job then extracts it as one entity).
 pub fn page_rows(html: &str, base: &Url, schema: &ExtractSchema, key: &str) -> Option<PageRows> {
     let items = read_all(html, base);
-    let (entities, in_table) = list_entities(&items)?;
-    let rows = entities
+    let (entities, kind) = list_entities(&items)?;
+    let rows: Vec<RowCandidate> = entities
         .iter()
         .take(MAX_ENTITIES)
         .filter_map(|e| candidate(e, schema, key, base))
         .collect();
+    // Repeated typed items and tables also occur on entity pages (reviews, spec sheets):
+    // only an explicit ItemList is trusted without keyed rows.
+    if kind != ListKind::ItemList && rows.len() < MIN_LIST_ITEMS {
+        return None;
+    }
+    let entity_urls: Vec<&str> = if kind == ListKind::Table {
+        Vec::new()
+    } else {
+        entities
+            .iter()
+            .take(MAX_ENTITIES)
+            .filter_map(|e| e.props.get("url").and_then(Value::as_str))
+            .collect()
+    };
     Some(PageRows {
         url: base.clone(),
         list_page: true,
         rows,
-        links: same_host_links(html, base, in_table),
+        links: same_host_links(html, base, kind == ListKind::Table, &entity_urls),
     })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListKind {
+    ItemList,
+    Typed,
+    Table,
 }
 
 fn candidate(
@@ -64,8 +85,8 @@ fn candidate(
     })
 }
 
-/// The entities of the first list shape found, and whether they came from a table.
-fn list_entities(items: &[StructuredItem]) -> Option<(Vec<StructuredItem>, bool)> {
+/// The entities of the first list shape found, and which shape it was.
+fn list_entities(items: &[StructuredItem]) -> Option<(Vec<StructuredItem>, ListKind)> {
     let has_type = |i: &StructuredItem, t: &str| i.types.iter().any(|x| x == t);
     // JSON-LD ItemList: each itemListElement, or the `item` inside a ListItem.
     for list in items
@@ -77,9 +98,13 @@ fn list_entities(items: &[StructuredItem]) -> Option<(Vec<StructuredItem>, bool)
             Some(v @ Value::Object(_)) => vec![v],
             _ => Vec::new(),
         };
-        let entities: Vec<_> = elements.into_iter().filter_map(list_element).collect();
+        let entities: Vec<_> = elements
+            .into_iter()
+            .take(MAX_ENTITIES)
+            .filter_map(list_element)
+            .collect();
         if !entities.is_empty() {
-            return Some((entities, false));
+            return Some((entities, ListKind::ItemList));
         }
     }
     // Three or more items of one type.
@@ -113,7 +138,7 @@ fn list_entities(items: &[StructuredItem]) -> Option<(Vec<StructuredItem>, bool)
             .filter(|i| matches!(i.layer, Layer::JsonLd | Layer::Microdata | Layer::Rdfa))
             .cloned()
             .collect();
-        return Some((entities, false));
+        return Some((entities, ListKind::Typed));
     }
     // A header-row table with enough rows.
     for table in items.iter().filter(|i| i.layer == Layer::Table) {
@@ -132,7 +157,7 @@ fn list_entities(items: &[StructuredItem]) -> Option<(Vec<StructuredItem>, bool)
                 props: props.clone(),
             })
             .collect();
-        return Some((entities, true));
+        return Some((entities, ListKind::Table));
     }
     None
 }
@@ -164,48 +189,52 @@ fn list_element(v: &Value) -> Option<StructuredItem> {
     })
 }
 
-/// Same-host `<a href>` links, canonicalized and deduped, at most `MAX_LIST_LINKS`.
-/// Inside tables when the list is a table and they hold links, else anywhere on the page.
-fn same_host_links(html: &str, base: &Url, prefer_tables: bool) -> Vec<Url> {
-    let doc = Html::parse_document(html);
+/// Same-host links, canonicalized and deduped, at most `MAX_LIST_LINKS`: the entities' own
+/// urls first (so navigation cannot crowd them out), then `<a href>` links. Those are taken
+/// from tables when the list is a table and they hold links, else from the whole page.
+fn same_host_links(html: &str, base: &Url, prefer_tables: bool, entity_urls: &[&str]) -> Vec<Url> {
     let me = canonicalize(base.as_str()).ok();
-    let pick = |css: &str| -> Vec<Url> {
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
-        let Ok(sel) = Selector::parse(css) else {
-            return out;
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let mut add = |href: &str, out: &mut Vec<Url>| {
+        let Some(url) = base
+            .join(href)
+            .ok()
+            .and_then(|u| canonicalize(u.as_str()).ok())
+        else {
+            return;
         };
-        for a in doc.select(&sel) {
-            let Some(url) = a
-                .value()
-                .attr("href")
-                .and_then(|h| base.join(h).ok())
-                .and_then(|u| canonicalize(u.as_str()).ok())
-            else {
-                continue;
-            };
-            if host_key(&url) != host_key(base) || Some(&url) == me.as_ref() {
-                continue;
-            }
-            if seen.insert(url.clone()) {
-                out.push(url);
-                if out.len() >= MAX_LIST_LINKS {
-                    break;
-                }
-            }
+        if host_key(&url) == host_key(base) && Some(&url) != me.as_ref() && seen.insert(url.clone())
+        {
+            out.push(url);
         }
-        out
     };
-    let links = if prefer_tables {
-        pick("table a[href]")
-    } else {
-        Vec::new()
-    };
-    if links.is_empty() {
-        pick("a[href]")
-    } else {
-        links
+    for href in entity_urls {
+        if out.len() >= MAX_LIST_LINKS {
+            return out;
+        }
+        add(href, &mut out);
     }
+    let doc = Html::parse_document(html);
+    let mut scan = |css: &str, out: &mut Vec<Url>| {
+        let Ok(sel) = Selector::parse(css) else {
+            return;
+        };
+        for href in doc.select(&sel).filter_map(|a| a.value().attr("href")) {
+            if out.len() >= MAX_LIST_LINKS {
+                break;
+            }
+            add(href, out);
+        }
+    };
+    let before = out.len();
+    if prefer_tables {
+        scan("table a[href]", &mut out);
+    }
+    if out.len() == before {
+        scan("a[href]", &mut out);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -336,5 +365,39 @@ mod tests {
         let unique: HashSet<_> = p.links.iter().collect();
         assert_eq!(unique.len(), 100);
         assert_eq!(p.links[0].as_str(), "https://list.example/c/0");
+    }
+
+    #[test]
+    fn entity_page_with_repeated_items_is_not_a_list() {
+        let graph = json!({"@context":"https://schema.org","@graph":[
+            {"@type":"Product","name":"Widget"},
+            {"@type":"Review","reviewBody":"great","author":"x"},
+            {"@type":"Review","reviewBody":"fine","author":"y"},
+            {"@type":"Review","reviewBody":"ok","author":"z"},
+            {"@type":"Person","name":"Ann"},
+            {"@type":"Person","name":"Bob"},
+            {"@type":"Person","jobTitle":"nameless"}]});
+        let html = format!(r#"<script type="application/ld+json">{graph}</script>"#);
+        assert!(page_rows(&html, &base(), &schema(), "name").is_none());
+        let specs = "<table><tr><th>Feature</th><th>Value</th></tr><tr><td>Weight</td><td>1kg</td></tr>\
+            <tr><td>Width</td><td>3cm</td></tr><tr><td>Color</td><td>red</td></tr></table>";
+        assert!(page_rows(specs, &base(), &schema(), "name").is_none());
+    }
+
+    #[test]
+    fn entity_links_come_before_nav_links() {
+        let mut html: String = (0..300)
+            .map(|i| format!(r#"<a href="/nav/{i}">n</a>"#))
+            .collect();
+        html.push_str(&itemlist(&[
+            json!({"@type":"Organization","name":"A","url":"https://list.example/org/a"}),
+            json!({"@type":"Organization","name":"B","url":"https://list.example/org/b"}),
+            json!({"@type":"Organization","name":"C","url":"https://other.example/c"}),
+        ]));
+        let p = page_rows(&html, &base(), &schema(), "name").unwrap();
+        assert_eq!(p.links.len(), 100);
+        assert_eq!(p.links[0].as_str(), "https://list.example/org/a");
+        assert_eq!(p.links[1].as_str(), "https://list.example/org/b");
+        assert_eq!(p.links[2].as_str(), "https://list.example/nav/0");
     }
 }

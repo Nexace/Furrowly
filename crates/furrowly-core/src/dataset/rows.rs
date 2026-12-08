@@ -128,7 +128,9 @@ pub fn assemble(pages: &[PageRows], key: &str, columns: &[String], max_rows: usi
             }
         };
         let row = &mut rows[at];
-        for col in columns {
+        // The key always merges, even when the caller left it out of `columns`.
+        let key_extra = (!columns.iter().any(|c| c == key)).then(|| key.to_owned());
+        for col in columns.iter().chain(key_extra.as_ref()) {
             let Some(v) = cand.values.get(col).filter(|v| !is_empty(v)) else {
                 continue;
             };
@@ -199,6 +201,16 @@ mod tests {
         assert!(invalid_msg(s.validated()).contains("seed_urls[0]"));
         let s = spec(json!({"seed_urls": ["ftp://example.com/"]})).unwrap();
         assert!(s.validated().is_err());
+        let long = format!("https://example.com/{}", "a".repeat(2_048));
+        let s = spec(json!({"seed_urls": [long]})).unwrap();
+        assert!(s.validated().is_err());
+        let s = spec(json!({"seed_urls": [
+            "https://Example.com/a#x", "https://example.com/a?utm_source=z", "https://example.com/b"]}))
+        .unwrap();
+        assert_eq!(
+            s.validated().unwrap().seed_urls,
+            ["https://example.com/a", "https://example.com/b"]
+        );
         // defaults filled, render defaults to never
         let ok = spec(json!({})).unwrap().validated().unwrap();
         assert_eq!(
@@ -343,5 +355,21 @@ mod tests {
         assert_eq!(ds.rows.len(), 100);
         assert_eq!(ds.rows[0].values["name"], json!("Co 0"));
         assert_eq!(ds.dropped_without_key, 1);
+    }
+
+    #[test]
+    fn key_merges_even_when_not_a_column() {
+        let a = page(
+            "https://a.example/",
+            vec![vec![("name", json!("Acme")), ("city", json!("Berlin"))]],
+        );
+        let b = page(
+            "https://b.example/",
+            vec![vec![("name", json!("ACME")), ("city", json!("Berlin"))]],
+        );
+        let ds = assemble(&[a, b], "name", &["city".to_owned()], 100);
+        assert_eq!(ds.rows.len(), 1);
+        assert_eq!(ds.rows[0].values["name"], json!("Acme"));
+        assert!(ds.rows[0].conflicts.is_empty());
     }
 }
