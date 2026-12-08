@@ -43,6 +43,7 @@ pub mod settings;
 pub mod snapshots;
 pub mod store;
 pub mod structured;
+pub mod team;
 pub mod tools;
 pub mod urlnorm;
 pub mod urlpolicy;

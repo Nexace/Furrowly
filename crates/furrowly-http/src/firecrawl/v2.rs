@@ -308,6 +308,7 @@ async fn extract_json(
         render,
         include_subdomains: false,
         use_sitemap: false,
+        index: true,
     };
     let page = engine.extract_page(url, schema.as_ref(), &req).await;
     match page.error {

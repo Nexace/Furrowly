@@ -32,6 +32,8 @@ pub enum StoreError {
     Json(#[from] serde_json::Error),
     #[error("invalid value in store: {0}")]
     Parse(#[from] ParseEnumError),
+    #[error("invalid input: {0}")]
+    Invalid(String),
 }
 
 /// A stored enum value that is not one of the known strings.

@@ -1,0 +1,201 @@
+//! Team API keys: `fwk_<id>_<secret>`, stored as the SHA-256 of the secret only.
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use rusqlite::{OptionalExtension, params};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+
+use super::Scope;
+use crate::store::{Store, StoreError};
+
+const PREFIX: &[u8] = b"fwk_";
+const ID_LEN: usize = 8;
+const SECRET_LEN: usize = 43;
+const KEY_LEN: usize = PREFIX.len() + ID_LEN + 1 + SECRET_LEN;
+const BASE32: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+const MAX_NAME_CHARS: usize = 64;
+/// `last_used_at` is written at most this often per key.
+const LAST_USED_EVERY: u64 = 60;
+/// Compared against when the id is unknown, so that path does the same work.
+const DUMMY_HASH: [u8; 32] = [0; 32];
+
+/// A newly created key. `key` is the only copy of the secret: show it once.
+pub struct NewKey {
+    pub id: String,
+    pub key: String,
+}
+
+/// A stored key, without its secret or hash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ApiKeyInfo {
+    pub id: String,
+    pub name: String,
+    pub scope: Scope,
+    pub rate_per_min: Option<u32>,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+    pub revoked_at: Option<i64>,
+}
+
+const INFO_FIELDS: &str = "id, name, scopes, rate_per_min, created_at, last_used_at, revoked_at";
+
+fn row_to_info(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApiKeyInfo> {
+    Ok(ApiKeyInfo {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        scope: row.get(2)?,
+        rate_per_min: row.get(3)?,
+        created_at: row.get(4)?,
+        last_used_at: row.get(5)?,
+        revoked_at: row.get(6)?,
+    })
+}
+
+/// Splits `fwk_<id>_<secret>` into id and secret; `None` unless the shape is exact.
+fn parse(presented: &str) -> Option<(&str, &str)> {
+    let b = presented.as_bytes();
+    let id_end = PREFIX.len() + ID_LEN;
+    let ok = b.len() == KEY_LEN
+        && b.starts_with(PREFIX)
+        && b[PREFIX.len()..id_end]
+            .iter()
+            .all(|c| matches!(c, b'a'..=b'z' | b'2'..=b'7'))
+        && b[id_end] == b'_'
+        && b[id_end + 1..]
+            .iter()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'));
+    // All ASCII past this point, so the byte offsets are char boundaries.
+    ok.then(|| (&presented[PREFIX.len()..id_end], &presented[id_end + 1..]))
+}
+
+fn random<const N: usize>() -> Result<[u8; N], StoreError> {
+    let mut bytes = [0u8; N];
+    getrandom::fill(&mut bytes)
+        .map_err(|_| StoreError::Io(std::io::Error::other("no OS randomness")))?;
+    Ok(bytes)
+}
+
+/// 5 random bytes as 8 lowercase base32 characters.
+fn new_id() -> Result<String, StoreError> {
+    let n = random::<5>()?
+        .iter()
+        .fold(0u64, |n, &b| (n << 8) | u64::from(b));
+    Ok((0..ID_LEN)
+        .rev()
+        .map(|i| char::from(BASE32[((n >> (i * 5)) & 31) as usize]))
+        .collect())
+}
+
+fn valid_name(name: &str) -> bool {
+    let chars = name.chars().count();
+    (1..=MAX_NAME_CHARS).contains(&chars) && !name.chars().any(char::is_control)
+}
+
+impl Store {
+    /// Creates a key; the returned `key` is never stored or shown again.
+    pub fn create_api_key(
+        &mut self,
+        name: &str,
+        scope: Scope,
+        rate_per_min: Option<u32>,
+        now: i64,
+    ) -> Result<NewKey, StoreError> {
+        if !valid_name(name) {
+            return Err(StoreError::Invalid(format!(
+                "key name must be 1-{MAX_NAME_CHARS} printable characters"
+            )));
+        }
+        let id = new_id()?;
+        let secret = URL_SAFE_NO_PAD.encode(random::<32>()?);
+        let hash = Sha256::digest(secret.as_bytes());
+        self.conn().execute(
+            "INSERT INTO api_keys (id, name, key_hash, scopes, rate_per_min, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, name, hash.as_slice(), scope, rate_per_min, now],
+        )?;
+        let key = format!("fwk_{id}_{secret}");
+        Ok(NewKey { id, key })
+    }
+
+    /// The key's record if `presented` is a live key. Malformed input is refused before
+    /// any database read; the hash comparison is constant-time.
+    pub fn verify_api_key(
+        &mut self,
+        presented: &str,
+        now: i64,
+    ) -> Result<Option<ApiKeyInfo>, StoreError> {
+        let Some((id, secret)) = parse(presented) else {
+            return Ok(None);
+        };
+        let presented_hash = Sha256::digest(secret.as_bytes());
+        let row = self
+            .conn()
+            .query_row(
+                &format!("SELECT {INFO_FIELDS}, key_hash FROM api_keys WHERE id = ?1"),
+                [id],
+                |row| Ok((row_to_info(row)?, row.get::<_, Vec<u8>>(7)?)),
+            )
+            .optional()?;
+        let (info, stored) = match row {
+            Some((info, hash)) => (Some(info), hash),
+            None => (None, DUMMY_HASH.to_vec()),
+        };
+        let matched: bool = presented_hash.as_slice().ct_eq(&stored).into();
+        let Some(mut info) = info.filter(|i| matched && i.revoked_at.is_none()) else {
+            return Ok(None);
+        };
+        if info
+            .last_used_at
+            .is_none_or(|t| t.abs_diff(now) >= LAST_USED_EVERY)
+        {
+            self.conn().execute(
+                "UPDATE api_keys SET last_used_at = ?2 WHERE id = ?1",
+                params![info.id, now],
+            )?;
+            info.last_used_at = Some(now);
+        }
+        Ok(Some(info))
+    }
+
+    /// Every key, oldest first, revoked ones included.
+    pub fn list_api_keys(&self) -> Result<Vec<ApiKeyInfo>, StoreError> {
+        let mut stmt = self.conn().prepare(&format!(
+            "SELECT {INFO_FIELDS} FROM api_keys ORDER BY created_at, id"
+        ))?;
+        let rows = stmt.query_map([], row_to_info)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// `false` when there is no such live key.
+    pub fn revoke_api_key(&mut self, id: &str, now: i64) -> Result<bool, StoreError> {
+        let changed = self.conn().execute(
+            "UPDATE api_keys SET revoked_at = ?2 WHERE id = ?1 AND revoked_at IS NULL",
+            params![id, now],
+        )?;
+        Ok(changed > 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_is_exact() {
+        let key = format!("fwk_abcdefg2_{}", "A".repeat(SECRET_LEN));
+        assert_eq!(parse(&key), Some(("abcdefg2", &key[13..])));
+        assert_eq!(parse(&key[1..]), None);
+        assert_eq!(parse(&format!("{key}A")), None);
+        assert_eq!(parse(&key.replace("abcdefg2", "abcdefg1")), None);
+        assert_eq!(parse(&key.replace("abcdefg2_", "abcdefg2.")), None);
+    }
+
+    #[test]
+    fn ids_use_the_base32_alphabet() {
+        let id = new_id().unwrap();
+        assert_eq!(id.len(), ID_LEN);
+        assert!(id.bytes().all(|c| BASE32.contains(&c)));
+    }
+}

@@ -62,6 +62,9 @@ pub struct ExtractRequest {
     pub include_subdomains: bool,
     #[serde(default = "yes")]
     pub use_sitemap: bool,
+    /// Add the scraped pages to the local index (false for a `search`-scope team key).
+    #[serde(default = "yes")]
+    pub index: bool,
 }
 
 fn yes() -> bool {
@@ -366,6 +369,7 @@ impl Engine {
                 ..Formats::default()
             },
             render: req.render,
+            index: req.index,
             ..ScrapeOptions::default()
         };
         let out = match self.scrape(url, &opts).await {

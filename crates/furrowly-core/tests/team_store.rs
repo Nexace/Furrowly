@@ -1,0 +1,544 @@
+//! Team mode: API key store, scope matrix, `call_tool_as` and the audit store.
+
+use std::net::IpAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use furrowly_core::config::{Config, ProviderConfig};
+use furrowly_core::engine::Engine;
+use furrowly_core::fetch::FetchLimits;
+use furrowly_core::scrape::ScrapeOptions;
+use furrowly_core::store::{Store, StoreError};
+use furrowly_core::team::{AuditEntry, Caller, Scope, restrict_scrape, tool_decision, tool_scope};
+use furrowly_core::tools::{ToolError, call_tool, call_tool_as, tool_specs};
+use furrowly_testkit::mount_searxng;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const NOW: i64 = 1_700_000_000;
+
+fn store() -> (Store, PathBuf, TempDir) {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("index.sqlite");
+    (Store::open(&db).unwrap(), db, dir)
+}
+
+fn key_shape_ok(key: &str) -> bool {
+    regex::Regex::new("^fwk_[a-z2-7]{8}_[A-Za-z0-9_-]{43}$")
+        .unwrap()
+        .is_match(key)
+}
+
+/// Replaces the byte at `at` with a different base64url character.
+fn flip(key: &str, at: usize) -> String {
+    let mut bytes = key.as_bytes().to_vec();
+    bytes[at] = if bytes[at] == b'A' { b'B' } else { b'A' };
+    String::from_utf8(bytes).unwrap()
+}
+
+#[test]
+fn key_format_and_hash_only_stored() {
+    let (mut store, db, _dir) = store();
+    let new = store
+        .create_api_key("ci bot", Scope::Search, None, NOW)
+        .unwrap();
+    assert!(key_shape_ok(&new.key), "{}", new.key);
+    assert_eq!(&new.key[4..12], new.id);
+    let secret = &new.key[13..];
+    assert_eq!(URL_SAFE_NO_PAD.decode(secret).unwrap().len(), 32);
+
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let (id, name, hash, scopes): (String, String, Vec<u8>, String) = conn
+        .query_row("SELECT id, name, key_hash, scopes FROM api_keys", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .unwrap();
+    assert_eq!(
+        (id.as_str(), name.as_str(), scopes.as_str()),
+        (new.id.as_str(), "ci bot", "search")
+    );
+    assert_eq!(hash, Sha256::digest(secret.as_bytes()).to_vec());
+    // No column of any row holds the secret or the full key.
+    let dump: String = conn
+        .query_row(
+            "SELECT id || name || hex(key_hash) || scopes || created_at FROM api_keys",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!dump.contains(secret) && !dump.contains(&new.key));
+
+    let listed = store.list_api_keys().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].scope, Scope::Search);
+    assert_eq!(listed[0].created_at, NOW);
+    assert_eq!(listed[0].last_used_at, None);
+}
+
+#[test]
+fn ids_are_distinct() {
+    let (mut store, _db, _dir) = store();
+    let a = store
+        .create_api_key("a", Scope::Index, Some(30), NOW)
+        .unwrap();
+    let b = store.create_api_key("b", Scope::Index, None, NOW).unwrap();
+    assert_ne!(a.id, b.id);
+    assert_ne!(a.key[13..], b.key[13..]);
+}
+
+#[test]
+fn verify_good_bad_revoked() {
+    let (mut store, _db, _dir) = store();
+    let new = store
+        .create_api_key("agent", Scope::Index, Some(30), NOW)
+        .unwrap();
+    let info = store.verify_api_key(&new.key, NOW).unwrap().unwrap();
+    assert_eq!(info.id, new.id);
+    assert_eq!(info.name, "agent");
+    assert_eq!(info.scope, Scope::Index);
+    assert_eq!(info.rate_per_min, Some(30));
+
+    // Unknown id with a well-formed secret.
+    let unknown = format!("fwk_aaaaaaaa_{}", &new.key[13..]);
+    assert_eq!(store.verify_api_key(&unknown, NOW).unwrap(), None);
+
+    assert!(store.revoke_api_key(&new.id, NOW + 5).unwrap());
+    assert!(
+        !store.revoke_api_key(&new.id, NOW + 6).unwrap(),
+        "already revoked"
+    );
+    assert!(!store.revoke_api_key("zzzzzzzz", NOW).unwrap());
+    assert_eq!(store.verify_api_key(&new.key, NOW + 10).unwrap(), None);
+    assert_eq!(store.list_api_keys().unwrap()[0].revoked_at, Some(NOW + 5));
+}
+
+#[test]
+fn keys_differing_only_in_secret_are_refused() {
+    let (mut store, _db, _dir) = store();
+    let new = store.create_api_key("k", Scope::Search, None, NOW).unwrap();
+    for at in [13, 30, new.key.len() - 1] {
+        let forged = flip(&new.key, at);
+        assert!(key_shape_ok(&forged));
+        assert_eq!(store.verify_api_key(&forged, NOW).unwrap(), None, "{at}");
+    }
+    // A second key's secret does not open the first key's id.
+    let other = store.create_api_key("o", Scope::Admin, None, NOW).unwrap();
+    let mixed = format!("fwk_{}_{}", new.id, &other.key[13..]);
+    assert_eq!(store.verify_api_key(&mixed, NOW).unwrap(), None);
+}
+
+#[test]
+fn malformed_keys_rejected_without_lookup() {
+    let (mut store, db, _dir) = store();
+    let new = store.create_api_key("k", Scope::Search, None, NOW).unwrap();
+    let local_token = URL_SAFE_NO_PAD.encode([7u8; 32]);
+    let malformed = [
+        String::new(),
+        "fwk_x".to_owned(),
+        local_token,
+        format!("Bearer {}", new.key),
+        new.key[..new.key.len() - 1].to_owned(),
+        format!("{}A", new.key),
+        new.key.to_uppercase(),
+        new.key.replacen("fwk_", "fwk-", 1),
+        format!("fwk_{}_{}=", new.id, &new.key[13..55]),
+        format!("fwk_{}1_{}", &new.id[..7], &new.key[13..]),
+        format!("fwk_{}_{}", new.id, "é".repeat(21)),
+        format!("fwk_{}_{}", new.id, "😀".repeat(10)),
+        format!("fwk_{}_{}ü", new.id, &new.key[13..54]),
+        "x".repeat(10 * 1024),
+        format!("{}{}", new.key, "a".repeat(10 * 1024)),
+    ];
+    for key in &malformed {
+        assert_eq!(store.verify_api_key(key, NOW).unwrap(), None, "{key:.80}");
+    }
+    // Proof of "no lookup": with the table gone, malformed input still answers
+    // `None`, while a well-formed key reaches the database and fails.
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("DROP TABLE api_keys")
+        .unwrap();
+    for key in &malformed {
+        assert_eq!(store.verify_api_key(key, NOW).unwrap(), None, "{key:.80}");
+    }
+    assert!(store.verify_api_key(&new.key, NOW).is_err());
+}
+
+#[test]
+fn last_used_written_at_most_once_a_minute() {
+    let (mut store, _db, _dir) = store();
+    let new = store.create_api_key("k", Scope::Search, None, NOW).unwrap();
+    let used = |store: &Store| store.list_api_keys().unwrap()[0].last_used_at;
+    store.verify_api_key(&new.key, NOW).unwrap().unwrap();
+    assert_eq!(used(&store), Some(NOW));
+    store.verify_api_key(&new.key, NOW + 59).unwrap().unwrap();
+    assert_eq!(used(&store), Some(NOW));
+    let info = store.verify_api_key(&new.key, NOW + 60).unwrap().unwrap();
+    assert_eq!(used(&store), Some(NOW + 60));
+    assert_eq!(info.last_used_at, Some(NOW + 60));
+}
+
+#[test]
+fn key_names_checked() {
+    let (mut store, _db, _dir) = store();
+    for bad in ["", "tab\there", "line\nbreak", &"n".repeat(65)] {
+        assert!(
+            matches!(
+                store.create_api_key(bad, Scope::Search, None, NOW),
+                Err(StoreError::Invalid(_))
+            ),
+            "{bad:?}"
+        );
+    }
+    let unicode = "ünïcødé 名前 😀".repeat(4);
+    assert!(unicode.chars().count() <= 64);
+    store
+        .create_api_key(&unicode, Scope::Search, None, NOW)
+        .unwrap();
+    store
+        .create_api_key(&"ж".repeat(64), Scope::Search, None, NOW + 1)
+        .unwrap();
+    assert_eq!(store.list_api_keys().unwrap()[0].name, unicode);
+}
+
+#[test]
+fn scope_order_and_caller() {
+    assert!(Scope::Admin > Scope::Index && Scope::Index > Scope::Search);
+    assert_eq!(serde_json::to_value(Scope::Index).unwrap(), json!("index"));
+    let local = Caller::local();
+    assert_eq!(
+        (local.key_id.as_deref(), local.scope, local.remote),
+        (None, Scope::Admin, false)
+    );
+    assert_eq!(local.owner(), None);
+    assert!(local.sees_all());
+    let key = Caller {
+        key_id: Some("abcdefgh".into()),
+        scope: Scope::Index,
+        remote: true,
+    };
+    assert_eq!(key.owner(), Some("abcdefgh"));
+    assert!(!key.sees_all());
+    let admin = Caller {
+        scope: Scope::Admin,
+        ..key.clone()
+    };
+    assert!(admin.sees_all());
+}
+
+#[test]
+fn scope_matrix() {
+    let expect = [
+        ("web_search", Some(Scope::Search)),
+        ("search_local_index", Some(Scope::Search)),
+        ("search_passages", Some(Scope::Search)),
+        ("search_docs", Some(Scope::Search)),
+        ("map_site", Some(Scope::Search)),
+        ("find_similar", Some(Scope::Search)),
+        ("page_changes", Some(Scope::Search)),
+        ("related_pages", Some(Scope::Search)),
+        ("research", Some(Scope::Search)),
+        ("index_status", Some(Scope::Search)),
+        ("index_inspect", Some(Scope::Search)),
+        ("monitor_list", Some(Scope::Search)),
+        ("monitor_log", Some(Scope::Search)),
+        ("dataset_get", Some(Scope::Search)),
+        ("fetch_page", Some(Scope::Search)),
+        ("extract", Some(Scope::Search)),
+        ("index_url", Some(Scope::Index)),
+        ("index_docs", Some(Scope::Index)),
+        ("monitor_add", Some(Scope::Index)),
+        ("monitor_remove", Some(Scope::Index)),
+        ("monitor_check", Some(Scope::Index)),
+        ("dataset_start", Some(Scope::Index)),
+        ("dataset_cancel", Some(Scope::Index)),
+        ("browser_open", None),
+        ("browser_close", None),
+        ("browser_read", None),
+        ("no_such_tool", None),
+        ("", None),
+    ];
+    for (tool, scope) in expect {
+        assert_eq!(tool_scope(tool), scope, "{tool}");
+    }
+}
+
+/// Tools later Phase 7 tasks add; listed so a misspelt entry fails once they land.
+const FUTURE_TOOLS: &[&str] = &[
+    "monitor_add",
+    "monitor_remove",
+    "monitor_check",
+    "monitor_list",
+    "monitor_log",
+    "dataset_start",
+    "dataset_get",
+    "dataset_cancel",
+    "find_similar",
+];
+
+#[test]
+fn every_tool_has_a_scope_decision() {
+    let specs = tool_specs();
+    assert!(specs.len() >= 26);
+    for name in specs
+        .iter()
+        .map(|s| s.name)
+        .chain(FUTURE_TOOLS.iter().copied())
+    {
+        assert!(
+            tool_decision(name).is_some(),
+            "{name} has no scope decision"
+        );
+    }
+    for spec in &specs {
+        if spec.name.starts_with("browser_") {
+            assert_eq!(tool_decision(spec.name), Some(None), "{}", spec.name);
+        }
+    }
+    assert_eq!(tool_decision("no_such_tool"), None);
+    assert_eq!(tool_decision("Web_Search"), None);
+}
+
+struct Env {
+    engine: Engine,
+    site: MockServer,
+    _dir: TempDir,
+}
+
+const PAGE: &str = "<html><head><title>Team page</title></head><body><article><h1>Team page</h1>\
+<p>This paragraph explains the topic in enough words for extraction to keep it as the main \
+content of the page, with a second sentence for good measure.</p></article></body></html>";
+
+async fn env(provider: Option<&MockServer>) -> Env {
+    let dir = TempDir::new().unwrap();
+    let mut config = Config {
+        data_dir: dir.path().to_path_buf(),
+        ..Config::default()
+    };
+    config.providers = provider
+        .map(|p| ProviderConfig::Searxng { base_url: p.uri() })
+        .into_iter()
+        .collect();
+    config.crawl.per_host_delay_ms = 0;
+    let limits = FetchLimits {
+        allow_private: true,
+        timeout: Duration::from_secs(10),
+        ..FetchLimits::default()
+    };
+    let engine = Engine::open_with(config, limits).await.unwrap();
+    let site = MockServer::start().await;
+    for p in ["/a", "/b", "/c"] {
+        Mock::given(method("GET"))
+            .and(path(p))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(PAGE.as_bytes().to_vec(), "text/html; charset=utf-8"),
+            )
+            .mount(&site)
+            .await;
+    }
+    Env {
+        engine,
+        site,
+        _dir: dir,
+    }
+}
+
+fn remote(scope: Scope) -> Caller {
+    Caller {
+        key_id: Some("abcdefgh".into()),
+        scope,
+        remote: true,
+    }
+}
+
+async fn documents(engine: &Engine) -> u64 {
+    engine.status().await.unwrap().documents
+}
+
+#[tokio::test]
+async fn search_scope_forces_no_index() {
+    let e = env(None).await;
+    let url = format!("{}/a", e.site.uri());
+    let search = remote(Scope::Search);
+
+    let out = call_tool_as(
+        &e.engine,
+        "fetch_page",
+        json!({"url": url, "index": true, "render": "never"}),
+        &search,
+    )
+    .await
+    .unwrap();
+    assert!(!out.content.is_empty());
+    let extract = json!({"urls": [format!("{}/b", e.site.uri())], "schema": {
+        "type": "object", "properties": {"title": {"type": "string"}}}, "render": "never"});
+    call_tool_as(&e.engine, "extract", extract.clone(), &search)
+        .await
+        .unwrap();
+    assert_eq!(documents(&e.engine).await, 0, "a search key stored a page");
+
+    // The control: an index key (and the local caller) do store.
+    call_tool_as(
+        &e.engine,
+        "fetch_page",
+        json!({"url": url, "render": "never"}),
+        &remote(Scope::Index),
+    )
+    .await
+    .unwrap();
+    assert_eq!(documents(&e.engine).await, 1);
+    call_tool(&e.engine, "extract", extract).await.unwrap();
+    assert_eq!(documents(&e.engine).await, 2);
+}
+
+#[tokio::test]
+async fn search_scope_research_does_not_index() {
+    let live = MockServer::start().await;
+    let e = env(Some(&live)).await;
+    let url = format!("{}/c", e.site.uri());
+    mount_searxng(&live, &[(url.as_str(), "Team page", "snippet")]).await;
+    let out = call_tool_as(
+        &e.engine,
+        "research",
+        json!({"query": "team page", "max_fetches": 1}),
+        &remote(Scope::Search),
+    )
+    .await
+    .unwrap();
+    let source = &out.structured["sources"][0];
+    assert_eq!(
+        (&source["from"], &source["status"]),
+        (&json!("fetched"), &json!("ok"))
+    );
+    assert_eq!(documents(&e.engine).await, 0, "a search key stored a page");
+    // The control: the local caller's research does store the page.
+    call_tool(
+        &e.engine,
+        "research",
+        json!({"query": "team page", "max_fetches": 1}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(documents(&e.engine).await, 1);
+}
+
+#[test]
+fn firecrawl_scrape_helper_clears_index_for_search_keys() {
+    let mut opts = ScrapeOptions::default();
+    assert!(opts.index);
+    restrict_scrape(&remote(Scope::Index), &mut opts);
+    assert!(opts.index);
+    restrict_scrape(&Caller::local(), &mut opts);
+    assert!(opts.index);
+    restrict_scrape(&remote(Scope::Search), &mut opts);
+    assert!(!opts.index);
+}
+
+#[tokio::test]
+async fn remote_browser_tool_is_unknown() {
+    let e = env(None).await;
+    for scope in [Scope::Search, Scope::Index, Scope::Admin] {
+        let err = call_tool_as(&e.engine, "browser_open", json!({}), &remote(scope))
+            .await
+            .unwrap_err();
+        assert_eq!(err, ToolError::UnknownTool("browser_open".into()));
+    }
+    let err = call_tool_as(&e.engine, "no_such_tool", json!({}), &remote(Scope::Admin))
+        .await
+        .unwrap_err();
+    assert_eq!(err, ToolError::UnknownTool("no_such_tool".into()));
+    // Scope too low: forbidden, checked before the arguments are read.
+    let err = call_tool_as(
+        &e.engine,
+        "index_url",
+        json!({"bad": 1}),
+        &remote(Scope::Search),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&err, ToolError::Forbidden(m) if m.contains("index_url")),
+        "{err:?}"
+    );
+    // A local caller keeps the browser tools (argument error, not unknown).
+    let err = call_tool(&e.engine, "browser_open", json!({}))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ToolError::InvalidArgs(_)), "{err:?}");
+    let ok = call_tool_as(&e.engine, "index_status", json!({}), &remote(Scope::Search)).await;
+    assert!(ok.is_ok(), "{ok:?}");
+}
+
+fn entry(at: i64, tool: Option<&str>) -> AuditEntry {
+    AuditEntry {
+        at,
+        key_id: Some("abcdefgh".into()),
+        peer: "203.0.113.9".parse::<IpAddr>().unwrap(),
+        method: "POST".into(),
+        route: "/api/v1/tools/{name}".into(),
+        tool: tool.map(str::to_owned),
+        target_host: Some("example.com".into()),
+        status: 403,
+    }
+}
+
+#[test]
+fn audit_prune() {
+    let (mut store, _db, _dir) = store();
+    let day = 86_400;
+    for i in 0..5 {
+        store
+            .audit(&entry(NOW + i * day, Some("index_url")))
+            .unwrap();
+    }
+    let mut anonymous = entry(NOW + 5 * day, None);
+    anonymous.key_id = None;
+    anonymous.peer = "::1".parse().unwrap();
+    anonymous.target_host = None;
+    anonymous.status = 401;
+    store.audit(&anonymous).unwrap();
+
+    let all = store.audit_since(0, 100).unwrap();
+    assert_eq!(all.len(), 6);
+    assert_eq!(all[0], entry(NOW, Some("index_url")));
+    assert_eq!(all[5], anonymous);
+    assert_eq!(store.audit_since(NOW + 3 * day, 100).unwrap().len(), 3);
+    assert_eq!(store.audit_since(0, 2).unwrap().len(), 2);
+
+    assert_eq!(store.prune_audit(NOW + 2 * day).unwrap(), 2);
+    let left = store.audit_since(0, 100).unwrap();
+    assert_eq!(left.len(), 4);
+    assert_eq!(left[0].at, NOW + 2 * day);
+    assert_eq!(store.prune_audit(NOW + 2 * day).unwrap(), 0);
+}
+
+#[test]
+fn audit_limit_and_long_or_unicode_fields_capped() {
+    let (mut store, _db, _dir) = store();
+    for i in 0..1005 {
+        store.audit(&entry(NOW + i, None)).unwrap();
+    }
+    assert_eq!(store.audit_since(0, usize::MAX).unwrap().len(), 1000);
+
+    let mut big = entry(NOW + 2000, Some(&"t".repeat(10 * 1024)));
+    big.route = "é".repeat(10 * 1024);
+    big.target_host = Some("名".repeat(5000));
+    store.audit(&big).unwrap();
+    let got = store.audit_since(NOW + 2000, 10).unwrap().remove(0);
+    for text in [
+        &got.route,
+        got.tool.as_ref().unwrap(),
+        got.target_host.as_ref().unwrap(),
+    ] {
+        assert!(text.len() <= 256, "{}", text.len());
+        assert!(!text.is_empty());
+    }
+    assert!(got.route.chars().all(|c| c == 'é'));
+    assert!(got.target_host.unwrap().chars().all(|c| c == '名'));
+}

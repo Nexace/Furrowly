@@ -28,6 +28,7 @@ use crate::map::MapOptions;
 use crate::research::{ResearchBudget, ResearchRequest};
 use crate::scrape::{Formats, RenderMode, ScrapeOptions, ScreenshotOpts};
 use crate::structured::extract::{ExtractRequest, ExtractTargets, MAX_EXTRACT_URLS};
+use crate::team::{Caller, tool_scope};
 use crate::urlnorm::Url;
 use crate::urlpolicy::has_credentials;
 
@@ -60,13 +61,17 @@ pub enum ToolError {
     InvalidArgs(String),
     /// The tool ran and failed; the message is safe to show a remote caller.
     Failed(String),
+    /// The caller's key scope does not allow this tool (HTTP 403).
+    Forbidden(String),
 }
 
 impl std::fmt::Display for ToolError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::UnknownTool(name) => write!(f, "unknown tool: {name}"),
-            Self::InvalidArgs(message) | Self::Failed(message) => f.write_str(message),
+            Self::InvalidArgs(message) | Self::Failed(message) | Self::Forbidden(message) => {
+                f.write_str(message)
+            }
         }
     }
 }
@@ -593,13 +598,38 @@ fn parse<T: DeserializeOwned>(args: Value) -> Result<T, ToolError> {
         .map_err(|e| ToolError::InvalidArgs(format!("invalid arguments: {e}")))
 }
 
-/// Runs the named tool. Argument defaults and clamps live here, so every front end agrees.
+/// Runs the named tool for the local user. Argument defaults and clamps live here, so
+/// every front end agrees.
 pub async fn call_tool(engine: &Engine, name: &str, args: Value) -> Result<ToolOutput, ToolError> {
+    call_tool_as(engine, name, args, &Caller::local()).await
+}
+
+/// Runs the named tool for `caller`. A remote caller gets `UnknownTool` for a tool it may
+/// never use and `Forbidden` when its scope is too low; below `Index` scope nothing it
+/// runs adds pages to the shared index.
+pub async fn call_tool_as(
+    engine: &Engine,
+    name: &str,
+    args: Value,
+    caller: &Caller,
+) -> Result<ToolOutput, ToolError> {
+    if caller.remote {
+        match tool_scope(name) {
+            None => return Err(ToolError::UnknownTool(name.to_owned())),
+            Some(need) if caller.scope < need => {
+                return Err(ToolError::Forbidden(format!(
+                    "this key's scope does not allow {name}"
+                )));
+            }
+            Some(_) => {}
+        }
+    }
+    let index = caller.may_index();
     match name {
         "web_search" => web_search(engine, parse(args)?).await,
-        "fetch_page" => fetch_page(engine, parse(args)?).await,
+        "fetch_page" => fetch_page(engine, parse(args)?, index).await,
         "map_site" => map_site(engine, parse(args)?).await,
-        "extract" => extract(engine, parse(args)?).await,
+        "extract" => extract(engine, parse(args)?, index).await,
         "browser_open" => browser_open(engine, parse(args)?).await,
         "browser_snapshot" => browser_snapshot(engine, parse(args)?).await,
         "browser_click" => browser_click(engine, parse(args)?).await,
@@ -619,7 +649,7 @@ pub async fn call_tool(engine: &Engine, name: &str, args: Value) -> Result<ToolO
         "index_url" => index_url(engine, parse(args)?).await,
         "page_changes" => page_changes(engine, parse(args)?).await,
         "related_pages" => related_pages(engine, parse(args)?).await,
-        "research" => research(engine, parse(args)?).await,
+        "research" => research(engine, parse(args)?, index).await,
         "index_inspect" => index_inspect(engine, parse(args)?).await,
         "index_status" => index_status(engine, parse::<NoArgs>(args)?).await,
         other => Err(ToolError::UnknownTool(other.to_owned())),
@@ -673,7 +703,11 @@ async fn web_search(engine: &Engine, args: WebSearchArgs) -> Result<ToolOutput, 
     ))
 }
 
-async fn fetch_page(engine: &Engine, args: FetchPageArgs) -> Result<ToolOutput, ToolError> {
+async fn fetch_page(
+    engine: &Engine,
+    args: FetchPageArgs,
+    may_index: bool,
+) -> Result<ToolOutput, ToolError> {
     let max_tokens = clamp(args.max_tokens, 4000, 16000);
     // shortcut: both formats return the extracted markdown; the engine
     // has no plain-text body yet.
@@ -700,7 +734,7 @@ async fn fetch_page(engine: &Engine, args: FetchPageArgs) -> Result<ToolOutput, 
         },
         render,
         wait_for,
-        index: args.index.unwrap_or(true),
+        index: may_index && args.index.unwrap_or(true),
         ..ScrapeOptions::default()
     };
     let page = engine.scrape(&args.url, &opts).await.map_err(failed)?;
@@ -772,7 +806,11 @@ async fn map_site(engine: &Engine, args: MapSiteArgs) -> Result<ToolOutput, Tool
     ))
 }
 
-async fn extract(engine: &Engine, args: ExtractArgs) -> Result<ToolOutput, ToolError> {
+async fn extract(
+    engine: &Engine,
+    args: ExtractArgs,
+    may_index: bool,
+) -> Result<ToolOutput, ToolError> {
     let targets = match (args.urls, args.query) {
         (Some(urls), None) => {
             if urls.is_empty() || urls.len() > MAX_EXTRACT_URLS {
@@ -797,6 +835,7 @@ async fn extract(engine: &Engine, args: ExtractArgs) -> Result<ToolOutput, ToolE
         render: args.render.unwrap_or(RenderArg::Auto).into(),
         include_subdomains: false,
         use_sitemap: false,
+        index: may_index,
     };
     let response = engine.extract(&req).await.map_err(|error| match error {
         // A bad schema, selector or URL count is the caller's to fix.
@@ -1440,7 +1479,11 @@ async fn related_pages(engine: &Engine, args: RelatedPagesArgs) -> Result<ToolOu
     })
 }
 
-async fn research(engine: &Engine, args: ResearchArgs) -> Result<ToolOutput, ToolError> {
+async fn research(
+    engine: &Engine,
+    args: ResearchArgs,
+    may_index: bool,
+) -> Result<ToolOutput, ToolError> {
     let budget = ResearchBudget {
         max_fetches: args.max_fetches,
         max_tokens: args.max_tokens,
@@ -1451,6 +1494,7 @@ async fn research(engine: &Engine, args: ResearchArgs) -> Result<ToolOutput, Too
             query: args.query,
             subqueries: args.subqueries,
             budget,
+            index: may_index,
         })
         .await
         .map_err(|error| match error {
