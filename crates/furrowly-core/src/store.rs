@@ -1971,6 +1971,10 @@ mod tests {
         assert_eq!(DocSource::SearchResult.as_str(), "search_result");
         assert!("bogus".parse::<DocSource>().is_err());
         assert_eq!("pdf".parse::<ContentKind>().unwrap(), ContentKind::Pdf);
+        for kind in [ContentKind::Docx, ContentKind::Xlsx, ContentKind::Pptx] {
+            assert_eq!(kind.as_str().parse::<ContentKind>().unwrap(), kind);
+        }
+        assert_eq!(ContentKind::Docx.as_str(), "docx");
         assert_eq!("dead".parse::<CrawlStatus>().unwrap(), CrawlStatus::Dead);
     }
 

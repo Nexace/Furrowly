@@ -876,6 +876,7 @@ async fn fetch_and_index(ctx: &Ctx, t: &Target) -> Result<Processed, EngineError
         validators: t.validators.clone(),
         max_bytes: cap,
         crawl_prefs: Some(Arc::clone(&ctx.prefs)),
+        ..FetchOptions::default()
     };
     let result = deps.fetcher.fetch_with(&t.url, &options).await;
     let bytes = match &result {

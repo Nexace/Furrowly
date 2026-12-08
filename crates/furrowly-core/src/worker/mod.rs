@@ -525,3 +525,17 @@ fn decode(header: &[u8], payload: Vec<u8>) -> Result<Job, String> {
         Request::Debug => Job::Debug(String::from_utf8_lossy(&payload).into_owned()),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn office_jobs_follow_the_document_timeout() {
+        let pool = WorkerPool::new(Isolation::InProcess);
+        assert_eq!(pool.office_timeout, OFFICE_TIMEOUT);
+        let pool = pool.with_timeouts(Duration::from_secs(1), Duration::from_secs(2));
+        assert_eq!(pool.office_timeout, pool.pdf_timeout);
+        assert_eq!(pool.office_timeout, Duration::from_secs(2));
+    }
+}

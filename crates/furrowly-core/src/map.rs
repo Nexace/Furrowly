@@ -218,6 +218,7 @@ impl Engine {
     async fn map_get(&self, url: &Url, accept: Accept) -> Result<RawPage, String> {
         let opts = FetchOptions {
             accept,
+            no_office: true,
             ..FetchOptions::default()
         };
         match self.fetcher.fetch_with(url, &opts).await {

@@ -7,10 +7,13 @@ use std::time::Duration;
 
 use furrowly_core::config::Config;
 use furrowly_core::engine::{Engine, EngineError, EngineOptions, IndexOutcome, Mode};
-use furrowly_core::fetch::{FetchError, FetchLimits};
+use furrowly_core::fetch::{
+    FetchError, FetchLimits, FetchOptions, FetchOutcome, Fetcher, PDF_MAX_BYTES,
+};
 use furrowly_core::store::ContentKind;
 use furrowly_core::worker::Isolation;
 use tempfile::TempDir;
+use url::Url;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -236,4 +239,191 @@ async fn office_refused_without_isolation() {
     let err = engine.fetch_page(&url, true).await.unwrap_err();
     assert!(matches!(err, EngineError::Unsupported(_)), "{err}");
     assert!(engine.inspect(&url).await.unwrap().is_none());
+}
+
+/// Minimal PDF with one line of text.
+fn pdf(text: &str) -> Vec<u8> {
+    let content = format!("BT /F1 12 Tf 72 700 Td ({text}) Tj ET");
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R \
+         /Resources << /Font << /F1 5 0 R >> >> >>"
+            .to_string(),
+        format!(
+            "<< /Length {} >>\nstream\n{content}\nendstream",
+            content.len()
+        ),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+    ];
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, body) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend(format!("{} 0 obj\n{body}\nendobj\n", i + 1).bytes());
+    }
+    let xref = out.len();
+    let size = objects.len() + 1;
+    out.extend(format!("xref\n0 {size}\n0000000000 65535 f \n").bytes());
+    for offset in offsets {
+        out.extend(format!("{offset:010} 00000 n \n").bytes());
+    }
+    out.extend(
+        format!("trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").bytes(),
+    );
+    out
+}
+
+#[tokio::test]
+async fn untyped_body_is_settled_by_its_signature_and_the_served_name() {
+    let dir = TempDir::new().unwrap();
+    let engine = engine(&dir, true).await;
+    let site = MockServer::start().await;
+    // /dl has no extension but redirects to a .docx.
+    Mock::given(method("GET"))
+        .and(path("/dl"))
+        .respond_with(ResponseTemplate::new(302).insert_header("location", "/x.docx"))
+        .mount(&site)
+        .await;
+    serve(
+        &site,
+        "/x.docx",
+        "application/octet-stream",
+        docx("Redirected heron"),
+    )
+    .await;
+    let out = engine
+        .fetch_page(&format!("{}/dl", site.uri()), true)
+        .await
+        .unwrap();
+    assert!(
+        out.markdown.contains("Redirected heron"),
+        "{}",
+        out.markdown
+    );
+    let seen = engine.inspect(out.url.as_str()).await.unwrap().unwrap();
+    assert_eq!(seen.doc.content_kind, ContentKind::Docx);
+
+    // A PDF that is served under a .docx name is still a PDF.
+    let url = serve(
+        &site,
+        "/pdf/x.docx",
+        "application/octet-stream",
+        pdf("Mislabelled pelican"),
+    )
+    .await;
+    let out = engine.fetch_page(&url, true).await.unwrap();
+    assert!(out.markdown.contains("pelican"), "{}", out.markdown);
+    let seen = engine.inspect(&url).await.unwrap().unwrap();
+    assert_eq!(seen.doc.content_kind, ContentKind::Pdf);
+}
+
+#[tokio::test]
+async fn office_type_ignores_case_and_parameters() {
+    let dir = TempDir::new().unwrap();
+    let engine = engine(&dir, true).await;
+    let site = MockServer::start().await;
+    let mime = XLSX.replacen("application", "APPLICATION", 1);
+    Mock::given(method("GET"))
+        .and(path("/sheet"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(xlsx("Cased heron"))
+                .insert_header("Content-Type", format!("{mime}; charset=binary").as_str()),
+        )
+        .mount(&site)
+        .await;
+    let url = format!("{}/sheet", site.uri());
+    let out = engine.fetch_page(&url, true).await.unwrap();
+    assert!(out.markdown.contains("Cased heron"), "{}", out.markdown);
+    let seen = engine.inspect(&url).await.unwrap().unwrap();
+    assert_eq!(seen.doc.content_kind, ContentKind::Xlsx);
+}
+
+/// A server that answers one request with `head`, then `body` chunks from `next` until the
+/// client hangs up. Returns its URL.
+fn raw_server(head: String, mut next: impl FnMut() -> Option<Vec<u8>> + Send + 'static) -> Url {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = Url::parse(&format!("http://{}/file", listener.local_addr().unwrap())).unwrap();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let Ok((mut sock, _)) = listener.accept() else {
+            return;
+        };
+        let mut buf = [0u8; 2048];
+        let _ = sock.read(&mut buf);
+        if sock.write_all(head.as_bytes()).is_err() {
+            return;
+        }
+        while let Some(chunk) = next() {
+            if sock.write_all(&chunk).is_err() {
+                return;
+            }
+        }
+    });
+    url
+}
+
+fn fetcher() -> Fetcher {
+    Fetcher::new(FetchLimits {
+        allow_private: true,
+        timeout: Duration::from_secs(10),
+        ..FetchLimits::default()
+    })
+    .unwrap()
+}
+
+#[tokio::test]
+async fn office_size_cap_counts_the_bytes_that_arrive() {
+    // Chunked, so no Content-Length to check up front: the cap stops the read.
+    let mut first = true;
+    let url = raw_server(
+        format!("HTTP/1.1 200 OK\r\ncontent-type: {DOCX}\r\ntransfer-encoding: chunked\r\n\r\n"),
+        move || {
+            let mut data = vec![b'y'; 16 * 1024];
+            if std::mem::take(&mut first) {
+                data[..4].copy_from_slice(b"PK\x03\x04");
+            }
+            let mut chunk = format!("{:x}\r\n", data.len()).into_bytes();
+            chunk.extend_from_slice(&data);
+            chunk.extend_from_slice(b"\r\n");
+            Some(chunk)
+        },
+    );
+    let err = fetcher()
+        .fetch_with(&url, &FetchOptions::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, FetchError::TooLarge { .. }), "{err:?}");
+
+    // A Content-Length over the cap is refused before the body is read.
+    let site = MockServer::start().await;
+    let big = vec![0u8; PDF_MAX_BYTES + (1 << 20)];
+    let url = serve(&site, "/big.xlsx", XLSX, big).await;
+    let err = fetcher()
+        .fetch_with(&Url::parse(&url).unwrap(), &FetchOptions::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, FetchError::TooLarge { .. }), "{err:?}");
+
+    // A Content-Length of 1 KiB in front of 21 MiB: at most 1 KiB is taken.
+    let mut sent = 0usize;
+    let url = raw_server(
+        format!("HTTP/1.1 200 OK\r\ncontent-type: {DOCX}\r\ncontent-length: 1024\r\n\r\n"),
+        move || {
+            if sent >= PDF_MAX_BYTES + (1 << 20) {
+                return None;
+            }
+            let mut data = vec![b'z'; 64 * 1024];
+            if sent == 0 {
+                data[..4].copy_from_slice(b"PK\x03\x04");
+            }
+            sent += data.len();
+            Some(data)
+        },
+    );
+    match fetcher().fetch_with(&url, &FetchOptions::default()).await {
+        Ok(FetchOutcome::Fetched(page)) => assert_eq!(page.bytes_read, 1024),
+        other => panic!("{other:?}"),
+    }
 }

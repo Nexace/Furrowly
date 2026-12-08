@@ -110,6 +110,8 @@ pub struct FetchOptions {
     /// Crawl path: the URL after redirects must be crawlable and not blocked by these
     /// preferences, checked from the response headers before any body byte is read.
     pub crawl_prefs: Option<Arc<Prefs>>,
+    /// For callers that only read HTML: Office files are neither advertised nor accepted.
+    pub no_office: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -350,7 +352,7 @@ impl Fetcher {
         url: &Url,
         opts: &FetchOptions,
     ) -> Result<FetchOutcome, FetchError> {
-        self.fetch_inner(url, opts, true, true).await
+        self.fetch_inner(url, opts, true, !opts.no_office).await
     }
 
     /// Any body, verbatim (no content-type filter, no charset decoding, and no gzip/brotli
@@ -500,11 +502,11 @@ impl Fetcher {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
         let (content_type, charset) = parse_content_type(header);
-        // The extension of the URL asked for or of the one served (after redirects).
-        let named = [request_path.as_str(), final_url.path()]
+        // The extension of the URL served (after redirects), else of the one asked for.
+        let named = [final_url.path(), request_path.as_str()]
             .into_iter()
             .find_map(OfficeKind::from_path);
-        let (kind, mut sniff) =
+        let (mut kind, mut sniff) =
             classify(opts.accept, allow_pdf, allow_office, named, &content_type)
                 .ok_or_else(|| FetchError::UnsupportedType(content_type.clone()))?;
 
@@ -540,9 +542,14 @@ impl Fetcher {
             }
             bytes.extend_from_slice(&chunk);
             // An untyped body must prove to be what its name says before we keep downloading it.
-            if let Some(magic) = sniff.filter(|m| bytes.len() >= m.len()) {
-                if !bytes.starts_with(magic) {
+            if let Some(magics) = sniff
+                && bytes.len() >= magics.iter().map(|m| m.len()).max().unwrap_or(0)
+            {
+                let Some(found) = magics.iter().find(|m| bytes.starts_with(m)) else {
                     return Err(FetchError::UnsupportedType(content_type).after_bytes(bytes.len()));
+                };
+                if *found == PDF_MAGIC {
+                    kind = Kind::Pdf;
                 }
                 sniff = None;
             }
@@ -613,19 +620,31 @@ enum Kind {
 
 const OFFICE_KINDS: [OfficeKind; 3] = [OfficeKind::Docx, OfficeKind::Xlsx, OfficeKind::Pptx];
 
-/// The body kind for a content type, and the magic bytes it must still start with (a type that
-/// says nothing about the file). `named` is the Office kind the URL's extension names.
+/// Magic numbers an untyped body may start with.
+type Magics = &'static [&'static [u8]];
+const PDF_ONLY: Magics = &[PDF_MAGIC];
+const ZIP_ONLY: Magics = &[ZIP_MAGIC];
+const ZIP_OR_PDF: Magics = &[ZIP_MAGIC, PDF_MAGIC];
+
+/// The body kind for a content type, and the magic numbers the body must still start with (for
+/// a type that says nothing about the file; the one found settles PDF against Office).
+/// `named` is the Office kind the URL's extension names.
 fn classify(
     accept: Accept,
     allow_pdf: bool,
     allow_office: bool,
     named: Option<OfficeKind>,
     content_type: &str,
-) -> Option<(Kind, Option<&'static [u8]>)> {
+) -> Option<(Kind, Option<Magics>)> {
     if allow_office && matches!(accept, Accept::Page) {
+        if let Some(kind) = OfficeKind::from_mime(content_type) {
+            return Some((Kind::Office(kind), Some(ZIP_ONLY)));
+        }
         let untyped = matches!(content_type, "application/octet-stream" | "application/zip");
-        if let Some(kind) = OfficeKind::from_mime(content_type).or(named.filter(|_| untyped)) {
-            return Some((Kind::Office(kind), Some(ZIP_MAGIC)));
+        if let Some(kind) = named.filter(|_| untyped) {
+            // A name can lie (a PDF served as report.docx): the first bytes decide.
+            let magics = if allow_pdf { ZIP_OR_PDF } else { ZIP_ONLY };
+            return Some((Kind::Office(kind), Some(magics)));
         }
     }
     match (accept, content_type) {
@@ -633,7 +652,7 @@ fn classify(
         (Accept::Page, "text/plain") => Some((Kind::Text, None)),
         (Accept::Page, "application/pdf") if allow_pdf => Some((Kind::Pdf, None)),
         (Accept::Page, "application/octet-stream") if allow_pdf => {
-            Some((Kind::Pdf, Some(PDF_MAGIC)))
+            Some((Kind::Pdf, Some(PDF_ONLY)))
         }
         (Accept::Feed, t) if FEED_TYPES.contains(&t) => Some((Kind::Feed, None)),
         (Accept::Robots, t) if !cannot_hold_robots_rules(t) => Some((Kind::Text, None)),
@@ -888,23 +907,32 @@ mod tests {
     fn classify_office_by_type_or_extension() {
         let docx = Some(OfficeKind::Docx);
         let office = |named, t| classify(Accept::Page, true, true, named, t);
-        let kind = |r: Option<(Kind, Option<&'static [u8]>)>| match r {
-            Some((Kind::Office(k), Some(magic))) => Some((k, magic == ZIP_MAGIC)),
+        let kind = |r: Option<(Kind, Option<Magics>)>| match r {
+            Some((Kind::Office(k), Some(magics))) => Some((k, magics)),
             _ => None,
         };
-        // Its own type needs no extension; a zip or untyped body needs one, and a zip signature.
+        // Its own type needs no extension but still a zip signature.
         assert_eq!(
             kind(office(None, OfficeKind::Xlsx.mime())),
-            Some((OfficeKind::Xlsx, true))
+            Some((OfficeKind::Xlsx, ZIP_ONLY))
         );
+        // A zip or untyped body needs the extension; the name can lie, so a PDF also passes.
         for t in ["application/octet-stream", "application/zip"] {
-            assert_eq!(kind(office(docx, t)), Some((OfficeKind::Docx, true)));
+            assert_eq!(
+                kind(office(docx, t)),
+                Some((OfficeKind::Docx, ZIP_OR_PDF)),
+                "{t}"
+            );
             assert_eq!(kind(office(None, t)), None, "{t}");
         }
+        assert_eq!(
+            kind(classify(Accept::Page, false, true, docx, "application/zip")),
+            Some((OfficeKind::Docx, ZIP_ONLY))
+        );
         // Untyped without a name stays the PDF candidate; with Office off nothing changes.
         assert!(matches!(
             office(None, "application/octet-stream"),
-            Some((Kind::Pdf, Some(m))) if m == PDF_MAGIC
+            Some((Kind::Pdf, Some(m))) if m == PDF_ONLY
         ));
         assert!(classify(Accept::Page, true, false, docx, "application/zip").is_none());
         assert!(classify(Accept::Page, true, false, None, OfficeKind::Docx.mime()).is_none());

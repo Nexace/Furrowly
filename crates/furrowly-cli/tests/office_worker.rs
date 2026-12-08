@@ -1,11 +1,12 @@
-//! Office files in the isolated worker: the real `furrowly __worker` child at the real 512 MiB
-//! limit (Linux sets `RLIMIT_AS`; macOS and Windows sample the child's memory). Every hostile
-//! file must end in a clean error or a capped result with a notice, inside the time limit, with
-//! the same child still answering the next job.
+//! Office files in the isolated worker: the real `furrowly __worker` child with `memory_mb: 512`.
+//! Only Linux enforces that limit (`RLIMIT_AS`, so CI there is the proof); Windows runs the
+//! child in a Job Object, and macOS only samples the child's RSS every 500 ms and does not
+//! enforce it. Every hostile file must end in a clean error or a capped result with a notice,
+//! with the same child still answering the next job (the pool's 30 s limit bounds each run).
 
 use std::io::Write;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use furrowly_core::config::Config;
 use furrowly_core::engine::{Engine, EngineError, EngineOptions};
@@ -147,14 +148,25 @@ fn central_directory_bomb() -> Vec<u8> {
     out
 }
 
-/// A hostile file and what a clean answer looks like: an error containing `error`, or (when
-/// `error` is `None`) either such a failure or a capped result that carries a notice.
+/// What a clean answer to a hostile file looks like.
+enum Expect {
+    /// The job fails with a message containing this.
+    Error(&'static str),
+    /// The job succeeds with capped output and a notice containing this.
+    Capped(&'static str),
+}
+use Expect::{Capped, Error};
+
 struct Bomb {
     name: &'static str,
     bytes: Vec<u8>,
-    error: Option<&'static str>,
+    expect: Expect,
 }
 
+/// The archive and XML limits are exact-cap unit tests in `office::package` and the readers;
+/// here the files that reach the readers (the three tables and the paragraphs) double as memory
+/// smoke tests at the worker's limit, and the rest check that the worker reports instead of
+/// dying.
 fn bombs() -> Vec<Bomb> {
     let wide = "<w:tc/>".repeat(100_000);
     let tc_4m = "<w:tc/>".repeat(4_000_000);
@@ -168,52 +180,52 @@ fn bombs() -> Vec<Bomb> {
         Bomb {
             name: "huge ratio: 48 MiB from a few KB",
             bytes: docx_xml(&zeros(48 << 20), 0),
-            error: Some("too large"),
+            expect: Error("too large"),
         },
         Bomb {
             name: "entry cap: 65 MiB behind filler that lifts the ratio cap",
             bytes: docx_xml(&zeros(65 << 20), 800 << 10),
-            error: Some("too large"),
+            expect: Error("too large"),
         },
         Bomb {
             name: "lying size header",
             bytes: lie_about_sizes(docx_xml(&zeros(65 << 20), 0)),
-            error: None,
+            expect: Error("malformed Office archive"),
         },
         Bomb {
             name: "table: one row of 100,000 cells, then 20,000 rows",
             bytes: docx_xml(&table(&wide, 20_000), 300 << 10),
-            error: None,
+            expect: Capped("row or cell limit"),
         },
         Bomb {
             name: "table: one row of 4,000,000 cells",
             bytes: docx_xml(&table(&tc_4m, 0), 400 << 10),
-            error: None,
+            expect: Capped("row or cell limit"),
         },
         Bomb {
             name: "350,000 nested elements",
             bytes: docx_xml(deep.as_bytes(), 300 << 10),
-            error: Some("too large"),
+            expect: Error("too large"),
         },
         Bomb {
             name: "380,000 central directory records",
             bytes: central_directory_bomb(),
-            error: Some("too large"),
+            expect: Error("too large"),
         },
         Bomb {
             name: "60 MiB of paragraphs",
             bytes: docx_xml(&paragraphs(60 << 20), 700 << 10),
-            error: None,
+            expect: Capped("truncated at 2 MiB"),
         },
         Bomb {
             name: "DOCTYPE with an external entity",
             bytes: docx_xml(xxe.as_bytes(), 0),
-            error: Some("DOCTYPE"),
+            expect: Error("DOCTYPE"),
         },
         Bomb {
             name: "billion laughs",
             bytes: docx_xml(laughs.as_bytes(), 0),
-            error: Some("DOCTYPE"),
+            expect: Error("DOCTYPE"),
         },
     ]
 }
@@ -239,33 +251,25 @@ async fn hostile_office_files_end_cleanly_and_the_worker_lives() {
     let pid = pool.child_pid().expect("child running");
 
     for bomb in bombs() {
-        let started = Instant::now();
         let result = pool
             .run(Job::ExtractOffice {
                 bytes: bomb.bytes,
                 base: base(),
             })
             .await;
-        let took = started.elapsed();
-        assert!(
-            took < Duration::from_secs(25),
-            "{}: took {took:?}",
-            bomb.name
-        );
-        match (result, bomb.error) {
-            (Err(WorkerError::Failed(message)), Some(needle)) => {
+        match (result, bomb.expect) {
+            (Err(WorkerError::Failed(message)), Error(needle)) => {
                 assert!(message.contains(needle), "{}: {message}", bomb.name)
             }
-            (Err(WorkerError::Failed(_)), None) => {}
             (
                 Ok(JobOutput::Office {
                     extracted, notices, ..
                 }),
-                None,
+                Capped(needle),
             ) => {
                 assert!(
-                    !notices.is_empty(),
-                    "{}: capped without a notice",
+                    notices.iter().any(|n| n.contains(needle)),
+                    "{}: {notices:?}",
                     bomb.name
                 );
                 assert!(extracted.markdown.len() <= TEXT_LIMIT, "{}", bomb.name);

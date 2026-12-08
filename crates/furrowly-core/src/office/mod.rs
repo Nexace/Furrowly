@@ -96,6 +96,8 @@ pub struct OfficeText {
     pub title: Option<String>,
     /// Output hit `MAX_PDF_TEXT_BYTES` or a reader cap (rows, cells, slides, sheets).
     pub truncated: bool,
+    /// A reader cap (rows, cells, columns, slides, sheets) was hit; `truncated` is set too.
+    pub capped: bool,
 }
 
 /// Text of an Office document, plus notices for anything cut. `url` supplies the title when
@@ -129,10 +131,10 @@ pub fn extract_office_kind(
             .take(200)
             .collect()
     });
-    let notices = if text.truncated {
-        vec!["document text truncated (2 MiB, row or cell limit)".to_owned()]
-    } else {
-        Vec::new()
+    let notices = match (text.capped, text.truncated) {
+        (true, _) => vec!["document truncated (row or cell limit)".to_owned()],
+        (false, true) => vec!["document text truncated at 2 MiB".to_owned()],
+        (false, false) => Vec::new(),
     };
     let extracted = Extracted {
         title,
@@ -174,6 +176,7 @@ impl Sink {
             markdown: self.text,
             title,
             truncated: self.truncated,
+            capped: false,
         }
     }
 }
@@ -276,4 +279,42 @@ pub(crate) fn test_package(kind: OfficeKind, parts: &[(&str, &str)]) -> Vec<u8> 
         w.write_all(body.as_bytes()).expect("write");
     }
     w.finish().expect("finish").into_inner()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn docx(body: &str) -> Vec<u8> {
+        let xml = format!(r#"<w:document xmlns:w="urn:w"><w:body>{body}</w:body></w:document>"#);
+        test_package(OfficeKind::Docx, &[("word/document.xml", &xml)])
+    }
+
+    #[test]
+    fn notices_tell_which_cap_was_hit() {
+        let url = Url::parse("https://example.com/files/memo.docx").unwrap();
+        let run = |body: &str| extract_office(&docx(body), &url).unwrap();
+
+        let (extracted, notices) = run("<w:p><w:r><w:t>hi</w:t></w:r></w:p>");
+        assert_eq!((extracted.title.as_str(), notices.len()), ("memo.docx", 0));
+
+        // Only the 2 MiB output cap: about 2.9 MB of text.
+        let long =
+            "<w:p><w:r><w:t>Heron census of the northern marsh</w:t></w:r></w:p>".repeat(80_000);
+        assert_eq!(run(&long).1, ["document text truncated at 2 MiB"]);
+
+        // Only the cell cap: 250,000 empty cells, no text.
+        let cells = format!("<w:tbl><w:tr>{}</w:tr></w:tbl>", "<w:tc/>".repeat(250_000));
+        assert_eq!(run(&cells).1, ["document truncated (row or cell limit)"]);
+    }
+
+    #[test]
+    fn kind_from_mime_and_extension() {
+        for kind in [OfficeKind::Docx, OfficeKind::Xlsx, OfficeKind::Pptx] {
+            assert_eq!(OfficeKind::from_mime(kind.mime()), Some(kind));
+        }
+        assert_eq!(OfficeKind::from_path("/a/B.XlsX"), Some(OfficeKind::Xlsx));
+        assert_eq!(OfficeKind::from_path("/dir.docx/file"), None);
+        assert_eq!(OfficeKind::from_path("/a.doc"), None);
+    }
 }
