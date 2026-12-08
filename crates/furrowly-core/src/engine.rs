@@ -395,8 +395,8 @@ pub struct Engine {
     secrets_file: PathBuf,
     /// Built once, from the immutable config, the first time a search selects a specialist
     /// (after `with_secrets_file`, so the keys come from the right file); see
-    /// [`Engine::specialists`].
-    specialists: OnceLock<Vec<Specialist>>,
+    /// [`Engine::specialists`]. The flag is set when the credentials could not be read.
+    specialists: OnceLock<(Vec<Specialist>, bool)>,
     pub(crate) docs_endpoints: DocsEndpoints,
     browser: BrowserManager,
     /// Present iff `rerank.enabled` and the model is installed; see [`Engine::reranker`].
@@ -550,20 +550,25 @@ impl Engine {
     }
 
     /// The specialist sources `[specialists]` leaves on, one rate gate each for the engine's
-    /// life. Keys that cannot be read leave GitHub and OpenAlex keyless.
-    fn specialists(&self) -> &[Specialist] {
+    /// life, and whether the credentials were unreadable (GitHub and OpenAlex then run
+    /// keyless). Keys are fixed at first use: a changed token needs a restart.
+    fn specialists(&self) -> &(Vec<Specialist>, bool) {
         self.specialists.get_or_init(|| {
-            let secrets = load_secrets(&self.secrets_file).unwrap_or_default();
-            specialist::build(
+            let secrets = load_secrets(&self.secrets_file);
+            let unreadable = secrets.is_err();
+            let secrets = secrets.unwrap_or_default();
+            let built = specialist::build(
                 &self.config.specialists,
                 secrets.github_token,
                 secrets.openalex_api_key,
-            )
+            );
+            (built, unreadable)
         })
     }
 
     /// The specialists this search asks: `f.sources` if given, else the category's. A source
-    /// switched off in `[specialists]` is skipped and named in the second list.
+    /// switched off in `[specialists]` is skipped and named in the second list, which also
+    /// carries the unreadable-credentials notice.
     fn select_specialists(&self, f: &SearchFilters) -> (Vec<&Specialist>, Vec<String>) {
         let wanted: &[SourceName] = if f.sources.is_empty() {
             f.category.map(for_category).unwrap_or(&[])
@@ -573,14 +578,22 @@ impl Engine {
         if wanted.is_empty() {
             return (Vec::new(), Vec::new());
         }
-        let (mut selected, mut disabled) = (Vec::new(), Vec::new());
+        let (built, unreadable) = self.specialists();
+        let (mut selected, mut notices) = (Vec::new(), Vec::new());
         for name in wanted {
-            match self.specialists().iter().find(|s| s.name() == *name) {
+            match built.iter().find(|s| s.name() == *name) {
                 Some(found) => selected.push(found),
-                None => disabled.push(format!("{}: disabled in [specialists]", name.as_str())),
+                None => notices.push(format!("{}: disabled in [specialists]", name.as_str())),
             }
         }
-        (selected, disabled)
+        if *unreadable
+            && selected
+                .iter()
+                .any(|s| matches!(s.name(), SourceName::Github | SourceName::Openalex))
+        {
+            notices.push("github/openalex credentials unreadable, using no key".to_owned());
+        }
+        (selected, notices)
     }
 
     /// The reranker when reranking is on and the model is installed. A model installed after
@@ -707,7 +720,11 @@ impl Engine {
                 return None;
             }
             // The provider chain and the specialists run side by side.
-            let asked = join_all(specialists.iter().map(|s| s.search_with(query, wide, &f)));
+            let asked = join_all(
+                specialists
+                    .iter()
+                    .map(|s| ask_specialist(s, query, wide, &f, SPECIALIST_DEADLINE)),
+            );
             Some(tokio::join!(chain.search_with(query, wide, &f), asked))
         };
         let (local, live) = tokio::join!(local, live);
@@ -738,13 +755,14 @@ impl Engine {
                     notices.extend(chain.notes);
                 }
                 let mut lists = vec![chain.results];
-                let mut answered = false;
+                // Any answer from a specialist, even an empty one, proves the network works.
+                let mut reached = false;
                 for (source, found) in specialists.iter().zip(asked) {
                     let name = source.name().as_str();
                     match found {
                         Ok(found) => {
+                            reached = true;
                             if !found.results.is_empty() {
-                                answered = true;
                                 provider.get_or_insert(name);
                                 notices.extend(
                                     found.unapplied.iter().map(|k| filters::notice(name, *k)),
@@ -753,10 +771,10 @@ impl Engine {
                             notices.extend(found.notes);
                             lists.push(found.results);
                         }
-                        Err(err) => notices.push(format!("{name}: {}", err.public_message())),
+                        Err(message) => notices.push(format!("{name}: {message}")),
                     }
                 }
-                offline = !answered
+                offline = !reached
                     && chain.provider.is_none()
                     && !chain.errors.is_empty()
                     && chain
@@ -1962,6 +1980,23 @@ async fn join<T>(handle: tokio::task::JoinHandle<T>) -> Result<T, EngineError> {
     handle.await.map_err(|e| EngineError::Join(e.to_string()))
 }
 
+/// The longest one specialist call may take in all (gate wait, request and parsing).
+const SPECIALIST_DEADLINE: Duration = Duration::from_secs(12);
+
+/// One specialist call under `deadline`; the error is the notice text (no URL, no key).
+async fn ask_specialist(
+    source: &Specialist,
+    query: &str,
+    limit: usize,
+    f: &SearchFilters,
+    deadline: Duration,
+) -> Result<crate::provider::ProviderSearch, String> {
+    match tokio::time::timeout(deadline, source.search_with(query, limit, f)).await {
+        Ok(found) => found.map_err(|err| err.public_message()),
+        Err(_) => Err("timed out".to_owned()),
+    }
+}
+
 fn display_name(provider: &str) -> &str {
     match provider {
         "searxng" => "SearXNG",
@@ -2288,6 +2323,33 @@ mod tests {
     use super::*;
     use wiremock::matchers::method;
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn specialist_call_past_its_deadline_is_a_timeout() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(5)))
+            .mount(&server)
+            .await;
+        let mut cfg = crate::config::SpecialistsConfig::default();
+        cfg.bases.insert("hackernews".to_owned(), server.uri());
+        let built = specialist::build(&cfg, None, None);
+        let hn = built
+            .iter()
+            .find(|s| s.name() == SourceName::Hackernews)
+            .unwrap();
+        let started = Instant::now();
+        let found = ask_specialist(
+            hn,
+            "rust",
+            10,
+            &SearchFilters::default(),
+            Duration::from_millis(50),
+        )
+        .await;
+        assert_eq!(found.err().as_deref(), Some("timed out"));
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
 
     #[test]
     fn invalid_provider_url_is_not_echoed() {

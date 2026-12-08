@@ -60,7 +60,7 @@ impl Arxiv {
             .append_pair("start", "0")
             .append_pair("max_results", &limit.to_string())
             .append_pair("sortBy", "relevance");
-        let _permit = self.gate.acquire().await?;
+        let _permit = self.gate.acquire_within(super::MAX_GATE_WAIT).await?;
         let results = note_limit(&self.gate, self.fetch(url, limit).await)?;
         Ok(ProviderSearch {
             results,

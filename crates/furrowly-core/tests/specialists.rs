@@ -339,4 +339,198 @@ fn web_search_spec_lists_sources() {
     let sources = &spec.input_schema["properties"]["sources"];
     assert!(sources.is_object(), "{sources}");
     assert!(spec.description.contains("sources"));
+    // The six names appear as enum values somewhere in the schema.
+    let schema = spec.input_schema.to_string();
+    for name in [
+        "arxiv",
+        "openalex",
+        "github",
+        "hackernews",
+        "wikipedia",
+        "stackexchange",
+    ] {
+        assert!(schema.contains(&format!("\"{name}\"")), "{name}: {schema}");
+    }
+}
+
+#[tokio::test]
+async fn unknown_source_name_error_names_the_variant() {
+    let (engine, _dir) = engine(|_| {}).await;
+    let err = call_tool(
+        &engine,
+        "web_search",
+        json!({"query": "x", "sources": ["bing"]}),
+    )
+    .await;
+    match err {
+        Err(ToolError::InvalidArgs(text)) => assert!(text.contains("unknown variant"), "{text}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn wikipedia_without_contact_surfaces_its_note_and_sends_nothing() {
+    let w = mock("/w/api.php", 200, "{}", "application/json").await;
+    let (engine, _dir) = engine(|c| bases(c, &[("wikipedia", &w)])).await;
+    let f = SearchFilters {
+        sources: vec![SourceName::Wikipedia],
+        ..SearchFilters::default()
+    };
+
+    let found = engine
+        .search_filtered("rust", Mode::Live, 10, &f)
+        .await
+        .unwrap();
+
+    assert_eq!(hits(&w).await, 0);
+    assert!(found.results.is_empty());
+    assert_eq!(found.notices.len(), 1, "{:?}", found.notices);
+    assert!(found.notices[0].starts_with("wikipedia: set specialists.contact"));
+}
+
+/// An address nothing listens on.
+async fn closed_base() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    base
+}
+
+#[tokio::test]
+async fn failing_specialist_and_failing_chain_is_offline() {
+    let dead = closed_base().await;
+    let (engine, _dir) = engine(|c| {
+        c.specialists
+            .bases
+            .insert("hackernews".to_owned(), dead.clone());
+        c.providers = vec![ProviderConfig::Searxng { base_url: dead }];
+    })
+    .await;
+
+    let found = engine
+        .search_filtered("rust", Mode::Live, 10, &category(Category::News))
+        .await
+        .unwrap();
+
+    assert!(found.offline, "{:?}", found.notices);
+    assert!(found.notices.iter().any(|n| n.starts_with("hackernews: ")));
+}
+
+#[tokio::test]
+async fn a_specialist_that_answers_keeps_a_failing_chain_online() {
+    let dead = closed_base().await;
+    let h = mock("/api/v1/search", 200, r#"{"hits": []}"#, "application/json").await;
+    let (engine, _dir) = engine(|c| {
+        bases(c, &[("hackernews", &h)]);
+        c.providers = vec![ProviderConfig::Searxng { base_url: dead }];
+    })
+    .await;
+
+    let found = engine
+        .search_filtered("rust", Mode::Live, 10, &category(Category::News))
+        .await
+        .unwrap();
+
+    assert!(!found.offline, "{:?}", found.notices);
+}
+
+#[tokio::test]
+async fn parked_specialist_does_not_hold_the_search() {
+    let a = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "60"))
+        .mount(&a)
+        .await;
+    let (engine, _dir) = engine(|c| bases(c, &[("arxiv", &a)])).await;
+    let f = SearchFilters {
+        sources: vec![SourceName::Arxiv],
+        ..SearchFilters::default()
+    };
+    // The first call hits the limit and parks the gate for 60 s.
+    engine
+        .search_filtered("rust", Mode::Live, 10, &f)
+        .await
+        .unwrap();
+
+    let started = std::time::Instant::now();
+    let found = engine
+        .search_filtered("rust", Mode::Live, 10, &f)
+        .await
+        .unwrap();
+
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(hits(&a).await, 1);
+    assert!(
+        found.notices[0].starts_with("arxiv: rate limited, retry after "),
+        "{:?}",
+        found.notices
+    );
+}
+
+#[tokio::test]
+async fn hybrid_dedupes_a_specialist_hit_against_the_local_page() {
+    let site = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/ownership"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(
+                "<html><head><title>Rust ownership guide</title></head><body><article>\
+             <h1>Rust ownership guide</h1><p>Ownership is the central idea of Rust. Every \
+             value has a single owner, and the borrow checker verifies these rules at \
+             compile time so programs avoid data races.</p></article></body></html>"
+                    .as_bytes()
+                    .to_vec(),
+                "text/html; charset=utf-8",
+            ),
+        )
+        .mount(&site)
+        .await;
+    let page = format!("{}/ownership", site.uri());
+    let body = json!({"hits": [{
+        "objectID": "1", "title": "Rust ownership guide", "url": page,
+        "points": 5, "num_comments": 1, "created_at_i": 1767225600
+    }]})
+    .to_string();
+    let h = mock("/api/v1/search", 200, &body, "application/json").await;
+    let (engine, _dir) = engine(|c| bases(c, &[("hackernews", &h)])).await;
+    engine.index_url(&page).await.unwrap();
+
+    let found = engine
+        .search_filtered(
+            "borrow checker",
+            Mode::Hybrid,
+            10,
+            &category(Category::News),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(hits(&h).await, 1);
+    assert_eq!(urls(&found), vec![page], "{:?}", found.notices);
+}
+
+#[tokio::test]
+async fn unreadable_credentials_give_one_notice_and_run_keyless() {
+    let (a, o) = (arxiv().await, openalex().await);
+    let (engine, dir) = engine(|c| bases(c, &[("arxiv", &a), ("openalex", &o)])).await;
+    let bad = dir.path().join("bad.toml");
+    std::fs::write(&bad, "openalex_api_key = [oops").unwrap();
+    let engine = engine.with_secrets_file(bad);
+
+    let found = engine
+        .search_filtered("rust", Mode::Live, 10, &category(Category::Papers))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        found.notices,
+        vec!["github/openalex credentials unreadable, using no key".to_owned()]
+    );
+    assert!(urls(&found).contains(&ARXIV_URL.to_owned()));
+    let sent = o.received_requests().await.unwrap();
+    assert!(sent[0].url.query_pairs().all(|(k, _)| k != "api_key"));
 }

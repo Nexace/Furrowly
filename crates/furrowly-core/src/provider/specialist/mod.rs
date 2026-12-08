@@ -27,6 +27,8 @@ use crate::filters::{Category, SearchFilters};
 use crate::research::sanitize;
 use crate::urlnorm;
 
+/// The longest a search waits for a specialist's gate; a longer wait is `RateLimited`.
+pub(crate) const MAX_GATE_WAIT: Duration = Duration::from_secs(2);
 /// Largest response any adapter reads.
 pub(crate) const MAX_BODY: usize = 2 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(10);
