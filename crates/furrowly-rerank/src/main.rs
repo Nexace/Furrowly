@@ -1,7 +1,8 @@
 //! `furrowly-rerank`: scores (query, document) pairs with an ONNX cross-encoder over stdio.
 //!
 //! Exit codes: 0 on EOF, `Shutdown` or idle timeout; 2 on bad arguments; 3 when the model
-//! directory fails its checksums or the model cannot be loaded.
+//! directory does not match the pinned `models.toml` entry (names, sizes, SHA-256) or the
+//! model cannot be loaded.
 
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -11,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use furrowly_core::rerank::proto::{MAX_DOCS, RerankRequest, RerankResponse, decode, encode};
 use furrowly_core::worker::proto::{read_msg, write_msg};
-use furrowly_rerank::model::{CrossEncoder, verify_dir};
+use furrowly_rerank::model::{CrossEncoder, pinned_files, verify_dir};
 
 struct Args {
     model_dir: PathBuf,
@@ -83,7 +84,8 @@ fn main() {
         unsafe { std::env::set_var("RAYON_NUM_THREADS", args.threads.to_string()) };
     }
     let started = Instant::now();
-    let mut model = verify_dir(&args.model_dir)
+    let mut model = pinned_files(&args.model_dir)
+        .and_then(|pinned| verify_dir(&args.model_dir, &pinned))
         .and_then(|()| CrossEncoder::load(&args.model_dir, args.threads))
         .unwrap_or_else(|e| {
             eprintln!("furrowly-rerank: {}", e.replace('\n', " "));

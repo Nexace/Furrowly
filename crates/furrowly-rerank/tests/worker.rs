@@ -211,25 +211,49 @@ fn too_many_docs_returns_error_response() {
     );
 }
 
-#[test]
-fn checksum_mismatch_exits_3() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("tokenizer.json"), b"{}").unwrap();
-    std::fs::write(dir.path().join("model.onnx"), b"not a model").unwrap();
-    let bad = "0".repeat(64);
-    std::fs::write(
-        dir.path().join("manifest.sha256"),
-        format!("{bad}  tokenizer.json\n{bad}  model.onnx\n"),
-    )
-    .unwrap();
+fn run_on(dir: &std::path::Path) -> (Option<i32>, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_furrowly-rerank"))
         .arg("--model-dir")
-        .arg(dir.path())
+        .arg(dir)
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(3));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("checksum mismatch"));
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn checksum_mismatch_exits_3() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("minilm-l6-int8");
+    std::fs::create_dir(&dir).unwrap();
+    let Ok(pinned) = furrowly_rerank::model::pinned_files(&dir) else {
+        println!("skipped: no pinned model for this architecture");
+        return;
+    };
+    // The pinned names, sizes and hashes in the manifest, but zero-filled files.
+    let mut manifest = String::new();
+    for f in &pinned {
+        std::fs::write(dir.join(&f.path), vec![0u8; f.size as usize]).unwrap();
+        manifest.push_str(&format!("{}  {}\n", f.sha256, f.path));
+    }
+    std::fs::write(dir.join("manifest.sha256"), manifest).unwrap();
+    let (code, stderr) = run_on(&dir);
+    assert_eq!(code, Some(3));
+    assert!(stderr.contains("checksum mismatch"), "{stderr}");
+}
+
+#[test]
+fn unpinned_model_directory_exits_3() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("tokenizer.json"), b"{}").unwrap();
+    std::fs::write(dir.path().join("model.onnx"), b"not a model").unwrap();
+    std::fs::write(dir.path().join("manifest.sha256"), "").unwrap();
+    let (code, stderr) = run_on(dir.path());
+    assert_eq!(code, Some(3));
+    assert!(stderr.contains("unknown model directory"), "{stderr}");
 }
 
 #[test]
