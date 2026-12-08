@@ -30,6 +30,11 @@ pub enum Os {
     Windows,
 }
 
+/// Windows toast script, shown under the app id `Furrowly`. Unverified on real Windows:
+/// toasts for an unregistered app id may be dropped. A fallback id,
+/// `{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe`, is not
+/// used now.
+///
 /// Windows toast script. It reads the text from the environment and escapes it; it
 /// contains no page text and no double quotes (so command-line quoting cannot alter it).
 const SCRIPT: &str = "$ErrorActionPreference = 'Stop'; \
@@ -52,11 +57,34 @@ fn clean(text: &str, max: usize) -> String {
         .collect()
 }
 
-/// Program, argv and extra environment for one notification. Pure, for tests.
+/// Full path of Windows PowerShell under `SystemRoot`, so a planted `powershell.exe` on
+/// `PATH` is not run; plain `powershell` when `SystemRoot` is unset.
+fn powershell_path(system_root: Option<&str>) -> String {
+    match system_root {
+        Some(root) if !root.is_empty() => {
+            format!("{root}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")
+        }
+        _ => "powershell".to_string(),
+    }
+}
+
+/// Program, argv and extra environment for one notification. Only the Windows program
+/// path depends on the environment (`SystemRoot`); see [`command_with`] for the pure form.
 pub fn notification_command(
     os: Os,
     title: &str,
     body: &str,
+) -> (String, Vec<String>, Vec<(String, String)>) {
+    let root = std::env::var("SystemRoot").ok();
+    command_with(os, title, body, &powershell_path(root.as_deref()))
+}
+
+/// Pure form of [`notification_command`] with the PowerShell program given.
+fn command_with(
+    os: Os,
+    title: &str,
+    body: &str,
+    powershell: &str,
 ) -> (String, Vec<String>, Vec<(String, String)>) {
     let title = clean(title, TITLE_CHARS);
     let body = clean(body, BODY_CHARS);
@@ -78,17 +106,23 @@ pub fn notification_command(
             .collect(),
             Vec::new(),
         ),
+        // Notification daemons parse the body as Pango markup, so escape it.
         Os::Linux => (
             "notify-send".to_string(),
             ["--app-name=Furrowly", "--"]
                 .into_iter()
                 .map(str::to_string)
-                .chain([title, body])
+                .chain([
+                    title,
+                    body.replace('&', "&amp;")
+                        .replace('<', "&lt;")
+                        .replace('>', "&gt;"),
+                ])
                 .collect(),
             Vec::new(),
         ),
         Os::Windows => (
-            "powershell".to_string(),
+            powershell.to_string(),
             ["-NoProfile", "-NonInteractive", "-Command", SCRIPT]
                 .into_iter()
                 .map(str::to_string)
@@ -162,18 +196,29 @@ mod tests {
         let n = argv.len();
         assert_eq!(argv[n - 2], EVIL_TITLE);
         assert_eq!(argv[n - 1], EVIL_BODY);
-        assert_eq!(argv[n - 3], "--");
-        for a in &argv[..n - 3] {
-            assert!(!a.contains("rm -rf") && !a.contains("$(x)"), "{a}");
-        }
-
-        let (prog, argv, env) = notification_command(Os::Windows, EVIL_TITLE, EVIL_BODY);
-        assert_eq!(prog, "powershell");
-        assert_eq!(argv.last().map(String::as_str), Some(SCRIPT));
-        assert!(
-            argv.iter()
-                .all(|a| !a.contains("rm -rf") && !a.contains("$(x)"))
+        assert_eq!(
+            argv[..n - 2],
+            [
+                "-e",
+                "on run argv",
+                "-e",
+                "display notification (item 2 of argv) with title (item 1 of argv)",
+                "-e",
+                "end run",
+                "--"
+            ]
         );
+
+        let (prog, argv, env) = notification_command(Os::Linux, EVIL_TITLE, EVIL_BODY);
+        assert_eq!(prog, "notify-send");
+        assert!(env.is_empty());
+        assert_eq!(argv[..2], ["--app-name=Furrowly", "--"]);
+        assert_eq!(argv[2..], [EVIL_TITLE, EVIL_BODY]);
+
+        let (prog, argv, env) = command_with(Os::Windows, EVIL_TITLE, EVIL_BODY, "ps.exe");
+        assert_eq!(prog, "ps.exe");
+        assert_eq!(argv, ["-NoProfile", "-NonInteractive", "-Command", SCRIPT]);
+        assert!(!SCRIPT.contains('"'));
         assert!(!SCRIPT.contains("rm -rf") && !SCRIPT.contains("$(x)") && !SCRIPT.contains("`y`"));
         assert_eq!(
             env,
@@ -182,6 +227,25 @@ mod tests {
                 ("FURROWLY_NOTE_BODY".to_string(), EVIL_BODY.to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn windows_program_is_the_system_powershell() {
+        assert_eq!(
+            powershell_path(Some(r"C:\Windows")),
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+        );
+        assert_eq!(powershell_path(None), "powershell");
+        assert_eq!(powershell_path(Some("")), "powershell");
+    }
+
+    #[test]
+    fn linux_body_markup_is_escaped_title_is_not() {
+        let (_, argv, _) = notification_command(Os::Linux, "<b>t</b>", "<b>x</b>&");
+        assert_eq!(argv[2], "<b>t</b>");
+        assert_eq!(argv[3], "&lt;b&gt;x&lt;/b&gt;&amp;");
+        let (_, argv, _) = notification_command(Os::MacOs, "t", "<b>x</b>&");
+        assert_eq!(argv.last().map(String::as_str), Some("<b>x</b>&"));
     }
 
     #[test]
@@ -207,7 +271,7 @@ mod tests {
             assert_eq!(b.chars().count(), 200);
             assert!(!t.contains(['\n', '\t', '\u{202E}']) && !b.contains(['\n', '\r', '\u{200B}']));
         }
-        let (_, _, env) = notification_command(Os::Windows, &title, &body);
+        let (_, _, env) = command_with(Os::Windows, &title, &body, "ps.exe");
         assert_eq!(env[0].1.chars().count(), 64);
         assert_eq!(env[1].1.chars().count(), 200);
     }
