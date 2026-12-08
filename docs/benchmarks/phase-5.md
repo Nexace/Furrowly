@@ -72,11 +72,11 @@ Selecting the shipped setting after seeing the sweep is a form of tuning on the 
 
 | State | RSS | Criterion |
 | --- | --- | --- |
-| Rerank disabled, 5 s after start | 13.3 MB | baseline |
-| Rerank enabled, one `search_local_index` call made, worker running | 14.4 MB | n/a |
-| Rerank enabled, after `idle_unload_secs + 5 s` (worker gone) | 14.4 MB (+1.1 MB over disabled) | at most disabled + 5 MB: pass |
+| Rerank disabled, 5 s after start | 13.3 MiB | baseline |
+| Rerank enabled, one `search_local_index` call made, worker running | 14.4 MiB | n/a |
+| Rerank enabled, after `idle_unload_secs + 5 s` (worker gone) | 14.4 MiB (+1.1 MiB over disabled) | at most disabled + 5 MiB: pass |
 
-The `furrowly-rerank` process was alive after the search and gone after the idle window (checked by pid). The `phys_footprint` figure is 4.6 to 4.7 MB in both states. The index is tiny, so this measures the reranker's footprint in the core process, not index memory.
+The test sets `idle_unload_secs = 5` (the default is 60), so the wait was 10 s. The +1.1 MiB includes the memory of one search as well as the reranker's own footprint. The `furrowly-rerank` process was alive after the search and gone after the idle window (checked by pid). The `phys_footprint` figure is 4.6 to 4.7 MB in both states. The index is tiny, so this says little about memory on a large index.
 
 ## Install sizes
 
@@ -86,19 +86,19 @@ The `furrowly-rerank` process was alive after the search and gone after the idle
 | `furrowly-rerank` (release) | 21,013,856 | 21.0 |
 | model `minilm-l6-int8` (installed files) | 23,912,270 | 23.9 |
 
-**`furrowly` is over its 15 MB release target.** Phase 6 measured 14,744,736 bytes; this build is 1,341,840 bytes larger (+9%). `ort`, `tokenizers` and `tantivy` are not in `furrowly`'s dependency tree, so the growth comes from Phase 5 code in the core and CLI (the research loop and comparison, passage ranking, link graph, model installer and reranker client). Not fixed in this phase; see Known limitations.
+**`furrowly` is over its 15 MB release target, and was before this phase.** Built from the commit Phase 5 started on (`a441a2e`, the merged Phase 2 to 6 work) with the same profile, `furrowly` was 15,506,896 bytes. Phase 6 had measured 14,744,736 bytes at its own commit, so the overage came in with later merges, not with Phase 5. Phase 5 adds 579,680 bytes (+3.7%) to reach 16,086,576. `ort`, `tokenizers` and `tantivy` are not in `furrowly`'s dependency tree. Which Phase 5 code accounts for the 0.58 MB has not been measured. Not fixed in this phase; see Known limitations.
 
 ## Link table disk cost
 
-The live index was not available (see Live track), so there is no measurement on a real index. A synthetic estimate with the real schema (`WITHOUT ROWID`, primary key `(src_doc_id, dst_url)`, plus the `links_dst` index): 80,000 links over 2,000 documents, random URLs of about 50 characters and 1 to 4 short anchor words, came to **about 134 bytes per link** in total. At the 100-links-per-document cap that is roughly 13 KB per document for URLs of that length, and more for longer URLs. The table counts toward the storage budget.
+The live index was not available (see Live track), so there is no measurement on a real index. A synthetic estimate with the real schema (`WITHOUT ROWID`, primary key `(src_doc_id, dst_url)`, plus the `links_dst` index): 80,000 links over 2,000 documents, random URLs of about 50 characters and 1 to 4 short anchor words, came to **about 134 bytes per link** in total (`scripts/link-cost-estimate.py`). At the 100-links-per-document cap that is roughly 13 KB per document for URLs of that length, and more for longer URLs. The table counts toward the storage budget.
 
 ## Research budget
 
-Not measured with live search (see Live track). The budget invariants are covered by wiremock tests: `max_tokens` holds for the final `to_agent_text()` at budgets from 500 to 16,000 (including a 500-character escape-heavy query), `max_fetches` is never exceeded, and a 5 s deadline returned in 5.0 s. These test the loop, not the real web.
+Not measured with live search (see Live track). The budget invariants are covered by wiremock tests: `max_tokens` holds for the final `to_agent_text()` at budgets from 500 to 16,000 (including a 500-character escape-heavy query), `max_fetches` is never exceeded, and a 5 s budget returned within 6 s (the test's bound). The `max_tokens` cases are unit tests and the others use wiremock. These test the loop, not the real web.
 
 ## Live track
 
-Not run. DuckDuckGo, the default search provider, blocked this machine's requests ("provider blocked the request"), so `furrowly-eval live seed` indexed 0 pages from the 20 queries. Because of that, the live-index link cost, the research budget on real queries and the three-judge comparison are all missing from this report. The judging tooling is not built either.
+Not run. DuckDuckGo, the default search provider, blocked this machine's requests ("provider blocked the request"), so `furrowly-eval live seed` indexed 0 pages from the 20 queries. Because of that, the live-index link cost, the research budget on real queries and the three-judge comparison are all missing from this report. 
 
 ## Known limitations
 

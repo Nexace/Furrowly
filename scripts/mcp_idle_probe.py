@@ -174,6 +174,8 @@ def hits_of(result):
 
 
 def idle(args):
+    # Turn SIGTERM into SystemExit so the `finally` blocks below still kill the children.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     failures = []
 
     def check(ok, text):

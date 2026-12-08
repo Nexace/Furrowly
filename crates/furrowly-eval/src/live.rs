@@ -3,10 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use furrowly_core::config::Config;
-use furrowly_core::engine::{Engine, IndexOutcome, Mode};
+use furrowly_core::config::{Config, ProviderConfig};
+use furrowly_core::engine::{Engine, EngineOptions, IndexOutcome, Mode};
 use rand::SeedableRng;
 use rand::seq::SliceRandom;
 use rand_chacha::ChaCha8Rng;
@@ -53,7 +53,36 @@ fn config(data_dir: &Path, system: LiveSystem) -> Config {
         ..Config::default()
     };
     config.rerank.enabled = system == LiveSystem::FurrowlyHybridRerank;
+    if let Some(key) = tavily_key() {
+        // Tavily only: a failed search must not fall back to a DuckDuckGo that may be blocking us.
+        config.providers = vec![ProviderConfig::Tavily { api_key: key }];
+    }
     config
+}
+
+/// The Tavily API key from `FURROWLY_EVAL_TAVILY_KEY_FILE`, else `~/.config/furrowly-eval/tavily.key`.
+/// The key is read from a file so it never appears in arguments, the environment or output.
+fn tavily_key() -> Option<String> {
+    let path = std::env::var_os("FURROWLY_EVAL_TAVILY_KEY_FILE")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+            Some(PathBuf::from(home).join(".config/furrowly-eval/tavily.key"))
+        })?;
+    let key = fs::read_to_string(path).ok()?;
+    let key = key.trim();
+    if key.is_empty() {
+        None
+    } else {
+        eprintln!("live: using the Tavily search provider (key read from a file)");
+        Some(key.to_owned())
+    }
+}
+
+/// Opens the engine with pages parsed in this process: `Engine::open` would spawn this binary
+/// with `__worker`, a subcommand only the `furrowly` CLI has. Dev-only tool, trusted queries.
+async fn open_engine(config: Config) -> Result<Engine, furrowly_core::engine::EngineError> {
+    Engine::open_with_options(config, EngineOptions::default()).await
 }
 
 /// Read one query per line; ids are `L01`, `L02`, … in file order.
@@ -75,7 +104,7 @@ pub fn read_queries(path: &Path) -> Result<Vec<(String, String)>, EvalError> {
 /// A per-URL index failure is reported and counted, not fatal, so one dead page cannot stop
 /// the seed. Counts go to stderr; the return value is the number of indexed pages.
 pub async fn seed(queries: &[(String, String)], data_dir: &Path) -> Result<u32, EvalError> {
-    let engine = Engine::open(config(data_dir, LiveSystem::MetasearchBaseline))
+    let engine = open_engine(config(data_dir, LiveSystem::MetasearchBaseline))
         .await
         .map_err(engine_error)?;
     let mut indexed = 0;
@@ -107,7 +136,7 @@ pub async fn run(
     queries: &[(String, String)],
     data_dir: &Path,
 ) -> Result<Runs, EvalError> {
-    let engine = Engine::open(config(data_dir, system))
+    let engine = open_engine(config(data_dir, system))
         .await
         .map_err(engine_error)?;
     let mut runs = Runs::new();

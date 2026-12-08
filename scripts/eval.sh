@@ -13,6 +13,9 @@
 #   scripts/eval.sh all-extra           # idle, research, install-size, links + summary table
 #   MODEL_DIR=/path/to/minilm-l6-int8 scripts/eval.sh   # override the installed model
 #
+# `research` and `links` write into target/eval/live-data (fetched pages, rebuilt links), so run
+# them AFTER `furrowly-eval live run` has produced the runs for judging, or on a copy.
+#
 # Only the offline mode builds and needs the model. The extra sections run an existing
 # target/release/furrowly, print Markdown, and exit non-zero when a check fails; `research`
 # needs network (DuckDuckGo) and the live index from `furrowly-eval live seed`, `links`
@@ -158,9 +161,17 @@ section_research() {
   fi
   local cfg="$work/live.toml"
   cat >"$cfg" <<EOT
-# Default providers (DuckDuckGo); the index comes from \`furrowly-eval live seed\`.
+# The index comes from \`furrowly-eval live seed\`; providers are DuckDuckGo unless a Tavily key
+# file exists (see below).
 data_dir = "$PWD/target/eval/live-data"
 EOT
+  local keyfile="${FURROWLY_EVAL_TAVILY_KEY_FILE:-$HOME/.config/furrowly-eval/tavily.key}"
+  if [ -s "$keyfile" ]; then
+    chmod 600 "$cfg"
+    # Tavily only, so a failed search never falls back to a blocked DuckDuckGo. The key goes
+    # into this temp config (mode 600, removed by the exit trap) and is never printed.
+    { printf '\n[[providers]]\ntype = "tavily"\napi_key = "'; tr -d '\r\n' <"$keyfile"; printf '"\n'; } >>"$cfg"
+  fi
   head -n 10 eval/live-queries.txt >"$work/queries.txt"
   printf '\n| Query | elapsed_ms | est_tokens | fetches | sources | comparisons | wall s | Result |\n'
   printf '| --- | --- | --- | --- | --- | --- | --- | --- |\n'
@@ -229,7 +240,10 @@ section_install_size() {
   printf '\n| Artifact | Bytes | MB |\n| --- | --- | --- |\n'
   if [ -f "$bin" ]; then
     bytes=$(wc -c <"$bin" | tr -d ' ')
-    printf '| `furrowly` | %s | %s |\n' "$bytes" "$(mb "$bytes")"
+    printf '| `furrowly` (target under 15,000,000) | %s | %s |\n' "$bytes" "$(mb "$bytes")"
+    if [ "$bytes" -ge 15000000 ]; then
+      install_verdict=FAIL
+    fi
   else
     printf '| `furrowly` | missing | - |\n'
     install_verdict=MISS
@@ -265,9 +279,9 @@ section_links() {
 data_dir = "$PWD/target/eval/live-data"
 EOT
   before=$(sqlite_bytes "$db")
-  "$bin" --config "$cfg" graph rebuild >/dev/null
+  "$bin" --config "$cfg" graph rebuild >/dev/null || { links_verdict=FAIL; return 1; }
   after=$(sqlite_bytes "$db")
-  rows=$(python3 -c 'import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); print(c.execute("SELECT count(*) FROM links").fetchone()[0]); c.close()' "$db")
+  rows=$(python3 -c 'import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); print(c.execute("SELECT count(*) FROM links").fetchone()[0]); c.close()' "$db") || { links_verdict=FAIL; return 1; }
   delta=$((after - before))
   share=$(awk -v d="$delta" -v a="$after" 'BEGIN { printf "%.2f", a > 0 ? 100 * d / a : 0 }')
   printf '\n| links row | value |\n| --- | --- |\n'
