@@ -7,6 +7,7 @@ pub mod chunk;
 pub mod cjk;
 pub mod config;
 pub mod crawler;
+pub mod dataset;
 pub mod docs;
 pub mod engine;
 pub mod evict;
