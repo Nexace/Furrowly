@@ -28,10 +28,13 @@ const TRUNCATED: &str = "… (diff truncated)";
 pub struct MonitorState {
     /// Normalized lines of the last check.
     pub text: Vec<String>,
-    /// Last five versions, one per check (repeats included), oldest first.
+    /// Last five distinct consecutive versions, oldest first.
     pub versions: VecDeque<Version>,
     /// Last five result URL sets, for search monitors.
     pub urls: VecDeque<Vec<String>>,
+    /// Number of [`advance`] calls so far, baseline included.
+    #[serde(default)]
+    pub checks: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,6 +43,10 @@ pub struct Version {
     pub hash: String,
     /// Sorted, deduplicated [`line_hash`]es of its lines.
     pub lines: Vec<u64>,
+    /// Seen during warm-up or recurring in the window: a known variant (a rotating ad),
+    /// so returning to it is not a revert. See [`advance`].
+    #[serde(default)]
+    pub learned: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,17 +165,17 @@ fn mask(line: &str) -> String {
     m.query.replace_all(&s, "$1").into_owned()
 }
 
-/// Lines after masking volatile text, removing ignored text, collapsing whitespace and
-/// dropping empty lines; at most 5,000 lines.
+/// Lines after removing ignored text (patterns see the raw line), masking volatile text,
+/// collapsing whitespace and dropping empty lines; at most 5,000 lines.
 pub fn normalize(markdown: &str, ignore: &[Regex]) -> Vec<String> {
     markdown
         .lines()
         .map(|l| {
-            let mut s = mask(l);
+            let mut s = l.to_string();
             for re in ignore {
                 s = re.replace_all(&s, "").into_owned();
             }
-            s.split_whitespace().collect::<Vec<_>>().join(" ")
+            mask(&s).split_whitespace().collect::<Vec<_>>().join(" ")
         })
         .filter(|l| !l.is_empty())
         .take(MAX_LINES)
@@ -223,8 +230,11 @@ fn owned(lines: Vec<&String>) -> Vec<String> {
 /// A line counts as added only if it appeared in none of the last five versions, and as
 /// removed only if it was in all of them (a rotating ad is neither). An exact return to
 /// an older version adds and removes nothing by that rule, so it is flagged separately:
-/// it is a revert when the version it replaces had lines no earlier version had (a
-/// rotation has shown every one of its lines before).
+/// it is a revert unless both versions involved are learned variants (seen during
+/// warm-up or recurring in the window), which is what a rotation does. A page that
+/// flips between two versions keeps the newer one unlearned and so alerts at each flip.
+/// Accepted limit: a rotation with period 5 or more, or one whose variants first
+/// appear after the warm-up, may alert until its variants are learned.
 pub fn assess(
     state: &MonitorState,
     new: &[String],
@@ -279,7 +289,11 @@ pub fn assess(
             reverted,
         };
     }
-    if reverted && checks_done > WARMUP && replaced_version_was_novel(state, new) {
+    let new_learned = state
+        .versions
+        .iter()
+        .any(|v| v.hash == new_hash && v.learned);
+    if reverted && (!new_learned || !back.learned) {
         let added = owned(minus(new, &state.text));
         let removed = owned(minus(&state.text, new));
         let changed_chars = chars(&added) + chars(&removed);
@@ -295,42 +309,35 @@ pub fn assess(
     Verdict::NoChange
 }
 
-/// True when every line the new text drops from the last version is absent from all
-/// versions before the trailing run of that version.
-fn replaced_version_was_novel(state: &MonitorState, new: &[String]) -> bool {
-    let Some(back) = state.versions.back() else {
-        return false;
-    };
-    let run = state
+/// Stores the check and replaces the text. A text equal to the last version pushes
+/// nothing, so the window is the last five distinct versions. A new version is marked
+/// learned when it arrives during warm-up (checks 1 to 4), when a learned version with
+/// its hash is in the window, or when it recurs in a window of three or more distinct
+/// versions (a rotation; a two-version flip never gets there and keeps alerting).
+pub fn advance(state: &mut MonitorState, new: Vec<String>) {
+    state.checks = state.checks.saturating_add(1);
+    let hash = content_hash(&new);
+    if state.versions.back().is_some_and(|v| v.hash == hash) {
+        state.text = new;
+        return;
+    }
+    let recurs = state.versions.iter().any(|v| v.hash == hash);
+    let distinct = state
         .versions
         .iter()
-        .rev()
-        .take_while(|v| v.hash == back.hash)
-        .count();
-    let earlier = state.versions.len() - run;
-    let dropped: Vec<u64> = minus(&state.text, new)
-        .into_iter()
-        .map(|l| line_hash(l))
-        .collect();
-    !dropped.is_empty()
-        && dropped.iter().all(|h| {
-            state
-                .versions
-                .iter()
-                .take(earlier)
-                .all(|v| v.lines.binary_search(h).is_err())
-        })
-}
-
-/// Stores the check: pushes a version (repeats included, so the window is the last five
-/// checks), keeps five, and replaces the text.
-pub fn advance(state: &mut MonitorState, new: Vec<String>) {
+        .map(|v| v.hash.as_str())
+        .collect::<HashSet<_>>()
+        .len();
+    let learned = state.checks <= WARMUP + 1
+        || state.versions.iter().any(|v| v.hash == hash && v.learned)
+        || (recurs && distinct >= 3);
     let mut lines: Vec<u64> = new.iter().map(|l| line_hash(l)).collect();
     lines.sort_unstable();
     lines.dedup();
     state.versions.push_back(Version {
-        hash: content_hash(&new),
+        hash,
         lines,
+        learned,
     });
     while state.versions.len() > HISTORY {
         state.versions.pop_front();
@@ -545,6 +552,8 @@ mod tests {
     #[test]
     fn ignore_patterns_remove_lines() {
         let ignore = compile_ignores(&["^Price: .*$".to_string()]).unwrap();
+        let raw = compile_ignores(&[r"Updated \d{4}-\d{2}-\d{2}".to_string()]).unwrap();
+        assert_eq!(normalize("Updated 2026-12-01 news", &raw), vec!["news"]);
         let a = normalize("Title\nPrice: $10.00\nBody", &ignore);
         let b = normalize("Title\nPrice: $12.50\nBody", &ignore);
         assert_eq!(a, vec!["Title", "Body"]);
@@ -553,6 +562,69 @@ mod tests {
             advance(&mut st, a.clone());
         }
         assert_eq!(assess(&st, &b, 3, 1), Verdict::NoChange);
+    }
+
+    fn page(variant: &str) -> String {
+        format!("Title\nBody line one\n{variant}")
+    }
+
+    fn change_flags(verdicts: &[Verdict]) -> Vec<Option<bool>> {
+        verdicts
+            .iter()
+            .map(|v| match v {
+                Verdict::Change { reverted, .. } => Some(*reverted),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn flip_flop_after_warmup_keeps_reporting_reverts() {
+        let a = page("Version A of the notice, long enough to count.");
+        let c = page("Version C of the notice, long enough to count.");
+        let mut seq = vec![a.clone(); 4];
+        for i in 0..10 {
+            seq.push(if i % 2 == 0 { c.clone() } else { a.clone() });
+        }
+        let flags = change_flags(&run(&seq, 20));
+        assert_eq!(flags[4], Some(false));
+        assert!(flags[5..].iter().all(|f| *f == Some(true)), "{flags:?}");
+        let mut slow = Vec::new();
+        for i in 0..6 {
+            slow.extend(vec![if i % 2 == 0 { a.clone() } else { c.clone() }; 5]);
+        }
+        let flags = change_flags(&run(&slow, 20));
+        let changes: Vec<_> = flags.iter().flatten().collect();
+        assert_eq!(changes.len(), 5, "{flags:?}");
+        assert!(changes[1..].iter().all(|r| **r), "{flags:?}");
+    }
+
+    #[test]
+    fn rotation_shown_two_checks_each_goes_quiet() {
+        let variants = [
+            "Ad variant one with enough text to count.",
+            "Ad variant two with enough text to count.",
+            "Ad variant three with enough text to count.",
+        ];
+        let seq: Vec<String> = (0..42).map(|i| page(variants[(i / 2) % 3])).collect();
+        let verdicts = run(&seq, 20);
+        assert!(
+            verdicts[11..].iter().all(|v| *v == Verdict::NoChange),
+            "{verdicts:?}"
+        );
+    }
+
+    #[test]
+    fn a_change_that_stays_alerts_once() {
+        let mut seq = vec![page("Version A of the notice, long enough to count."); 4];
+        seq.extend(vec![
+            page("Version B of the notice, long enough to count.");
+            8
+        ]);
+        let verdicts = run(&seq, 20);
+        assert_eq!(change_flags(&verdicts)[4], Some(false));
+        assert_eq!(change_flags(&verdicts).iter().flatten().count(), 1);
+        assert!(verdicts[5..].iter().all(|v| *v == Verdict::NoChange));
     }
 
     #[test]
