@@ -2119,6 +2119,29 @@ mod tests {
     }
 
     #[test]
+    fn migration_creates_indexes_and_kind_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("store.db")).unwrap();
+        for name in ["jobs_status", "jobs_owner", "job_items_status"] {
+            let n: i64 = store
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'index' AND name = ?1",
+                    [name],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "{name}");
+        }
+        let bogus = store.conn().execute(
+            "INSERT INTO jobs (id, kind, status, request, max_items, created_at, updated_at)
+             VALUES ('x', 'bogus', 'queued', '{}', 1, 1, 1)",
+            [],
+        );
+        assert!(bogus.is_err());
+    }
+
+    #[test]
     fn deleting_document_cascades_vectors() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(&dir.path().join("store.db")).unwrap();

@@ -388,7 +388,7 @@ impl Default for SemanticConfig {
 }
 
 /// Specialist sources: arXiv, OpenAlex, GitHub, Hacker News, Wikipedia, Stack Exchange.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(default)]
 pub struct SpecialistsConfig {
     pub enabled: bool,
@@ -422,6 +422,27 @@ impl Default for SpecialistsConfig {
     }
 }
 
+// Manual impl so the Stack Exchange key never reaches logs through `Debug`.
+impl fmt::Debug for SpecialistsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SpecialistsConfig")
+            .field("enabled", &self.enabled)
+            .field("arxiv", &self.arxiv)
+            .field("openalex", &self.openalex)
+            .field("github", &self.github)
+            .field("hackernews", &self.hackernews)
+            .field("wikipedia", &self.wikipedia)
+            .field("stackexchange", &self.stackexchange)
+            .field("contact", &self.contact)
+            .field(
+                "stackexchange_key",
+                &self.stackexchange_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("bases", &self.bases)
+            .finish()
+    }
+}
+
 const SPECIALIST_BASE_KEYS: [&str; 6] = [
     "arxiv",
     "openalex",
@@ -444,7 +465,8 @@ pub struct TeamConfig {
 /// `host` or `host:port`: no scheme, path, query, fragment or userinfo.
 fn valid_public_host(entry: &str) -> bool {
     if entry.is_empty()
-        || entry.contains(['/', '?', '#', '@', '\\'])
+        || entry.ends_with(':')
+        || entry.contains(['/', '?', '#', '@', '\\', '*'])
         || entry.contains(char::is_whitespace)
     {
         return false;
@@ -474,7 +496,7 @@ impl Config {
         config.rerank.idle_unload_secs = config.rerank.idle_unload_secs.max(1);
         config.semantic.idle_unload_secs = config.semantic.idle_unload_secs.max(1);
         config.monitors.max_monitors = config.monitors.max_monitors.min(200);
-        config.monitors.max_concurrent_checks = config.monitors.max_concurrent_checks.max(1);
+        config.monitors.max_concurrent_checks = config.monitors.max_concurrent_checks.clamp(1, 16);
         config.validate()?;
         Ok(config)
     }
@@ -560,6 +582,18 @@ impl Config {
             return Err(ConfigError::Invalid(format!(
                 "semantic.candidates must be 1..=200, got {}",
                 self.semantic.candidates
+            )));
+        }
+        if !(100..=60_000).contains(&self.semantic.timeout_ms) {
+            return Err(ConfigError::Invalid(format!(
+                "semantic.timeout_ms must be 100..=60000, got {}",
+                self.semantic.timeout_ms
+            )));
+        }
+        if !(1..=256).contains(&self.semantic.backlog_docs_per_tick) {
+            return Err(ConfigError::Invalid(format!(
+                "semantic.backlog_docs_per_tick must be 1..=256, got {}",
+                self.semantic.backlog_docs_per_tick
             )));
         }
         if self.semantic.enabled && !SEMANTIC_GATE_PASSED {
@@ -1300,6 +1334,8 @@ model = "llama3"
     #[test]
     fn public_hosts_reject_scheme_and_path() {
         for bad in [
+            "a.lan:",
+            "*.a.lan",
             "https://a.lan",
             "a.lan/x",
             "",
@@ -1345,6 +1381,40 @@ model = "llama3"
         assert_eq!(
             (c.monitors.max_monitors, c.monitors.max_concurrent_checks),
             (200, 1)
+        );
+    }
+
+    #[test]
+    fn semantic_timeout_and_backlog_bounds_and_check_clamp() {
+        for (t, ok) in [(99, false), (100, true), (60_000, true), (60_001, false)] {
+            let mut c = Config::default();
+            c.semantic.timeout_ms = t;
+            assert_eq!(c.validate().is_ok(), ok, "timeout {t}");
+        }
+        for (n, ok) in [(0, false), (1, true), (256, true), (257, false)] {
+            let mut c = Config::default();
+            c.semantic.backlog_docs_per_tick = n;
+            assert_eq!(c.validate().is_ok(), ok, "backlog {n}");
+        }
+        let (_dir, file) = write_toml("[monitors]\nmax_concurrent_checks = 500\n");
+        assert_eq!(
+            Config::load(Some(&file))
+                .unwrap()
+                .monitors
+                .max_concurrent_checks,
+            16
+        );
+    }
+
+    #[test]
+    fn specialists_debug_redacts_stackexchange_key() {
+        let mut c = Config::default();
+        c.specialists.stackexchange_key = Some("se_secret_123".into());
+        let dbg = format!("{c:?}");
+        assert!(!dbg.contains("se_secret_123"), "{dbg}");
+        assert!(
+            dbg.contains("stackexchange_key: Some(\"<redacted>\")"),
+            "{dbg}"
         );
     }
 
