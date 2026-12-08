@@ -12,6 +12,7 @@ use furrowly_core::models::{
     ModelError, ModelManifest, ModelState, install_model, manifest, manifests, model_state,
     models_dir, remove_model,
 };
+use furrowly_core::rerank::worker_exe;
 
 use crate::UsageError;
 
@@ -25,6 +26,9 @@ pub enum ModelsAction {
         /// Skip the confirmation prompt.
         #[arg(long)]
         yes: bool,
+        /// With --yes: install even though the furrowly-rerank worker is missing.
+        #[arg(long)]
+        no_worker_check: bool,
     },
     /// Delete an installed model.
     Remove { name: String },
@@ -32,6 +36,15 @@ pub enum ModelsAction {
 
 fn mb(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / 1_000_000.0)
+}
+
+/// The reranker worker is built from source only; release downloads do not contain it.
+const WORKER_MISSING: &str = "the furrowly-rerank worker is not installed next to furrowly \
+(it is not part of the release downloads yet); build it with: \
+cargo build --release -p furrowly-rerank";
+
+fn worker_present() -> bool {
+    worker_exe().is_some_and(|exe| exe.is_file())
 }
 
 fn find(name: &str) -> Result<&'static ModelManifest> {
@@ -57,13 +70,29 @@ pub async fn run(action: &ModelsAction, config: &Config, config_path: &Path) -> 
                     state
                 );
             }
+            println!(
+                "furrowly-rerank worker: {}",
+                if worker_present() {
+                    "present"
+                } else {
+                    "missing (source build only: cargo build --release -p furrowly-rerank)"
+                }
+            );
         }
-        ModelsAction::Install { name, yes } => {
+        ModelsAction::Install {
+            name,
+            yes,
+            no_worker_check,
+        } => {
             let m = find(name)?;
             if m.files_for(arch).is_empty() {
                 return Err(
                     UsageError(ModelError::UnsupportedArch(arch.into()).to_string()).into(),
                 );
+            }
+            // Checked before any download: without the worker the model is dead weight.
+            if !(*yes && *no_worker_check) && !worker_present() {
+                return Err(UsageError(WORKER_MISSING.into()).into());
             }
             if !yes {
                 if !std::io::stdin().is_terminal() {

@@ -213,10 +213,68 @@ fn models_list_shows_size_and_license() {
     }
 }
 
+/// A stand-in `furrowly-rerank` file, found through the debug-only override.
+fn fake_worker(dir: &TempDir) -> std::path::PathBuf {
+    let exe = dir.path().join("fake-furrowly-rerank");
+    std::fs::write(&exe, b"").unwrap();
+    exe
+}
+
+#[test]
+fn models_list_reports_the_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("no-such-worker");
+    let assert = cmd(&dir)
+        .env("FURROWLY_RERANK_BIN", &missing)
+        .args(["models", "list"])
+        .assert()
+        .success();
+    assert!(
+        stdout(&assert).contains("furrowly-rerank worker: missing (source build only"),
+        "{}",
+        stdout(&assert)
+    );
+    let assert = cmd(&dir)
+        .env("FURROWLY_RERANK_BIN", fake_worker(&dir))
+        .args(["models", "list"])
+        .assert()
+        .success();
+    assert!(
+        stdout(&assert).contains("furrowly-rerank worker: present"),
+        "{}",
+        stdout(&assert)
+    );
+}
+
+#[test]
+fn install_refuses_without_the_worker_before_downloading() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("no-such-worker");
+    // --yes alone, and --no-worker-check without --yes, still refuse.
+    for args in [
+        &["models", "install", "minilm-l6-int8", "--yes"][..],
+        &["models", "install", "minilm-l6-int8", "--no-worker-check"][..],
+    ] {
+        let assert = cmd(&dir)
+            .env("FURROWLY_RERANK_BIN", &missing)
+            .args(args)
+            .assert()
+            .code(2);
+        let err = stderr(&assert);
+        assert!(
+            err.contains("furrowly-rerank worker is not installed")
+                && err.contains("cargo build --release -p furrowly-rerank"),
+            "{err}"
+        );
+        assert!(!dir.path().join("models").exists());
+    }
+}
+
 #[test]
 fn install_without_yes_on_non_tty_refuses() {
     let dir = tempfile::tempdir().unwrap();
     let assert = cmd(&dir)
+        .env("FURROWLY_RERANK_BIN", fake_worker(&dir))
         .args(["models", "install", "minilm-l6-int8"])
         .assert()
         .code(2);

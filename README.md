@@ -54,3 +54,17 @@ api_key = "your-key"   # optional
 ### Migrating from DuckDuckGo
 
 DuckDuckGo is no longer a provider: it blocks Furrowly's automated queries. An existing `type = "duckduckgo"` entry still loads, but it is ignored with a warning on stderr. Replace it with one of the providers above, or delete it to search your local index only. The `ddg_min_interval_secs` setting is ignored as well.
+
+## Local reranker (optional, source build only)
+
+Reranking is off by default. The `furrowly-rerank` worker is not part of the release downloads
+yet, so build it from source next to `furrowly`:
+
+```sh
+cargo build --release -p furrowly-rerank
+```
+
+Then run `furrowly models install minilm-l6-int8` and set `[rerank] enabled = true`.
+`furrowly models install` refuses to download the model while the worker is missing, and
+`furrowly models list` shows whether it is present. Results are in
+[docs/benchmarks/phase-5.md](docs/benchmarks/phase-5.md).

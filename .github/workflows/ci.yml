@@ -79,7 +79,7 @@ jobs:
       - name: Install the rerank test model
         if: steps.test-model.outputs.cache-hit != 'true'
         shell: bash
-        run: FURROWLY_DATA_DIR="$FURROWLY_TEST_CACHE" cargo run -p furrowly-cli -- models install minilm-l6-int8 --yes
+        run: FURROWLY_DATA_DIR="$FURROWLY_TEST_CACHE" cargo run -p furrowly-cli -- models install minilm-l6-int8 --yes --no-worker-check
       - name: Point tests at the test model
         shell: bash
         run: echo "FURROWLY_TEST_MODEL_DIR=$FURROWLY_TEST_CACHE/models/minilm-l6-int8" >> "$GITHUB_ENV"
