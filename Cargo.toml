@@ -9,6 +9,7 @@ members = [
     "crates/furrowly-testkit",
     "crates/furrowly-eval",
     "crates/furrowly-rerank",
+    "crates/furrowly-vecdot",
 ]
 
 [workspace.package]

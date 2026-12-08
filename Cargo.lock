@@ -1835,6 +1835,7 @@ dependencies = [
  "feed-rs",
  "flate2",
  "furrowly-testkit",
+ "furrowly-vecdot",
  "futures-util",
  "getrandom 0.3.4",
  "htmd",
@@ -1964,6 +1965,10 @@ dependencies = [
  "serde_json",
  "wiremock",
 ]
+
+[[package]]
+name = "furrowly-vecdot"
+version = "0.1.0"
 
 [[package]]
 name = "futures"
