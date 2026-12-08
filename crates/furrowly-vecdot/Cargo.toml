@@ -5,6 +5,5 @@ edition.workspace = true
 rust-version.workspace = true
 publish = false
 
-# No dependencies: this crate exists so the scan kernel can be built at `opt-level = 3` (see the
-# root Cargo.toml) without growing the rest of the workspace, which is size-optimised.
+# No dependencies: the int8 x f32 scan kernel, kept in its own crate with `forbid(unsafe_code)`.
 [dependencies]

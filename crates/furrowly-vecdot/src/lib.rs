@@ -10,8 +10,6 @@ const LANES: usize = 16;
 /// Fixed-size chunks with independent accumulators let the compiler vectorize this. The int8
 /// values go through f32 once: squares stay exact for up to 1,000 dimensions
 /// (127^2 * 1000 < 2^24).
-// Never inlined, so the copy built at this crate's own opt-level is the one that runs.
-#[inline(never)]
 pub fn cosine(q: &[u8], unit: &[f32]) -> f32 {
     let (qc, qt) = q.as_chunks::<LANES>();
     let (xc, xt) = unit.as_chunks::<LANES>();
@@ -46,8 +44,7 @@ fn finish(dot: f32, norm: f32) -> f32 {
 }
 
 /// Index and cosine of the best record in `records`, each `header` bytes of metadata followed by
-/// `unit.len()` int8 values. Keeps the whole scan loop in this crate so it is built as a unit at
-/// `opt-level = 3`. `None` for no records or a stride that does not divide the slice.
+/// `unit.len()` int8 values. Keeps the whole scan loop in this crate. `None` for no records or a stride that does not divide the slice.
 pub fn best_record(records: &[u8], header: usize, unit: &[f32]) -> Option<(usize, f32)> {
     let stride = header + unit.len();
     if stride == 0 || records.is_empty() || !records.len().is_multiple_of(stride) {

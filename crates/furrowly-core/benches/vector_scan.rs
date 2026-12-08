@@ -21,17 +21,28 @@
 //! | 10 | 30000 x 10 | as 8 (committed; load 7.6) | 145 / 218 | 154 / 132 | 92 / 123 | 43 / 59 | 18 / 26 |
 //! | 11 | 300000 x 1 | as 8 (committed; load 5.8) | 170 / 251 | 251 / 320 | 140 / 152 | 121 / 280 | 86 / 229 |
 //!
+//! | 12 | 30000 x 10 | row 10 plus parallel scan, 4 threads (load 6.4 start / 10.6 end) | 117 / 216 | 165 / 142 | 196 / 483 | 35 / 45 | 16 / 18 |
+//! | 13 | 30000 x 10 | as 12 (load 3.6) | 115 / 191 | 117 / 111 | 103 / 106 | 33 / 38 | 15 / 16 |
+//! | 14 | 30000 x 10 | as 12, 8 threads (diagnostic, load 3.4 -> 8.9) | 100 / 134 | 105 / 118 | 103 / 104 | 48 / 72 | 20 / 33 |
+//! | 15 | 300000 x 1 | as 12 (load 7.6) | 195 / 304 | 133 / 114 | 105 / 115 | 72 / 74 | 67 / 68 |
+//!
+//! Rows 12-15: "loop" and "stream" are still single-threaded passes; only "search" is parallel
+//! (file-backed store, at least 20,000 doc ids: up to 4 threads, one read-only connection each).
+//! Timing inside the threads (row 13 setup, debug prints, removed): connection open ~0.3 ms, each
+//! thread ~80 ms for a quarter of the vectors, so on this loaded machine the four threads ran
+//! about 2x slower per vector than the single-thread pass and the net gain was small (115 ms vs
+//! ~140 ms). In the 300000 x 1 shape, row streaming (~72 ms) is about 40% of a single-thread scan.
+//!
 //! Release `furrowly` size: 16,069,712 B before; 16,086,256 B with the kernel-only crate (+16.5 KB);
-//! 18,369,808 B with furrowly-core at opt-level 3 (+2.30 MB).
+//! 18,369,808 B with furrowly-core at opt-level 3 (+2.30 MB, rejected).
 //!
 //! Finding: with the release profile's fat LTO, the final crate's opt-level ("s") decides how the
-//! merged module is vectorized, so a speed-optimised leaf crate does not help (rows 7, 8, 10, 11
-//! vs 9; a standalone rustc harness reproduces it: leaf at 3, binary at "s" or "2" with LTO is 92
-//! ms per 300k vectors, binary at 3 is 22 ms). Only furrowly-core at level 3 (row 9) made the scan
-//! fast, at +2.3 MB. The scoring loop at "s" costs ~4x the speed-optimised build (standalone
-//! kernel: 103 ms vs 25 ms per 300k vectors); no safe source rewrite closed that gap. Row
-//! streaming is the second cost; `mmap_size` roughly halves it but is not enabled (another
-//! process truncating the file while mapped can SIGBUS).
+//! merged module is vectorized, so a speed-optimised leaf crate does not help (row 9 vs rows 7, 8,
+//! 10, 11; a standalone rustc harness reproduces it: leaf at 3, binary at "s" or "2" with LTO is
+//! 92 ms per 300k vectors, binary at 3 is 22 ms). Only furrowly-core at level 3 (row 9) made the
+//! scan fast, at +2.3 MB, which was rejected; the `furrowly-vecdot` profile override was removed.
+//! `mmap_size` roughly halves row streaming but is not enabled (another process truncating the
+//! file while mapped can SIGBUS).
 //!
 //! Plain `main` (no Criterion): it prints p50/p95 of the warm per-query scan time. The data is
 //! synthetic and seeded, so every run scans the same vectors.
