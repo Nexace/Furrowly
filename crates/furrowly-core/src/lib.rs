@@ -25,6 +25,7 @@ pub mod local;
 pub mod map;
 pub mod merge;
 pub mod models;
+pub mod office;
 pub mod pack;
 pub mod pdf;
 pub mod poller;
