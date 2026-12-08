@@ -230,7 +230,7 @@ fn models_list_reports_the_worker() {
         .assert()
         .success();
     assert!(
-        stdout(&assert).contains("furrowly-rerank worker: missing (source build only"),
+        stdout(&assert).contains("furrowly-rerank worker: missing (release downloads include it"),
         "{}",
         stdout(&assert)
     );

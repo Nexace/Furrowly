@@ -1,6 +1,8 @@
 #!/bin/bash
 # Build the furrowly core for Apple Silicon and Intel and merge them into
-# target/universal/furrowly.
+# target/universal/furrowly, and the reranker worker into target/universal/furrowly-rerank.
+# The worker is Apple Silicon only: ort publishes no x86_64-apple-darwin runtime. On an Intel
+# Mac the worker is present but cannot run, so the reranker stays off.
 #
 # FURROWLY_ALLOW_MISSING_TARGETS=1 (local testing only) skips a Rust target that
 # is not installed and produces a thin binary instead. Never set it in CI.
@@ -31,3 +33,11 @@ done
 mkdir -p target/universal
 lipo -create "${inputs[@]}" -output target/universal/furrowly
 echo "built target/universal/furrowly ($(lipo -archs target/universal/furrowly))"
+
+if grep -qx aarch64-apple-darwin <<<"$installed"; then
+  cargo build --release --locked -p furrowly-rerank --target aarch64-apple-darwin
+  cp target/aarch64-apple-darwin/release/furrowly-rerank target/universal/furrowly-rerank
+  echo "built target/universal/furrowly-rerank ($(lipo -archs target/universal/furrowly-rerank))"
+else
+  echo "warning: aarch64-apple-darwin is not installed; no furrowly-rerank built (FURROWLY_ALLOW_MISSING_TARGETS=1)" >&2
+fi
