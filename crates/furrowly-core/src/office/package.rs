@@ -203,6 +203,73 @@ pub fn next_event<'a>(r: &mut Reader<&'a [u8]>) -> Result<Event<'a>, OfficeError
     }
 }
 
+/// An internal relationship of a part; `target` is the resolved part name.
+pub struct Relationship {
+    pub id: String,
+    pub kind: String,
+    pub target: String,
+}
+
+/// Internal relationships of `part`, read from `<dir>/_rels/<file>.rels` (none if the
+/// part has no rels). External targets and targets that leave the package are dropped.
+pub fn relationships(pkg: &mut Package, part: &str) -> Result<Vec<Relationship>, OfficeError> {
+    let (dir, file) = part.rsplit_once('/').unwrap_or(("", part));
+    let rels = if dir.is_empty() {
+        format!("_rels/{file}.rels")
+    } else {
+        format!("{dir}/_rels/{file}.rels")
+    };
+    let Some(xml) = pkg.read_opt(&rels)? else {
+        return Ok(Vec::new());
+    };
+    let mut r = xml_reader(&xml)?;
+    let mut out = Vec::new();
+    loop {
+        match next_event(&mut r)? {
+            Event::Start(e) if e.local_name().as_ref() == "Relationship" => {
+                let external =
+                    attr(&e, "TargetMode").is_some_and(|m| m.eq_ignore_ascii_case("External"));
+                if let (false, Some(id), Some(target)) =
+                    (external, attr(&e, "Id"), attr(&e, "Target"))
+                    && let Some(target) = resolve(dir, &target)
+                {
+                    let kind = attr(&e, "Type").unwrap_or_default();
+                    out.push(Relationship { id, kind, target });
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+        if out.len() >= MAX_ENTRIES {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Part name for a relationship `target` of a part in `base_dir`; `None` if it would leave
+/// the package.
+pub fn resolve(base_dir: &str, target: &str) -> Option<String> {
+    if target.is_empty() || target.contains('\\') {
+        return None;
+    }
+    let mut parts: Vec<&str> = if target.starts_with('/') {
+        Vec::new()
+    } else {
+        base_dir.split('/').filter(|s| !s.is_empty()).collect()
+    };
+    for seg in target.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            seg => parts.push(seg),
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
 /// Value of the attribute whose local name is `local` (prefix ignored). Only the five
 /// predefined entities and char refs resolve; anything else makes the attribute absent.
 pub fn attr(e: &BytesStart, local: &str) -> Option<String> {
@@ -427,6 +494,62 @@ mod tests {
         let mut pkg = Package::open(&bytes).expect("open");
         assert_eq!(pkg.read("inner.zip").expect("read"), inner);
         assert_eq!(pkg.names().len(), 2);
+    }
+
+    #[test]
+    fn targets_resolve_inside_the_package_only() {
+        assert_eq!(
+            resolve("xl", "worksheets/s1.xml").as_deref(),
+            Some("xl/worksheets/s1.xml")
+        );
+        assert_eq!(
+            resolve("ppt/slides", "../notesSlides/n.xml").as_deref(),
+            Some("ppt/notesSlides/n.xml")
+        );
+        assert_eq!(
+            resolve("xl", "/xl/sharedStrings.xml").as_deref(),
+            Some("xl/sharedStrings.xml")
+        );
+        assert_eq!(resolve("xl", "./a//b.xml").as_deref(), Some("xl/a/b.xml"));
+        for bad in ["../../x", "/../x", "a\\b", "", ".."] {
+            assert_eq!(resolve("xl", bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn relationships_skip_external_and_escaping_targets() {
+        let rels = r#"<Relationships xmlns="urn:r">
+            <Relationship Id="a" Type="t/sheet" Target="worksheets/s.xml"/>
+            <Relationship Id="b" Type="t/link" Target="http://x" TargetMode="External"/>
+            <Relationship Id="c" Type="t/up" Target="../../../etc/passwd"/>
+            <Relationship Id="d" Type="t/abs" Target="/docProps/x.xml"/></Relationships>"#;
+        let bytes = test_package(OfficeKind::Xlsx, &[("xl/_rels/workbook.xml.rels", rels)]);
+        let mut pkg = Package::open(&bytes).expect("open");
+        let got: Vec<_> = relationships(&mut pkg, "xl/workbook.xml")
+            .expect("rels")
+            .into_iter()
+            .map(|r| (r.id, r.kind, r.target))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (
+                    "a".to_string(),
+                    "t/sheet".to_string(),
+                    "xl/worksheets/s.xml".to_string()
+                ),
+                (
+                    "d".to_string(),
+                    "t/abs".to_string(),
+                    "docProps/x.xml".to_string()
+                )
+            ]
+        );
+        assert!(
+            relationships(&mut pkg, "nothing.xml")
+                .expect("none")
+                .is_empty()
+        );
     }
 
     #[test]

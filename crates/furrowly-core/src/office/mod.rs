@@ -11,6 +11,7 @@ use crate::pdf::MAX_PDF_TEXT_BYTES;
 
 pub mod docx;
 pub mod package;
+pub mod xlsx;
 
 pub use package::Package;
 use package::{next_event, push_text, xml_reader};
