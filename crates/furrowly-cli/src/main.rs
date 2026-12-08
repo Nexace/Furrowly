@@ -2,6 +2,7 @@
 
 mod activation;
 mod api_cmd;
+mod dataset_cmd;
 mod docs_pack;
 mod imports;
 mod manage;
@@ -323,6 +324,11 @@ enum Command {
     Monitor {
         #[command(subcommand)]
         action: monitor_cmd::MonitorAction,
+    },
+    /// Build a table of entities from searches and pages.
+    Dataset {
+        #[command(subcommand)]
+        action: dataset_cmd::DatasetAction,
     },
     /// Inspect and manage browser profiles.
     Browser {
@@ -682,6 +688,9 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
         Command::Jobs { action } => api_cmd::jobs(&engine, action).await?,
         Command::Monitor { action } => {
             monitor_cmd::run(&engine, &config, cli.config.as_deref(), action).await?;
+        }
+        Command::Dataset { action } => {
+            dataset_cmd::run(&engine, &config, cli.config.as_deref(), action).await?;
         }
         Command::Browser { action } => api_cmd::browser(&engine, action).await?,
         Command::Mcp => mcp::serve(engine).await?,

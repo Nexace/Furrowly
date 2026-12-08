@@ -302,17 +302,12 @@ fn scope_matrix() {
 }
 
 /// Tools later Phase 7 tasks add; listed so a misspelt entry fails once they land.
-const FUTURE_TOOLS: &[&str] = &[
-    "dataset_start",
-    "dataset_get",
-    "dataset_cancel",
-    "find_similar",
-];
+const FUTURE_TOOLS: &[&str] = &["find_similar"];
 
 #[test]
 fn every_tool_has_a_scope_decision() {
     let specs = tool_specs();
-    assert!(specs.len() >= 31);
+    assert!(specs.len() >= 34);
     for name in specs
         .iter()
         .map(|s| s.name)

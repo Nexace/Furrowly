@@ -7,6 +7,26 @@ use serde_json::Value;
 
 use super::rows::Dataset;
 
+fn sanitize_value(value: &mut Value) {
+    match value {
+        Value::String(s) => *s = crate::research::sanitize(s),
+        Value::Array(items) => items.iter_mut().for_each(sanitize_value),
+        Value::Object(map) => map.values_mut().for_each(sanitize_value),
+        _ => {}
+    }
+}
+
+/// Strips control, bidi and zero-width characters from every page-derived string, for output
+/// to an agent or a terminal. Source URLs are already percent-encoded by the URL parser.
+pub fn sanitize(ds: &mut Dataset) {
+    for row in &mut ds.rows {
+        row.values.values_mut().for_each(sanitize_value);
+        for c in &mut row.conflicts {
+            *c = crate::research::sanitize(c);
+        }
+    }
+}
+
 /// A string cell starting with a formula or control character gets a leading `'`.
 fn guard(s: &str) -> String {
     if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
@@ -58,12 +78,24 @@ pub fn write_json(ds: &Dataset, w: &mut dyn Write) -> io::Result<()> {
     serde_json::to_writer(w, ds).map_err(io::Error::from)
 }
 
+/// The dataset as JSON; without sources each row loses its `sources` object.
+pub fn json_value(ds: &Dataset, with_sources: bool) -> Value {
+    let mut value = serde_json::to_value(ds).unwrap_or(Value::Null);
+    if !with_sources && let Some(rows) = value.get_mut("rows").and_then(Value::as_array_mut) {
+        for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+            row.remove("sources");
+        }
+    }
+    value
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::rows::{CellSource, Row};
     use super::*;
     use crate::structured::Layer;
     use serde_json::json;
+
     use url::Url;
 
     fn ds(rows: Vec<Vec<(&str, Value)>>) -> Dataset {
@@ -92,6 +124,17 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn sanitize_strips_hidden_characters_everywhere() {
+        let mut d = ds(vec![vec![("name", json!("A\u{202e}B\u{200b}"))]]);
+        d.rows[0].values.insert("tags".into(), json!(["x\u{7}y"]));
+        d.rows[0].conflicts = vec!["na\u{202e}me".into()];
+        sanitize(&mut d);
+        assert_eq!(d.rows[0].values["name"], json!("AB"));
+        assert_eq!(d.rows[0].values["tags"], json!(["xy"]));
+        assert_eq!(d.rows[0].conflicts, ["name"]);
     }
 
     fn csv_of(ds: &Dataset, src: bool) -> String {
