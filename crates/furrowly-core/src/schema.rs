@@ -202,8 +202,11 @@ fn step_v6(tx: &Transaction) -> Result<(), StoreError> {
     Ok(tx.execute_batch(V6)?)
 }
 
+/// Creates the link table and backfills it from the documents already stored.
 fn step_v7(tx: &Transaction) -> Result<(), StoreError> {
-    Ok(tx.execute_batch(V7)?)
+    tx.execute_batch(V7)?;
+    crate::graph::rebuild_links_in(tx)?;
+    Ok(())
 }
 
 /// Runs every step above `user_version`, each in its own transaction.

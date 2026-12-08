@@ -131,29 +131,45 @@ impl Store {
     /// link table. Returns the links written.
     pub fn rebuild_links(&mut self) -> Result<u64, StoreError> {
         let tx = self.conn_mut().transaction()?;
-        tx.execute("DELETE FROM links", [])?;
-        let docs = {
-            let mut stmt = tx.prepare("SELECT id, url, markdown FROM documents")?;
-            stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?
-        };
-        let mut written = 0u64;
-        for (id, url, markdown) in docs {
-            // A stored URL that no longer parses has no base to resolve against.
-            let Ok(base) = Url::parse(&url) else { continue };
-            let links = outbound_links(&markdown, &base);
-            replace_links_in(&tx, id, &links)?;
-            written += links.len() as u64;
-        }
+        let written = rebuild_links_in(&tx)?;
         tx.commit()?;
         Ok(written)
     }
+}
+
+/// Rewrites the whole link table inside the caller's transaction, one document at a time so
+/// the corpus is never held in memory. Documents whose URL does not parse or whose text is
+/// not valid UTF-8 are skipped. Returns the links written.
+pub(crate) fn rebuild_links_in(conn: &Connection) -> Result<u64, StoreError> {
+    conn.execute("DELETE FROM links", [])?;
+    let ids = {
+        let mut stmt = conn.prepare("SELECT id FROM documents ORDER BY id")?;
+        stmt.query_map([], |r| r.get::<_, i64>(0))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    let mut doc = conn.prepare("SELECT url, markdown FROM documents WHERE id = ?1")?;
+    let mut written = 0u64;
+    for id in ids {
+        let row = doc.query_row([id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        });
+        let (url, markdown) = match row {
+            Ok(row) => row,
+            Err(
+                rusqlite::Error::FromSqlConversionFailure(..)
+                | rusqlite::Error::Utf8Error(..)
+                | rusqlite::Error::InvalidColumnType(..)
+                | rusqlite::Error::QueryReturnedNoRows,
+            ) => continue,
+            Err(e) => return Err(e.into()),
+        };
+        // A stored URL that no longer parses has no base to resolve against.
+        let Ok(base) = Url::parse(&url) else { continue };
+        let links = outbound_links(&markdown, &base);
+        replace_links_in(conn, id, &links)?;
+        written += links.len() as u64;
+    }
+    Ok(written)
 }
 
 #[cfg(test)]
@@ -326,7 +342,11 @@ mod tests {
         conn.execute(
             "INSERT INTO documents (url, title, markdown, content_hash, source, fetched_at,
                                     last_accessed, host)
-             VALUES ('https://a.test/', 'T', 'body', 'h', 'agent_fetch', 1, 1, 'a.test')",
+             VALUES ('https://a.test/', 'T', '[b](/b) and [c](https://c.test/)', 'h',
+                     'agent_fetch', 1, 1, 'a.test'),
+                    ('not a url', 'Bad', '[x](https://x.test/)', 'h2', 'agent_fetch', 1, 1, NULL),
+                    ('https://e.test/', 'E', CAST(X'FF' AS TEXT), 'h3', 'agent_fetch', 1, 1,
+                     'e.test')",
             [],
         )
         .unwrap();
@@ -343,8 +363,18 @@ mod tests {
             .conn()
             .query_row("SELECT COUNT(*) FROM documents", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(docs, 1);
-        assert_eq!(link_count(&store), 0);
+        assert_eq!(docs, 3);
+        // Backfilled from the stored Markdown; the unparsable URL and the non-UTF-8 document
+        // are skipped without failing the migration.
+        assert_eq!(link_count(&store), 2);
+        let dsts: Vec<_> = store
+            .related(&url("https://a.test/"), 10)
+            .unwrap()
+            .outbound
+            .into_iter()
+            .map(|l| l.url.as_str().to_owned())
+            .collect();
+        assert_eq!(dsts, ["https://a.test/b", "https://c.test/"]);
     }
 
     #[test]
