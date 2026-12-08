@@ -1,0 +1,190 @@
+//! Office Open XML (`.docx`, `.xlsx`, `.pptx`) text extraction.
+//!
+//! Input is untrusted. [`package`] enforces the archive limits and the XML rules (no DTDs);
+//! the readers on top of it must only parse parts through [`package::next_event`].
+
+use serde::{Deserialize, Serialize};
+
+use quick_xml::events::Event;
+
+use crate::pdf::MAX_PDF_TEXT_BYTES;
+
+pub mod docx;
+pub mod package;
+pub mod pptx;
+pub mod xlsx;
+
+pub use package::Package;
+use package::{next_event, push_text, xml_reader};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OfficeKind {
+    Docx,
+    Xlsx,
+    Pptx,
+}
+
+/// Messages never contain file contents (entry names are cut to 64 chars).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum OfficeError {
+    #[error("not an Office Open XML document")]
+    NotOffice,
+    #[error("Office document too large: {0}")]
+    TooLarge(&'static str),
+    #[error("unsafe entry name in Office document")]
+    BadPath(String),
+    #[error("XML DOCTYPE is not allowed in Office documents")]
+    Doctype,
+    #[error("malformed XML in Office document: {0}")]
+    Xml(String),
+    #[error("malformed Office archive: {0}")]
+    Zip(String),
+    #[error("Office document is truncated")]
+    Truncated,
+}
+
+/// The text of one document.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OfficeText {
+    pub markdown: String,
+    pub title: Option<String>,
+    /// Output hit `MAX_PDF_TEXT_BYTES` or a reader cap (rows, cells, slides, sheets).
+    pub truncated: bool,
+}
+
+/// Output blocks joined by a blank line, cut at `MAX_PDF_TEXT_BYTES` on a char boundary.
+#[derive(Default)]
+pub(crate) struct Sink {
+    text: String,
+    pub(crate) truncated: bool,
+}
+
+impl Sink {
+    pub(crate) fn block(&mut self, block: &str) {
+        if self.truncated || block.is_empty() {
+            return;
+        }
+        let sep = if self.text.is_empty() { "" } else { "\n\n" };
+        let room = MAX_PDF_TEXT_BYTES.saturating_sub(self.text.len() + sep.len());
+        if room == 0 {
+            self.truncated = true;
+            return;
+        }
+        self.text.push_str(sep);
+        let mut end = block.len().min(room);
+        while !block.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.text.push_str(&block[..end]);
+        self.truncated = end < block.len();
+    }
+
+    pub(crate) fn finish(self, title: Option<String>) -> OfficeText {
+        OfficeText {
+            markdown: self.text,
+            title,
+            truncated: self.truncated,
+        }
+    }
+}
+
+/// Most columns kept per table, and most cells (plus rows, for docx and pptx tables) read
+/// per document.
+pub(crate) const MAX_COLS: usize = 200;
+pub(crate) const MAX_CELLS: usize = 200_000;
+
+/// A Markdown table: the first row is the header, short rows are padded, `\` and `|` are
+/// escaped and line breaks inside a cell become spaces. Columns beyond `MAX_COLS` are
+/// dropped and rows stop once the output passes `MAX_PDF_TEXT_BYTES`; the flag says
+/// whether either cut happened.
+pub(crate) fn table_md(rows: &[Vec<String>]) -> (String, bool) {
+    let Some((head, rest)) = rows.split_first() else {
+        return (String::new(), false);
+    };
+    let widest = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if widest == 0 {
+        return (String::new(), false);
+    }
+    let cols = widest.min(MAX_COLS);
+    let line = |row: &[String]| {
+        let cells: Vec<String> = (0..cols)
+            .map(|i| {
+                let cell = row.get(i).map_or("", |c| c.trim());
+                cell.replace(['\r', '\n'], " ")
+                    .replace('\\', "\\\\")
+                    .replace('|', "\\|")
+            })
+            .collect();
+        format!("| {} |", cells.join(" | "))
+    };
+    let mut out = line(head);
+    out.push_str("\n|");
+    out.push_str(&" --- |".repeat(cols));
+    let mut cut = widest > cols;
+    for row in rest {
+        if out.len() > MAX_PDF_TEXT_BYTES {
+            cut = true;
+            break;
+        }
+        out.push('\n');
+        out.push_str(&line(row));
+    }
+    (out, cut)
+}
+
+/// `dc:title` of `docProps/core.xml`, if the part exists and is well formed. A DOCTYPE or
+/// a size limit is still an error.
+pub(crate) fn core_title(pkg: &mut Package) -> Result<Option<String>, OfficeError> {
+    let Some(xml) = pkg.read_opt("docProps/core.xml")? else {
+        return Ok(None);
+    };
+    let mut r = xml_reader(&xml)?;
+    let (mut in_title, mut title) = (false, String::new());
+    loop {
+        match next_event(&mut r) {
+            Ok(Event::Start(e)) if e.local_name().as_ref() == "title" => in_title = true,
+            Ok(Event::End(e)) if e.local_name().as_ref() == "title" => break,
+            Ok(Event::Eof) | Err(OfficeError::Xml(_)) => break,
+            Ok(ev) if in_title => {
+                push_text(&ev, &mut title);
+            }
+            Ok(_) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let title: String = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    Ok((!title.is_empty()).then(|| title.chars().take(200).collect()))
+}
+
+/// A zip with the given parts (stored, so the ratio cap never trips) and a
+/// `[Content_Types].xml` naming `kind`'s main part.
+#[cfg(test)]
+pub(crate) fn test_package(kind: OfficeKind, parts: &[(&str, &str)]) -> Vec<u8> {
+    use std::io::Write;
+    let (main, content_type) = match kind {
+        OfficeKind::Docx => (
+            "/word/document.xml",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+        ),
+        OfficeKind::Xlsx => (
+            "/xl/workbook.xml",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
+        ),
+        OfficeKind::Pptx => (
+            "/ppt/presentation.xml",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml",
+        ),
+    };
+    let types = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Override PartName="{main}" ContentType="{content_type}"/></Types>"#
+    );
+    let opts =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, body) in std::iter::once(&("[Content_Types].xml", types.as_str())).chain(parts) {
+        w.start_file(*name, opts).expect("start_file");
+        w.write_all(body.as_bytes()).expect("write");
+    }
+    w.finish().expect("finish").into_inner()
+}
