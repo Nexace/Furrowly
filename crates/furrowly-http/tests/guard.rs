@@ -557,13 +557,13 @@ async fn errors_never_contain_token() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn slow_request_times_out_after_120_s() {
+async fn slow_request_times_out_after_150_s() {
     let (app, _d) = app().await;
     let started = tokio::time::Instant::now();
     let resp = send(&app, authed("GET", "/slow").body(Body::empty()).unwrap()).await;
     assert_eq!(resp.status(), StatusCode::REQUEST_TIMEOUT);
     assert_security_headers(&resp);
-    assert_eq!(started.elapsed().as_secs(), 120);
+    assert_eq!(started.elapsed().as_secs(), 150);
 }
 
 #[tokio::test]
