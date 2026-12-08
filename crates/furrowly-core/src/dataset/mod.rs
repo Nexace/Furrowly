@@ -198,6 +198,13 @@ impl DatasetSpec {
     }
 }
 
+/// Whether dataset jobs add their fetched pages to the local index: always true for now,
+/// remote (team) owners included, since dataset jobs need the `index` scope (only monitors
+/// never index). Task 38 decides per owner here if that changes.
+pub(crate) fn dataset_index_default() -> bool {
+    true
+}
+
 impl DatasetSpec {
     /// The per-page fill settings of this dataset (targets are unused: the job fetches).
     pub(crate) fn extract_request(&self) -> ExtractRequest {
@@ -209,8 +216,7 @@ impl DatasetSpec {
             render: self.render,
             include_subdomains: false,
             use_sitemap: false,
-            // Datasets may index what they fetch; only monitors never do.
-            index: true,
+            index: dataset_index_default(),
             use_llm: self.use_llm,
         }
     }

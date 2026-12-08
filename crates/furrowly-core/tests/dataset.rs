@@ -34,7 +34,12 @@ async fn serve(site: &MockServer, p: &str, body: String) {
 
 /// A header table of `n` companies, each name linking to its page `/co/{i}`.
 fn table_page(n: usize) -> String {
-    let rows: String = (0..n)
+    table_from(0, n)
+}
+
+/// Like [`table_page`] for companies `start..start + n`.
+fn table_from(start: usize, n: usize) -> String {
+    let rows: String = (start..start + n)
         .map(|i| format!("<tr><td><a href=\"/co/{i}\">Company {i}</a></td><td>City {i}</td></tr>"))
         .collect();
     format!(
@@ -240,20 +245,137 @@ async fn stops_at_max_fetches_with_reason() {
 
 #[tokio::test]
 async fn stops_at_max_rows() {
+    // Two list pages; the first fills max_rows, so the second (depth 0) is skipped while the
+    // first one's entity pages (depth 1) still run.
     let site = MockServer::start().await;
-    serve(&site, "/list", table_page(30)).await;
+    serve(&site, "/list-a", table_page(10)).await;
+    serve(&site, "/list-b", table_from(100, 10)).await;
+    serve_entities(&site, Duration::ZERO).await;
+    let dir = TempDir::new().unwrap();
+    let mut c = config(&dir, 0);
+    c.crawl.concurrency = 1;
+    let engine = engine_with(&dir, c).await;
+    let seeds = [
+        format!("{}/list-a", site.uri()),
+        format!("{}/list-b", site.uri()),
+    ];
+    let (row, view) = run(&engine, spec(json!({"seed_urls": seeds, "max_rows": 10}))).await;
+    assert_eq!(row.status, JobStatus::Completed);
+    assert_eq!(row.error.as_deref(), Some("stopped: max_rows reached"));
+    assert_eq!(row.counts.done, 11, "list-a and its 10 entity pages");
+    assert_eq!(row.counts.skipped, 1);
+    assert_eq!(row.counts.pending + row.counts.running, 0);
+    assert_eq!(hits(&site, "/list-b").await, 0, "a depth-0 page is skipped");
+    assert_eq!(hits(&site, "/co/").await, 10);
+    assert_eq!(view.dataset.rows.len(), 10);
+    assert_eq!(view.stopped.as_deref(), Some("stopped: max_rows reached"));
+}
+
+#[tokio::test]
+async fn entity_pages_enrich_rows_after_max_rows() {
+    let site = MockServer::start().await;
+    serve(&site, "/list", table_page(15)).await;
     serve_entities(&site, Duration::ZERO).await;
     let dir = TempDir::new().unwrap();
     let engine = engine_with(&dir, config(&dir, 0)).await;
     let list = format!("{}/list", site.uri());
-    let (row, view) = run(&engine, spec(json!({"seed_urls": [list], "max_rows": 10}))).await;
+    let (row, view) = run(&engine, spec(json!({"seed_urls": [list], "max_rows": 5}))).await;
     assert_eq!(row.status, JobStatus::Completed);
     assert_eq!(row.error.as_deref(), Some("stopped: max_rows reached"));
-    assert_eq!(row.counts.done, 1);
-    assert_eq!(row.counts.pending + row.counts.running, 0);
-    assert_eq!(hits(&site, "/co/").await, 0, "pending pages are skipped");
-    assert_eq!(view.dataset.rows.len(), 10);
-    assert_eq!(view.stopped.as_deref(), Some("stopped: max_rows reached"));
+    assert_eq!(view.dataset.rows.len(), 5, "no row past max_rows");
+    for (i, r) in view.dataset.rows.iter().enumerate() {
+        assert_eq!(r.values["name"], json!(format!("Company {i}")));
+        assert_eq!(
+            r.values["url"],
+            json!(format!("https://company{i}.example"))
+        );
+        assert_eq!(r.sources["url"].url.path(), format!("/co/{i}"));
+    }
+}
+
+#[tokio::test]
+async fn exactly_max_fetches_candidates_is_no_stop() {
+    let site = MockServer::start().await;
+    serve_entities(&site, Duration::ZERO).await;
+    let dir = TempDir::new().unwrap();
+    let engine = engine_with(&dir, config(&dir, 0)).await;
+    let seeds: Vec<String> = (0..10).map(|i| format!("{}/co/{i}", site.uri())).collect();
+    let (row, view) = run(
+        &engine,
+        spec(json!({"seed_urls": seeds, "max_fetches": 10})),
+    )
+    .await;
+    assert_eq!(row.status, JobStatus::Completed);
+    assert_eq!(row.counts.done, 10);
+    assert_eq!(row.error, None);
+    assert_eq!(view.stopped, None);
+}
+
+#[tokio::test]
+async fn list_links_follow_a_redirect_to_another_host() {
+    // The seed redirects to a list on another host (another port: host keys differ); the
+    // list's links are on the final host and must still be followed.
+    let old = MockServer::start().await;
+    let site = MockServer::start().await;
+    let moved = format!("{}/list", site.uri());
+    Mock::given(method("GET"))
+        .and(path("/old"))
+        .respond_with(ResponseTemplate::new(301).insert_header("location", moved.as_str()))
+        .mount(&old)
+        .await;
+    serve(&site, "/list", table_page(5)).await;
+    serve_entities(&site, Duration::ZERO).await;
+    let dir = TempDir::new().unwrap();
+    let engine = engine_with(&dir, config(&dir, 0)).await;
+    let seed = format!("{}/old", old.uri());
+    let (row, view) = run(&engine, spec(json!({"seed_urls": [seed]}))).await;
+    assert_eq!(row.status, JobStatus::Completed);
+    assert_eq!(row.counts.done, 6);
+    assert_eq!(hits(&site, "/co/").await, 5);
+    assert_eq!(view.dataset.rows.len(), 5);
+    for (i, r) in view.dataset.rows.iter().enumerate() {
+        assert_eq!(
+            r.values["url"],
+            json!(format!("https://company{i}.example"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn cancel_during_seeding_frees_the_runner() {
+    let searx = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/search"))
+        .respond_with(
+            furrowly_testkit::searxng_response(&[("https://a.example/", "A", "a")])
+                .set_delay(Duration::from_secs(8)),
+        )
+        .mount(&searx)
+        .await;
+    let dir = TempDir::new().unwrap();
+    let mut c = config(&dir, 0);
+    c.providers = vec![ProviderConfig::Searxng {
+        base_url: searx.uri(),
+    }];
+    let engine = engine_with(&dir, c).await;
+    let id = engine.start_dataset(spec(json!({})), None).await.unwrap();
+    let running = Running::start(&engine);
+    let activity = running.runner.activity();
+    wait_for(&engine, &id, |r| r.status == JobStatus::Running).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(engine.cancel_job(&id).await.unwrap());
+    let started = std::time::Instant::now();
+    while activity.busy() {
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "the job task waited for the search"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let row = engine.job(&id).await.unwrap().unwrap();
+    assert_eq!(row.status, JobStatus::Cancelled);
+    assert_eq!(total(&row), 0);
+    running.shutdown().await;
 }
 
 #[tokio::test]

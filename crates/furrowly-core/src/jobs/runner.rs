@@ -570,6 +570,10 @@ impl Plan {
     fn is_crawl(&self) -> bool {
         matches!(self, Plan::Crawl { .. })
     }
+
+    fn is_dataset(&self) -> bool {
+        matches!(self, Plan::Dataset(_))
+    }
 }
 
 /// Orders page events by item and numbers them; see the module docs.
@@ -635,8 +639,13 @@ struct Progress {
     busy: HashMap<i64, u32>,
     /// Dataset jobs: normalized keys of the rows found so far.
     keys: HashSet<String>,
-    /// Dataset jobs: why the job stopped early; pending items are skipped with it.
+    /// Dataset jobs: the first reason the job stopped or will stop early (its final `error`).
     stopped: Option<&'static str>,
+    /// Dataset jobs: `max_rows` keys found. No new keys or links; queued depth-0 pages are
+    /// skipped, queued depth-1 pages still run to fill the kept rows (ruling R18).
+    rows_full: bool,
+    /// Dataset jobs: out of time or fetches; every pending page is skipped with this reason.
+    halt: Option<&'static str>,
 }
 
 async fn run_job(ctx: Arc<Ctx>, row: JobRow) -> Result<(), JobsError> {
@@ -657,11 +666,16 @@ async fn run_job(ctx: Arc<Ctx>, row: JobRow) -> Result<(), JobsError> {
     {
         return Ok(());
     }
+    // A dataset's first stop reason; it is also written to the job's `error` while it runs.
+    let mut stopped = row.error.as_deref().and_then(stop_reason);
     if let Plan::Dataset(d) = &*plan
         && fresh
-        && !seed_dataset(&ctx, &id, &d.spec).await?
     {
-        return Ok(());
+        match seed_dataset(&ctx, &id, &d.spec).await? {
+            None => return Ok(()),
+            Some(true) => note_stop(&ctx, &id, &mut stopped, STOP_MAX_FETCHES).await?,
+            Some(false) => {}
+        }
     }
 
     let mut progress = Progress {
@@ -674,7 +688,9 @@ async fn run_job(ctx: Arc<Ctx>, row: JobRow) -> Result<(), JobsError> {
         used: row.result_bytes,
         busy: HashMap::new(),
         keys: HashSet::new(),
-        stopped: None,
+        stopped: if plan.is_dataset() { stopped } else { None },
+        rows_full: false,
+        halt: None,
         cap_hit: row.result_bytes >= RESULT_CAP
             || ctx.engine.job_bytes_used().await? >= ctx.engine.job_bytes_cap(),
     };
@@ -711,19 +727,31 @@ async fn run_job(ctx: Arc<Ctx>, row: JobRow) -> Result<(), JobsError> {
             }
             Some(now) => now,
         };
-        if let Plan::Dataset(d) = &*plan
-            && progress.stopped.is_none()
-        {
-            progress.stopped = dataset_stop(&d.spec, &current, progress.keys.len(), &ctx);
+        if let Plan::Dataset(d) = &*plan {
+            let (full, hard) = dataset_limits(&d.spec, &current, progress.keys.len(), &ctx);
+            if progress.cap_hit {
+                note_stop(&ctx, &id, &mut progress.stopped, CAP_ERROR).await?;
+            }
+            if full {
+                progress.rows_full = true;
+                note_stop(&ctx, &id, &mut progress.stopped, STOP_MAX_ROWS).await?;
+            }
+            if let Some(reason) = hard {
+                progress.halt.get_or_insert(reason);
+                note_stop(&ctx, &id, &mut progress.stopped, reason).await?;
+            }
         }
         let stop = if progress.cap_hit {
             Some(CAP_ERROR)
         } else {
-            progress.stopped
+            progress.halt
         };
         if let Some(reason) = stop {
             skip_pending(&ctx, &id, &mut progress.emitter, reason).await?;
         } else {
+            if progress.rows_full {
+                skip_pending_depth0(&ctx, &id, &mut progress.emitter).await?;
+            }
             let room = concurrency.saturating_sub(inflight.len());
             if room > 0 {
                 let want = id.clone();
@@ -827,9 +855,10 @@ async fn seed(ctx: &Ctx, id: &str, spec: &CrawlSpec, scope: &Scope) -> Result<bo
     Ok(true)
 }
 
-/// Queues a dataset's depth-0 pages: the seed URLs, then each query's search results. False
-/// when shut down. A failed search is not an error: the other sources still run.
-async fn seed_dataset(ctx: &Ctx, id: &str, spec: &DatasetSpec) -> Result<bool, JobsError> {
+/// Queues a dataset's depth-0 pages: the seed URLs, then each query's search results. `None`
+/// when shut down or cancelled, else whether `max_fetches` cut candidates. A failed search is
+/// not an error: the other sources still run.
+async fn seed_dataset(ctx: &Ctx, id: &str, spec: &DatasetSpec) -> Result<Option<bool>, JobsError> {
     let mut urls: Vec<Url> = spec
         .seed_urls
         .iter()
@@ -839,9 +868,19 @@ async fn seed_dataset(ctx: &Ctx, id: &str, spec: &DatasetSpec) -> Result<bool, J
         let search =
             ctx.engine
                 .search_filtered(q, Mode::Hybrid, DATASET_RESULTS_PER_QUERY, &spec.filters);
-        let found = tokio::select! {
-            () = ctx.shutdown.cancelled() => return Ok(false),
-            found = search => found,
+        tokio::pin!(search);
+        let found = loop {
+            tokio::select! {
+                () = ctx.shutdown.cancelled() => return Ok(None),
+                found = &mut search => break found,
+                () = tokio::time::sleep(JOB_TICK) => {
+                    // A cancel while the searches run must not hold the runner.
+                    match ctx.engine.job(id).await? {
+                        Some(row) if !is_final(row.status) => {}
+                        _ => return Ok(None),
+                    }
+                }
+            }
         };
         if let Ok(found) = found {
             urls.extend(
@@ -853,19 +892,18 @@ async fn seed_dataset(ctx: &Ctx, id: &str, spec: &DatasetSpec) -> Result<bool, J
             );
         }
     }
-    add_dataset_items(ctx, id, urls, 0).await?;
-    Ok(true)
+    Ok(Some(add_dataset_items(ctx, id, urls, 0).await?))
 }
 
 /// Queues `urls` at `depth`, deduped by URL normalization, at most [`DATASET_PER_HOST`] items
 /// per host and `max_fetches` in all (the store enforces that). Counts come from the stored
-/// items, so the per-host cap holds across restarts.
+/// items, so the per-host cap holds across restarts. True when `max_fetches` cut candidates.
 async fn add_dataset_items(
     ctx: &Ctx,
     id: &str,
     urls: Vec<Url>,
     depth: u8,
-) -> Result<(), JobsError> {
+) -> Result<bool, JobsError> {
     let id = id.to_owned();
     ctx.engine
         .with_store(move |s| {
@@ -879,7 +917,7 @@ async fn add_dataset_items(
                 for url in rows {
                     let url = url?;
                     if let Ok(u) = Url::parse(&url) {
-                        *per_host.entry(host_key(&u)).or_insert(0) += 1;
+                        *per_host.entry(host_bucket(&u)).or_insert(0) += 1;
                     }
                     seen.insert(url);
                 }
@@ -892,39 +930,116 @@ async fn add_dataset_items(
                 if !matches!(url.scheme(), "http" | "https") || has_credentials(&url) {
                     continue;
                 }
-                let count = per_host.entry(host_key(&url)).or_insert(0);
+                let count = per_host.entry(host_bucket(&url)).or_insert(0);
                 if *count >= DATASET_PER_HOST || !seen.insert(url.as_str().to_owned()) {
                     continue;
                 }
                 *count += 1;
                 items.push((url, depth));
             }
-            if !items.is_empty() {
-                s.add_job_items(&id, &items)?;
+            if items.is_empty() {
+                return Ok(false);
             }
+            let added = s.add_job_items(&id, &items)?;
+            Ok((added as usize) < items.len())
+        })
+        .await
+        .map_err(JobsError::from)
+}
+
+/// The per-host bucket of the dataset cap: `www.example.com` and `example.com` share one.
+fn host_bucket(url: &Url) -> String {
+    let key = host_key(url);
+    key.strip_prefix("www.").map(str::to_owned).unwrap_or(key)
+}
+
+/// Maps a stored dataset `error` back to its stop reason.
+fn stop_reason(error: &str) -> Option<&'static str> {
+    [STOP_MAX_ROWS, STOP_MAX_SECONDS, STOP_MAX_FETCHES, CAP_ERROR]
+        .into_iter()
+        .find(|r| *r == error)
+}
+
+/// Records a dataset's first stop reason, in memory and in the job's `error` (non-final
+/// status updates keep it), so a restarted job reports the same reason. Later reasons never
+/// replace it.
+async fn note_stop(
+    ctx: &Ctx,
+    id: &str,
+    stopped: &mut Option<&'static str>,
+    reason: &'static str,
+) -> Result<(), JobsError> {
+    if stopped.is_some() {
+        return Ok(());
+    }
+    *stopped = Some(reason);
+    let id = id.to_owned();
+    ctx.engine
+        .with_store(move |s| {
+            s.conn().execute(
+                "UPDATE jobs SET error = ?2
+                 WHERE id = ?1 AND error IS NULL AND status IN ('queued', 'running')",
+                rusqlite::params![id, reason],
+            )?;
             Ok(())
         })
         .await?;
     Ok(())
 }
 
-/// Why a dataset job stops now, if it does: enough rows, out of time, or out of fetches.
-/// Everything is derived from stored state, so a restarted job stops for the same reason.
-fn dataset_stop(spec: &DatasetSpec, row: &JobRow, keys: usize, ctx: &Ctx) -> Option<&'static str> {
+/// Skips a dataset's pending depth-0 pages once `max_rows` keys are found: they could only add
+/// rows. Depth-1 pages stay queued to fill the kept rows.
+async fn skip_pending_depth0(ctx: &Ctx, id: &str, emitter: &mut Emitter) -> Result<(), JobsError> {
+    let want = id.to_owned();
+    let seqs: Vec<i64> = ctx
+        .engine
+        .with_store(move |s| {
+            let mut stmt = s.conn().prepare(
+                "SELECT seq FROM job_items WHERE job_id = ?1 AND status = 'pending' AND depth = 0",
+            )?;
+            let seqs = stmt
+                .query_map([&want], |r| r.get(0))?
+                .collect::<Result<Vec<i64>, _>>()?;
+            Ok(seqs)
+        })
+        .await?;
+    for seq in seqs {
+        ctx.finish(
+            id,
+            seq,
+            ItemStatus::Skipped,
+            None,
+            Some(STOP_MAX_ROWS.into()),
+        )
+        .await?;
+        emitter.resolve(seq, None);
+    }
+    Ok(())
+}
+
+/// A dataset's limits now: whether `max_rows` keys are found, and the hard stop (time, or
+/// fetches used up with pages still pending) that skips every pending page. Derived from
+/// stored state, so a restarted job sees the same limits.
+fn dataset_limits(
+    spec: &DatasetSpec,
+    row: &JobRow,
+    keys: usize,
+    ctx: &Ctx,
+) -> (bool, Option<&'static str>) {
     let max_rows = spec.max_rows.unwrap_or(DEFAULT_MAX_ROWS) as usize;
     let max_seconds = spec.max_seconds.unwrap_or(DEFAULT_MAX_SECONDS);
     let max_fetches = spec.max_fetches.unwrap_or(DEFAULT_MAX_FETCHES);
-    // shortcut: time counts from job creation (stored), so queueing time counts too.
+    // shortcut: time counts from job creation (stored), so time queued and any downtime
+    // between a stop and a restart count too; track run time per job if that matters.
     let elapsed = ctx.engine.clock.now().saturating_sub(row.created_at);
-    if keys >= max_rows {
-        Some(STOP_MAX_ROWS)
-    } else if u64::try_from(elapsed).unwrap_or(0) >= max_seconds {
+    let hard = if u64::try_from(elapsed).unwrap_or(0) >= max_seconds {
         Some(STOP_MAX_SECONDS)
-    } else if row.counts.done + row.counts.failed >= max_fetches {
+    } else if row.counts.done + row.counts.failed >= max_fetches && row.counts.pending > 0 {
         Some(STOP_MAX_FETCHES)
     } else {
         None
-    }
+    };
+    (keys >= max_rows, hard)
 }
 
 /// Normalized keys of `rows`.
@@ -1053,22 +1168,27 @@ async fn apply(
                 }
             }
             if let Plan::Dataset(d) = plan {
-                if o.depth == 0 && d.spec.follow_links && p.stopped.is_none() && !links.is_empty() {
-                    let host = host_key(&url);
-                    let same: Vec<Url> = links
-                        .into_iter()
-                        .take(MAX_LIST_LINKS)
-                        .filter(|l| host_key(l) == host)
-                        .collect();
-                    add_dataset_items(ctx, id, same, 1).await?;
+                // `page_rows` already kept only links on the page's own (final) host.
+                if o.depth == 0
+                    && d.spec.follow_links
+                    && p.halt.is_none()
+                    && !p.rows_full
+                    && !links.is_empty()
+                {
+                    let links = links.into_iter().take(MAX_LIST_LINKS).collect();
+                    if add_dataset_items(ctx, id, links, 1).await? {
+                        note_stop(ctx, id, &mut p.stopped, STOP_MAX_FETCHES).await?;
+                    }
                 }
-                let found = doc
-                    .get("rows")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|r| r.get("values")?.get(&d.spec.key).and_then(normalize_key));
-                p.keys.extend(found);
+                if !p.rows_full {
+                    let found = doc
+                        .get("rows")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|r| r.get("values")?.get(&d.spec.key).and_then(normalize_key));
+                    p.keys.extend(found);
+                }
             }
             if let Some(hook) = &ctx.step_hook
                 && hook(&url)
@@ -1142,7 +1262,7 @@ async fn complete(ctx: &Ctx, row: &JobRow, p: &mut Progress) -> Result<(), JobsE
         return Ok(());
     }
     // A dataset that stopped early still completes; the reason is its `error`.
-    let ok = now.counts.done > 0 || p.stopped.is_some();
+    let ok = now.counts.done > 0 || p.stopped.is_some_and(|r| r != CAP_ERROR);
     let error = if let Some(reason) = p.stopped {
         Some(reason.to_owned())
     } else if p.cap_hit {
@@ -1309,7 +1429,7 @@ async fn dataset_item(engine: &Engine, url: &Url, d: &DatasetPlan) -> Res {
             ..Formats::default()
         },
         render: d.spec.render,
-        index: true,
+        index: d.req.index,
         ..ScrapeOptions::default()
     };
     let out = match engine.scrape(url.as_str(), &opts).await {
