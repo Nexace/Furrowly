@@ -2,14 +2,12 @@
 //! queried beside the provider chain, never as fallbacks. This module holds what every
 //! adapter shares: the source names, the response reader, text cleanup and result merging.
 
-// The shared helpers below are used by the adapters added in the following commits.
-#![allow(dead_code)]
-
 pub mod arxiv;
 pub mod gate;
 pub mod github;
 pub mod hackernews;
 pub mod openalex;
+pub mod stackexchange;
 pub mod wikipedia;
 
 use std::collections::HashSet;
