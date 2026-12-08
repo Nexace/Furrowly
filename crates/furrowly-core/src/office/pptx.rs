@@ -7,7 +7,7 @@
 use quick_xml::events::Event;
 
 use super::package::{attr, attr_ns, next_event, push_text, relationships, xml_reader};
-use super::{OfficeError, OfficeText, Package, Sink, core_title, table_md};
+use super::{MAX_CELLS, OfficeError, OfficeText, Package, Sink, core_title, table_md};
 use crate::pdf::MAX_PDF_TEXT_BYTES;
 
 const MAX_SLIDES: usize = 500;
@@ -33,6 +33,16 @@ struct Slide {
     title: String,
     items: Vec<Item>,
     truncated: bool,
+    /// The presentation's table cell cap was hit: no later slide is read.
+    out_of_cells: bool,
+}
+
+fn push_table(slide: &mut Slide, rows: &[Vec<String>]) {
+    let (table, cut) = table_md(rows);
+    slide.truncated |= cut;
+    if !table.is_empty() {
+        slide.items.push(Item::Table(table));
+    }
 }
 
 pub fn pptx_to_markdown(pkg: &mut Package) -> Result<OfficeText, OfficeError> {
@@ -42,7 +52,7 @@ pub fn pptx_to_markdown(pkg: &mut Package) -> Result<OfficeText, OfficeError> {
     let rels = relationships(pkg, "ppt/presentation.xml")?;
 
     let mut sink = Sink::default();
-    let mut capped = false;
+    let (mut capped, mut cells) = (false, 0usize);
     for (i, rid) in ids.iter().enumerate() {
         if i >= MAX_SLIDES {
             capped = true;
@@ -57,8 +67,8 @@ pub fn pptx_to_markdown(pkg: &mut Package) -> Result<OfficeText, OfficeError> {
         let Some(xml) = pkg.read_opt(&rel.target)? else {
             continue;
         };
-        let slide = read_slide(&xml)?;
-        let notes = notes_of(pkg, &rel.target)?;
+        let slide = read_slide(&xml, &mut cells)?;
+        let notes = notes_of(pkg, &rel.target, &mut cells)?;
         capped |= slide.truncated;
 
         let mut parts = vec![if slide.title.is_empty() {
@@ -76,7 +86,7 @@ pub fn pptx_to_markdown(pkg: &mut Package) -> Result<OfficeText, OfficeError> {
             parts.push(format!("Notes:\n{}", notes.join("\n")));
         }
         sink.block(&parts.join("\n\n"));
-        if sink.truncated {
+        if sink.truncated || slide.out_of_cells {
             break;
         }
     }
@@ -105,7 +115,11 @@ fn slide_ids(deck: &[u8]) -> Result<Vec<String>, OfficeError> {
 }
 
 /// Paragraphs of the notes page body placeholder of `slide_part`, if it has one.
-fn notes_of(pkg: &mut Package, slide_part: &str) -> Result<Vec<String>, OfficeError> {
+fn notes_of(
+    pkg: &mut Package,
+    slide_part: &str,
+    cells: &mut usize,
+) -> Result<Vec<String>, OfficeError> {
     let rels = relationships(pkg, slide_part)?;
     let Some(rel) = rels.iter().find(|r| r.kind.ends_with("/notesSlide")) else {
         return Ok(Vec::new());
@@ -113,7 +127,7 @@ fn notes_of(pkg: &mut Package, slide_part: &str) -> Result<Vec<String>, OfficeEr
     let Some(xml) = pkg.read_opt(&rel.target)? else {
         return Ok(Vec::new());
     };
-    let notes = read_slide(&xml)?;
+    let notes = read_slide(&xml, cells)?;
     Ok(notes
         .items
         .into_iter()
@@ -143,8 +157,9 @@ fn render_shape(ph: Option<&str>, paras: &[Para]) -> String {
     lines.join("\n")
 }
 
-/// Shapes and tables of one slide or notes page, in document order.
-fn read_slide(xml: &[u8]) -> Result<Slide, OfficeError> {
+/// Shapes and tables of one slide or notes page, in document order. Table rows and cells
+/// count against `MAX_CELLS` through `cells`.
+fn read_slide(xml: &[u8], cells: &mut usize) -> Result<Slide, OfficeError> {
     let mut r = xml_reader(xml)?;
     let mut slide = Slide::default();
     let mut shape: Option<(Option<String>, Vec<Para>)> = None;
@@ -161,8 +176,12 @@ fn read_slide(xml: &[u8]) -> Result<Slide, OfficeError> {
                     }
                 }
                 "tbl" => (in_tbl, rows) = (true, Vec::new()),
-                "tr" if in_tbl => rows.push(Vec::new()),
+                "tr" if in_tbl => {
+                    *cells += 1;
+                    rows.push(Vec::new());
+                }
                 "tc" if in_tbl => {
+                    *cells += 1;
                     if let Some(row) = rows.last_mut() {
                         row.push(String::new());
                     }
@@ -239,10 +258,7 @@ fn read_slide(xml: &[u8]) -> Result<Slide, OfficeError> {
                 }
                 "tbl" => {
                     in_tbl = false;
-                    let table = table_md(&std::mem::take(&mut rows));
-                    if !table.is_empty() {
-                        slide.items.push(Item::Table(table));
-                    }
+                    push_table(&mut slide, &std::mem::take(&mut rows));
                 }
                 "Fallback" => fallback = fallback.saturating_sub(1),
                 _ => {}
@@ -257,10 +273,17 @@ fn read_slide(xml: &[u8]) -> Result<Slide, OfficeError> {
                 }
             }
         }
+        if *cells > MAX_CELLS {
+            (slide.truncated, slide.out_of_cells) = (true, true);
+            break;
+        }
         if bytes > MAX_PDF_TEXT_BYTES {
             slide.truncated = true;
             break;
         }
+    }
+    if in_tbl {
+        push_table(&mut slide, &rows);
     }
     Ok(slide)
 }
@@ -433,6 +456,35 @@ mod tests {
         let t = convert(&deck(&[(s, None)])).expect("converts");
         assert!(t.truncated);
         assert!(t.markdown.len() <= crate::pdf::MAX_PDF_TEXT_BYTES);
+    }
+
+    #[test]
+    fn huge_empty_table_is_capped() {
+        // One row of 100,000 empty cells, then many empty rows: padding every row to the
+        // widest would build gigabytes.
+        let rows = 20_000;
+        let tbl = |inner: String| {
+            format!(
+                "<p:graphicFrame><a:graphic><a:graphicData><a:tbl>{inner}</a:tbl></a:graphicData></a:graphic></p:graphicFrame>"
+            )
+        };
+        let wide = tbl(format!(
+            "<a:tr>{}</a:tr>{}",
+            "<a:tc/>".repeat(100_000),
+            "<a:tr/>".repeat(rows)
+        ));
+        let t = convert(&deck(&[(slide(&wide), None)])).expect("converts");
+        assert!(t.truncated);
+        assert!(t.markdown.len() <= crate::pdf::MAX_PDF_TEXT_BYTES);
+        let header = t.markdown.lines().nth(2).map(|l| l.matches('|').count());
+        assert_eq!(header, Some(201));
+        // Millions of cells: the cell cap stops the parse, and no later slide is read.
+        let many = tbl(format!("<a:tr>{}</a:tr>", "<a:tc/>".repeat(4_000_000)));
+        let after = slide(&shape(r#"<p:ph type="title"/>"#, &para("After")));
+        let t = convert(&deck(&[(slide(&many), None), (after, None)])).expect("converts");
+        assert!(t.truncated);
+        assert!(t.markdown.len() < 4096, "{}", t.markdown.len());
+        assert!(!t.markdown.contains("After"));
     }
 
     #[test]

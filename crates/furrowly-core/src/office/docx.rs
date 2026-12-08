@@ -6,7 +6,7 @@
 use quick_xml::events::Event;
 
 use super::package::{attr, next_event, push_text, xml_reader};
-use super::{OfficeError, OfficeText, Package, Sink, core_title, table_md};
+use super::{MAX_CELLS, OfficeError, OfficeText, Package, Sink, core_title, table_md};
 use crate::pdf::MAX_PDF_TEXT_BYTES;
 
 #[derive(Default)]
@@ -24,6 +24,10 @@ struct Docx {
     tbl_depth: usize,
     rows: Vec<Vec<String>>,
     table_bytes: usize,
+    /// Every `w:tr` and `w:tc` seen, at any depth, counted against `MAX_CELLS`.
+    cells: usize,
+    /// A table or document cap cut the output.
+    capped: bool,
 }
 
 impl Docx {
@@ -53,7 +57,9 @@ impl Docx {
     }
 
     fn end_table(&mut self) {
-        self.sink.block(&table_md(&self.rows));
+        let (table, cut) = table_md(&self.rows);
+        self.capped |= cut;
+        self.sink.block(&table);
         self.rows.clear();
         self.table_bytes = 0;
     }
@@ -95,12 +101,17 @@ pub fn docx_to_markdown(pkg: &mut Package) -> Result<OfficeText, OfficeError> {
                 "br" | "cr" if !in_ppr => d.para.text.push('\n'),
                 "tab" if !in_ppr => d.para.text.push(' '),
                 "tbl" => d.tbl_depth += 1,
-                "tr" if d.tbl_depth == 1 => d.rows.push(Vec::new()),
+                "tr" if d.tbl_depth == 1 => {
+                    d.cells += 1;
+                    d.rows.push(Vec::new());
+                }
                 "tc" if d.tbl_depth == 1 => {
+                    d.cells += 1;
                     if let Some(row) = d.rows.last_mut() {
                         row.push(String::new());
                     }
                 }
+                "tr" | "tc" => d.cells += 1,
                 "Fallback" => fallback += 1,
                 _ => {}
             },
@@ -125,18 +136,21 @@ pub fn docx_to_markdown(pkg: &mut Package) -> Result<OfficeText, OfficeError> {
                 }
             }
         }
-        if d.table_bytes > MAX_PDF_TEXT_BYTES {
-            d.sink.truncated = true;
+        if d.cells > MAX_CELLS || d.table_bytes > MAX_PDF_TEXT_BYTES {
+            d.capped = true;
+            break;
         }
         if d.sink.truncated {
-            return Ok(d.sink.finish(title));
+            break;
         }
     }
     d.end_paragraph();
     if d.tbl_depth > 0 {
         d.end_table();
     }
-    Ok(d.sink.finish(title))
+    let mut text = d.sink.finish(title);
+    text.truncated |= d.capped;
+    Ok(text)
 }
 
 #[cfg(test)]
@@ -247,6 +261,40 @@ mod tests {
         let out =
             md(r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>a|b</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#);
         assert_eq!(out, "| a\\|b |\n| --- |");
+    }
+
+    #[test]
+    fn backslash_before_pipe_is_escaped() {
+        let out =
+            md(r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>a\|b</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#);
+        assert_eq!(out, "| a\\\\\\|b |\n| --- |");
+    }
+
+    #[test]
+    fn huge_empty_table_is_capped() {
+        // One row of 100,000 empty cells, then 20,000 empty rows: padding every row to the
+        // widest would build gigabytes.
+        let rows = 20_000;
+        let doc = body(&format!(
+            "<w:tbl><w:tr>{}</w:tr>{}</w:tbl>",
+            "<w:tc/>".repeat(100_000),
+            "<w:tr/>".repeat(rows)
+        ));
+        let t = convert(&[("word/document.xml", &doc)]).expect("converts");
+        assert!(t.truncated);
+        assert!(t.markdown.len() <= MAX_PDF_TEXT_BYTES);
+        assert_eq!(
+            t.markdown.lines().next().map(|l| l.matches('|').count()),
+            Some(201)
+        );
+        // Millions of cells in one row: the cell cap stops the parse long before the end.
+        let doc = body(&format!(
+            "<w:tbl><w:tr>{}</w:tr></w:tbl>",
+            "<w:tc/>".repeat(4_000_000)
+        ));
+        let t = convert(&[("word/document.xml", &doc)]).expect("converts");
+        assert!(t.truncated);
+        assert!(t.markdown.len() < 4096, "{}", t.markdown.len());
     }
 
     #[test]

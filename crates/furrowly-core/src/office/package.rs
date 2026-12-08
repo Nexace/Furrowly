@@ -50,6 +50,16 @@ impl<'a> Package<'a> {
     /// Opens the archive and checks the entry count and every entry name. A zip without
     /// Office content types opens fine; [`Package::kind`] then says `NotOffice`.
     pub fn open(bytes: &'a [u8]) -> Result<Self, OfficeError> {
+        // Central directory records start with `PK\x01\x02`; counting them first bounds the
+        // work and memory of the zip parser. It can only over-count, which refuses early.
+        if bytes
+            .windows(4)
+            .filter(|w| *w == b"PK\x01\x02")
+            .nth(MAX_ENTRIES)
+            .is_some()
+        {
+            return Err(OfficeError::TooLarge("entries"));
+        }
         let zip = ZipArchive::new(Cursor::new(bytes)).map_err(zip_err)?;
         if zip.len() > MAX_ENTRIES {
             return Err(OfficeError::TooLarge("entries"));
@@ -184,22 +194,46 @@ fn zip_err(e: ZipError) -> OfficeError {
     }
 }
 
-/// A reader for one XML part. Empty elements arrive as a start and an end event.
-pub fn xml_reader(bytes: &[u8]) -> Result<Reader<&[u8]>, OfficeError> {
+/// Deepest element nesting accepted. quick-xml keeps every open tag's name, so unbounded
+/// depth costs several times the part's size.
+const MAX_DEPTH: usize = 256;
+
+/// A reader for one XML part; see [`next_event`]. Empty elements arrive as a start and an
+/// end event.
+pub struct XmlReader<'a> {
+    reader: Reader<&'a [u8]>,
+    depth: usize,
+}
+
+pub fn xml_reader(bytes: &[u8]) -> Result<XmlReader<'_>, OfficeError> {
     if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
         return Err(OfficeError::Xml("UTF-16 is not supported".into()));
     }
-    let mut r = Reader::from_reader(bytes);
-    r.config_mut().expand_empty_elements = true;
-    Ok(r)
+    let mut reader = Reader::from_reader(bytes);
+    reader.config_mut().expand_empty_elements = true;
+    Ok(XmlReader { reader, depth: 0 })
 }
 
-/// The next event; `Doctype` for any DOCTYPE. Errors carry the byte offset, not content.
-pub fn next_event<'a>(r: &mut Reader<&'a [u8]>) -> Result<Event<'a>, OfficeError> {
-    match r.read_event() {
+/// The next event; `Doctype` for any DOCTYPE, `TooLarge("nesting")` past 256 open elements.
+/// Errors carry the byte offset, not content.
+pub fn next_event<'a>(r: &mut XmlReader<'a>) -> Result<Event<'a>, OfficeError> {
+    match r.reader.read_event() {
         Ok(Event::DocType(_)) => Err(OfficeError::Doctype),
-        Ok(ev) => Ok(ev),
-        Err(_) => Err(OfficeError::Xml(format!("at byte {}", r.buffer_position()))),
+        Ok(ev) => {
+            match ev {
+                Event::Start(_) => r.depth += 1,
+                Event::End(_) => r.depth = r.depth.saturating_sub(1),
+                _ => {}
+            }
+            if r.depth > MAX_DEPTH {
+                return Err(OfficeError::TooLarge("nesting"));
+            }
+            Ok(ev)
+        }
+        Err(_) => Err(OfficeError::Xml(format!(
+            "at byte {}",
+            r.reader.buffer_position()
+        ))),
     }
 }
 
@@ -493,6 +527,31 @@ mod tests {
             push_text(&ev, &mut text);
         }
         assert_eq!(text, "&A");
+    }
+
+    #[test]
+    fn deep_nesting_refused() {
+        let deep = "<a>".repeat(350_000);
+        assert!(deep.len() > 1 << 20);
+        assert_eq!(xml_err(&deep), Some(OfficeError::TooLarge("nesting")));
+        let nest = |n: usize| format!("{}{}", "<a>".repeat(n), "</a>".repeat(n));
+        assert_eq!(xml_err(&nest(256)), None);
+        assert_eq!(xml_err(&nest(257)), Some(OfficeError::TooLarge("nesting")));
+    }
+
+    #[test]
+    fn central_directory_flood_refused_before_parsing() {
+        let sig = b"PK\x01\x02";
+        let flood = sig.repeat(MAX_ENTRIES + 1);
+        assert!(matches!(
+            Package::open(&flood),
+            Err(OfficeError::TooLarge("entries"))
+        ));
+        // At the limit the bytes reach the zip parser, which rejects them as garbage.
+        assert!(matches!(
+            Package::open(&sig.repeat(MAX_ENTRIES)),
+            Err(OfficeError::Zip(_))
+        ));
     }
 
     #[test]

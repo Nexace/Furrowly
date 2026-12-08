@@ -9,15 +9,13 @@
 use quick_xml::events::Event;
 
 use super::package::{attr, attr_ns, next_event, push_text, relationships, xml_reader};
-use super::{OfficeError, OfficeText, Package, Sink, core_title, table_md};
+use super::{MAX_CELLS, MAX_COLS, OfficeError, OfficeText, Package, Sink, core_title, table_md};
 use crate::pdf::MAX_PDF_TEXT_BYTES;
 
 const MAX_SHARED_STRINGS: usize = 200_000;
 const MAX_SHARED_BYTES: usize = 16 << 20;
 const MAX_SHEETS: usize = 50;
 const MAX_ROWS: usize = 10_000;
-const MAX_COLS: usize = 200;
-const MAX_CELLS: usize = 200_000;
 const MAX_NAME_CHARS: usize = 100;
 
 #[derive(Default)]
@@ -56,7 +54,7 @@ pub fn xlsx_to_markdown(pkg: &mut Package) -> Result<OfficeText, OfficeError> {
             continue;
         };
         let sheet = read_sheet(&xml, &shared, &mut cells)?;
-        let table = table_md(&sheet.rows);
+        let (table, _) = table_md(&sheet.rows);
         sink.block(&if table.is_empty() {
             format!("## {name}")
         } else {

@@ -89,21 +89,31 @@ impl Sink {
     }
 }
 
-/// A Markdown table: the first row is the header, short rows are padded, `|` is escaped
-/// and line breaks inside a cell become spaces.
-pub(crate) fn table_md(rows: &[Vec<String>]) -> String {
+/// Most columns kept per table, and most cells (plus rows, for docx and pptx tables) read
+/// per document.
+pub(crate) const MAX_COLS: usize = 200;
+pub(crate) const MAX_CELLS: usize = 200_000;
+
+/// A Markdown table: the first row is the header, short rows are padded, `\` and `|` are
+/// escaped and line breaks inside a cell become spaces. Columns beyond `MAX_COLS` are
+/// dropped and rows stop once the output passes `MAX_PDF_TEXT_BYTES`; the flag says
+/// whether either cut happened.
+pub(crate) fn table_md(rows: &[Vec<String>]) -> (String, bool) {
     let Some((head, rest)) = rows.split_first() else {
-        return String::new();
+        return (String::new(), false);
     };
-    let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
-    if cols == 0 {
-        return String::new();
+    let widest = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if widest == 0 {
+        return (String::new(), false);
     }
+    let cols = widest.min(MAX_COLS);
     let line = |row: &[String]| {
         let cells: Vec<String> = (0..cols)
             .map(|i| {
                 let cell = row.get(i).map_or("", |c| c.trim());
-                cell.replace(['\r', '\n'], " ").replace('|', "\\|")
+                cell.replace(['\r', '\n'], " ")
+                    .replace('\\', "\\\\")
+                    .replace('|', "\\|")
             })
             .collect();
         format!("| {} |", cells.join(" | "))
@@ -111,11 +121,16 @@ pub(crate) fn table_md(rows: &[Vec<String>]) -> String {
     let mut out = line(head);
     out.push_str("\n|");
     out.push_str(&" --- |".repeat(cols));
+    let mut cut = widest > cols;
     for row in rest {
+        if out.len() > MAX_PDF_TEXT_BYTES {
+            cut = true;
+            break;
+        }
         out.push('\n');
         out.push_str(&line(row));
     }
-    out
+    (out, cut)
 }
 
 /// `dc:title` of `docProps/core.xml`, if the part exists and is well formed. A DOCTYPE or
