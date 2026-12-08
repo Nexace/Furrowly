@@ -19,8 +19,10 @@ const MAX_IGNORE_BYTES: usize = 200;
 const IGNORE_SIZE_LIMIT: usize = 65_536;
 /// Versions (and search result sets) kept for comparison.
 const HISTORY: usize = 5;
+/// Most volatile line hashes kept; a page that changes wholesale during warm-up stops adding.
+const MAX_VOLATILE: usize = 5_000;
 /// Checks after the baseline that only collect history and never alert.
-const WARMUP: u32 = 3;
+pub(crate) const WARMUP: u32 = 3;
 const TRUNCATED: &str = "… (diff truncated)";
 
 /// What a monitor remembers between checks.
@@ -35,6 +37,15 @@ pub struct MonitorState {
     /// Number of [`advance`] calls so far, baseline included.
     #[serde(default)]
     pub checks: u32,
+    /// Sorted [`line_hash`]es of lines that came and went between learned versions (a
+    /// rotating ad). They never count toward a revert, so an edit that changes the whole page
+    /// hash does not turn every ad variant into a "revert".
+    #[serde(default)]
+    pub volatile: Vec<u64>,
+    /// When the recent reverted changes were reported (Unix seconds), for the flap rule. The
+    /// runner keeps it; this module does not touch it.
+    #[serde(default)]
+    pub reverts: VecDeque<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -244,7 +255,7 @@ pub fn assess(
     let Some(back) = state.versions.back() else {
         return Verdict::Baseline;
     };
-    if checks_done < WARMUP {
+    if checks_done <= WARMUP {
         return Verdict::Warmup;
     }
     let new_hash = content_hash(new);
@@ -294,8 +305,10 @@ pub fn assess(
         .iter()
         .any(|v| v.hash == new_hash && v.learned);
     if reverted && (!new_learned || !back.learned) {
-        let added = owned(minus(new, &state.text));
-        let removed = owned(minus(&state.text, new));
+        // Volatile lines (a rotating ad) were there and gone during warm-up: not a revert.
+        let steady = |l: &&String| state.volatile.binary_search(&line_hash(l)).is_err();
+        let added = owned(minus(new, &state.text).into_iter().filter(steady).collect());
+        let removed = owned(minus(&state.text, new).into_iter().filter(steady).collect());
         let changed_chars = chars(&added) + chars(&removed);
         if changed_chars >= min_change_chars {
             return Verdict::Change {
@@ -334,6 +347,13 @@ pub fn advance(state: &mut MonitorState, new: Vec<String>) {
     let mut lines: Vec<u64> = new.iter().map(|l| line_hash(l)).collect();
     lines.sort_unstable();
     lines.dedup();
+    if learned && let Some(back) = state.versions.back().filter(|v| v.learned) {
+        let came_and_went = sorted_symmetric_difference(&back.lines, &lines);
+        state.volatile.extend(came_and_went);
+        state.volatile.sort_unstable();
+        state.volatile.dedup();
+        state.volatile.truncate(MAX_VOLATILE);
+    }
     state.versions.push_back(Version {
         hash,
         lines,
@@ -350,7 +370,7 @@ pub fn assess_results(state: &MonitorState, urls: &[String], checks_done: u32) -
     if state.urls.is_empty() {
         return Verdict::Baseline;
     }
-    if checks_done < WARMUP {
+    if checks_done <= WARMUP {
         return Verdict::Warmup;
     }
     let seen: HashSet<&str> = state.urls.iter().flatten().map(String::as_str).collect();
@@ -368,6 +388,37 @@ pub fn assess_results(state: &MonitorState, urls: &[String], checks_done: u32) -
         removed: Vec::new(),
         reverted: false,
     }
+}
+
+/// Elements in exactly one of two sorted, deduplicated lists.
+fn sorted_symmetric_difference(a: &[u64], b: &[u64]) -> Vec<u64> {
+    let (mut out, mut i, mut j) = (Vec::new(), 0, 0);
+    while i < a.len() || j < b.len() {
+        match (a.get(i), b.get(j)) {
+            (Some(x), Some(y)) if x == y => {
+                i += 1;
+                j += 1;
+            }
+            (Some(x), Some(y)) if x < y => {
+                out.push(*x);
+                i += 1;
+            }
+            (Some(_), Some(y)) => {
+                out.push(*y);
+                j += 1;
+            }
+            (Some(x), None) => {
+                out.push(*x);
+                i += 1;
+            }
+            (None, Some(y)) => {
+                out.push(*y);
+                j += 1;
+            }
+            (None, None) => break,
+        }
+    }
+    out
 }
 
 /// Stores a search check's result URLs, keeping five sets.
@@ -416,10 +467,10 @@ mod tests {
         normalize(s, &[])
     }
 
-    /// State after the baseline and two warm-up checks of `text`.
+    /// State after the baseline and the three warm-up checks of `text`.
     fn warmed(text: &str) -> MonitorState {
         let mut st = MonitorState::default();
-        for _ in 0..3 {
+        for _ in 0..4 {
             advance(&mut st, n(text));
         }
         st
@@ -441,14 +492,14 @@ mod tests {
     fn timestamp_only_change_is_no_change() {
         let st = warmed("Updated 2026-12-01 10:15\nPosted 3 minutes ago\nBody text here");
         let new = n("Updated 2026-12-02 11:40\nPosted 5 hours ago\nBody text here");
-        assert_eq!(assess(&st, &new, 3, 1), Verdict::NoChange);
+        assert_eq!(assess(&st, &new, 4, 1), Verdict::NoChange);
     }
 
     #[test]
     fn counter_and_cachebuster_masked() {
         let st = warmed("Views: 1,234,567\n[img](/a.png?v=123)\nBody text here");
         let new = n("Views: 1,234,890\n[img](/a.png?v=456)\nBody text here");
-        assert_eq!(assess(&st, &new, 3, 1), Verdict::NoChange);
+        assert_eq!(assess(&st, &new, 4, 1), Verdict::NoChange);
     }
 
     #[test]
@@ -483,7 +534,8 @@ mod tests {
         assert_eq!(verdicts[0], Verdict::Baseline);
         assert_eq!(verdicts[1], Verdict::Warmup);
         assert_eq!(verdicts[2], Verdict::Warmup);
-        for v in &verdicts[3..] {
+        assert_eq!(verdicts[3], Verdict::Warmup);
+        for v in &verdicts[4..] {
             assert_eq!(*v, Verdict::NoChange);
         }
     }
@@ -498,7 +550,7 @@ mod tests {
         let st = warmed("Title\nBody line one\nBody line two");
         let new = n(&format!("Title\nBody line one\nBody line two\n{line}"));
         assert_eq!(
-            assess(&st, &new, 3, 20),
+            assess(&st, &new, 4, 20),
             Verdict::Change {
                 added: vec![line],
                 removed: vec![],
@@ -512,7 +564,7 @@ mod tests {
     fn small_edit_below_threshold() {
         let st = warmed("Title\nBody line one");
         let new = n("Title\nBody line one\nten chars!");
-        assert_eq!(assess(&st, &new, 3, 20), Verdict::NoChange);
+        assert_eq!(assess(&st, &new, 4, 20), Verdict::NoChange);
     }
 
     #[test]
@@ -529,7 +581,7 @@ mod tests {
             v1.clone(),
         ];
         let verdicts = run(&seq, 20);
-        assert_eq!(verdicts[3], Verdict::NoChange);
+        assert_eq!(verdicts[3], Verdict::Warmup);
         assert!(matches!(
             &verdicts[4],
             Verdict::Change {
@@ -558,10 +610,10 @@ mod tests {
         let b = normalize("Title\nPrice: $12.50\nBody", &ignore);
         assert_eq!(a, vec!["Title", "Body"]);
         let mut st = MonitorState::default();
-        for _ in 0..3 {
+        for _ in 0..4 {
             advance(&mut st, a.clone());
         }
-        assert_eq!(assess(&st, &b, 3, 1), Verdict::NoChange);
+        assert_eq!(assess(&st, &b, 4, 1), Verdict::NoChange);
     }
 
     fn page(variant: &str) -> String {
@@ -628,6 +680,41 @@ mod tests {
     }
 
     #[test]
+    fn rotating_ad_with_a_real_edit_alerts_once() {
+        let ads = [
+            "Buy the amazing widget today and save big!!",
+            "Visit our sponsor for the best deals ever!!",
+            "Try the new service with a free month now!!",
+        ];
+        let edit = "A brand new sentence announces the second release of the tool.";
+        let seq: Vec<String> = (0..24)
+            .map(|i| {
+                let extra = if i >= 12 {
+                    format!("\n{edit}")
+                } else {
+                    String::new()
+                };
+                format!("Title\nBody line one{extra}\n{}", ads[i % 3])
+            })
+            .collect();
+        let verdicts = run(&seq, 20);
+        let changes: Vec<_> = verdicts
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| matches!(v, Verdict::Change { .. }))
+            .collect();
+        assert_eq!(changes.len(), 1, "{verdicts:?}");
+        assert_eq!(changes[0].0, 12);
+        assert!(matches!(
+            changes[0].1,
+            Verdict::Change {
+                reverted: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn ignore_limits() {
         let many = vec!["a".to_string(); 21];
         assert!(matches!(
@@ -673,7 +760,7 @@ mod tests {
             let v = assess_results(&st, &set, i);
             match i {
                 0 => assert_eq!(v, Verdict::Baseline),
-                1 | 2 => assert_eq!(v, Verdict::Warmup),
+                1..=3 => assert_eq!(v, Verdict::Warmup),
                 _ => assert_eq!(v, Verdict::NoChange),
             }
             advance_results(&mut st, set);

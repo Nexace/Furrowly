@@ -385,7 +385,7 @@ pub struct Engine {
     /// Serializes `update_settings` end to end.
     settings_lock: tokio::sync::Mutex<()>,
     pub(crate) workers: Arc<WorkerPool>,
-    power: Arc<dyn PowerProbe>,
+    pub(crate) power: Arc<dyn PowerProbe>,
     pub(crate) clock: Arc<dyn Clock>,
     allow_in_process_pdf: bool,
     /// The fetcher may reach private addresses (tests), so imports keep them too.
@@ -395,6 +395,8 @@ pub struct Engine {
     browser: BrowserManager,
     /// Present iff `rerank.enabled` and the model is installed; see [`Engine::reranker`].
     reranker: Mutex<RerankerSlot>,
+    /// Monitor wake-up, per-host pacing and webhook sender; see `monitor::runner`.
+    pub(crate) monitor: crate::monitor::runner::MonitorShared,
 }
 
 /// The reranker, if built, and when its construction was last tried.
@@ -522,6 +524,7 @@ impl Engine {
             secrets_file: secrets_path(&crate::config::config_dir()),
             docs_endpoints: DocsEndpoints::default(),
             reranker: Mutex::new(reranker),
+            monitor: crate::monitor::runner::MonitorShared::default(),
         })
     }
 

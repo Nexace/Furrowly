@@ -231,6 +231,7 @@ fn webhook(dto: Option<&WebhookDto>) -> Result<Option<WebhookTarget>, Fail> {
             "page" => Ok(WebhookEvent::Page),
             "completed" => Ok(WebhookEvent::Completed),
             "failed" => Ok(WebhookEvent::Failed),
+            "change" => Ok(WebhookEvent::Change),
             _ => Err(bad("webhook.events holds an unsupported event")),
         })
         .collect::<Result<Vec<_>, _>>()?;

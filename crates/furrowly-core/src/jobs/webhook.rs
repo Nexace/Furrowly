@@ -54,6 +54,8 @@ pub enum WebhookEvent {
     Page,
     Completed,
     Failed,
+    /// A monitor saw something (sent as `monitor.change`).
+    Change,
 }
 
 impl WebhookEvent {
@@ -63,6 +65,7 @@ impl WebhookEvent {
             WebhookEvent::Page => "page",
             WebhookEvent::Completed => "completed",
             WebhookEvent::Failed => "failed",
+            WebhookEvent::Change => "change",
         }
     }
 }

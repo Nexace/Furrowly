@@ -230,6 +230,8 @@ pub struct IndexStatus {
     pub db_bytes: u64,
     /// Stored job results, which the storage budget does not govern.
     pub job_bytes: u64,
+    /// Monitor state and events, the audit log and API keys: also outside the budget.
+    pub aux_bytes: u64,
     pub budget_bytes: u64,
     /// Installed model files; the storage budget does not govern them.
     pub model_bytes: u64,
@@ -241,7 +243,9 @@ impl IndexStatus {
     /// The part of `db_bytes` the storage budget governs.
     #[must_use]
     pub fn index_bytes(&self) -> u64 {
-        self.db_bytes.saturating_sub(self.job_bytes)
+        self.db_bytes
+            .saturating_sub(self.job_bytes)
+            .saturating_sub(self.aux_bytes)
     }
 }
 
@@ -587,6 +591,7 @@ impl Store {
             passages: passages as u64,
             db_bytes: db_bytes(self.conn())?,
             job_bytes: job_bytes(self.conn())?,
+            aux_bytes: aux_bytes(self.conn())?,
             budget_bytes: budget,
             model_bytes: 0,
             reranker: crate::rerank::RerankerStatus::default(),
@@ -633,10 +638,43 @@ pub(crate) fn job_bytes(conn: &Connection) -> Result<u64, StoreError> {
     Ok(u64::try_from(sum).unwrap_or(0))
 }
 
-/// What the storage budget governs: the database minus job results. Job rows expire on their
-/// own and eviction cannot free them, so counting them would wipe the index for nothing.
+/// Bytes of rows eviction cannot free and that prune themselves: monitor state and events
+/// (capped at 20 MB of event text), the audit log (90 days) and API keys. Payload bytes plus a
+/// fixed 64 bytes per row, like the `jobs.result_bytes` ledger.
+pub(crate) fn aux_bytes(conn: &Connection) -> Result<u64, StoreError> {
+    let sum: i64 = conn.query_row(
+        "SELECT
+           (SELECT coalesce(sum(coalesce(length(state), 0) + 64), 0) FROM monitors)
+         + (SELECT coalesce(sum(length(CAST(summary AS BLOB)) + coalesce(length(CAST(diff AS BLOB)), 0) + 64), 0)
+              FROM monitor_events)
+         + (SELECT coalesce(sum(length(CAST(peer AS BLOB)) + length(CAST(method AS BLOB))
+              + length(CAST(route AS BLOB)) + coalesce(length(CAST(tool AS BLOB)), 0)
+              + coalesce(length(CAST(target_host AS BLOB)), 0) + coalesce(length(CAST(key_id AS BLOB)), 0)
+              + 64), 0) FROM audit_log)
+         + (SELECT coalesce(sum(length(CAST(name AS BLOB)) + length(key_hash)
+              + length(CAST(scopes AS BLOB)) + 64), 0) FROM api_keys)",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(u64::try_from(sum).unwrap_or(0))
+}
+
+/// What the storage budget governs: the database minus job results and the monitor, audit and
+/// key tables. Those rows expire on their own and eviction cannot free them, so counting them
+/// would wipe the index for nothing. Document vectors do count (they go with their document).
 pub(crate) fn index_bytes(conn: &Connection) -> Result<u64, StoreError> {
-    Ok(db_bytes(conn)?.saturating_sub(job_bytes(conn)?))
+    index_bytes_with(conn, fixed_bytes(conn)?)
+}
+
+/// Job, monitor, audit and key bytes: what [`index_bytes_with`] takes off the database. Eviction
+/// deletes only documents, so it can read this once instead of scanning those tables per delete.
+pub(crate) fn fixed_bytes(conn: &Connection) -> Result<u64, StoreError> {
+    Ok(job_bytes(conn)?.saturating_add(aux_bytes(conn)?))
+}
+
+/// [`index_bytes`] with the [`fixed_bytes`] already read.
+pub(crate) fn index_bytes_with(conn: &Connection, fixed: u64) -> Result<u64, StoreError> {
+    Ok(db_bytes(conn)?.saturating_sub(fixed))
 }
 
 /// Contentless FTS5 keeps deleted rows allocated until its segments are merged.
@@ -2521,5 +2559,25 @@ mod tests {
         assert_eq!(seen, ids);
         let none = ExportFilter::default();
         assert!(store.export_page(&none, 0, 10).unwrap().is_empty());
+    }
+    #[test]
+    fn index_bytes_with_matches_index_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("t.db")).unwrap();
+        store
+            .conn()
+            .execute(
+                "INSERT INTO api_keys (id, name, key_hash, scopes, created_at)
+                 VALUES ('k', 'laptop', x'0102', 'search', 1)",
+                [],
+            )
+            .unwrap();
+        let fixed = fixed_bytes(store.conn()).unwrap();
+        assert!(fixed >= 64, "the key row is counted");
+        assert_eq!(
+            index_bytes_with(store.conn(), fixed).unwrap(),
+            index_bytes(store.conn()).unwrap()
+        );
+        assert!(index_bytes(store.conn()).unwrap() < db_bytes(store.conn()).unwrap());
     }
 }
