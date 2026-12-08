@@ -32,7 +32,7 @@ use discover::{FoundBrowser, NOT_FOUND_MESSAGE, discover};
 use intercept::{Interceptor, PageState, truncate};
 use proxy::{EgressPolicy, EgressProxy};
 
-const LAUNCH_TIMEOUT: Duration = Duration::from_secs(10);
+const LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
 const PAGE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_HTML: usize = 5 * 1024 * 1024;
 const MAX_SCREENSHOT: usize = 5 * 1024 * 1024;
@@ -539,7 +539,7 @@ impl Inner {
             other => {
                 let _ = child.kill().await;
                 return Err(BrowserError::Launch(match other {
-                    Err(_) => "the browser did not start within 10 s".into(),
+                    Err(_) => "the browser did not start within 30 s".into(),
                     _ => {
                         "the browser exited during startup (is the profile open elsewhere?)".into()
                     }
