@@ -150,6 +150,7 @@ pub fn docx_to_markdown(pkg: &mut Package) -> Result<OfficeText, OfficeError> {
     }
     let mut text = d.sink.finish(title);
     text.truncated |= d.capped;
+    text.capped = d.capped;
     Ok(text)
 }
 

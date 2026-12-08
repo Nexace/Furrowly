@@ -67,6 +67,7 @@ pub fn xlsx_to_markdown(pkg: &mut Package) -> Result<OfficeText, OfficeError> {
     }
     let mut text = sink.finish(title);
     text.truncated |= capped;
+    text.capped = capped;
     Ok(text)
 }
 

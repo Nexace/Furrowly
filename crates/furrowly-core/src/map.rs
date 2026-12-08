@@ -218,6 +218,7 @@ impl Engine {
     async fn map_get(&self, url: &Url, accept: Accept) -> Result<RawPage, String> {
         let opts = FetchOptions {
             accept,
+            no_office: true,
             ..FetchOptions::default()
         };
         match self.fetcher.fetch_with(url, &opts).await {
@@ -384,7 +385,9 @@ impl Engine {
                     .filter_map(|l| canonicalize(l.as_str()).ok())
                     .collect(),
             }),
-            Ok(JobOutput::Pdf { .. }) => Err("unexpected PDF result".into()),
+            Ok(JobOutput::Pdf { .. } | JobOutput::Office { .. }) => {
+                Err("unexpected document result".into())
+            }
             Err(_) => Err("could not parse the page".into()),
         }
     }

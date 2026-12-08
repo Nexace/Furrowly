@@ -1,4 +1,4 @@
-//! Isolated worker for parsing untrusted HTML and PDF.
+//! Isolated worker for parsing untrusted HTML, PDF and Office files.
 //!
 //! [`WorkerPool`] runs extraction either in-process ([`Isolation::InProcess`]) or
 //! in one child process ([`Isolation::Process`], normally `furrowly __worker`,
@@ -24,12 +24,15 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use url::Url;
 
 use crate::extract::{Extracted, PageSignals, extract, page_signals};
+use crate::office::{OfficeKind, extract_office_kind};
 use crate::pdf::extract_pdf;
 
 /// Wall-clock limit for one HTML job.
 pub const HTML_TIMEOUT: Duration = Duration::from_secs(10);
 /// Wall-clock limit for one PDF job.
 pub const PDF_TIMEOUT: Duration = Duration::from_secs(30);
+/// Wall-clock limit for one Office job.
+pub const OFFICE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Jobs one child serves before it is replaced.
 pub const RECYCLE_AFTER_JOBS: u32 = 1_000;
 /// Default child memory limit.
@@ -55,6 +58,11 @@ pub enum Job {
         bytes: Vec<u8>,
         base: Url,
     },
+    /// A `.docx`, `.xlsx` or `.pptx` file; the package says which.
+    ExtractOffice {
+        bytes: Vec<u8>,
+        base: Url,
+    },
     /// Test hook (`panic`, `overflow`, `sleep:<secs>`, `alloc:<mb>`); refused
     /// unless the worker's environment has `FURROWLY_WORKER_TEST_HOOKS=1`.
     #[doc(hidden)]
@@ -74,6 +82,13 @@ pub enum JobOutput {
     },
     Pdf {
         extracted: Extracted,
+    },
+    Office {
+        extracted: Extracted,
+        /// Renamed: `kind` is the tag of this enum.
+        #[serde(rename = "office_kind")]
+        kind: OfficeKind,
+        notices: Vec<String>,
     },
 }
 
@@ -110,6 +125,7 @@ pub struct WorkerPool {
     isolation: Isolation,
     html_timeout: Duration,
     pdf_timeout: Duration,
+    office_timeout: Duration,
     recycle: u32,
     child: tokio::sync::Mutex<Option<Worker>>,
     /// Current child's pid, 0 when none.
@@ -132,6 +148,7 @@ struct Worker {
 enum Request {
     Html { base: Url },
     Pdf { base: Url },
+    Office { base: Url },
     Debug,
 }
 
@@ -167,6 +184,7 @@ impl WorkerPool {
             isolation,
             html_timeout: HTML_TIMEOUT,
             pdf_timeout: PDF_TIMEOUT,
+            office_timeout: OFFICE_TIMEOUT,
             recycle: RECYCLE_AFTER_JOBS,
             child: tokio::sync::Mutex::new(None),
             pid: AtomicU32::new(0),
@@ -178,10 +196,11 @@ impl WorkerPool {
         matches!(self.isolation, Isolation::Process { .. })
     }
 
-    /// Per-job wall-clock limits (HTML and debug jobs use `html`).
+    /// Per-job wall-clock limits (HTML and debug jobs use `html`; Office jobs use `pdf`).
     pub fn with_timeouts(mut self, html: Duration, pdf: Duration) -> Self {
         self.html_timeout = html;
         self.pdf_timeout = pdf;
+        self.office_timeout = pdf;
         self
     }
 
@@ -203,6 +222,7 @@ impl WorkerPool {
     pub async fn run(&self, job: Job) -> Result<JobOutput, WorkerError> {
         let limit = match job {
             Job::ExtractPdf { .. } => self.pdf_timeout,
+            Job::ExtractOffice { .. } => self.office_timeout,
             _ => self.html_timeout,
         };
         match &self.isolation {
@@ -276,6 +296,7 @@ fn encode(job: Job) -> Result<(Vec<u8>, Vec<u8>), WorkerError> {
     let (request, payload) = match job {
         Job::ExtractHtml { html, base } => (Request::Html { base }, html.into_bytes()),
         Job::ExtractPdf { bytes, base } => (Request::Pdf { base }, bytes),
+        Job::ExtractOffice { bytes, base } => (Request::Office { base }, bytes),
         Job::Debug(command) => (Request::Debug, command.into_bytes()),
     };
     if payload.len() > proto::MAX_FRAME {
@@ -408,6 +429,13 @@ fn execute(job: Job, hooks: bool) -> Result<JobOutput, String> {
         Job::ExtractPdf { bytes, base } => extract_pdf(&bytes, &base)
             .map(|extracted| JobOutput::Pdf { extracted })
             .map_err(|e| e.to_string()),
+        Job::ExtractOffice { bytes, base } => extract_office_kind(&bytes, &base)
+            .map(|(extracted, notices, kind)| JobOutput::Office {
+                extracted,
+                kind,
+                notices,
+            })
+            .map_err(|e| e.to_string()),
         Job::Debug(_) if !hooks => Err("debug jobs disabled".into()),
         Job::Debug(command) => debug_hook(&command),
     }
@@ -490,6 +518,24 @@ fn decode(header: &[u8], payload: Vec<u8>) -> Result<Job, String> {
             bytes: payload,
             base,
         },
+        Request::Office { base } => Job::ExtractOffice {
+            bytes: payload,
+            base,
+        },
         Request::Debug => Job::Debug(String::from_utf8_lossy(&payload).into_owned()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn office_jobs_follow_the_document_timeout() {
+        let pool = WorkerPool::new(Isolation::InProcess);
+        assert_eq!(pool.office_timeout, OFFICE_TIMEOUT);
+        let pool = pool.with_timeouts(Duration::from_secs(1), Duration::from_secs(2));
+        assert_eq!(pool.office_timeout, pool.pdf_timeout);
+        assert_eq!(pool.office_timeout, Duration::from_secs(2));
+    }
 }

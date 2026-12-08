@@ -359,6 +359,56 @@ async fn pdf_url_indexed_via_worker() {
     assert!(markdown.contains("Crawled portable document"), "{markdown}");
 }
 
+/// A one-paragraph .docx (stored zip).
+fn docx(text: &str) -> Vec<u8> {
+    use std::io::Write;
+    let mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+    let types = format!(
+        r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="{mime}.main+xml"/></Types>"#
+    );
+    let body = format!(
+        r#"<w:document xmlns:w="urn:w"><w:body><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>"#
+    );
+    let opts =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, data) in [("[Content_Types].xml", types), ("word/document.xml", body)] {
+        w.start_file(name, opts).unwrap();
+        w.write_all(data.as_bytes()).unwrap();
+    }
+    w.finish().unwrap().into_inner()
+}
+
+#[tokio::test]
+async fn docx_url_indexed_via_worker_and_refused_without_isolation() {
+    let mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+    let site = MockServer::start().await;
+    serve(
+        &site,
+        "/memo.docx",
+        ResponseTemplate::new(200).set_body_raw(docx("Crawled office memo"), mime),
+    )
+    .await;
+    let url = format!("{}/memo.docx", site.uri());
+
+    let mut h = Harness::new();
+    h.allow_in_process_pdf = true;
+    h.enqueue(&url);
+    let report = h.foreground().await;
+    assert_eq!(report.indexed, 1, "{report:?}");
+    let doc = h.doc(&url).unwrap();
+    assert_eq!(doc.content_kind, ContentKind::Docx);
+    let markdown = h.store(|s| s.markdown(doc.id).unwrap());
+    assert!(markdown.contains("Crawled office memo"), "{markdown}");
+
+    // An in-process pool never parses Office files unless the test says so.
+    let h = Harness::new();
+    h.enqueue(&url);
+    let report = h.foreground().await;
+    assert_eq!(report.indexed, 0, "{report:?}");
+    assert!(h.doc(&url).is_none());
+}
+
 #[tokio::test]
 async fn malformed_pdf_marks_failed_and_continues() {
     let mut h = Harness::new();
