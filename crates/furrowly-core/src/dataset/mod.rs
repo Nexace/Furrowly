@@ -14,6 +14,7 @@ use crate::structured::jschema::{ExtractSchema, FieldType};
 use crate::structured::mapping::{MAX_SELECTOR_BYTES, MAX_SELECTORS};
 
 pub mod export;
+pub mod listpage;
 pub mod rows;
 
 pub use rows::{CellSource, Dataset, PageRows, Row, RowCandidate, assemble, normalize_key};
