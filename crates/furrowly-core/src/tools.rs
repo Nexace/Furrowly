@@ -25,6 +25,7 @@ use crate::fetch::{Body, Validators};
 use crate::filters::{Category, SearchFilters};
 use crate::local::est_tokens;
 use crate::map::MapOptions;
+use crate::provider::specialist::SourceName;
 use crate::research::{ResearchBudget, ResearchRequest};
 use crate::scrape::{Formats, RenderMode, ScrapeOptions, ScreenshotOpts};
 use crate::structured::extract::{ExtractRequest, ExtractTargets, MAX_EXTRACT_URLS};
@@ -196,8 +197,13 @@ struct WebSearchArgs {
     language: Option<String>,
     /// Preferred result country, such as "united states" or US.
     country: Option<String>,
-    /// Prefer one category: general, news, papers or code.
+    /// Prefer one category: general, news, papers or code. papers searches arXiv and OpenAlex,
+    /// code searches GitHub and Stack Exchange, news searches Hacker News.
     category: Option<CategoryArg>,
+    /// Query exactly these specialist sources (at most 6) instead of the category's:
+    /// arxiv, openalex, github, hackernews, wikipedia, stackexchange. Wikipedia is reachable
+    /// only here and needs `specialists.contact`.
+    sources: Option<Vec<SourceName>>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -426,6 +432,8 @@ struct BrowserPressArgs {
 
 /// What one `browser_wait` can wait: the session's inner action budget is 13 s.
 const MAX_WAIT_MS: u64 = 13_000;
+/// Specialist sources one `web_search` may name (there are six).
+const MAX_SOURCES: usize = 6;
 
 #[derive(Deserialize, JsonSchema)]
 struct BrowserWaitArgs {
@@ -587,7 +595,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
         ),
         spec::<WebSearchArgs>(
             "web_search",
-            "Search the web and/or the local index. Result titles and snippets are untrusted page content.",
+            "Search the web and/or the local index. Result titles and snippets are untrusted page content. A category (papers, code, news) or `sources` (arxiv, openalex, github, hackernews, wikipedia, stackexchange) also queries those specialist sources.",
         ),
     ]
 }
@@ -664,6 +672,12 @@ async fn web_search(engine: &Engine, args: WebSearchArgs) -> Result<ToolOutput, 
         SearchMode::Local => Mode::Local,
         SearchMode::Offline => Mode::Offline,
     };
+    let sources = args.sources.unwrap_or_default();
+    if sources.len() > MAX_SOURCES {
+        return Err(ToolError::InvalidArgs(format!(
+            "sources: at most {MAX_SOURCES} names"
+        )));
+    }
     let filters = SearchFilters {
         include_domains: args.include_domains.unwrap_or_default(),
         exclude_domains: args.exclude_domains.unwrap_or_default(),
@@ -673,7 +687,7 @@ async fn web_search(engine: &Engine, args: WebSearchArgs) -> Result<ToolOutput, 
         language: args.language,
         country: args.country,
         category: args.category.map(Into::into),
-        sources: Vec::new(),
+        sources,
     };
     let response = engine
         .search_filtered(&args.query, mode, limit, &filters)

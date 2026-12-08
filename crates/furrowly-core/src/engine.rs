@@ -3,10 +3,11 @@
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use chrono::DateTime;
+use futures_util::future::join_all;
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 
@@ -37,6 +38,7 @@ use crate::models::{ModelState, model_state, models_dir};
 use crate::pack::PackError;
 use crate::poller::FeedKind;
 use crate::prefs::{Prefs, RuleAction, Topic, apply_ranking_boosted};
+use crate::provider::specialist::{self, SourceName, Specialist, for_category, interleave};
 use crate::provider::{Provider, ProviderChain, ProviderError};
 use crate::rerank::proto::MAX_DOCS;
 use crate::rerank::{Reranker, RerankerSpec, RerankerState, RerankerStatus};
@@ -391,6 +393,10 @@ pub struct Engine {
     /// The fetcher may reach private addresses (tests), so imports keep them too.
     pub(crate) allow_private: bool,
     secrets_file: PathBuf,
+    /// Built once, from the immutable config, the first time a search selects a specialist
+    /// (after `with_secrets_file`, so the keys come from the right file); see
+    /// [`Engine::specialists`].
+    specialists: OnceLock<Vec<Specialist>>,
     pub(crate) docs_endpoints: DocsEndpoints,
     browser: BrowserManager,
     /// Present iff `rerank.enabled` and the model is installed; see [`Engine::reranker`].
@@ -520,6 +526,7 @@ impl Engine {
             allow_in_process_pdf,
             allow_private,
             secrets_file: secrets_path(&crate::config::config_dir()),
+            specialists: OnceLock::new(),
             docs_endpoints: DocsEndpoints::default(),
             reranker: Mutex::new(reranker),
         })
@@ -540,6 +547,40 @@ impl Engine {
             slot.reranker = Some(Arc::new(Reranker::new(spec).with_env(env)));
         }
         self
+    }
+
+    /// The specialist sources `[specialists]` leaves on, one rate gate each for the engine's
+    /// life. Keys that cannot be read leave GitHub and OpenAlex keyless.
+    fn specialists(&self) -> &[Specialist] {
+        self.specialists.get_or_init(|| {
+            let secrets = load_secrets(&self.secrets_file).unwrap_or_default();
+            specialist::build(
+                &self.config.specialists,
+                secrets.github_token,
+                secrets.openalex_api_key,
+            )
+        })
+    }
+
+    /// The specialists this search asks: `f.sources` if given, else the category's. A source
+    /// switched off in `[specialists]` is skipped and named in the second list.
+    fn select_specialists(&self, f: &SearchFilters) -> (Vec<&Specialist>, Vec<String>) {
+        let wanted: &[SourceName] = if f.sources.is_empty() {
+            f.category.map(for_category).unwrap_or(&[])
+        } else {
+            &f.sources
+        };
+        if wanted.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let (mut selected, mut disabled) = (Vec::new(), Vec::new());
+        for name in wanted {
+            match self.specialists().iter().find(|s| s.name() == *name) {
+                Some(found) => selected.push(found),
+                None => disabled.push(format!("{}: disabled in [specialists]", name.as_str())),
+            }
+        }
+        (selected, disabled)
     }
 
     /// The reranker when reranking is on and the model is installed. A model installed after
@@ -624,8 +665,14 @@ impl Engine {
         let personalize = self.config.ranking.personalize;
         let prefs = Arc::new(self.prefs().await?);
         let chain = self.live_chain();
-        // No provider: the live half has nothing to ask, so Live answers from the index.
-        let no_provider = !matches!(mode, Mode::Local | Mode::Offline) && chain.is_empty();
+        let live_mode = !matches!(mode, Mode::Local | Mode::Offline);
+        let (specialists, disabled) = if live_mode {
+            self.select_specialists(&f)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        // Nothing to ask live (no provider, no specialist selected): Live answers from the index.
+        let no_provider = live_mode && chain.is_empty() && specialists.is_empty();
         let local = async {
             if mode == Mode::Live && !no_provider {
                 return Ok::<_, EngineError>((Vec::new(), None));
@@ -656,16 +703,19 @@ impl Engine {
             Ok((pool.into_iter().map(|c| c.hit).collect(), notice))
         };
         let live = async {
-            if matches!(mode, Mode::Local | Mode::Offline) || no_provider {
+            if !live_mode || no_provider {
                 return None;
             }
-            Some(chain.search_with(query, wide, &f).await)
+            // The provider chain and the specialists run side by side.
+            let asked = join_all(specialists.iter().map(|s| s.search_with(query, wide, &f)));
+            Some(tokio::join!(chain.search_with(query, wide, &f), asked))
         };
         let (local, live) = tokio::join!(local, live);
         let mut notices = Vec::new();
         if no_provider {
             notices.push(NO_PROVIDER_NOTICE.to_owned());
         }
+        notices.extend(disabled);
         let local = match local {
             Ok((hits, notice)) => {
                 notices.extend(notice);
@@ -678,11 +728,36 @@ impl Engine {
         };
         let mut offline = false;
         let (web, provider) = match live {
-            Some(chain) => {
+            Some((chain, asked)) => {
                 notices.extend(chain.errors.iter().map(|(name, err)| {
                     format!("{}: {}", display_name(name), err.public_message())
                 }));
-                offline = chain.provider.is_none()
+                let mut provider = chain.provider;
+                if let Some(name) = provider {
+                    notices.extend(chain.unapplied.iter().map(|k| filters::notice(name, *k)));
+                    notices.extend(chain.notes);
+                }
+                let mut lists = vec![chain.results];
+                let mut answered = false;
+                for (source, found) in specialists.iter().zip(asked) {
+                    let name = source.name().as_str();
+                    match found {
+                        Ok(found) => {
+                            if !found.results.is_empty() {
+                                answered = true;
+                                provider.get_or_insert(name);
+                                notices.extend(
+                                    found.unapplied.iter().map(|k| filters::notice(name, *k)),
+                                );
+                            }
+                            notices.extend(found.notes);
+                            lists.push(found.results);
+                        }
+                        Err(err) => notices.push(format!("{name}: {}", err.public_message())),
+                    }
+                }
+                offline = !answered
+                    && chain.provider.is_none()
                     && !chain.errors.is_empty()
                     && chain
                         .errors
@@ -691,14 +766,15 @@ impl Engine {
                 if offline {
                     notices.push(OFFLINE_NOTICE.to_owned());
                 }
-                if let Some(name) = chain.provider {
-                    notices.extend(chain.unapplied.iter().map(|k| filters::notice(name, *k)));
-                    notices.extend(chain.notes);
-                }
                 let today = DateTime::from_timestamp(now, 0)
                     .unwrap_or_default()
                     .date_naive();
-                (post_filter_web(chain.results, &f, today), chain.provider)
+                let live = if specialists.is_empty() {
+                    lists.swap_remove(0)
+                } else {
+                    interleave(lists, wide)
+                };
+                (post_filter_web(live, &f, today), provider)
             }
             None => (Vec::new(), None),
         };
@@ -708,6 +784,9 @@ impl Engine {
         {
             notices.push(format!("discovery: {}", err.public_message()));
         }
+        // shortcut: `rrf_merge` labels every live result with one provider name (the chain's,
+        // else the first specialist that answered); add a per-result source to `WebResult`
+        // when users need attribution.
         let merged = rrf_merge(&local, &web, provider, wide);
         let country_tld = f.country.as_deref().map(|cc| match cc {
             "GB" => "uk".to_owned(),
