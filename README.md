@@ -41,10 +41,13 @@ api_key = "your-key"   # optional
 ```
 
 - A free key is available by emailing contact@marginalia-search.com.
-- Without `api_key`, Furrowly uses Marginalia's shared `public` key, which is heavily rate
-  limited and often returns errors; the chain then moves on to the next provider.
-- Keys are provided under CC-BY-NC-SA 4.0: non-commercial use only. A paid commercial key
-  exists; see the Marginalia API page.
+- Without `api_key`, Furrowly uses Marginalia's shared `public` key. Marginalia describes it as
+  a key for experiments, every Furrowly user shares its quota, and it is heavily rate limited;
+  when a search fails the chain moves on to the next provider.
+- Keys are provided under CC-BY-NC-SA 4.0: non-commercial use only, with attribution to
+  Marginalia and share-alike. Furrowly stores search results in your local index, so do not
+  redistribute an index or pack built from Marginalia results except on the same terms. A paid
+  commercial key exists; see the Marginalia API page.
 - Marginalia cannot apply Furrowly's search filters (domain, date, language, country,
   category); they are reported as unapplied.
 
