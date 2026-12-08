@@ -3,6 +3,7 @@
 pub mod dataset;
 pub mod gate;
 pub mod live;
+pub mod livescore;
 pub mod metrics;
 pub mod report;
 pub mod systems;
