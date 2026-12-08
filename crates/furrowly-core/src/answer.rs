@@ -25,6 +25,9 @@ use crate::urlnorm::Url;
 
 /// The notice when `include_answer` is asked for without an LLM; nothing is sent.
 pub const NO_LLM_NOTICE: &str = "include_answer needs llm.base_url; returning sources only";
+/// The fixed first line of an answer shown to a person or an agent.
+pub const ANSWER_HEADER: &str =
+    "LLM-generated answer from untrusted web sources; check the cited results.";
 /// The one answer accepted without a citation.
 pub const NO_ANSWER: &str = "The sources do not answer this question.";
 

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use chrono::NaiveDate;
 use clap::ValueEnum;
+use furrowly_core::answer::{ANSWER_HEADER, Answer, AnswerDepth};
 use furrowly_core::browser::WaitFor;
 use furrowly_core::engine::{Engine, Mode, SearchResponse};
 use furrowly_core::filters::{Category, SearchFilters};
@@ -58,6 +59,21 @@ impl From<CategoryArg> for Category {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum AnswerArg {
+    Basic,
+    Advanced,
+}
+
+impl From<AnswerArg> for AnswerDepth {
+    fn from(value: AnswerArg) -> Self {
+        match value {
+            AnswerArg::Basic => AnswerDepth::Basic,
+            AnswerArg::Advanced => AnswerDepth::Advanced,
+        }
+    }
+}
+
 /// The filter flags of `search`, built in `main` and validated by the core.
 pub struct SearchOptions {
     pub sites: Vec<String>,
@@ -68,6 +84,7 @@ pub struct SearchOptions {
     pub lang: Option<String>,
     pub country: Option<String>,
     pub category: Option<Category>,
+    pub answer: Option<AnswerDepth>,
 }
 
 pub async fn search(
@@ -101,11 +118,22 @@ pub async fn search(
     let filters = filters
         .normalized()
         .map_err(|error| UsageError(error.to_string()))?;
-    let response = engine.search_filtered(query, mode, limit, &filters).await?;
+    let mut response = engine.search_filtered(query, mode, limit, &filters).await?;
+    // Nothing reaches the LLM unless `--answer` was given. A local run may index Advanced fetches.
+    let mut answer = None;
+    if let Some(depth) = options.answer {
+        let (found, notices) = engine.answer(query, &response.results, depth, true).await?;
+        response.notices.extend(notices);
+        answer = found;
+    }
     if json {
-        println!("{}", serde_json::to_string_pretty(&response)?);
+        let mut value = serde_json::to_value(&response)?;
+        if let (Some(answer), Some(map)) = (&answer, value.as_object_mut()) {
+            map.insert("answer".to_owned(), serde_json::to_value(answer)?);
+        }
+        println!("{}", serde_json::to_string_pretty(&value)?);
     } else {
-        print_search(&response);
+        print_search(&response, answer.as_ref());
     }
     Ok(())
 }
@@ -385,9 +413,14 @@ fn schema_arg(path: &Path) -> Result<Value> {
     Ok(value)
 }
 
-fn print_search(response: &SearchResponse) {
+fn print_search(response: &SearchResponse, answer: Option<&Answer>) {
     for notice in &response.notices {
         eprintln!("notice: {}", clean(notice));
+    }
+    if let Some(answer) = answer {
+        println!("{ANSWER_HEADER}");
+        println!("{}", clean(&answer.text));
+        println!();
     }
     if response.results.is_empty() {
         println!("No results");

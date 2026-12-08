@@ -71,6 +71,16 @@ enum Command {
         /// Result category.
         #[arg(long, value_enum, value_name = "CATEGORY")]
         category: Option<web_cmd::CategoryArg>,
+        /// Add an LLM-written answer from the results (needs llm.base_url): basic or advanced.
+        #[arg(
+            long,
+            value_enum,
+            value_name = "DEPTH",
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "basic"
+        )]
+        answer: Option<web_cmd::AnswerArg>,
         /// Print the response as JSON.
         #[arg(long)]
         json: bool,
@@ -501,6 +511,7 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
             lang,
             country,
             category,
+            answer,
             json,
         } => {
             web_cmd::search(
@@ -518,6 +529,7 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
                     lang,
                     country,
                     category: category.map(Into::into),
+                    answer: answer.map(Into::into),
                 },
             )
             .await?

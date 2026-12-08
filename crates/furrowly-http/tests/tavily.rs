@@ -62,6 +62,11 @@ fn zebra() -> String {
 }
 
 async fn env() -> Env {
+    env_with(None).await
+}
+
+/// The env with `llm.base_url` pointing at `llm`, when given.
+async fn env_with(llm: Option<&MockServer>) -> Env {
     let site = MockServer::start().await;
     for (p, body) in [
         ("/a", ALPHA.to_owned()),
@@ -102,13 +107,19 @@ async fn env() -> Env {
         .await;
 
     let dir = TempDir::new().unwrap();
-    let config = Config {
+    let mut config = Config {
         data_dir: dir.path().to_path_buf(),
         providers: vec![ProviderConfig::Searxng {
             base_url: live.uri(),
         }],
         ..Config::default()
     };
+    if let Some(llm) = llm {
+        config.llm.base_url = Some(format!("{}/v1", llm.uri()).parse().unwrap());
+        config.llm.model = Some("test-model".into());
+        config.llm.timeout_secs = 5;
+    }
+    let secrets = dir.path().join("credentials.toml");
     let addr: SocketAddr = *site.address();
     let engine = Arc::new(
         Engine::open_with_options(
@@ -127,7 +138,8 @@ async fn env() -> Env {
             },
         )
         .await
-        .unwrap(),
+        .unwrap()
+        .with_secrets_file(secrets),
     );
     let state = ApiState {
         engine: engine.clone(),
@@ -405,4 +417,108 @@ async fn validation_errors_use_422_detail_list() {
     let v = body_json(resp).await;
     assert_eq!(v["detail"][0]["loc"], json!(["body", "language"]));
     assert!(v["detail"][0]["msg"].as_str().unwrap().contains("language"));
+}
+
+fn llm_reply(answer: &str) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(json!({"choices": [{"message":
+        {"content": json!({"answer": answer}).to_string()}}]}))
+}
+
+#[tokio::test]
+async fn tavily_include_answer_with_mock_llm() {
+    let llm = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(llm_reply(
+            "Rust uses ownership [S1] and borrowing [S2]. ![x](https://evil.example/p.png?q=1) \
+             See [more](https://evil.example/l) [S9]",
+        ))
+        .expect(2)
+        .mount(&llm)
+        .await;
+    let e = env_with(Some(&llm)).await;
+    for include in [json!(true), json!("advanced")] {
+        let (status, resp) = call(
+            &e.app,
+            "/search",
+            json!({"query": "rust", "include_answer": include}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(resp.headers()["x-furrowly-content"], "untrusted");
+        assert!(resp.headers().get("x-furrowly-ignored").is_none());
+        let v = body_json(resp).await;
+        let answer = v["answer"].as_str().unwrap();
+        assert!(answer.contains("[1]") && answer.contains("[2]"), "{answer}");
+        // Injected image and link markup, a foreign URL and an unknown citation are gone.
+        for bad in ["evil", "![", "](", "[S", "[9]"] {
+            assert!(!answer.contains(bad), "{bad} in {answer}");
+        }
+        assert_eq!(v["results"].as_array().unwrap().len(), 3);
+    }
+}
+
+#[tokio::test]
+async fn tavily_include_answer_without_llm_unchanged() {
+    let e = env().await;
+    let (status, resp) = call(
+        &e.app,
+        "/search",
+        json!({"query": "rust", "include_answer": "basic"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(resp.headers()["x-furrowly-content"], "untrusted");
+    assert!(
+        resp.headers()["x-furrowly-ignored"]
+            .to_str()
+            .unwrap()
+            .contains("include_answer")
+    );
+    let v = body_json(resp).await;
+    assert!(v.get("answer").is_none());
+    assert_eq!(v["results"].as_array().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn no_llm_call_without_config() {
+    // No `llm.base_url`: an answer request is a notice, and a mock LLM is never reached.
+    let llm = MockServer::start().await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&llm)
+        .await;
+    let e = env().await;
+    let (_, resp) = call(
+        &e.app,
+        "/search",
+        json!({"query": "rust", "include_answer": "advanced"}),
+    )
+    .await;
+    let notices = resp.headers()["x-furrowly-notices"].to_str().unwrap();
+    assert!(
+        notices.contains("include_answer needs llm.base_url"),
+        "{notices}"
+    );
+    assert!(body_json(resp).await.get("answer").is_none());
+}
+
+#[tokio::test]
+async fn answer_only_attempted_when_asked() {
+    let llm = MockServer::start().await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(llm_reply("x [S1]"))
+        .expect(0)
+        .mount(&llm)
+        .await;
+    let e = env_with(Some(&llm)).await;
+    for body in [
+        json!({"query": "rust"}),
+        json!({"query": "rust", "include_answer": false}),
+        json!({"query": "rust", "include_answer": null}),
+    ] {
+        let v = ok(&e, "/search", body).await;
+        assert!(v.get("answer").is_none());
+    }
 }
