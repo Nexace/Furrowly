@@ -50,15 +50,10 @@ pub struct RerankerSpec {
 }
 
 impl RerankerSpec {
-    /// The worker is `furrowly-rerank` beside this executable; `FURROWLY_RERANK_BIN` is a
-    /// development and test override that replaces that path. The model must be installed.
+    /// The worker is [`worker_exe`]. The model must be installed.
     pub fn from_config(cfg: &Config) -> Result<RerankerSpec, RerankError> {
-        let exe = match std::env::var_os("FURROWLY_RERANK_BIN") {
-            Some(path) if !path.is_empty() => PathBuf::from(path),
-            _ => std::env::current_exe()
-                .map_err(|_| RerankError::WorkerMissing(PathBuf::from("furrowly-rerank")))?
-                .with_file_name(format!("furrowly-rerank{}", std::env::consts::EXE_SUFFIX)),
-        };
+        let exe = worker_exe()
+            .ok_or_else(|| RerankError::WorkerMissing(PathBuf::from("furrowly-rerank")))?;
         let ModelState::Installed { dir, .. } = model_state(&models_dir(cfg), &cfg.rerank.model)
         else {
             return Err(RerankError::NotInstalled(cfg.rerank.model.clone()));
@@ -71,6 +66,21 @@ impl RerankerSpec {
             max_seq_len: cfg.rerank.max_seq_len,
         })
     }
+}
+
+/// Where the `furrowly-rerank` worker is expected: beside this executable. Debug builds
+/// honour `FURROWLY_RERANK_BIN` as a development override; release builds ignore it, so an
+/// environment variable can never swap the program that scores search results.
+pub fn worker_exe() -> Option<PathBuf> {
+    #[cfg(debug_assertions)]
+    if let Some(path) = std::env::var_os("FURROWLY_RERANK_BIN").filter(|p| !p.is_empty()) {
+        return Some(PathBuf::from(path));
+    }
+    Some(
+        std::env::current_exe()
+            .ok()?
+            .with_file_name(format!("furrowly-rerank{}", std::env::consts::EXE_SUFFIX)),
+    )
 }
 
 /// What `index_status` reports about the reranker.
@@ -309,6 +319,19 @@ fn scores_for(reply: RerankResponse, docs: usize) -> Option<Vec<f32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_is_beside_this_executable() {
+        // Debug builds may be overridden by FURROWLY_RERANK_BIN; nothing in these tests sets it.
+        if std::env::var_os("FURROWLY_RERANK_BIN").is_none() {
+            let exe = worker_exe().unwrap();
+            assert_eq!(
+                exe.file_name().unwrap().to_string_lossy(),
+                format!("furrowly-rerank{}", std::env::consts::EXE_SUFFIX)
+            );
+            assert_eq!(exe.parent(), std::env::current_exe().unwrap().parent());
+        }
+    }
 
     #[test]
     fn failures_disable_only_within_window() {

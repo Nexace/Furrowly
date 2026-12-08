@@ -298,8 +298,7 @@ impl Default for LlmConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 /// Opt-in local reranking. The worker is `furrowly-rerank` beside the `furrowly` executable;
-/// the `FURROWLY_RERANK_BIN` environment variable is a development and test override that
-/// replaces that path.
+/// in debug builds only, the `FURROWLY_RERANK_BIN` environment variable overrides that path.
 pub struct RerankConfig {
     pub enabled: bool,
     pub model: String,
