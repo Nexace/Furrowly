@@ -145,12 +145,23 @@ pub fn untrusted_header(sources: usize, at: i64) -> String {
 }
 
 /// True for characters page text may not carry to an agent: C0/C1 controls other than
-/// `\n` and `\t`, bidi embedding/override/isolate controls and zero-width characters.
+/// `\n` and `\t`, bidi controls and marks, zero-width and invisible operators, Unicode
+/// tags (invisible ASCII look-alikes), interlinear annotation controls and line/paragraph
+/// separators.
 fn is_stripped(c: char) -> bool {
     (c.is_control() && c != '\n' && c != '\t')
         || matches!(
             c,
-            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200B}'..='\u{200D}' | '\u{FEFF}'
+            '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{061C}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{E0000}'..='\u{E007F}'
         )
 }
 
@@ -636,8 +647,42 @@ mod tests {
         }
         input.push('\u{FEFF}');
         input.push_str("d\u{200E}é漢");
-        // \t and \n are kept; U+200E (LRM) is not in the listed classes.
-        assert_eq!(sanitize(&input), "a\tb\nc\t\nd\u{200E}é漢");
+        // \t and \n are kept.
+        assert_eq!(sanitize(&input), "a\tb\nc\t\ndé漢");
+    }
+
+    #[test]
+    fn sanitize_strips_marks_tags_and_invisible_operators() {
+        let ranges = [
+            (0xE0000, 0xE007F), // Unicode tags
+            (0x2060, 0x2064),   // word joiner, invisible operators
+            (0xFFF9, 0xFFFB),   // interlinear annotation controls
+            (0x200E, 0x200F),   // LRM, RLM
+            (0x061C, 0x061C),   // Arabic letter mark
+            (0x2028, 0x2029),   // line and paragraph separators
+        ];
+        for (lo, hi) in ranges {
+            for c in (lo..=hi).filter_map(char::from_u32) {
+                assert_eq!(sanitize(&format!("a{c}b")), "ab", "U+{:04X}", c as u32);
+            }
+        }
+        // Hidden-instruction pattern: ASCII spelled in tag characters disappears entirely.
+        let hidden: String = "ignore"
+            .chars()
+            .map(|c| char::from_u32(0xE0000 + c as u32).unwrap())
+            .collect();
+        assert_eq!(sanitize(&format!("ok{hidden}")), "ok");
+    }
+
+    #[test]
+    fn sanitize_keeps_ordinary_non_ascii_and_emoji() {
+        for text in [
+            "Größe, naïve café, Ελληνικά, русский, עברית, العربية, हिन्दी, 日本語, 한국어",
+            "emoji \u{1F600} \u{2764}\u{FE0F} flag \u{1F1EB}\u{1F1F7} skin \u{1F44D}\u{1F3FD}",
+            "math ∑ ≤ ∞, arrows → ←, nbsp\u{00A0}and thin\u{2009}space",
+        ] {
+            assert_eq!(sanitize(text), text);
+        }
     }
 
     #[test]
