@@ -55,11 +55,14 @@ impl Default for ResearchBudget {
 }
 
 impl ResearchBudget {
+    /// Upper bound of `max_seconds`; transports must allow a research call longer than this.
+    pub const MAX_SECONDS: u64 = 120;
+
     pub fn clamped(self) -> Self {
         Self {
             max_fetches: self.max_fetches.clamp(1, 25),
             max_tokens: self.max_tokens.clamp(500, 16_000),
-            max_seconds: self.max_seconds.clamp(5, 120),
+            max_seconds: self.max_seconds.clamp(5, Self::MAX_SECONDS),
         }
     }
 }
