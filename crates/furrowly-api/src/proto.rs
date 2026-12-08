@@ -407,6 +407,7 @@ pub enum ProviderDto {
     Searxng { base_url: String },
     Brave { key_set: bool },
     Tavily { key_set: bool },
+    Marginalia { key_set: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -421,6 +422,10 @@ pub enum ProviderPatch {
         api_key: Option<String>,
     },
     Tavily {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        api_key: Option<String>,
+    },
+    Marginalia {
         #[serde(skip_serializing_if = "Option::is_none")]
         api_key: Option<String>,
     },

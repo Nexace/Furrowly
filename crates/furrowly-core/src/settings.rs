@@ -29,9 +29,19 @@ pub struct SettingsPatch {
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ProviderPatch {
     DuckDuckGo,
-    Searxng { base_url: String },
-    Brave { api_key: Option<String> },
-    Tavily { api_key: Option<String> },
+    Searxng {
+        base_url: String,
+    },
+    Brave {
+        api_key: Option<String>,
+    },
+    Tavily {
+        api_key: Option<String>,
+    },
+    /// `None` keeps the stored key, or the shared public key when none is stored.
+    Marginalia {
+        api_key: Option<String>,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -136,6 +146,19 @@ impl Config {
                                 .ok_or(SettingsError::MissingKey("tavily"))?,
                         },
                     },
+                    ProviderPatch::Marginalia { api_key } => {
+                        let stored = self.providers.iter().find_map(|provider| match provider {
+                            ProviderConfig::Marginalia { api_key, base_url } => {
+                                Some((api_key.clone(), base_url.clone()))
+                            }
+                            _ => None,
+                        });
+                        let (old_key, base_url) = stored.unwrap_or_default();
+                        ProviderConfig::Marginalia {
+                            api_key: api_key.clone().or(old_key),
+                            base_url,
+                        }
+                    }
                 });
             }
             stored.sort_by_key(provider_rank);
@@ -218,7 +241,8 @@ fn provider_rank(provider: &ProviderConfig) -> u8 {
         ProviderConfig::Searxng { .. } => 0,
         ProviderConfig::Brave { .. } => 1,
         ProviderConfig::Tavily { .. } => 2,
-        ProviderConfig::DuckDuckGo => 3,
+        ProviderConfig::Marginalia { .. } => 3,
+        ProviderConfig::DuckDuckGo => 4,
     }
 }
 
@@ -240,6 +264,15 @@ fn provider_value(provider: &ProviderConfig) -> toml::Value {
         ProviderConfig::Tavily { api_key } => {
             let _ = table.insert("type".to_owned(), text("tavily"));
             let _ = table.insert("api_key".to_owned(), text(api_key));
+        }
+        ProviderConfig::Marginalia { api_key, base_url } => {
+            let _ = table.insert("type".to_owned(), text("marginalia"));
+            if let Some(api_key) = api_key {
+                let _ = table.insert("api_key".to_owned(), text(api_key));
+            }
+            if let Some(base_url) = base_url {
+                let _ = table.insert("base_url".to_owned(), text(base_url));
+            }
         }
     }
     toml::Value::Table(table)
@@ -310,6 +343,30 @@ mod tests {
         assert!(c.record_history);
         assert!(!c.browsing_integration);
         assert!(c.http_enabled);
+    }
+
+    #[test]
+    fn marginalia_patch_keeps_stored_key_and_base_url() {
+        let config = Config {
+            providers: vec![ProviderConfig::Marginalia {
+                api_key: Some("m".into()),
+                base_url: Some("http://localhost:9".into()),
+            }],
+            ..Config::default()
+        };
+        let patch = SettingsPatch {
+            providers: Some(vec![ProviderPatch::Marginalia { api_key: None }]),
+            ..SettingsPatch::default()
+        };
+        assert_eq!(config.apply(&patch).unwrap().providers, config.providers);
+        let fresh = Config::default().apply(&patch).unwrap();
+        assert_eq!(
+            fresh.providers,
+            vec![ProviderConfig::Marginalia {
+                api_key: None,
+                base_url: None
+            }]
+        );
     }
 
     #[test]

@@ -93,6 +93,7 @@ fn provider_name(provider: &str) -> String {
         "searxng" => "SearXNG".to_owned(),
         "brave" => "Brave".to_owned(),
         "tavily" => "Tavily".to_owned(),
+        "marginalia" => "Marginalia".to_owned(),
         other => other.to_owned(),
     }
 }

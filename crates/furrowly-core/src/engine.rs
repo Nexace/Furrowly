@@ -1923,6 +1923,7 @@ fn display_name(provider: &str) -> &str {
         "searxng" => "SearXNG",
         "brave" => "Brave",
         "tavily" => "Tavily",
+        "marginalia" => "Marginalia",
         other => other,
     }
 }

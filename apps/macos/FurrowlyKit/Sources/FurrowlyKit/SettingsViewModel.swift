@@ -148,6 +148,10 @@ public final class SettingsViewModel {
         if !url.isEmpty { list.append(.searxng(baseUrl: url)) }
         if braveEnabled { list.append(.brave(apiKey: braveKey.isEmpty ? nil : braveKey)) }
         if tavilyEnabled { list.append(.tavily(apiKey: tavilyKey.isEmpty ? nil : tavilyKey)) }
+        // Marginalia has no toggle yet (config file only): echo it back so a save keeps it.
+        if baseline.providers.contains(where: { if case .marginalia = $0 { true } else { false } }) {
+            list.append(.marginalia(apiKey: nil))
+        }
         return list
     }
 
@@ -305,6 +309,8 @@ public final class SettingsViewModel {
             case .tavily(let keySet):
                 state.tavily = true
                 state.tavilyKey = keySet
+            case .marginalia:
+                break
             }
         }
         return state

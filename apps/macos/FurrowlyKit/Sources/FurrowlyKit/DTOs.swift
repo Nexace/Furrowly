@@ -441,6 +441,7 @@ public enum ProviderDTO: Sendable, Equatable {
     case searxng(baseUrl: String)
     case brave(keySet: Bool)
     case tavily(keySet: Bool)
+    case marginalia(keySet: Bool)
 }
 
 extension ProviderDTO: Codable {
@@ -449,7 +450,7 @@ extension ProviderDTO: Codable {
     }
 
     private enum Kind: String, Codable {
-        case duckduckgo, searxng, brave, tavily
+        case duckduckgo, searxng, brave, tavily, marginalia
     }
 
     public init(from decoder: Decoder) throws {
@@ -463,6 +464,8 @@ extension ProviderDTO: Codable {
             self = .brave(keySet: try container.decode(Bool.self, forKey: .keySet))
         case .tavily:
             self = .tavily(keySet: try container.decode(Bool.self, forKey: .keySet))
+        case .marginalia:
+            self = .marginalia(keySet: try container.decode(Bool.self, forKey: .keySet))
         }
     }
 
@@ -480,6 +483,9 @@ extension ProviderDTO: Codable {
         case .tavily(let keySet):
             try container.encode(Kind.tavily, forKey: .type)
             try container.encode(keySet, forKey: .keySet)
+        case .marginalia(let keySet):
+            try container.encode(Kind.marginalia, forKey: .type)
+            try container.encode(keySet, forKey: .keySet)
         }
     }
 }
@@ -491,6 +497,7 @@ public enum ProviderPatch: Sendable, Equatable {
     case searxng(baseUrl: String)
     case brave(apiKey: String?)
     case tavily(apiKey: String?)
+    case marginalia(apiKey: String?)
 }
 
 extension ProviderPatch: Codable {
@@ -499,7 +506,7 @@ extension ProviderPatch: Codable {
     }
 
     private enum Kind: String, Codable {
-        case duckduckgo, searxng, brave, tavily
+        case duckduckgo, searxng, brave, tavily, marginalia
     }
 
     public init(from decoder: Decoder) throws {
@@ -513,6 +520,8 @@ extension ProviderPatch: Codable {
             self = .brave(apiKey: try container.decodeIfPresent(String.self, forKey: .apiKey))
         case .tavily:
             self = .tavily(apiKey: try container.decodeIfPresent(String.self, forKey: .apiKey))
+        case .marginalia:
+            self = .marginalia(apiKey: try container.decodeIfPresent(String.self, forKey: .apiKey))
         }
     }
 
@@ -530,6 +539,9 @@ extension ProviderPatch: Codable {
         case .tavily(let apiKey):
             try container.encode(Kind.tavily, forKey: .type)
             try container.encodeIfPresent(apiKey, forKey: .apiKey)
+        case .marginalia(let apiKey):
+            try container.encode(Kind.marginalia, forKey: .type)
+            try container.encodeIfPresent(apiKey, forKey: .apiKey)
         }
     }
 }
@@ -541,6 +553,7 @@ extension ProviderPatch: CustomStringConvertible, CustomDebugStringConvertible {
         case .searxng(let baseUrl): "searxng(baseUrl: \(baseUrl))"
         case .brave(let apiKey): "brave(apiKey: \(apiKey == nil ? "nil" : "<redacted>"))"
         case .tavily(let apiKey): "tavily(apiKey: \(apiKey == nil ? "nil" : "<redacted>"))"
+        case .marginalia(let apiKey): "marginalia(apiKey: \(apiKey == nil ? "nil" : "<redacted>"))"
         }
     }
 

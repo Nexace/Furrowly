@@ -48,6 +48,7 @@ pub fn provider_name(id: &str) -> &str {
         "searxng" => "SearXNG",
         "brave" => "Brave",
         "tavily" => "Tavily",
+        "marginalia" => "Marginalia",
         other => other,
     }
 }

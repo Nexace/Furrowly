@@ -318,6 +318,9 @@ impl SettingsDto {
                 ProviderConfig::Tavily { api_key } => ProviderDto::Tavily {
                     key_set: !api_key.is_empty(),
                 },
+                ProviderConfig::Marginalia { api_key, .. } => ProviderDto::Marginalia {
+                    key_set: api_key.as_ref().is_some_and(|key| !key.is_empty()),
+                },
             })
             .collect();
         SettingsDto {

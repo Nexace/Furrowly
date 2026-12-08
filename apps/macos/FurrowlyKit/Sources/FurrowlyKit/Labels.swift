@@ -88,6 +88,7 @@ public enum Labels {
         case "searxng": return "SearXNG"
         case "brave": return "Brave"
         case "tavily": return "Tavily"
+        case "marginalia": return "Marginalia"
         default: return id
         }
     }

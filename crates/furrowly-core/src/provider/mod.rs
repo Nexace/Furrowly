@@ -2,6 +2,7 @@
 
 pub mod brave;
 pub mod duckduckgo;
+pub mod marginalia;
 pub mod searxng;
 pub mod tavily;
 
@@ -17,12 +18,14 @@ use crate::filters::{FilterKind, SearchFilters};
 
 pub use brave::Brave;
 pub use duckduckgo::DuckDuckGo;
+pub use marginalia::Marginalia;
 pub use searxng::Searxng;
 pub use tavily::Tavily;
 
 const DUCKDUCKGO_BASE: &str = "https://html.duckduckgo.com/html/";
 const BRAVE_BASE: &str = "https://api.search.brave.com";
 const TAVILY_BASE: &str = "https://api.tavily.com";
+const MARGINALIA_BASE: &str = "https://api2.marginalia-search.com";
 const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
@@ -74,6 +77,7 @@ pub enum Provider {
     Searxng(Searxng),
     Brave(Brave),
     Tavily(Tavily),
+    Marginalia(Marginalia),
 }
 
 impl Provider {
@@ -83,6 +87,7 @@ impl Provider {
             Provider::Searxng(_) => "searxng",
             Provider::Brave(_) => "brave",
             Provider::Tavily(_) => "tavily",
+            Provider::Marginalia(_) => "marginalia",
         }
     }
 
@@ -129,6 +134,13 @@ impl Provider {
             ProviderConfig::Tavily { api_key } => {
                 Provider::Tavily(Tavily::new(client, TAVILY_BASE, api_key.clone()))
             }
+            ProviderConfig::Marginalia { api_key, base_url } => {
+                Provider::Marginalia(Marginalia::new(
+                    client,
+                    base_url.as_deref().unwrap_or(MARGINALIA_BASE),
+                    api_key.clone().unwrap_or_default(),
+                ))
+            }
         }
     }
 
@@ -151,6 +163,7 @@ impl Provider {
             Provider::Searxng(provider) => provider.search_with(query, limit, filters).await,
             Provider::Brave(provider) => provider.search_with(query, limit, filters).await,
             Provider::Tavily(provider) => provider.search_with(query, limit, filters).await,
+            Provider::Marginalia(provider) => provider.search_with(query, limit, filters).await,
         }
     }
 }
@@ -419,6 +432,13 @@ mod tests {
                     api_key: "k".into(),
                 },
                 "tavily",
+            ),
+            (
+                ProviderConfig::Marginalia {
+                    api_key: None,
+                    base_url: None,
+                },
+                "marginalia",
             ),
         ];
         for (cfg, name) in cases {

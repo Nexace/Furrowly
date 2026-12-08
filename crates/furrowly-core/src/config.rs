@@ -21,9 +21,22 @@ pub(crate) const CONFIG_FILE: &str = "furrowly.toml";
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ProviderConfig {
     DuckDuckGo,
-    Searxng { base_url: String },
-    Brave { api_key: String },
-    Tavily { api_key: String },
+    Searxng {
+        base_url: String,
+    },
+    Brave {
+        api_key: String,
+    },
+    Tavily {
+        api_key: String,
+    },
+    /// `api_key` defaults to Marginalia's shared public key; `base_url` is for tests.
+    Marginalia {
+        #[serde(default)]
+        api_key: Option<String>,
+        #[serde(default)]
+        base_url: Option<String>,
+    },
 }
 
 // Manual impl so API keys never reach logs through `Debug`.
@@ -42,6 +55,11 @@ impl fmt::Debug for ProviderConfig {
             ProviderConfig::Tavily { .. } => f
                 .debug_struct("Tavily")
                 .field("api_key", &"<redacted>")
+                .finish(),
+            ProviderConfig::Marginalia { api_key, base_url } => f
+                .debug_struct("Marginalia")
+                .field("api_key", &api_key.as_ref().map(|_| "<redacted>"))
+                .field("base_url", base_url)
                 .finish(),
         }
     }
@@ -705,6 +723,35 @@ api_key = "t"
     }
 
     #[test]
+    fn marginalia_parses_with_and_without_optional_fields() {
+        let (_dir, file) = write_toml(
+            r#"
+[[providers]]
+type = "marginalia"
+
+[[providers]]
+type = "marginalia"
+api_key = "m"
+base_url = "http://localhost:9"
+"#,
+        );
+        let c = Config::load(Some(&file)).unwrap();
+        assert_eq!(
+            c.providers,
+            vec![
+                ProviderConfig::Marginalia {
+                    api_key: None,
+                    base_url: None
+                },
+                ProviderConfig::Marginalia {
+                    api_key: Some("m".into()),
+                    base_url: Some("http://localhost:9".into())
+                }
+            ]
+        );
+    }
+
+    #[test]
     fn debug_redacts_api_keys() {
         for cfg in [
             ProviderConfig::Brave {
@@ -712,6 +759,10 @@ api_key = "t"
             },
             ProviderConfig::Tavily {
                 api_key: "sekret".into(),
+            },
+            ProviderConfig::Marginalia {
+                api_key: Some("sekret".into()),
+                base_url: None,
             },
         ] {
             let shown = format!("{cfg:?}");
