@@ -630,11 +630,10 @@ impl Engine {
             if mode == Mode::Live && !no_provider {
                 return Ok::<_, EngineError>((Vec::new(), None));
             }
-            // With reranking on, the BM25 pool is `max(limit, candidates)` and the reranker picks
-            // the `limit` that survive; otherwise `wide`, as before.
-            let reranking = self.reranker().is_some();
-            let depth = if reranking {
-                limit.max(self.config.rerank.candidates)
+            // The reranker reorders the head of the same `wide` pool (deeper when `candidates`
+            // is larger); the tail keeps BM25 order, so ranking rules still see the whole pool.
+            let depth = if self.reranker().is_some() {
+                wide.max(self.config.rerank.candidates)
             } else {
                 wide
             };
@@ -651,12 +650,9 @@ impl Engine {
                     )
                 })
                 .await?;
-            let (mut pool, notice) = self
+            let (pool, notice) = self
                 .rerank_head(query, pool, |c| format!("{}\n{}", c.hit.title, c.passage))
                 .await;
-            if reranking {
-                pool.truncate(limit);
-            }
             Ok((pool.into_iter().map(|c| c.hit).collect(), notice))
         };
         let live = async {

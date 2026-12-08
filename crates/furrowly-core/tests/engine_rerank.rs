@@ -325,3 +325,74 @@ async fn pool_over_64_reranks_the_head_and_keeps_the_tail_order() {
             .any(|p| p.url.as_str().contains("w-tail"))
     );
 }
+
+/// 6 pages on one host that BM25 ranks first, then 20 pages on other hosts.
+async fn one_host_first(mode: Option<&str>) -> Env {
+    let dir = TempDir::new().unwrap();
+    {
+        let mut store = Store::open(&dir.path().join("furrowly.db")).unwrap();
+        let pages = (0..6)
+            .map(|i| {
+                (
+                    format!("https://same.example/{i}"),
+                    "async async async".to_owned(),
+                )
+            })
+            .chain((0..20).map(|i| {
+                (
+                    format!("https://o{i}.example/"),
+                    format!("async notes {i} with some longer filler text about other things"),
+                )
+            }));
+        for (url, text) in pages {
+            store
+                .upsert(&NewDocument {
+                    url: Url::parse(&url).unwrap(),
+                    title: "page".to_owned(),
+                    markdown: text.clone(),
+                    text: text.clone(),
+                    passages: vec![text],
+                    fetched_at: 100,
+                    source: DocSource::AgentFetch,
+                })
+                .unwrap();
+        }
+    }
+    install_fake_model(dir.path());
+    let mut config = Config {
+        data_dir: dir.path().to_path_buf(),
+        ..Config::default()
+    };
+    config.rerank.enabled = mode.is_some();
+    let engine = Engine::open_with_options(config, EngineOptions::default())
+        .await
+        .unwrap();
+    let engine = match mode {
+        Some(mode) => {
+            engine.with_rerank_worker(FAKE.clone(), vec![("FAKE_RERANK_MODE".into(), mode.into())])
+        }
+        None => engine,
+    };
+    Env { engine, dir }
+}
+
+/// Reranking must not shrink the pool the ranking rules see: diversity and a lowered domain
+/// act on the same `limit * 2` pool with reranking off, on, and failing.
+#[tokio::test]
+async fn ranking_rules_see_the_full_pool_with_reranking() {
+    for mode in [None, Some("keyword"), Some("crash")] {
+        let e = one_host_first(mode).await;
+        let same = |urls: &[String]| urls.iter().filter(|u| u.contains("same.example")).count();
+        let got = urls(&search(&e).await);
+        assert_eq!(got.len(), 10, "{mode:?}: {got:?}");
+        assert_eq!(same(&got[..7]), 3, "{mode:?}: {got:?}");
+        e.engine
+            .set_rule("same.example", RuleAction::Lower)
+            .await
+            .unwrap();
+        // Lowered, the host falls below the 14 other pages in the pool and out of the top 10.
+        let got = urls(&search(&e).await);
+        assert_eq!(got.len(), 10, "{mode:?}: {got:?}");
+        assert_eq!(same(&got), 0, "{mode:?}: {got:?}");
+    }
+}
