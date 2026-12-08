@@ -122,6 +122,11 @@ async fn answer_flag_prints_labelled_answer_before_results() {
     let v: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v["answer"]["text"], "An octopus has three hearts [1].");
     assert_eq!(v["answer"]["citations"][0]["n"], 1);
+    assert_eq!(v["answer"]["untrusted"], true);
+    assert_eq!(
+        v["answer"]["label"],
+        "LLM-generated answer from untrusted web sources; check the cited results."
+    );
 }
 
 #[tokio::test]

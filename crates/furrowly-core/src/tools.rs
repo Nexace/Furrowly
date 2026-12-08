@@ -664,8 +664,8 @@ pub async fn call_tool_as(
     }
     let index = caller.may_index();
     match name {
-        // Only a local caller's Advanced answer may add the pages it fetches to the index.
-        "web_search" => web_search(engine, parse(args)?, !caller.remote).await,
+        // An Advanced answer indexes the pages it fetches only for a caller that may index.
+        "web_search" => web_search(engine, parse(args)?, index).await,
         "fetch_page" => fetch_page(engine, parse(args)?, index).await,
         "map_site" => map_site(engine, parse(args)?).await,
         "extract" => extract(engine, parse(args)?, index).await,
@@ -730,10 +730,16 @@ async fn web_search(
         .map_err(failed)?;
     // Nothing is sent to the LLM unless the caller asked.
     let (answer, answer_notices) = match args.include_answer.as_ref().and_then(|a| a.depth()) {
+        // An answer problem never fails the search.
         Some(depth) => engine
             .answer(&args.query, &response.results, depth, index)
             .await
-            .map_err(failed)?,
+            .unwrap_or_else(|e| {
+                (
+                    None,
+                    vec![format!("answer skipped: {}", e.public_message())],
+                )
+            }),
         None => (None, Vec::new()),
     };
     let now = unix_now();
@@ -764,7 +770,12 @@ async fn web_search(
     // of model output, and only `structured` gets the typed answer.
     blocks.insert(0, answer_block(&answer));
     let mut out = output(blocks, meta.clone());
-    meta["answer"] = json!(answer);
+    meta["answer"] = json!({
+        "text": answer.text,
+        "citations": answer.citations,
+        "untrusted": true,
+        "label": ANSWER_HEADER,
+    });
     out.structured = meta;
     Ok(out)
 }
@@ -2516,6 +2527,8 @@ mod tests {
             "Zebras have stripes [1]."
         );
         assert_eq!(output.structured["answer"]["citations"][0]["n"], 1);
+        assert_eq!(output.structured["answer"]["untrusted"], true);
+        assert_eq!(output.structured["answer"]["label"], ANSWER_HEADER);
     }
 
     #[tokio::test]

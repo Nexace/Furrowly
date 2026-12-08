@@ -122,14 +122,25 @@ pub async fn search(
     // Nothing reaches the LLM unless `--answer` was given. A local run may index Advanced fetches.
     let mut answer = None;
     if let Some(depth) = options.answer {
-        let (found, notices) = engine.answer(query, &response.results, depth, true).await?;
+        let (found, notices) = engine
+            .answer(query, &response.results, depth, true)
+            .await
+            .unwrap_or_else(|e| {
+                (
+                    None,
+                    vec![format!("answer skipped: {}", e.public_message())],
+                )
+            });
         response.notices.extend(notices);
         answer = found;
     }
     if json {
         let mut value = serde_json::to_value(&response)?;
         if let (Some(answer), Some(map)) = (&answer, value.as_object_mut()) {
-            map.insert("answer".to_owned(), serde_json::to_value(answer)?);
+            let mut object = serde_json::to_value(answer)?;
+            object["untrusted"] = json!(true);
+            object["label"] = json!(ANSWER_HEADER);
+            map.insert("answer".to_owned(), object);
         }
         println!("{}", serde_json::to_string_pretty(&value)?);
     } else {

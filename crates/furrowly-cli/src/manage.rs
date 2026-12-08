@@ -92,9 +92,11 @@ pub enum ServiceAction {
     Status,
 }
 
-/// Page-derived or otherwise foreign text on one line: control characters become spaces.
+/// Page-derived or otherwise foreign text on one line: bidi and zero-width characters are
+/// dropped and control characters become spaces.
 pub fn clean(text: &str) -> String {
-    text.chars()
+    furrowly_core::research::sanitize(text)
+        .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()
 }

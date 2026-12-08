@@ -363,11 +363,18 @@ async fn search(
     if let Some(depth) = answer_depth(&dto.include_answer) {
         // shortcut: this route is loopback-only until Task 37 threads the caller in; a
         // search-scope team key must pass `index: false` here.
+        // An advanced answer fetches the top pages again even when `include_raw_content`
+        // already did; accepted, not deduplicated.
         let (found, answer_notices) = st
             .engine
             .answer(&query, &results, depth, true)
             .await
-            .map_err(|e| engine_error(&e))?;
+            .unwrap_or_else(|e| {
+                (
+                    None,
+                    vec![format!("answer skipped: {}", e.public_message())],
+                )
+            });
         notices.extend(answer_notices);
         answer = found.map(|a| a.text);
         if answer.is_none() {

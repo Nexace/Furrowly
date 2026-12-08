@@ -482,13 +482,8 @@ async fn tavily_include_answer_without_llm_unchanged() {
 
 #[tokio::test]
 async fn no_llm_call_without_config() {
-    // No `llm.base_url`: an answer request is a notice, and a mock LLM is never reached.
-    let llm = MockServer::start().await;
-    Mock::given(wiremock::matchers::any())
-        .respond_with(ResponseTemplate::new(200))
-        .expect(0)
-        .mount(&llm)
-        .await;
+    // No `llm.base_url`: nothing can be sent; an answer request is a notice and no answer.
+    // (That no request is made without the flag is `answer_only_attempted_when_asked`.)
     let e = env().await;
     let (_, resp) = call(
         &e.app,
