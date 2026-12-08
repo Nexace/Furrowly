@@ -1,4 +1,4 @@
-//! ONNX cross-encoder: checksum check, tokenizer and session.
+//! ONNX model files: checksum check, tokenizer and session, and the cross-encoder.
 
 use std::fs::File;
 use std::io::Read;
@@ -18,7 +18,7 @@ use tokenizers::{
 };
 
 /// Documents per ONNX run: bounds attention-buffer memory for a 64-document request.
-const SUB_BATCH: usize = 16;
+pub(crate) const SUB_BATCH: usize = 16;
 
 /// The pinned files (`models.toml`) for the model directory `dir`, which is named after its
 /// model, on this architecture.
@@ -120,26 +120,32 @@ pub struct CrossEncoder {
     tokenizer: Tokenizer,
 }
 
+/// The ONNX session and tokenizer in `dir`, shared by the cross-encoder and the embedder.
+pub(crate) fn load_session(dir: &Path, threads: usize) -> Result<(Session, Tokenizer), String> {
+    let tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))
+        .map_err(|e| format!("cannot load tokenizer: {e}"))?;
+    let err = |e: ort::Error| format!("cannot load model: {e}");
+    // ort allows one environment per process, ever, so keep it for the process lifetime.
+    static ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
+    let env = ENV
+        .get_or_init(|| ort::init().build().map_err(|e| e.to_string()))
+        .as_ref()
+        .map_err(|e| format!("cannot load model: {e}"))?;
+    let mut builder = Session::builder(env).map_err(err)?;
+    builder = builder
+        .with_optimization_level(GraphOptimizationLevel::Level3)
+        .map_err(|e| format!("cannot load model: {e}"))?
+        .with_intra_threads(threads.max(1))
+        .map_err(|e| format!("cannot load model: {e}"))?;
+    let session = builder
+        .commit_from_file(dir.join("model.onnx"))
+        .map_err(err)?;
+    Ok((session, tokenizer))
+}
+
 impl CrossEncoder {
     pub fn load(dir: &Path, threads: usize) -> Result<CrossEncoder, String> {
-        let tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))
-            .map_err(|e| format!("cannot load tokenizer: {e}"))?;
-        let err = |e: ort::Error| format!("cannot load model: {e}");
-        // ort allows one environment per process, ever, so keep it for the process lifetime.
-        static ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
-        let env = ENV
-            .get_or_init(|| ort::init().build().map_err(|e| e.to_string()))
-            .as_ref()
-            .map_err(|e| format!("cannot load model: {e}"))?;
-        let mut builder = Session::builder(env).map_err(err)?;
-        builder = builder
-            .with_optimization_level(GraphOptimizationLevel::Level3)
-            .map_err(|e| format!("cannot load model: {e}"))?
-            .with_intra_threads(threads.max(1))
-            .map_err(|e| format!("cannot load model: {e}"))?;
-        let session = builder
-            .commit_from_file(dir.join("model.onnx"))
-            .map_err(err)?;
+        let (session, tokenizer) = load_session(dir, threads)?;
         Ok(CrossEncoder { session, tokenizer })
     }
 
@@ -335,6 +341,10 @@ mod tests {
             let mut names: Vec<_> = files.iter().map(|f| f.path.as_str()).collect();
             names.sort_unstable();
             assert_eq!(names, ["model.onnx", "tokenizer.json"]);
+            let files = pinned_files(Path::new("/x/models/minilm-l6-embed-int8")).unwrap();
+            let mut names: Vec<_> = files.iter().map(|f| f.path.as_str()).collect();
+            names.sort_unstable();
+            assert_eq!(names, ["model.onnx", "tokenizer.json"]);
         }
     }
 
@@ -343,6 +353,18 @@ mod tests {
         let Some(dir) = std::env::var_os("FURROWLY_TEST_MODEL_DIR").map(std::path::PathBuf::from)
         else {
             println!("skipped: no model");
+            return;
+        };
+        let pinned = pinned_files(&dir).unwrap();
+        assert_eq!(verify_dir(&dir, &pinned), Ok(()));
+    }
+
+    #[test]
+    fn real_embed_model_matches_the_pinned_manifest() {
+        let Some(dir) =
+            std::env::var_os("FURROWLY_TEST_EMBED_MODEL_DIR").map(std::path::PathBuf::from)
+        else {
+            println!("skipped: no embed model");
             return;
         };
         let pinned = pinned_files(&dir).unwrap();

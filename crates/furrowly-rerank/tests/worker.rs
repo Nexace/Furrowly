@@ -1,4 +1,5 @@
-//! Worker tests. Model-dependent ones read `FURROWLY_TEST_MODEL_DIR` and skip when it is unset.
+//! Worker tests. Model-dependent ones read `FURROWLY_TEST_MODEL_DIR` (cross-encoder) or
+//! `FURROWLY_TEST_EMBED_MODEL_DIR` (embedder) and skip when it is unset.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -7,12 +8,21 @@ use std::time::{Duration, Instant};
 
 use furrowly_core::rerank::proto::{RerankRequest, RerankResponse, decode, encode};
 use furrowly_core::worker::proto::{read_msg, write_msg};
+use furrowly_rerank::embed::Embedder;
 use furrowly_rerank::model::CrossEncoder;
 
 fn model_dir() -> Option<PathBuf> {
     let dir = std::env::var_os("FURROWLY_TEST_MODEL_DIR").map(PathBuf::from);
     if dir.is_none() {
         println!("skipped: no model");
+    }
+    dir
+}
+
+fn embed_model_dir() -> Option<PathBuf> {
+    let dir = std::env::var_os("FURROWLY_TEST_EMBED_MODEL_DIR").map(PathBuf::from);
+    if dir.is_none() {
+        println!("skipped: no embed model");
     }
     dir
 }
@@ -212,9 +222,14 @@ fn too_many_docs_returns_error_response() {
 }
 
 fn run_on(dir: &std::path::Path) -> (Option<i32>, String) {
+    run_args(&[], dir)
+}
+
+fn run_args(extra: &[&str], dir: &std::path::Path) -> (Option<i32>, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_furrowly-rerank"))
         .arg("--model-dir")
         .arg(dir)
+        .args(extra)
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -322,4 +337,157 @@ fn peak_rss_under_500mb() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+fn cos(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+#[test]
+fn embed_dims_and_norm() {
+    let Some(dir) = embed_model_dir() else { return };
+    let mut m = Embedder::load(&dir, 2).unwrap();
+    let texts = strs(&["spiders have eight legs", "", "蜘蛛有八条腿 😀"]);
+    let v = m.embed(&texts, 128).unwrap();
+    assert_eq!(v.len(), 3);
+    for e in &v {
+        assert_eq!(e.len(), 384);
+        let norm = e.iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-3, "{norm}");
+    }
+    assert!(m.embed(&[], 128).unwrap().is_empty());
+}
+
+#[test]
+fn related_texts_closer() {
+    let Some(dir) = embed_model_dir() else { return };
+    let mut m = Embedder::load(&dir, 2).unwrap();
+    let v = m
+        .embed(
+            &strs(&[
+                "how to bake sourdough bread",
+                "sourdough baking guide",
+                "corporate tax filing deadline",
+            ]),
+            128,
+        )
+        .unwrap();
+    let (near, far) = (cos(&v[0], &v[1]), cos(&v[0], &v[2]));
+    println!("near={near:.3} far={far:.3}");
+    assert!(near > far + 0.2, "{near} vs {far}");
+}
+
+#[test]
+fn deterministic() {
+    let Some(dir) = embed_model_dir() else { return };
+    let mut m = Embedder::load(&dir, 2).unwrap();
+    let texts = strs(&["the quick brown fox", "jumps over the lazy dog"]);
+    let a = m.embed(&texts, 128).unwrap();
+    assert_eq!(a, m.embed(&texts, 128).unwrap());
+    // A fresh process gives the same vectors through the worker.
+    let mut w = Worker::spawn(&dir, &["--task", "embed"]);
+    let req = RerankRequest::Embed { texts };
+    let first = w.call(&req);
+    assert_eq!(first, w.call(&req));
+    match first {
+        RerankResponse::Vectors { dims, vectors } => {
+            assert_eq!(dims, 384);
+            assert_eq!(vectors, a);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn long_text_is_cut_not_an_error() {
+    let Some(dir) = embed_model_dir() else { return };
+    let mut m = Embedder::load(&dir, 2).unwrap();
+    let long = "river bridge history ".repeat(2000);
+    let v = m
+        .embed(&[long.clone(), long[..4000].to_owned()], 128)
+        .unwrap();
+    // Cut to 4,000 characters first, so the two are the same text.
+    assert!(cos(&v[0], &v[1]) > 0.999, "{}", cos(&v[0], &v[1]));
+}
+
+#[test]
+fn too_many_texts_is_error_not_crash() {
+    let Some(dir) = embed_model_dir() else { return };
+    let mut w = Worker::spawn(&dir, &["--task", "embed"]);
+    let r = w.call(&RerankRequest::Embed {
+        texts: vec!["t".into(); 65],
+    });
+    assert!(matches!(r, RerankResponse::Error { .. }), "{r:?}");
+    // Still serving, and 64 is the largest accepted batch.
+    let r = w.call(&RerankRequest::Embed {
+        texts: vec!["a text".into(); 64],
+    });
+    assert!(
+        matches!(r, RerankResponse::Vectors { dims: 384, ref vectors } if vectors.len() == 64),
+        "{r:?}"
+    );
+}
+
+#[test]
+fn score_refused_in_embed_mode() {
+    let Some(dir) = embed_model_dir() else { return };
+    let mut w = Worker::spawn(&dir, &["--task", "embed"]);
+    let r = w.call(&score_req("q", strs(&["a doc"])));
+    assert!(matches!(r, RerankResponse::Error { .. }), "{r:?}");
+    assert!(matches!(
+        w.call(&RerankRequest::Stats),
+        RerankResponse::Stats { .. }
+    ));
+    let r = w.call(&RerankRequest::Embed {
+        texts: strs(&["still serving"]),
+    });
+    assert!(matches!(r, RerankResponse::Vectors { .. }), "{r:?}");
+}
+
+#[test]
+fn embed_refused_in_rerank_mode() {
+    let Some(dir) = model_dir() else { return };
+    let mut w = Worker::spawn(&dir, &[]);
+    let r = w.call(&RerankRequest::Embed {
+        texts: strs(&["a text"]),
+    });
+    assert!(matches!(r, RerankResponse::Error { .. }), "{r:?}");
+    let r = w.call(&score_req("q", strs(&["a doc"])));
+    assert!(matches!(r, RerankResponse::Scores { .. }), "{r:?}");
+}
+
+#[test]
+fn embed_mode_exits_3_on_a_cross_encoder_directory() {
+    let Some(dir) = model_dir() else { return };
+    let (code, stderr) = run_args(&["--task", "embed"], &dir);
+    assert_eq!(code, Some(3), "{stderr}");
+    assert!(stderr.contains("last_hidden_state"), "{stderr}");
+}
+
+#[test]
+fn unknown_task_exits_2() {
+    let out = Command::new(env!("CARGO_BIN_EXE_furrowly-rerank"))
+        .args(["--model-dir", "/nonexistent", "--task", "bogus"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn embed_mode_checks_the_pinned_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("manifest.sha256"), "").unwrap();
+    let (code, stderr) = run_args(&["--task", "embed"], dir.path());
+    assert_eq!(code, Some(3));
+    assert!(stderr.contains("unknown model directory"), "{stderr}");
+}
+
+#[test]
+fn embed_mode_exits_on_shutdown() {
+    let Some(dir) = embed_model_dir() else { return };
+    let mut w = Worker::spawn(&dir, &["--task", "embed"]);
+    let stdin = w.stdin.as_mut().unwrap();
+    write_msg(stdin, &encode(&RerankRequest::Shutdown), b"").unwrap();
+    stdin.flush().unwrap();
+    assert_eq!(w.wait_exit(Duration::from_secs(5)), 0);
 }
