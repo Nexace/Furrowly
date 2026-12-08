@@ -56,7 +56,7 @@ Sweep on nq-10k (128-token cap, same index and queries):
 | 15 | 101.2 | 165.8 | +130.1 ms (thin margin) | +0.140 [0.124, 0.157] | 167 MB |
 | 10 | 72.1 | 87.7 | +52.0 ms | +0.127 [0.112, 0.142] | 138 MB |
 
-Selecting the shipped setting after seeing the sweep is a form of tuning on the evaluation set. The gate thresholds were fixed beforehand, and the live track (a later section of this document, run on different queries) is the check.
+Selecting the shipped setting after seeing the sweep is a form of tuning on the evaluation set. The gate thresholds were fixed beforehand, and the live track, run on different queries, was meant to be the check. It has not run (see Live track), so this selection is unchecked.
 
 ## Environment
 
@@ -66,11 +66,46 @@ Selecting the shipped setting after seeing the sweep is a form of tuning on the 
 - Datasets: BEIR Natural Questions subsets built by `furrowly-eval build-dataset` (algorithm: Task 7 in [docs/plans/phase-5.md](../plans/phase-5.md); seed 42; archive SHA-256 `2553bf7bfbab47b1436ca00a34bce57320e18e611fd00999a2a3a1b4714be752`, pinned from the first download). The committed manifests in `eval/datasets/` reproduce byte for byte: both datasets were rebuilt and matched.
 - Timing: one discarded warm-up pass over all queries, then one timed pass. Only the retrieval call (plus rerank) is timed.
 
+## Idle memory
+
+`scripts/eval.sh idle` starts `furrowly mcp` over stdio against a small temporary index (3 documents), measures `ps` RSS, and checks that the worker process is gone after the unload window.
+
+| State | RSS | Criterion |
+| --- | --- | --- |
+| Rerank disabled, 5 s after start | 13.3 MB | baseline |
+| Rerank enabled, one `search_local_index` call made, worker running | 14.4 MB | n/a |
+| Rerank enabled, after `idle_unload_secs + 5 s` (worker gone) | 14.4 MB (+1.1 MB over disabled) | at most disabled + 5 MB: pass |
+
+The `furrowly-rerank` process was alive after the search and gone after the idle window (checked by pid). The `phys_footprint` figure is 4.6 to 4.7 MB in both states. The index is tiny, so this measures the reranker's footprint in the core process, not index memory.
+
+## Install sizes
+
+| Artifact | Bytes | MB (10^6) |
+| --- | --- | --- |
+| `furrowly` (release) | 16,086,576 | 16.1 (15.3 MiB) |
+| `furrowly-rerank` (release) | 21,013,856 | 21.0 |
+| model `minilm-l6-int8` (installed files) | 23,912,270 | 23.9 |
+
+**`furrowly` is over its 15 MB release target.** Phase 6 measured 14,744,736 bytes; this build is 1,341,840 bytes larger (+9%). `ort`, `tokenizers` and `tantivy` are not in `furrowly`'s dependency tree, so the growth comes from Phase 5 code in the core and CLI (the research loop and comparison, passage ranking, link graph, model installer and reranker client). Not fixed in this phase; see Known limitations.
+
+## Link table disk cost
+
+The live index was not available (see Live track), so there is no measurement on a real index. A synthetic estimate with the real schema (`WITHOUT ROWID`, primary key `(src_doc_id, dst_url)`, plus the `links_dst` index): 80,000 links over 2,000 documents, random URLs of about 50 characters and 1 to 4 short anchor words, came to **about 134 bytes per link** in total. At the 100-links-per-document cap that is roughly 13 KB per document for URLs of that length, and more for longer URLs. The table counts toward the storage budget.
+
+## Research budget
+
+Not measured with live search (see Live track). The budget invariants are covered by wiremock tests: `max_tokens` holds for the final `to_agent_text()` at budgets from 500 to 16,000 (including a 500-character escape-heavy query), `max_fetches` is never exceeded, and a 5 s deadline returned in 5.0 s. These test the loop, not the real web.
+
+## Live track
+
+Not run. DuckDuckGo, the default search provider, blocked this machine's requests ("provider blocked the request"), so `furrowly-eval live seed` indexed 0 pages from the 20 queries. Because of that, the live-index link cost, the research budget on real queries and the three-judge comparison are all missing from this report. The judging tooling is not built either.
+
 ## Known limitations
 
 - Reranking only reorders the top 10 candidates, so recall@10 equals BM25's (0.900 on nq-10k, 0.932 on nq-1k). The gain is in ranking within the top 10 (nDCG@10, MRR@10), not in finding documents BM25 missed.
 - Unjudged sibling documents are counted as non-relevant, so absolute nDCG values are not comparable with published BEIR numbers.
 - The random filler documents are easier than real web noise, and Wikipedia passages stand in for web pages.
 - The shipped setting was chosen on the same data it was measured on (see above).
+- The release binary is over its 15 MB target (see Install sizes).
 - Numbers come from one machine. Windows and Linux are not measured. The worker's 600 MiB address-space limit on Linux has not been tested with the real model.
 - p95 varies between runs (the same config measured +52.0, +54.2 and +63.4 ms added).
