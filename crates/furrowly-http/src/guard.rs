@@ -19,7 +19,7 @@ pub fn host_ok(headers: &HeaderMap, uri: &Uri, port: u16) -> bool {
     host.to_str().is_ok_and(ok) && uri.authority().is_none_or(|a| ok(a.as_str()))
 }
 
-fn is_extension(origin: &str) -> bool {
+pub(crate) fn is_extension(origin: &str) -> bool {
     origin
         .strip_prefix("chrome-extension://")
         .or_else(|| origin.strip_prefix("moz-extension://"))

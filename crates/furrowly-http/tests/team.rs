@@ -1,0 +1,1090 @@
+//! The opt-in team listener: TLS, team keys, scopes, rate limits and the audit log, over real
+//! sockets (a reqwest client trusting the fixture certificate for `team.test`).
+
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, StatusCode};
+use furrowly_core::browser::proxy::EgressPolicy;
+use furrowly_core::config::{Config, ProviderConfig, TeamConfig};
+use furrowly_core::engine::{Engine, EngineOptions};
+use furrowly_core::fetch::FetchLimits;
+use furrowly_core::team::{AuditEntry, Scope};
+use furrowly_core::urlnorm::Url;
+use furrowly_http::team::serve_team_on;
+use furrowly_http::{ApiState, HttpError, RequestHook, router};
+use furrowly_testkit::searxng_response;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use tower::ServiceExt;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const TOK: &str = "tok_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmn";
+const CERT: &[u8] = include_bytes!("fixtures/team-cert.pem");
+const KEY: &[u8] = include_bytes!("fixtures/team-key.pem");
+const LOCAL_PORT: u16 = 47615;
+/// Well-formed but unknown: exercises the full verify path.
+const WRONG_KEY: &str = "fwk_abcdefgh_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+const PAGE: &str = "<html><head><title>Alpha</title></head><body><article><h1>Alpha</h1>\
+<p>Alpha body explains the rust programming language in enough detail for extraction to \
+keep this paragraph as the main content of the page. Ownership means every value has one \
+owner, and the borrow checker verifies the rules at compile time. A second sentence makes \
+the paragraph long enough to survive the readability pass.</p></article></body></html>";
+
+struct Team {
+    base: String,
+    addr: SocketAddr,
+    client: reqwest::Client,
+    st: ApiState,
+    site: MockServer,
+    shutdown: CancellationToken,
+    task: JoinHandle<Result<(), HttpError>>,
+    _live: MockServer,
+    _llm: MockServer,
+    _dir: TempDir,
+}
+
+async fn site() -> MockServer {
+    let site = MockServer::start().await;
+    for p in ["/a", "/b", "/c"] {
+        Mock::given(method("GET"))
+            .and(path(p))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(PAGE.as_bytes(), "text/html; charset=utf-8"),
+            )
+            .mount(&site)
+            .await;
+    }
+    site
+}
+
+/// An engine reaching `site` (pages), a SearXNG mock pointing at it and an LLM mock.
+async fn state(dir: &TempDir, site: &MockServer) -> (ApiState, MockServer, MockServer) {
+    let live = MockServer::start().await;
+    let links: Vec<(String, String, String)> = ["/a", "/b", "/c"]
+        .iter()
+        .map(|p| {
+            (
+                format!("{}{p}", site.uri()),
+                "Alpha".to_owned(),
+                "Alpha snippet about rust".to_owned(),
+            )
+        })
+        .collect();
+    Mock::given(method("GET"))
+        .respond_with(searxng_response(&links))
+        .mount(&live)
+        .await;
+    let llm = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"content": json!({"answer": "Rust is a language [S1]."}).to_string()}}]
+        })))
+        .mount(&llm)
+        .await;
+    let mut config = Config {
+        data_dir: dir.path().join("data"),
+        providers: vec![ProviderConfig::Searxng {
+            base_url: live.uri(),
+        }],
+        ..Config::default()
+    };
+    config.llm.base_url = Some(Url::parse(&format!("{}/v1", llm.uri())).unwrap());
+    let engine = Engine::open_with_options(
+        config,
+        EngineOptions {
+            limits: FetchLimits {
+                allow_private: true,
+                timeout: Duration::from_secs(5),
+                ..FetchLimits::default()
+            },
+            egress_policy: EgressPolicy {
+                allow: vec![*site.address(), *llm.address()],
+                ..EgressPolicy::default()
+            },
+            ..EngineOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    let st = ApiState {
+        engine: Arc::new(engine),
+        token: Arc::new(RwLock::new(TOK.to_owned())),
+        port: LOCAL_PORT,
+        jobs_notify: Arc::new(tokio::sync::Notify::new()),
+        hook: None,
+    };
+    (st, live, llm)
+}
+
+/// The fixture pair copied into `dir`, the key at mode 0600 (git does not keep modes).
+fn fixtures(dir: &TempDir) -> (PathBuf, PathBuf) {
+    let (cert, key) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
+    std::fs::write(&cert, CERT).unwrap();
+    std::fs::write(&key, KEY).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    (cert, key)
+}
+
+fn client(addr: SocketAddr) -> reqwest::Client {
+    reqwest::Client::builder()
+        .tls_certs_only([reqwest::Certificate::from_pem(CERT).unwrap()])
+        .resolve("team.test", addr)
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap()
+}
+
+async fn team() -> Team {
+    let site = site().await;
+    let dir = TempDir::new().unwrap();
+    let (st, live, llm) = state(&dir, &site).await;
+    let (cert, key) = fixtures(&dir);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cfg = TeamConfig {
+        bind: Some(addr),
+        tls_cert: Some(cert),
+        tls_key: Some(key),
+        public_hosts: vec!["team.test".to_owned()],
+    };
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn(serve_team_on(st.clone(), cfg, listener, shutdown.clone()));
+    Team {
+        base: format!("https://team.test:{}", addr.port()),
+        addr,
+        client: client(addr),
+        st,
+        site,
+        shutdown,
+        task,
+        _live: live,
+        _llm: llm,
+        _dir: dir,
+    }
+}
+
+impl Team {
+    fn url(&self, p: &str) -> String {
+        format!("{}{p}", self.base)
+    }
+
+    fn page(&self, p: &str) -> String {
+        format!("{}{p}", self.site.uri())
+    }
+
+    async fn key(&self, scope: Scope) -> String {
+        self.key_with(scope, None).await
+    }
+
+    async fn key_with(&self, scope: Scope, rate: Option<u32>) -> String {
+        self.st
+            .engine
+            .create_api_key("test".to_owned(), scope, rate)
+            .await
+            .unwrap()
+            .key
+    }
+
+    async fn post(&self, key: &str, p: &str, body: Value) -> reqwest::Response {
+        self.client
+            .post(self.url(p))
+            .bearer_auth(key)
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+            .await
+            .unwrap()
+    }
+
+    async fn get(&self, key: &str, p: &str) -> reqwest::Response {
+        self.client
+            .get(self.url(p))
+            .bearer_auth(key)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    async fn tool(&self, key: &str, name: &str, args: Value) -> reqwest::Response {
+        self.post(key, &format!("/api/v1/tools/{name}"), args).await
+    }
+
+    async fn docs(&self) -> u64 {
+        self.st.engine.status().await.unwrap().documents
+    }
+
+    async fn audit(&self) -> Vec<AuditEntry> {
+        self.st.engine.audit_since(0, 1000).await.unwrap()
+    }
+}
+
+fn retry_after(r: &reqwest::Response) -> u64 {
+    r.headers()["retry-after"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn search_key_can_search_over_tls() {
+    let t = team().await;
+    let key = t.key(Scope::Search).await;
+    let r = t
+        .tool(
+            &key,
+            "web_search",
+            json!({"query": "rust", "mode": "local"}),
+        )
+        .await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["x-furrowly-content"], "untrusted");
+    assert_eq!(r.headers()["content-security-policy"], furrowly_http::CSP);
+    let body: Value = serde_json::from_str(&r.text().await.unwrap()).unwrap();
+    assert!(body["content"].is_array(), "{body}");
+    // Tavily with the key in the body, the way older tavily-python sends it.
+    let r = t
+        .client
+        .post(t.url("/search"))
+        .header("content-type", "application/json")
+        .body(json!({"api_key": key, "query": "rust", "max_results": 0}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let ping = t.client.get(t.url("/api/v1/ping")).send().await.unwrap();
+    assert_eq!(ping.status(), 200, "ping is open");
+}
+
+#[tokio::test]
+async fn plaintext_to_tls_port_fails() {
+    let t = team().await;
+    let plain = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap();
+    let r = plain
+        .get(format!("http://127.0.0.1:{}/api/v1/ping", t.addr.port()))
+        .send()
+        .await;
+    assert!(r.is_err(), "{r:?}");
+}
+
+#[tokio::test]
+async fn admin_routes_absent_on_team_listener() {
+    let t = team().await;
+    let admin = t.key(Scope::Admin).await;
+    for p in ["/api/v1/admin/audit", "/api/v1/admin/keys"] {
+        assert_eq!(t.get(&admin, p).await.status(), 404, "{p}");
+    }
+    let id = &admin[4..12];
+    let r = t
+        .post(
+            &admin,
+            &format!("/api/v1/admin/keys/{id}/revoke"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(r.status(), 404);
+    let rows = t.audit().await;
+    assert!(rows.iter().all(|r| r.status == 404), "{rows:?}");
+    assert_eq!(rows.len(), 3, "each unmounted call is audited: {rows:?}");
+    assert!(
+        rows.iter()
+            .all(|r| !r.route.contains("admin") && r.key_id.as_deref() == Some(id)),
+        "{rows:?}"
+    );
+}
+
+#[tokio::test]
+async fn admin_routes_on_loopback_need_local_token() {
+    let t = team().await;
+    let admin = t.key(Scope::Admin).await;
+    let id = admin[4..12].to_owned();
+    let app = router(t.st.clone());
+    let send = |auth: String, method: &str, p: &str| {
+        Request::builder()
+            .method(method)
+            .uri(p)
+            .header("host", format!("127.0.0.1:{LOCAL_PORT}"))
+            .header("authorization", auth)
+            .body(Body::empty())
+            .unwrap()
+    };
+    for p in ["/api/v1/admin/keys", "/api/v1/admin/audit"] {
+        let r = app
+            .clone()
+            .oneshot(send(format!("Bearer {admin}"), "GET", p))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{p}");
+    }
+    let r = app
+        .clone()
+        .oneshot(send(format!("Bearer {TOK}"), "GET", "/api/v1/admin/keys"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let keys: Value =
+        serde_json::from_slice(&to_bytes(r.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(keys[0]["id"], id.as_str());
+    assert_eq!(keys[0]["scope"], "admin");
+    assert!(!keys.to_string().contains(&admin[13..]), "no secret");
+
+    // A remote failure, then the audit through the local token.
+    assert_eq!(t.get(WRONG_KEY, "/api/v1/tools").await.status(), 401);
+    let r = app
+        .clone()
+        .oneshot(send(
+            format!("Bearer {TOK}"),
+            "GET",
+            "/api/v1/admin/audit?since=0&limit=10",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let rows: Value =
+        serde_json::from_slice(&to_bytes(r.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(rows[0]["status"], 401);
+    assert_eq!(rows[0]["route"], "/api/v1/tools");
+    let bad = app
+        .clone()
+        .oneshot(send(
+            format!("Bearer {TOK}"),
+            "GET",
+            "/api/v1/admin/audit?limit=5000",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+    let revoke = format!("/api/v1/admin/keys/{id}/revoke");
+    let r = app
+        .clone()
+        .oneshot(send(format!("Bearer {TOK}"), "POST", &revoke))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(
+        t.get(&admin, "/api/v1/tools").await.status(),
+        401,
+        "revoked"
+    );
+    let again = app
+        .clone()
+        .oneshot(send(format!("Bearer {TOK}"), "POST", &revoke))
+        .await
+        .unwrap();
+    assert_eq!(again.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn local_token_refused_on_team_listener() {
+    let t = team().await;
+    let r = t.get(TOK, "/api/v1/tools").await;
+    assert_eq!(r.status(), 401);
+    let body = r.text().await.unwrap();
+    assert!(
+        body.contains("use a team key (furrowly team key add)"),
+        "{body}"
+    );
+    // Tavily body key too.
+    let r = t
+        .client
+        .post(t.url("/search"))
+        .header("content-type", "application/json")
+        .body(json!({"api_key": TOK, "query": "rust"}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    let rows = t.audit().await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(
+        rows.iter()
+            .all(|r| r.status == 401 && r.key_id.is_none() && r.peer.is_loopback())
+    );
+    assert_eq!(rows[0].route, "/api/v1/tools");
+    assert_eq!(rows[0].method, "GET");
+}
+
+#[tokio::test]
+async fn browser_tools_refused_on_team_listener() {
+    let t = team().await;
+    let admin = t.key(Scope::Admin).await;
+    for tool in ["browser_open", "browser_snapshot", "browser_close"] {
+        let r = t
+            .tool(&admin, tool, json!({"url": "https://example.com/"}))
+            .await;
+        assert_eq!(r.status(), 404, "{tool}");
+    }
+    let list: Value =
+        serde_json::from_str(&t.get(&admin, "/api/v1/tools").await.text().await.unwrap()).unwrap();
+    let names: Vec<&str> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"index_url"), "{names:?}");
+    assert!(
+        !names.iter().any(|n| n.starts_with("browser_")),
+        "{names:?}"
+    );
+    let rows = t.audit().await;
+    assert_eq!(rows[0].tool.as_deref(), Some("browser_open"));
+    assert_eq!(rows[0].status, 404);
+}
+
+#[tokio::test]
+async fn tools_list_filtered_by_scope() {
+    let t = team().await;
+    let key = t.key(Scope::Search).await;
+    let list: Value =
+        serde_json::from_str(&t.get(&key, "/api/v1/tools").await.text().await.unwrap()).unwrap();
+    let names: Vec<&str> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"web_search") && names.contains(&"fetch_page"));
+    for hidden in ["index_url", "index_docs", "browser_open"] {
+        assert!(!names.contains(&hidden), "{hidden} listed: {names:?}");
+    }
+}
+
+#[tokio::test]
+async fn pages_and_visit_not_mounted() {
+    let t = team().await;
+    let admin = t.key(Scope::Admin).await;
+    for (m, p) in [
+        ("GET", "/"),
+        ("GET", "/search?q=x"),
+        ("GET", "/read?url=https://example.com/"),
+        ("GET", "/opensearch.xml"),
+        ("GET", "/static/style.css"),
+        ("POST", "/api/v1/visit"),
+        ("POST", "/api/v1/index"),
+        ("POST", "/read"),
+        ("POST", "/feedback"),
+    ] {
+        let r = t
+            .client
+            .request(m.parse().unwrap(), t.url(p))
+            .bearer_auth(&admin)
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 404, "{m} {p}");
+    }
+}
+
+#[tokio::test]
+async fn search_key_cannot_index() {
+    let t = team().await;
+    let key = t.key(Scope::Search).await;
+    let r = t
+        .tool(&key, "index_url", json!({"url": t.page("/a")}))
+        .await;
+    assert_eq!(r.status(), 403);
+    for (p, body) in [
+        ("/v2/crawl", json!({"url": t.page("/a")})),
+        ("/v1/crawl", json!({"url": t.page("/a")})),
+        ("/v2/batch/scrape", json!({"urls": [t.page("/a")]})),
+        ("/v2/extract", json!({"urls": [t.page("/a")]})),
+    ] {
+        assert_eq!(t.post(&key, p, body).await.status(), 403, "{p}");
+    }
+    // A fresh key: the five calls above used up the index bucket's burst.
+    let other = t.key(Scope::Search).await;
+    let status = t
+        .get(&other, "/v2/crawl/00000000-0000-0000-0000-000000000000")
+        .await;
+    assert_eq!(status.status(), 403);
+    assert_eq!(t.docs().await, 0);
+    let rows = t.audit().await;
+    let first = &rows[0];
+    assert_eq!(first.tool.as_deref(), Some("index_url"));
+    assert_eq!(first.status, 403);
+    assert_eq!(first.route, "/api/v1/tools/{name}");
+    assert_eq!(first.target_host.as_deref(), Some("127.0.0.1"));
+    assert_eq!(rows.len(), 6, "{rows:?}");
+    assert!(rows.iter().any(|r| r.route == "/v2/crawl/{id}"));
+}
+
+#[tokio::test]
+async fn index_key_indexes_and_is_audited() {
+    let t = team().await;
+    let key = t.key(Scope::Index).await;
+    let r = t
+        .tool(&key, "index_url", json!({"url": t.page("/a")}))
+        .await;
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    assert_eq!(t.docs().await, 1);
+    let r = t
+        .post(&key, "/v2/crawl", json!({"url": t.page("/b"), "limit": 1}))
+        .await;
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    let rows = t.audit().await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0].status, 200);
+    assert_eq!(rows[0].tool.as_deref(), Some("index_url"));
+    assert_eq!(rows[1].route, "/v2/crawl");
+    assert_eq!(rows[1].target_host.as_deref(), Some("127.0.0.1"));
+    assert!(
+        rows.iter()
+            .all(|r| r.key_id.as_deref() == Some(&key[4..12]))
+    );
+    // A search-scope call that succeeds is not audited.
+    let r = t
+        .tool(&key, "search_local_index", json!({"query": "rust"}))
+        .await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(t.audit().await.len(), 2);
+}
+
+#[tokio::test]
+async fn search_key_scrape_does_not_store() {
+    let t = team().await;
+    let key = t.key(Scope::Search).await;
+    for (p, body) in [
+        ("/v2/scrape", json!({"url": t.page("/a")})),
+        ("/v1/scrape", json!({"url": t.page("/b")})),
+        (
+            "/v2/scrape",
+            json!({"url": t.page("/c"), "formats": [{"type": "json", "prompt": "title"}]}),
+        ),
+    ] {
+        let r = t.post(&key, p, body).await;
+        assert!(
+            r.status() == 200 || r.status() == 400,
+            "{p}: {}",
+            r.status()
+        );
+    }
+    let r = t
+        .post(&key, "/extract", json!({"urls": [t.page("/a")]}))
+        .await;
+    assert_eq!(r.status(), 200);
+    let r = t
+        .post(
+            &key,
+            "/search",
+            json!({"query": "rust", "include_raw_content": true}),
+        )
+        .await;
+    assert_eq!(r.status(), 200);
+    for tool in ["fetch_page", "extract"] {
+        let r = t
+            .tool(&key, tool, json!({"url": t.page("/a"), "index": true}))
+            .await;
+        assert!(r.status() == 200 || r.status() == 400, "{tool}");
+    }
+    assert_eq!(t.docs().await, 0, "a search key never stores pages");
+    // Control: an index key's scrape does store.
+    let index = t.key(Scope::Index).await;
+    let r = t
+        .post(&index, "/v2/scrape", json!({"url": t.page("/a")}))
+        .await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(t.docs().await, 1);
+}
+
+#[tokio::test]
+async fn search_key_advanced_answer_does_not_store() {
+    let t = team().await;
+    let key = t.key(Scope::Search).await;
+    let r = t
+        .post(
+            &key,
+            "/search",
+            json!({"query": "rust", "include_answer": "advanced", "include_raw_content": "text"}),
+        )
+        .await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(t.docs().await, 0);
+    // An advanced answer costs the index bucket (burst 5, 20/min), not the search one.
+    let fresh = t.key(Scope::Search).await;
+    let body = json!({"query": "rust", "include_answer": "advanced", "max_results": 0});
+    for _ in 0..5 {
+        assert_eq!(t.post(&fresh, "/search", body.clone()).await.status(), 200);
+    }
+    let r = t.post(&fresh, "/search", body).await;
+    assert_eq!(r.status(), 429);
+    assert_eq!(retry_after(&r), 3);
+    let basic = json!({"query": "rust", "include_answer": "basic", "max_results": 0});
+    assert_eq!(t.post(&fresh, "/search", basic).await.status(), 200);
+}
+
+#[tokio::test]
+async fn rate_limit_429_with_retry_after() {
+    let t = team().await;
+    let key = t.key(Scope::Search).await;
+    let search = json!({"query": "rust"});
+    for i in 0..20 {
+        let r = t.tool(&key, "search_local_index", search.clone()).await;
+        assert_eq!(r.status(), 200, "request {i}");
+    }
+    let r = t.tool(&key, "search_local_index", search.clone()).await;
+    assert_eq!(r.status(), 429);
+    assert_eq!(retry_after(&r), 1, "60/min refills one a second");
+    let rows = t.audit().await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].status, 429);
+    // `rate_per_min` overrides the search rate (and caps the burst).
+    let slow = t.key_with(Scope::Search, Some(6)).await;
+    for _ in 0..6 {
+        assert_eq!(
+            t.tool(&slow, "search_local_index", search.clone())
+                .await
+                .status(),
+            200
+        );
+    }
+    let r = t.tool(&slow, "search_local_index", search).await;
+    assert_eq!(r.status(), 429);
+    assert_eq!(retry_after(&r), 10);
+    // Index bucket: burst 5, 20/min.
+    let index = t.key(Scope::Index).await;
+    let status = "/v2/crawl/00000000-0000-0000-0000-000000000000";
+    for _ in 0..5 {
+        assert_eq!(t.get(&index, status).await.status(), 404);
+    }
+    let r = t.get(&index, status).await;
+    assert_eq!(r.status(), 429);
+    assert_eq!(retry_after(&r), 3);
+}
+
+#[tokio::test]
+async fn auth_bruteforce_429() {
+    let t = team().await;
+    let good = t.key(Scope::Search).await;
+    for i in 0..10 {
+        let wrong = if i % 2 == 0 { WRONG_KEY } else { "garbage" };
+        assert_eq!(t.get(wrong, "/api/v1/tools").await.status(), 401, "{i}");
+    }
+    let r = t.get(&good, "/api/v1/tools").await;
+    assert_eq!(r.status(), 429);
+    assert_eq!(retry_after(&r), 300);
+    let again = t.get(&good, "/api/v1/tools").await;
+    assert_eq!(again.status(), 429);
+    assert!((1..=300).contains(&retry_after(&again)));
+    let rows = t.audit().await;
+    assert_eq!(
+        rows.iter().map(|r| r.status).collect::<Vec<_>>(),
+        [vec![401; 10], vec![429]].concat(),
+        "one 429 row per block, so a flood cannot fill the log"
+    );
+}
+
+#[tokio::test]
+async fn key_in_query_string_not_accepted() {
+    let t = team().await;
+    let good = t.key(Scope::Search).await;
+    for q in ["api_key", "key", "token", "access_token"] {
+        let r = t
+            .client
+            .get(t.url(&format!("/api/v1/tools?{q}={good}")))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 401, "{q}");
+    }
+    assert!(t.audit().await.iter().all(|r| r.route == "/api/v1/tools"));
+}
+
+#[tokio::test]
+async fn host_not_in_public_hosts_421() {
+    let t = team().await;
+    let key = t.key(Scope::Search).await;
+    for host in [
+        "evil.example",
+        "team.test.evil.example",
+        "127.0.0.1",
+        &format!("127.0.0.1:{}", t.addr.port()),
+        &format!("team.test:{}", t.addr.port() + 1),
+    ] {
+        let r = t
+            .client
+            .get(t.url("/api/v1/tools"))
+            .bearer_auth(&key)
+            .header("host", host)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 421, "{host}");
+    }
+    let ok = t
+        .client
+        .get(t.url("/api/v1/tools"))
+        .bearer_auth(&key)
+        .header("host", "TEAM.test")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), 200, "without the port, any case");
+    // A web page's Origin is refused; a browser extension's is not.
+    let r = t
+        .client
+        .get(t.url("/api/v1/tools"))
+        .bearer_auth(&key)
+        .header("origin", "https://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    let r = t
+        .client
+        .get(t.url("/api/v1/tools"))
+        .bearer_auth(&key)
+        .header("origin", "chrome-extension://abcdef")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let r = t
+        .client
+        .request(reqwest::Method::OPTIONS, t.url("/api/v1/tools"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 405);
+}
+
+#[tokio::test]
+async fn audit_has_no_bodies_or_queries() {
+    let t = team().await;
+    let search = t.key(Scope::Search).await;
+    let index = t.key(Scope::Index).await;
+    let secret = "octarine secret phrase";
+    let enc = "octarine%20secret%20phrase";
+    t.tool(
+        &search,
+        "web_search",
+        json!({"query": secret, "mode": "local"}),
+    )
+    .await;
+    t.tool(
+        &search,
+        "index_url",
+        json!({"url": format!("{}?q={enc}", t.page("/a"))}),
+    )
+    .await;
+    t.post(
+        &index,
+        "/v2/crawl",
+        json!({"url": format!("{}?q={enc}", t.page("/a")), "limit": 1}),
+    )
+    .await;
+    t.client
+        .get(t.url(&format!("/api/v1/tools?q={enc}")))
+        .header("x-note", secret)
+        .send()
+        .await
+        .unwrap();
+    t.post(WRONG_KEY, "/search", json!({"query": secret})).await;
+    t.client
+        .post(t.url(&format!("/api/v1/tools/{enc}")))
+        .bearer_auth(&search)
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    let rows = t.audit().await;
+    assert!(rows.len() >= 5, "{rows:?}");
+    let text = serde_json::to_string(&rows).unwrap();
+    assert!(!text.contains("octarine"), "{text}");
+    assert!(
+        !text.contains(&search[13..]) && !text.contains(&index[13..]),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn tls_1_0_and_1_1_refused() {
+    let t = team().await;
+    for (version, want_server_hello) in [([3, 1], false), ([3, 2], false), ([3, 3], true)] {
+        let mut s = TcpStream::connect(t.addr).await.unwrap();
+        s.write_all(&client_hello(version)).await.unwrap();
+        let mut buf = [0u8; 5];
+        let n = tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap_or(0);
+        let server_hello = n > 0 && buf[0] == 0x16;
+        assert_eq!(
+            server_hello,
+            want_server_hello,
+            "{version:?}: {:?}",
+            &buf[..n]
+        );
+        if !want_server_hello {
+            assert!(
+                n == 0 || buf[0] == 0x15,
+                "an alert or a close: {:?}",
+                &buf[..n]
+            );
+        }
+    }
+}
+
+/// A TLS ClientHello with `version` as its only offered version (no `supported_versions`
+/// extension), ECDHE-ECDSA suites, SNI `team.test` and P-256.
+fn client_hello(version: [u8; 2]) -> Vec<u8> {
+    let mut body = version.to_vec();
+    body.extend_from_slice(&[7; 32]);
+    body.push(0);
+    // TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA
+    body.extend_from_slice(&[0, 4, 0xc0, 0x2b, 0xc0, 0x09]);
+    body.extend_from_slice(&[1, 0]);
+    let name = b"team.test";
+    let mut ext = vec![0, 0];
+    ext.extend_from_slice(&((name.len() + 5) as u16).to_be_bytes());
+    ext.extend_from_slice(&((name.len() + 3) as u16).to_be_bytes());
+    ext.push(0);
+    ext.extend_from_slice(&(name.len() as u16).to_be_bytes());
+    ext.extend_from_slice(name);
+    ext.extend_from_slice(&[0, 10, 0, 4, 0, 2, 0, 23]); // supported_groups: secp256r1
+    ext.extend_from_slice(&[0, 11, 0, 2, 1, 0]); // ec_point_formats: uncompressed
+    ext.extend_from_slice(&[0, 13, 0, 4, 0, 2, 4, 3]); // signature_algorithms
+    body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+    body.extend(ext);
+    let mut hs = vec![1];
+    hs.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+    hs.extend(body);
+    let mut record = vec![0x16, 3, 1];
+    record.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+    record.extend(hs);
+    record
+}
+
+#[tokio::test]
+async fn overlong_header_refused() {
+    let t = team().await;
+    let key = t.key(Scope::Search).await;
+    let big = "a".repeat(100_000);
+    let r = t
+        .client
+        .get(t.url("/api/v1/tools"))
+        .bearer_auth(&key)
+        .header("x-big", big)
+        .send()
+        .await;
+    if let Ok(r) = r {
+        assert_eq!(r.status(), 431);
+    }
+    let mut many = t.client.get(t.url("/api/v1/tools")).bearer_auth(&key);
+    for i in 0..150 {
+        many = many.header(format!("x-h{i}"), "v");
+    }
+    if let Ok(r) = many.send().await {
+        assert_eq!(r.status(), 431);
+    }
+    assert_eq!(
+        t.get(&key, "/api/v1/tools").await.status(),
+        200,
+        "still serving"
+    );
+}
+
+#[tokio::test]
+async fn stalled_handshake_dropped_within_timeout() {
+    let t = team().await;
+    let mut stalled = TcpStream::connect(t.addr).await.unwrap();
+    // A record header that promises a ClientHello which never comes.
+    stalled.write_all(&[0x16, 3, 1, 0, 200, 1]).await.unwrap();
+    let started = Instant::now();
+    let mut buf = [0u8; 16];
+    let closed = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match stalled.read(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "the server kept a stalled handshake open");
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_secs(8) && took <= Duration::from_secs(15),
+        "{took:?}"
+    );
+}
+
+#[tokio::test]
+async fn connection_257_is_handled() {
+    let t = team().await;
+    let key = t.key(Scope::Search).await;
+    let mut held = Vec::new();
+    for _ in 0..256 {
+        match TcpStream::connect(t.addr).await {
+            Ok(s) => held.push(s),
+            Err(e) => {
+                eprintln!("skipped: cannot open 256 sockets here ({e})");
+                return;
+            }
+        }
+    }
+    // Let the server accept all of them, so every connection slot is taken.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let started = Instant::now();
+    let r = t.get(&key, "/api/v1/tools").await;
+    assert_eq!(r.status(), 200);
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_secs(5),
+        "served before a slot freed: {took:?}"
+    );
+    drop(held);
+}
+
+#[tokio::test]
+async fn ipv6_peer_in_the_failure_window() {
+    let Ok(listener) = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).await else {
+        eprintln!("skipped: no IPv6 loopback");
+        return;
+    };
+    let site = site().await;
+    let dir = TempDir::new().unwrap();
+    let (st, _live, _llm) = state(&dir, &site).await;
+    let addr = listener.local_addr().unwrap();
+    // Loopback without a certificate: plaintext, Host checked against the loopback names.
+    let cfg = TeamConfig {
+        bind: Some(addr),
+        ..TeamConfig::default()
+    };
+    let shutdown = CancellationToken::new();
+    let _server = tokio::spawn(serve_team_on(st.clone(), cfg, listener, shutdown.clone()));
+    let good = st
+        .engine
+        .create_api_key("v6".to_owned(), Scope::Search, None)
+        .await
+        .unwrap()
+        .key;
+    let c = reqwest::Client::new();
+    let url = format!("http://[::1]:{}/api/v1/tools", addr.port());
+    assert_eq!(
+        c.get(&url)
+            .bearer_auth(&good)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    for _ in 0..10 {
+        let r = c.get(&url).bearer_auth(WRONG_KEY).send().await.unwrap();
+        assert_eq!(r.status(), 401);
+    }
+    let r = c.get(&url).bearer_auth(&good).send().await.unwrap();
+    assert_eq!(r.status(), 429);
+    assert_eq!(retry_after(&r), 300);
+    let rows = st.engine.audit_since(0, 100).await.unwrap();
+    assert!(
+        rows.iter().all(|r| r.peer == Ipv6Addr::LOCALHOST),
+        "{rows:?}"
+    );
+    shutdown.cancel();
+}
+
+#[tokio::test]
+async fn shutdown_stops_the_listener() {
+    let t = team().await;
+    assert_eq!(
+        t.client
+            .get(t.url("/api/v1/ping"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    t.shutdown.cancel();
+    let Team { task, .. } = t;
+    let done = tokio::time::timeout(Duration::from_secs(15), task).await;
+    assert!(matches!(done, Ok(Ok(Ok(())))), "{done:?}");
+}
+
+struct Count(AtomicUsize);
+
+impl RequestHook for Count {
+    fn started(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn finished(&self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// `furrowly serve` stays up while the team listener runs: it holds the request hook.
+#[tokio::test]
+async fn team_listener_keeps_the_core_busy_while_it_runs() {
+    let site = site().await;
+    let dir = TempDir::new().unwrap();
+    let (mut st, _live, _llm) = state(&dir, &site).await;
+    let count = Arc::new(Count(AtomicUsize::new(0)));
+    st.hook = Some(count.clone());
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let cfg = TeamConfig {
+        bind: Some(listener.local_addr().unwrap()),
+        ..TeamConfig::default()
+    };
+    let shutdown = CancellationToken::new();
+    let server = tokio::spawn(serve_team_on(st, cfg, listener, shutdown.clone()));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(count.0.load(Ordering::SeqCst), 1);
+    shutdown.cancel();
+    server.await.unwrap().unwrap();
+    assert_eq!(count.0.load(Ordering::SeqCst), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn world_readable_key_file_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new().unwrap();
+    let (cert, key) = fixtures(&dir);
+    furrowly_http::team::load_tls(&cert, &key).unwrap();
+    for mode in [0o644, 0o640, 0o604, 0o660] {
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(mode)).unwrap();
+        let err = furrowly_http::team::load_tls(&cert, &key).unwrap_err();
+        assert!(err.to_string().contains("chmod 600"), "{mode:o}: {err}");
+    }
+}
+
+#[test]
+fn bad_pem_is_refused_without_echoing_it() {
+    let dir = TempDir::new().unwrap();
+    let (cert, key) = fixtures(&dir);
+    std::fs::write(&key, "-----BEGIN PRIVATE KEY-----\nc2VjcmV0IGxpbmU=\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let err = furrowly_http::team::load_tls(&cert, &key)
+        .unwrap_err()
+        .to_string();
+    assert!(!err.contains("c2VjcmV0"), "{err}");
+}

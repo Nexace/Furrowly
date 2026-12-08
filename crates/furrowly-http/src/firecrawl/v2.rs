@@ -19,6 +19,7 @@ use furrowly_core::map::{MAP_MAX_LIMIT, MapOptions, SitemapMode};
 use furrowly_core::scrape::{Formats, RenderMode, ScrapeOptions, ScrapeOutput, ScreenshotOpts};
 use furrowly_core::structured::extract::{ExtractRequest, ExtractTargets};
 use furrowly_core::structured::jschema::ExtractSchema;
+use furrowly_core::team::{Caller, restrict_scrape};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
@@ -27,6 +28,7 @@ use super::dto::{
     ScrapeOptionsDto, ScrapeRequestDto, ScrapeResponseDto, ignored_and_rejected,
     map_ignored_and_rejected,
 };
+use crate::team::Who;
 use crate::{ApiState, Family, error_response};
 
 const MAX_URL_BYTES: usize = 4096;
@@ -250,13 +252,15 @@ pub(crate) async fn scrape_document(
     engine: &Engine,
     url: &str,
     dto: &ScrapeOptionsDto,
+    caller: &Caller,
 ) -> Result<DocumentDto, Fail> {
     check_url(url)?;
     let (ignored, rejected) = ignored_and_rejected(dto);
     if !rejected.is_empty() {
         return Err(bad(format!("Unsupported by Furrowly: {}", join(&rejected))));
     }
-    let opts = to_scrape_options(dto).map_err(bad)?;
+    let mut opts = to_scrape_options(dto).map_err(bad)?;
+    restrict_scrape(caller, &mut opts);
     let json_spec = dto.formats.iter().find_map(|f| match f {
         FormatSpec::Json { schema, prompt } => Some((schema, prompt)),
         _ => None,
@@ -319,10 +323,11 @@ async fn extract_json(
 
 async fn scrape(
     State(st): State<ApiState>,
+    Who(caller): Who,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, Fail> {
     let req: ScrapeRequestDto = decode(json_object(body)?)?;
-    let data = scrape_document(&st.engine, &req.url, &req.opts).await?;
+    let data = scrape_document(&st.engine, &req.url, &req.opts, &caller).await?;
     Ok(untrusted(Json(ScrapeResponseDto {
         success: true,
         data,

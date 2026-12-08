@@ -22,6 +22,7 @@ use furrowly_core::extract::strip_markdown;
 use furrowly_core::fetch::FetchError;
 use furrowly_core::filters::FilterError;
 use furrowly_core::scrape::{RenderMode, ScrapeOptions, ScrapeOutput};
+use furrowly_core::team::restrict_scrape;
 use furrowly_core::urlnorm::Url;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -32,6 +33,7 @@ use super::dto::{
     TavilySearchDto, TavilySearchResponse, extract_ignored, search_ignored, to_filters,
 };
 use crate::firecrawl::v2::untrusted;
+use crate::team::Who;
 use crate::{ApiState, Family, error_response};
 
 const MAX_RESULTS: u32 = 20;
@@ -275,9 +277,13 @@ fn raw_mode(value: &Value) -> Option<bool> {
 
 async fn search(
     State(st): State<ApiState>,
+    Who(caller): Who,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, Error> {
     let started = Instant::now();
+    // Every page this route fetches (raw content, answer sources) stores only for a caller
+    // that may write to the shared index.
+    let index = caller.may_index();
     let dto: TavilySearchDto = decode(body)?;
     validate_search(&dto)?;
     let ignored = search_ignored(&dto);
@@ -354,7 +360,7 @@ async fn search(
             .iter()
             .map(|r| r.url.to_string())
             .collect::<Vec<_>>();
-        fill_raw(st.engine.clone(), urls, &mut out, text).await;
+        fill_raw(st.engine.clone(), urls, &mut out, text, index).await;
     }
 
     let body = TavilySearchResponse {
@@ -373,9 +379,16 @@ async fn search(
 
 /// Fetches the top results through `scrape`, at most [`RAW_CONCURRENCY`] at a time;
 /// a failed fetch leaves `raw_content` absent.
-async fn fill_raw(engine: Arc<Engine>, urls: Vec<String>, out: &mut [TavilyResult], text: bool) {
+async fn fill_raw(
+    engine: Arc<Engine>,
+    urls: Vec<String>,
+    out: &mut [TavilyResult],
+    text: bool,
+    index: bool,
+) {
     let opts = ScrapeOptions {
         render: RenderMode::Never,
+        index,
         ..ScrapeOptions::default()
     };
     let mut set = JoinSet::new();
@@ -402,6 +415,7 @@ async fn fill_raw(engine: Arc<Engine>, urls: Vec<String>, out: &mut [TavilyResul
 
 async fn extract(
     State(st): State<ApiState>,
+    Who(caller): Who,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, Error> {
     let started = Instant::now();
@@ -415,7 +429,7 @@ async fn extract(
     validate_extract(&dto)?;
     let ignored = extract_ignored(&dto);
 
-    let opts = ScrapeOptions {
+    let mut opts = ScrapeOptions {
         render: if dto.extract_depth == "advanced" {
             RenderMode::Auto
         } else {
@@ -426,6 +440,7 @@ async fn extract(
             .map_or(Duration::from_secs(30), Duration::from_secs_f64),
         ..ScrapeOptions::default()
     };
+    restrict_scrape(&caller, &mut opts);
     let pages = scrape_all(st.engine.clone(), urls.clone(), opts).await;
     let chunks = dto.chunks_per_source as usize;
     let query = dto
