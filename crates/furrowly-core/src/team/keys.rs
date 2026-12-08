@@ -16,6 +16,8 @@ const SECRET_LEN: usize = 43;
 const KEY_LEN: usize = PREFIX.len() + ID_LEN + 1 + SECRET_LEN;
 const BASE32: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
 const MAX_NAME_CHARS: usize = 64;
+/// Tries at drawing an id that is not taken yet.
+const ID_ATTEMPTS: u32 = 3;
 /// `last_used_at` is written at most this often per key.
 const LAST_USED_EVERY: u64 = 60;
 /// Compared against when the id is unknown, so that path does the same work.
@@ -88,9 +90,9 @@ fn new_id() -> Result<String, StoreError> {
         .collect())
 }
 
+/// Printable ASCII only: no controls, bidi, zero-width or other format characters.
 fn valid_name(name: &str) -> bool {
-    let chars = name.chars().count();
-    (1..=MAX_NAME_CHARS).contains(&chars) && !name.chars().any(char::is_control)
+    (1..=MAX_NAME_CHARS).contains(&name.len()) && name.bytes().all(|b| (0x20..=0x7e).contains(&b))
 }
 
 impl Store {
@@ -104,19 +106,34 @@ impl Store {
     ) -> Result<NewKey, StoreError> {
         if !valid_name(name) {
             return Err(StoreError::Invalid(format!(
-                "key name must be 1-{MAX_NAME_CHARS} printable characters"
+                "key name must be 1-{MAX_NAME_CHARS} printable ASCII characters"
             )));
         }
-        let id = new_id()?;
         let secret = URL_SAFE_NO_PAD.encode(random::<32>()?);
         let hash = Sha256::digest(secret.as_bytes());
-        self.conn().execute(
-            "INSERT INTO api_keys (id, name, key_hash, scopes, rate_per_min, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![id, name, hash.as_slice(), scope, rate_per_min, now],
-        )?;
-        let key = format!("fwk_{id}_{secret}");
-        Ok(NewKey { id, key })
+        let mut attempt = 1;
+        loop {
+            let id = new_id()?;
+            match self.conn().execute(
+                "INSERT INTO api_keys (id, name, key_hash, scopes, rate_per_min, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![id, name, hash.as_slice(), scope, rate_per_min, now],
+            ) {
+                Ok(_) => {
+                    let key = format!("fwk_{id}_{secret}");
+                    return Ok(NewKey { id, key });
+                }
+                // A 40-bit id collision: draw another.
+                Err(e)
+                    if attempt < ID_ATTEMPTS
+                        && e.sqlite_error_code()
+                            == Some(rusqlite::ErrorCode::ConstraintViolation) =>
+                {
+                    attempt += 1;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
     }
 
     /// The key's record if `presented` is a live key. Malformed input is refused before

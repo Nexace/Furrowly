@@ -186,7 +186,23 @@ fn last_used_written_at_most_once_a_minute() {
 #[test]
 fn key_names_checked() {
     let (mut store, _db, _dir) = store();
-    for bad in ["", "tab\there", "line\nbreak", &"n".repeat(65)] {
+    let bidi = "admin\u{202e}yek";
+    let zero_width = "ci\u{200b}bot";
+    let bom = "\u{feff}bot";
+    let too_long = "n".repeat(65);
+    for bad in [
+        "",
+        "tab\there",
+        "line\nbreak",
+        "del\u{7f}",
+        "ünïcødé",
+        "名前",
+        "😀",
+        bidi,
+        zero_width,
+        bom,
+        &too_long,
+    ] {
         assert!(
             matches!(
                 store.create_api_key(bad, Scope::Search, None, NOW),
@@ -195,15 +211,15 @@ fn key_names_checked() {
             "{bad:?}"
         );
     }
-    let unicode = "ünïcødé 名前 😀".repeat(4);
-    assert!(unicode.chars().count() <= 64);
+    assert!(store.list_api_keys().unwrap().is_empty());
+    let printable: String = (0x20u8..=0x7e).map(char::from).take(64).collect();
     store
-        .create_api_key(&unicode, Scope::Search, None, NOW)
+        .create_api_key(&printable, Scope::Search, None, NOW)
         .unwrap();
     store
-        .create_api_key(&"ж".repeat(64), Scope::Search, None, NOW + 1)
+        .create_api_key("x", Scope::Search, None, NOW + 1)
         .unwrap();
-    assert_eq!(store.list_api_keys().unwrap()[0].name, unicode);
+    assert_eq!(store.list_api_keys().unwrap()[0].name, printable);
 }
 
 #[test]
@@ -258,13 +274,30 @@ fn scope_matrix() {
         ("dataset_start", Some(Scope::Index)),
         ("dataset_cancel", Some(Scope::Index)),
         ("browser_open", None),
-        ("browser_close", None),
+        ("browser_snapshot", None),
+        ("browser_click", None),
+        ("browser_type", None),
+        ("browser_select", None),
+        ("browser_scroll", None),
+        ("browser_press", None),
+        ("browser_wait", None),
+        ("browser_navigate", None),
+        ("browser_screenshot", None),
         ("browser_read", None),
+        ("browser_close", None),
         ("no_such_tool", None),
         ("", None),
     ];
     for (tool, scope) in expect {
         assert_eq!(tool_scope(tool), scope, "{tool}");
+    }
+    // Every shipped tool needs a reviewed row above, not just any decision.
+    for spec in tool_specs() {
+        assert!(
+            expect.iter().any(|(tool, _)| *tool == spec.name),
+            "{} is missing from the scope matrix test",
+            spec.name
+        );
     }
 }
 

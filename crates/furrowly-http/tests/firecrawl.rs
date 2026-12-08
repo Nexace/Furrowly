@@ -280,6 +280,22 @@ async fn json_format_with_schema() {
 }
 
 #[tokio::test]
+async fn json_format_with_store_in_cache_false_does_not_index() {
+    let e = env().await;
+    let url = format!("{}/p", e.site.uri());
+    let schema = json!({"type": "object", "properties": {"price": {"type": "number"}}});
+    let body = json!({"url": url, "formats": [{"type": "json", "schema": schema}]});
+    let mut no_store = body.clone();
+    no_store["storeInCache"] = json!(false);
+    let v = ok(&e, "/v2/scrape", no_store).await;
+    assert_eq!(v["data"]["json"]["price"], 19.99);
+    assert_eq!(e.engine.status().await.unwrap().documents, 0);
+    // The control: the default stores the page.
+    ok(&e, "/v2/scrape", body).await;
+    assert_eq!(e.engine.status().await.unwrap().documents, 1);
+}
+
+#[tokio::test]
 async fn store_in_cache_false_does_not_index() {
     let e = env().await;
     let url = format!("{}/a", e.site.uri());
