@@ -661,9 +661,18 @@ pub(crate) fn aux_bytes(conn: &Connection) -> Result<u64, StoreError> {
 /// key tables. Those rows expire on their own and eviction cannot free them, so counting them
 /// would wipe the index for nothing. Document vectors do count (they go with their document).
 pub(crate) fn index_bytes(conn: &Connection) -> Result<u64, StoreError> {
-    Ok(db_bytes(conn)?
-        .saturating_sub(job_bytes(conn)?)
-        .saturating_sub(aux_bytes(conn)?))
+    index_bytes_with(conn, fixed_bytes(conn)?)
+}
+
+/// Job, monitor, audit and key bytes: what [`index_bytes_with`] takes off the database. Eviction
+/// deletes only documents, so it can read this once instead of scanning those tables per delete.
+pub(crate) fn fixed_bytes(conn: &Connection) -> Result<u64, StoreError> {
+    Ok(job_bytes(conn)?.saturating_add(aux_bytes(conn)?))
+}
+
+/// [`index_bytes`] with the [`fixed_bytes`] already read.
+pub(crate) fn index_bytes_with(conn: &Connection, fixed: u64) -> Result<u64, StoreError> {
+    Ok(db_bytes(conn)?.saturating_sub(fixed))
 }
 
 /// Contentless FTS5 keeps deleted rows allocated until its segments are merged.
@@ -2548,5 +2557,25 @@ mod tests {
         assert_eq!(seen, ids);
         let none = ExportFilter::default();
         assert!(store.export_page(&none, 0, 10).unwrap().is_empty());
+    }
+    #[test]
+    fn index_bytes_with_matches_index_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("t.db")).unwrap();
+        store
+            .conn()
+            .execute(
+                "INSERT INTO api_keys (id, name, key_hash, scopes, created_at)
+                 VALUES ('k', 'laptop', x'0102', 'search', 1)",
+                [],
+            )
+            .unwrap();
+        let fixed = fixed_bytes(store.conn()).unwrap();
+        assert!(fixed >= 64, "the key row is counted");
+        assert_eq!(
+            index_bytes_with(store.conn(), fixed).unwrap(),
+            index_bytes(store.conn()).unwrap()
+        );
+        assert!(index_bytes(store.conn()).unwrap() < db_bytes(store.conn()).unwrap());
     }
 }

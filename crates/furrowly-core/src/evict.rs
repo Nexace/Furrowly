@@ -6,7 +6,8 @@ use crate::config::{RetentionConfig, SnapshotConfig};
 use crate::prefs::{Prefs, Topic};
 use crate::snapshots::prune_snapshots;
 use crate::store::{
-    DocSource, EvictionReport, Store, StoreError, compact_fts, db_bytes, index_bytes, job_bytes,
+    DocSource, EvictionReport, Store, StoreError, compact_fts, db_bytes, fixed_bytes,
+    index_bytes_with, job_bytes,
 };
 
 const DAY: i64 = 86_400;
@@ -70,6 +71,8 @@ impl Store {
     ) -> Result<EvictionReport, StoreError> {
         let mut evicted = 0_u64;
         let mut expired = 0_u64;
+        // Eviction deletes documents and snapshots only, so job, monitor and audit bytes stay put.
+        let fixed = fixed_bytes(self.conn())?;
 
         let cutoff = |days: u32| (days > 0).then(|| now.saturating_sub(i64::from(days) * DAY));
         let expiring = self.ids(
@@ -93,7 +96,7 @@ impl Store {
             0
         };
 
-        while index_bytes(self.conn())? > budget {
+        while index_bytes_with(self.conn(), fixed)? > budget {
             let n = self.conn().execute(
                 "DELETE FROM snapshots WHERE id IN
                    (SELECT id FROM snapshots ORDER BY fetched_at, id LIMIT ?1)",
@@ -105,15 +108,15 @@ impl Store {
             snapshots_evicted += n as u64;
         }
 
-        if index_bytes(self.conn())? > budget {
+        if index_bytes_with(self.conn(), fixed)? > budget {
             let dead = self.ids(
                 "SELECT id FROM documents WHERE pinned = 0 AND crawl_status IN ('gone', 'dead')
                  ORDER BY last_accessed, id",
                 [],
             )?;
-            evicted += self.evict_in_order(&dead, budget)?;
+            evicted += self.evict_in_order(&dead, budget, fixed)?;
         }
-        if index_bytes(self.conn())? > budget {
+        if index_bytes_with(self.conn(), fixed)? > budget {
             let prefs = Prefs {
                 rules: Vec::new(),
                 topics: policy.topics.clone(),
@@ -140,7 +143,7 @@ impl Store {
             drop(stmt);
             scored.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
             let ids: Vec<i64> = scored.into_iter().map(|(_, _, id)| id).collect();
-            evicted += self.evict_in_order(&ids, budget)?;
+            evicted += self.evict_in_order(&ids, budget, fixed)?;
         }
 
         let compacted = evicted > 0 || snapshots_evicted > 0;
@@ -150,7 +153,7 @@ impl Store {
         }
         let db_bytes = db_bytes(self.conn())?;
         let job_bytes = job_bytes(self.conn())?;
-        let over_budget = index_bytes(self.conn())? > budget;
+        let over_budget = index_bytes_with(self.conn(), fixed)? > budget;
         let pinned_bytes = if over_budget {
             let sum: i64 = self.conn().query_row(
                 "SELECT coalesce(sum(length(CAST(markdown AS BLOB))), 0)
@@ -184,18 +187,18 @@ impl Store {
 
     /// Deletes documents in order until under budget; contentless FTS5 only frees space
     /// after a merge, so each batch of 50 that is still over budget is compacted.
-    fn evict_in_order(&mut self, ids: &[i64], budget: u64) -> Result<u64, StoreError> {
+    fn evict_in_order(&mut self, ids: &[i64], budget: u64, fixed: u64) -> Result<u64, StoreError> {
         let mut deleted = 0;
         for batch in ids.chunks(DOC_BATCH) {
             for &id in batch {
                 self.delete_doc(id)?;
                 deleted += 1;
-                if index_bytes(self.conn())? <= budget {
+                if index_bytes_with(self.conn(), fixed)? <= budget {
                     return Ok(deleted);
                 }
             }
             compact_fts(self.conn())?;
-            if index_bytes(self.conn())? <= budget {
+            if index_bytes_with(self.conn(), fixed)? <= budget {
                 break;
             }
         }
