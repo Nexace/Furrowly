@@ -10,6 +10,7 @@ pub mod gate;
 pub mod github;
 pub mod hackernews;
 pub mod openalex;
+pub mod wikipedia;
 
 use std::collections::HashSet;
 use std::time::Duration;
