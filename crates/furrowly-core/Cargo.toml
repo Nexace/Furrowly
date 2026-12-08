@@ -75,3 +75,7 @@ harness = false
 [[bench]]
 name = "docs_pack"
 harness = false
+
+[[bench]]
+name = "vector_scan"
+harness = false
