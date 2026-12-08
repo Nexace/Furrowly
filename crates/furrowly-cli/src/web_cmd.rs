@@ -328,6 +328,7 @@ pub async fn extract(engine: &Engine, options: ExtractOptions) -> Result<()> {
         render,
         include_subdomains: false,
         use_sitemap: false,
+        index: true,
     };
     let response = engine.extract(&request).await?;
     for notice in &response.notices {

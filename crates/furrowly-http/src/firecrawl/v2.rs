@@ -261,11 +261,10 @@ pub(crate) async fn scrape_document(
         FormatSpec::Json { schema, prompt } => Some((schema, prompt)),
         _ => None,
     });
-    // `extract_page` fetches and indexes the page itself, so it cannot honor either.
-    if json_spec.is_some() && (!dto.store_in_cache || opts.profile.is_some()) {
-        return Err(bad(
-            "Unsupported by Furrowly: json format with storeInCache false or a profile",
-        ));
+    // `extract_page` fetches the page itself (indexing only when `opts.index`), so it
+    // cannot drive a browser profile.
+    if json_spec.is_some() && opts.profile.is_some() {
+        return Err(bad("Unsupported by Furrowly: json format with a profile"));
     }
     let out = engine
         .scrape(url, &opts)
@@ -273,7 +272,7 @@ pub(crate) async fn scrape_document(
         .map_err(|e| engine_fail(&e))?;
     let json = match json_spec {
         Some((schema, prompt)) => {
-            Some(extract_json(engine, url, schema, prompt, opts.render).await?)
+            Some(extract_json(engine, url, schema, prompt, opts.render, opts.index).await?)
         }
         None => None,
     };
@@ -294,6 +293,7 @@ async fn extract_json(
     schema: &Option<Value>,
     prompt: &Option<String>,
     render: RenderMode,
+    index: bool,
 ) -> Result<Value, Fail> {
     let schema = schema
         .as_ref()
@@ -308,6 +308,7 @@ async fn extract_json(
         render,
         include_subdomains: false,
         use_sitemap: false,
+        index,
     };
     let page = engine.extract_page(url, schema.as_ref(), &req).await;
     match page.error {

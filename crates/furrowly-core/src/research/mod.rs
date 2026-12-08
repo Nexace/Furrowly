@@ -69,6 +69,8 @@ pub struct ResearchRequest {
     pub query: String,
     pub subqueries: Vec<String>,
     pub budget: ResearchBudget,
+    /// Add fetched pages to the local index (false for a `search`-scope team key).
+    pub index: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -343,6 +345,7 @@ impl Engine {
     pub async fn research(&self, req: ResearchRequest) -> Result<ResearchBundle, EngineError> {
         let started = Instant::now();
         let budget = req.budget.clamped();
+        let index = req.index;
         let deadline = started + Duration::from_secs(budget.max_seconds);
         let query = clean(req.query.trim(), QUERY_CHARS).trim().to_owned();
         if query.is_empty() {
@@ -459,7 +462,7 @@ impl Engine {
             }
             (
                 i,
-                Some(timeout_at(deadline, self.fetch_page(&url, true)).await),
+                Some(timeout_at(deadline, self.fetch_page(&url, index)).await),
             )
         }))
         .buffer_unordered(FETCH_CONCURRENCY)

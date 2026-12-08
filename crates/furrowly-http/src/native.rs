@@ -101,5 +101,8 @@ async fn call(
         Err(ToolError::Failed(message)) => {
             error_response(Family::Native, StatusCode::BAD_GATEWAY, &message)
         }
+        Err(ToolError::Forbidden(message)) => {
+            error_response(Family::Native, StatusCode::FORBIDDEN, &message)
+        }
     }
 }
