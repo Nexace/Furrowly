@@ -837,6 +837,7 @@ async fn extract(
         include_subdomains: false,
         use_sitemap: false,
         index: may_index,
+        use_llm: true,
     };
     let response = engine.extract(&req).await.map_err(|error| match error {
         // A bad schema, selector or URL count is the caller's to fix.

@@ -7,8 +7,11 @@ use std::fmt::Display;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::engine::Engine;
 use crate::filters::SearchFilters;
+use crate::jobs::{JobKind, JobStatus, JobsError};
 use crate::scrape::RenderMode;
+use crate::structured::extract::{ExtractRequest, ExtractTargets, PageExtraction};
 use crate::structured::jschema::{ExtractSchema, FieldType};
 use crate::structured::mapping::{MAX_SELECTOR_BYTES, MAX_SELECTORS};
 use crate::urlnorm::canonicalize;
@@ -28,6 +31,11 @@ pub const MAX_TOP_LEVEL_FIELDS: usize = 30;
 pub const DEFAULT_MAX_ROWS: u32 = 100;
 pub const DEFAULT_MAX_FETCHES: u32 = 200;
 pub const DEFAULT_MAX_SECONDS: u64 = 900;
+/// The `error` of a dataset job that stopped early (it still completes).
+pub const STOP_MAX_ROWS: &str = "stopped: max_rows reached";
+pub const STOP_MAX_SECONDS: &str = "stopped: max_seconds reached";
+pub const STOP_MAX_FETCHES: &str = "stopped: max_fetches reached";
+const STOP_PREFIX: &str = "stopped: ";
 const ROWS_RANGE: (u32, u32) = (1, 1_000);
 const FETCHES_RANGE: (u32, u32) = (1, 2_000);
 const SECONDS_RANGE: (u64, u64) = (60, 3_600);
@@ -187,5 +195,115 @@ impl DatasetSpec {
             .normalized()
             .map_err(|e| invalid(e.to_string()))?;
         Ok(self)
+    }
+}
+
+impl DatasetSpec {
+    /// The per-page fill settings of this dataset (targets are unused: the job fetches).
+    pub(crate) fn extract_request(&self) -> ExtractRequest {
+        ExtractRequest {
+            targets: ExtractTargets::Urls(Vec::new()),
+            schema: None,
+            instructions: Some(self.description.clone()),
+            selectors: self.selectors.clone(),
+            render: self.render,
+            include_subdomains: false,
+            use_sitemap: false,
+            // Datasets may index what they fetch; only monitors never do.
+            index: true,
+            use_llm: self.use_llm,
+        }
+    }
+
+    /// Column order: the key first, then the schema's other top-level properties sorted by
+    /// name. serde_json is built without `preserve_order` here, so the order the caller wrote
+    /// the schema in is not kept (and the stored request could not keep it either).
+    pub fn columns(&self) -> Vec<String> {
+        let mut cols = vec![self.key.clone()];
+        if let Some(props) = self.schema.get("properties").and_then(Value::as_object) {
+            cols.extend(props.keys().filter(|k| **k != self.key).cloned());
+        }
+        cols
+    }
+}
+
+/// One page extracted as a single entity, as a row candidate (sources per top-level field).
+pub(crate) fn row_candidate(page: PageExtraction) -> RowCandidate {
+    let mut sources = BTreeMap::new();
+    for p in &page.provenance {
+        let top = p.field.split('.').next().unwrap_or(&p.field).to_owned();
+        sources.entry(top).or_insert_with(|| CellSource {
+            url: p.url.clone(),
+            layer: p.layer,
+        });
+    }
+    RowCandidate {
+        values: page.data,
+        sources,
+    }
+}
+
+/// A dataset job's state and its table so far.
+#[derive(Debug, Clone, Serialize)]
+pub struct DatasetView {
+    pub id: String,
+    pub status: JobStatus,
+    pub fetched: u32,
+    pub failed: u32,
+    /// Pending and running pages.
+    pub pending: u32,
+    /// Why the job stopped early (`stopped: max_rows reached` and the like).
+    pub stopped: Option<String>,
+    pub dataset: Dataset,
+    pub notices: Vec<String>,
+}
+
+/// The finished pages of a dataset job in item (`seq`) order.
+pub(crate) async fn dataset_pages(engine: &Engine, id: &str) -> Result<Vec<PageRows>, JobsError> {
+    let (mut pages, mut skip) = (Vec::new(), 0u64);
+    loop {
+        let page = engine.job_results(id, skip, 100, 10 << 20).await?;
+        skip += page.items.len() as u64;
+        pages.extend(
+            page.items
+                .into_iter()
+                .filter_map(|i| i.result)
+                .filter_map(|v| serde_json::from_value::<PageRows>(v).ok()),
+        );
+        if page.next_skip.is_none() {
+            return Ok(pages);
+        }
+    }
+}
+
+impl Engine {
+    /// A dataset job's table, assembled from its finished pages; `None` for an unknown job.
+    pub async fn dataset(&self, id: &str) -> Result<Option<DatasetView>, JobsError> {
+        let Some(row) = self.job(id).await? else {
+            return Ok(None);
+        };
+        if row.kind != JobKind::Dataset {
+            return Err(JobsError::Invalid("not a dataset job".into()));
+        }
+        let spec: DatasetSpec = serde_json::from_value(row.request.clone())
+            .map_err(|_| JobsError::Invalid("invalid job request".into()))?;
+        let pages = dataset_pages(self, id).await?;
+        let max_rows = spec.max_rows.unwrap_or(DEFAULT_MAX_ROWS) as usize;
+        let dataset = assemble(&pages, &spec.key, &spec.columns(), max_rows);
+        let (stopped, notices) = match row.error {
+            Some(e) if e.starts_with(STOP_PREFIX) => (Some(e), Vec::new()),
+            Some(e) => (None, vec![e]),
+            None => (None, Vec::new()),
+        };
+        Ok(Some(DatasetView {
+            id: row.id,
+            status: row.status,
+            fetched: row.counts.done,
+            failed: row.counts.failed,
+            pending: row.counts.pending + row.counts.running,
+            stopped,
+            dataset,
+            notices,
+        }))
     }
 }

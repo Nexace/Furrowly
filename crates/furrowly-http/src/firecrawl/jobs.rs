@@ -340,6 +340,7 @@ async fn start_extract(
             include_subdomains: req.include_subdomains,
             use_sitemap: !req.ignore_sitemap,
             index: true,
+            use_llm: true,
         },
         show_sources: req.show_sources,
     };

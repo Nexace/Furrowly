@@ -330,6 +330,7 @@ pub async fn extract(engine: &Engine, options: ExtractOptions) -> Result<()> {
         include_subdomains: false,
         use_sitemap: false,
         index: true,
+        use_llm: true,
     };
     let response = engine.extract(&request).await?;
     for notice in &response.notices {

@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use super::webhook::WebhookTarget;
 use super::{ItemResult, JobKind, JobPage, JobRow, JobStatus, NewJob};
+use crate::dataset::{DEFAULT_MAX_FETCHES, DatasetError, DatasetSpec};
 use crate::engine::{Engine, EngineError, Mode, indexable};
 use crate::filters::host_matches;
 use crate::map::{MapOptions, SitemapMode};
@@ -418,6 +419,29 @@ impl Engine {
         };
         let items = urls.into_iter().map(|u| (u, 0)).collect();
         self.create_job(job, items).await
+    }
+
+    /// Queues a dataset. The runner seeds it from `seed_urls` and the queries' search results,
+    /// so nothing is fetched here. `owner` is the team key that asked, `None` for local callers.
+    pub async fn start_dataset(
+        &self,
+        spec: DatasetSpec,
+        owner: Option<&str>,
+    ) -> Result<String, JobsError> {
+        let spec = spec
+            .validated()
+            .map_err(|DatasetError::Invalid(m)| JobsError::Invalid(m))?;
+        let schema = ExtractSchema::parse(&spec.schema)
+            .map_err(|e| JobsError::Invalid(format!("schema: {e}")))?;
+        self.check_extract_inputs(Some(&schema), &spec.extract_request())?;
+        let job = NewJob {
+            kind: JobKind::Dataset,
+            request: Self::request_value(&spec)?,
+            webhook: None,
+            max_items: spec.max_fetches.unwrap_or(DEFAULT_MAX_FETCHES),
+            owner: owner.map(str::to_owned),
+        };
+        self.create_job(job, Vec::new()).await
     }
 
     /// The same up-front checks `Engine::extract` makes before fetching anything.

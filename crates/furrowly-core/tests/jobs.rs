@@ -781,6 +781,7 @@ async fn browser_busy_extract_items_are_retried_before_they_fail() {
         include_subdomains: false,
         use_sitemap: true,
         index: true,
+        use_llm: true,
     };
     let id = engine
         .start_extract(ExtractJobSpec {
@@ -919,6 +920,7 @@ async fn extract_job_merges_pages() {
         include_subdomains: false,
         use_sitemap: true,
         index: true,
+        use_llm: true,
     };
     let id = engine
         .start_extract(ExtractJobSpec {
@@ -1295,6 +1297,7 @@ async fn creation_errors_keep_their_public_text() {
         include_subdomains: false,
         use_sitemap: true,
         index: true,
+        use_llm: true,
     };
     let err = engine
         .start_extract(ExtractJobSpec {
