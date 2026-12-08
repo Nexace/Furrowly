@@ -119,7 +119,17 @@ pub(crate) async fn run_http(
     // Expired job rows can hold hundreds of MB; drop them before serving, not a minute later.
     state.engine.expire_jobs().await?;
     let runner = start_runner(&state.engine, &state.jobs_notify, &shutdown)?;
-    let monitors = start_monitors(&state.engine, &shutdown)?;
+    let monitors = match start_monitors(&state.engine, &shutdown) {
+        Ok(monitors) => monitors,
+        Err(error) => {
+            // Do not leave the job runner (and its lock) running behind a failed start.
+            shutdown.cancel();
+            if let Some(runner) = runner {
+                runner.join().await;
+            }
+            return Err(error);
+        }
+    };
     ready(
         runner.as_ref().map(JobRunner::activity),
         monitors.as_ref().map(MonitorRunner::active),
@@ -142,7 +152,7 @@ fn start_monitors(
 ) -> Result<Option<MonitorRunner>> {
     match MonitorRunner::start(Arc::clone(engine), shutdown.clone()) {
         Ok(runner) => Ok(Some(runner)),
-        Err(MonitorError::BadSpec(message)) if message.contains("already running") => {
+        Err(MonitorError::AlreadyRunning) => {
             eprintln!("notice: another process is running monitors; this one serves without them");
             Ok(None)
         }

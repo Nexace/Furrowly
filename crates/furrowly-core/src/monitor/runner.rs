@@ -673,7 +673,7 @@ pub struct MonitorRunner {
 
 impl MonitorRunner {
     /// Takes `<data_dir>/monitors.lock`. When another runner holds it the error is
-    /// `BadSpec("monitor runner already running")`.
+    /// `AlreadyRunning`.
     pub fn start(
         engine: Arc<Engine>,
         shutdown: CancellationToken,
@@ -696,7 +696,7 @@ impl MonitorRunner {
 }
 
 /// Runs every monitor that is due now, once, and returns the reports. Takes the runner lock
-/// for the duration, so it refuses (`BadSpec("monitor runner already running")`) while a
+/// for the duration, so it refuses (`AlreadyRunning`) while a
 /// core's runner holds it.
 pub async fn check_due_once(engine: &Engine) -> Result<Vec<CheckReport>, MonitorError> {
     let _lock = take_lock(engine)?;
@@ -743,7 +743,7 @@ fn take_lock(engine: &Engine) -> Result<File, MonitorError> {
         .map_err(|_| bad("cannot open the monitor runner lock"))?;
     match file.try_lock() {
         Ok(()) => Ok(file),
-        Err(TryLockError::WouldBlock) => Err(bad("monitor runner already running")),
+        Err(TryLockError::WouldBlock) => Err(MonitorError::AlreadyRunning),
         Err(TryLockError::Error(_)) => Err(bad("cannot take the monitor runner lock")),
     }
 }

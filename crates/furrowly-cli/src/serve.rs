@@ -262,6 +262,12 @@ async fn http_supervisor(s: HttpSupervisor) {
                 task.abort();
             }
         }
+        // The runner stopped with the API (an aborted task cannot clear this itself): its
+        // flag must not hold the core up.
+        *s.work
+            .monitors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
         if !again {
             return;
         }
@@ -352,8 +358,6 @@ async fn start_http(
                 set(false, port, Some("the HTTP API stopped".to_owned()));
             }
         }
-        // The runner is gone with the API: its flag must not hold the core up.
-        *work.monitors.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }))
 }
 
@@ -855,6 +859,21 @@ mod tests {
         on: bool,
         inherited: Option<std::net::TcpListener>,
     ) -> (ServerContext, CancellationToken, JoinHandle<()>) {
+        let work = HttpWork {
+            busy: Arc::new(AtomicUsize::new(0)),
+            jobs: Arc::default(),
+            monitors: Arc::default(),
+        };
+        supervisor_with(dir, port, on, inherited, work).await
+    }
+
+    async fn supervisor_with(
+        dir: &Path,
+        port: u16,
+        on: bool,
+        inherited: Option<std::net::TcpListener>,
+        work: HttpWork,
+    ) -> (ServerContext, CancellationToken, JoinHandle<()>) {
         let token = Arc::new(FileToken::open(secrets_path(dir)).unwrap());
         let live = token.live.clone();
         let ctx = ServerContext {
@@ -875,11 +894,7 @@ mod tests {
             ctx: ctx.clone(),
             token: live,
             inherited,
-            work: HttpWork {
-                busy: Arc::new(AtomicUsize::new(0)),
-                jobs: Arc::default(),
-                monitors: Arc::default(),
-            },
+            work,
             shutdown: shutdown.clone(),
         }));
         (ctx, shutdown, task)
@@ -936,6 +951,26 @@ mod tests {
         ctx.http_enabled.send_replace(true);
         assert!(wait_until(Duration::from_secs(10), || listening(&ctx)).await);
         assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
+        shutdown.cancel();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn monitor_flag_is_cleared_when_http_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = HttpWork {
+            busy: Arc::new(AtomicUsize::new(0)),
+            jobs: Arc::default(),
+            monitors: Arc::default(),
+        };
+        let slot = work.monitors.clone();
+        let (ctx, shutdown, task) =
+            supervisor_with(dir.path(), free_port(), true, None, work).await;
+        assert!(wait_until(Duration::from_secs(10), || listening(&ctx)).await);
+        // The real runner filled the slot; make it a flag that would hold the core up.
+        *slot.lock().unwrap() = Some(Arc::new(AtomicBool::new(true)));
+        ctx.http_enabled.send_replace(false);
+        assert!(wait_until(Duration::from_secs(10), || slot.lock().unwrap().is_none()).await);
         shutdown.cancel();
         task.await.unwrap();
     }

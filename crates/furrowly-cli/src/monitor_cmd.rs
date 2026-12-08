@@ -7,7 +7,7 @@ use std::path::Path;
 use anyhow::{Result, bail};
 use clap::{Args, Subcommand};
 use furrowly_core::config::Config;
-use furrowly_core::engine::Engine;
+use furrowly_core::engine::{Engine, EngineError};
 use furrowly_core::jobs::webhook::WebhookTarget;
 use furrowly_core::monitor::MonitorError;
 use furrowly_core::monitor::runner::{CheckReport, check_due_once};
@@ -46,6 +46,9 @@ pub enum MonitorAction {
         json: bool,
     },
     /// Check one monitor now, or run every due check once and exit.
+    ///
+    /// `check <id>` takes no lock, so it can overlap a running core's own check of the same
+    /// monitor and record a duplicate event.
     Check {
         /// The monitor to check.
         #[arg(required_unless_present = "due", conflicts_with = "due")]
@@ -164,6 +167,11 @@ async fn add(
         interval(monitor.interval_secs)
     );
     println!("Monitors run while the Furrowly core is running (furrowly serve).");
+    if !config.http_enabled {
+        eprintln!(
+            "warning: the HTTP side is off in the config (http_enabled = false); the core runs monitors only while it is on"
+        );
+    }
     #[cfg(debug_assertions)]
     {
         // Tests must not leave a core behind.
@@ -171,7 +179,13 @@ async fn add(
             return Ok(());
         }
     }
-    serve::detach(config, config_arg).await
+    let started = serve::detach(config, config_arg).await;
+    if started.is_err() {
+        eprintln!(
+            "warning: no core is running, so this monitor is not checked until you run \"furrowly serve\""
+        );
+    }
+    started
 }
 
 async fn list(engine: &Engine) -> Result<()> {
@@ -184,7 +198,10 @@ async fn list(engine: &Engine) -> Result<()> {
         let state = match (m.enabled, m.fail_count) {
             (false, _) => "disabled".to_owned(),
             (true, 0) => "ok".to_owned(),
-            (true, n) => format!("failing ({n})"),
+            (true, n) => match &m.last_error {
+                Some(error) => format!("failing ({n}: {})", clean(&sanitize(error))),
+                None => format!("failing ({n})"),
+            },
         };
         let last = m.last_check_at.map_or("never checked".to_owned(), |at| {
             format!("checked {}", age(Some(at)))
@@ -243,13 +260,15 @@ fn event_json(e: &MonitorEvent) -> Value {
 async fn check_due(engine: &Engine) -> Result<()> {
     let reports = match check_due_once(engine).await {
         Ok(reports) => reports,
-        Err(MonitorError::BadSpec(message)) if message.contains("already running") => {
+        Err(MonitorError::AlreadyRunning) => {
             return Err(UsageError(
                 "a running Furrowly core is already checking monitors; use \"furrowly monitor check <id>\" to check one now"
                     .to_owned(),
             )
             .into());
         }
+        // Through the engine error so only its public message leaves the process.
+        Err(MonitorError::Store(error)) => return Err(EngineError::Store(error).into()),
         Err(error) => bail!("{error}"),
     };
     if reports.is_empty() {

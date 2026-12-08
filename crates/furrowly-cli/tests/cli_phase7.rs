@@ -326,7 +326,7 @@ async fn mcp_client(dir: &TempDir) -> rmcp::service::RunningService<rmcp::RoleCl
 
 /// `furrowly serve` as a child on the test's private socket and API port.
 #[cfg(unix)]
-mod core {
+mod serve_core {
     use std::os::unix::net::UnixStream;
     use std::process::{Child, Stdio};
     use std::time::{Duration, Instant};

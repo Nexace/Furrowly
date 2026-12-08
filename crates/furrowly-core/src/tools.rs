@@ -243,7 +243,7 @@ struct SearchLocalArgs {
 struct MonitorAddArgs {
     /// Page to watch (http or https). Give exactly one of url and query.
     url: Option<String>,
-    /// CSS selector that limits the watch to part of the page (with url only, at most 500 bytes).
+    /// CSS selector that limits the watch to part of the page (with url only, at most 256 bytes).
     selector: Option<String>,
     /// Search to watch for new results, instead of a url.
     query: Option<String>,
@@ -1562,6 +1562,17 @@ fn monitor_owner(caller: &Caller) -> Owner<'_> {
     }
 }
 
+/// A monitor as JSON, with the text a caller or a page can influence sanitized.
+fn monitor_json(monitor: &crate::monitor::store::Monitor) -> Value {
+    let mut value = serde_json::to_value(monitor).unwrap_or_else(|_| json!({}));
+    for field in ["selector", "query", "last_error"] {
+        if let Some(text) = value.get(field).and_then(Value::as_str) {
+            value[field] = json!(crate::research::sanitize(text));
+        }
+    }
+    value
+}
+
 async fn monitor_add(
     engine: &Engine,
     spec: MonitorSpec,
@@ -1571,7 +1582,10 @@ async fn monitor_add(
         .add_monitor(spec, caller.owner())
         .await
         .map_err(failed)?;
-    Ok(output(Vec::new(), json!({"monitor": monitor})))
+    Ok(output(
+        Vec::new(),
+        json!({"monitor": monitor_json(&monitor)}),
+    ))
 }
 
 async fn monitor_list(
@@ -1583,6 +1597,7 @@ async fn monitor_list(
         .monitors(monitor_owner(caller))
         .await
         .map_err(failed)?;
+    let monitors: Vec<Value> = monitors.iter().map(monitor_json).collect();
     Ok(output(Vec::new(), json!({"monitors": monitors})))
 }
 
@@ -2101,6 +2116,41 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(removed.structured["removed"], true);
+    }
+
+    #[tokio::test]
+    async fn monitor_list_sanitizes_stored_text() {
+        use crate::monitor::store::CheckUpdate;
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine_in(&dir, false).await;
+        let added = call_tool(
+            &engine,
+            "monitor_add",
+            json!({"url": "https://example.com/p"}),
+        )
+        .await
+        .unwrap();
+        let id = added.structured["monitor"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        engine
+            .with_store(move |s| {
+                s.record_check(
+                    &id,
+                    CheckUpdate::Failed {
+                        next_check_at: 1_800_000_000,
+                        fail_count: 1,
+                        last_error: "boom\u{202e}\u{1b}[2J",
+                    },
+                    &[],
+                    1_700_000_000,
+                )
+            })
+            .await
+            .unwrap();
+        let list = call_tool(&engine, "monitor_list", json!({})).await.unwrap();
+        assert_eq!(list.structured["monitors"][0]["last_error"], "boom[2J");
     }
 
     #[tokio::test]

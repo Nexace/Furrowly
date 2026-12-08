@@ -9,6 +9,7 @@ use furrowly_core::config::{Config, ProviderConfig};
 use furrowly_core::engine::{Engine, EngineOptions};
 use furrowly_core::fetch::FetchLimits;
 use furrowly_core::governor::{FixedPower, PowerState};
+use furrowly_core::monitor::MonitorError;
 use furrowly_core::monitor::runner::{CheckReport, MonitorRunner};
 use furrowly_core::monitor::store::{EventKind, MonitorEvent, MonitorSpec, Owner};
 use furrowly_core::schedule::ManualClock;
@@ -390,8 +391,8 @@ async fn second_runner_refused_by_lock() {
     let stop = CancellationToken::new();
     let first = MonitorRunner::start(r.engine.clone(), stop.clone()).unwrap();
     let second = MonitorRunner::start(r.engine.clone(), stop.clone());
-    let err = second.err().expect("the lock is held").to_string();
-    assert!(err.contains("monitor runner already running"), "{err}");
+    let err = second.err().expect("the lock is held");
+    assert!(matches!(err, MonitorError::AlreadyRunning), "{err}");
     stop.cancel();
     first.join().await;
     // The lock goes with the runner.
