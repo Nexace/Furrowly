@@ -8,7 +8,7 @@
 
 use quick_xml::events::Event;
 
-use super::package::{attr, next_event, push_text, relationships, xml_reader};
+use super::package::{attr, attr_ns, next_event, push_text, relationships, xml_reader};
 use super::{OfficeError, OfficeText, Package, Sink, core_title, table_md};
 use crate::pdf::MAX_PDF_TEXT_BYTES;
 
@@ -79,7 +79,7 @@ fn sheet_list(book: &[u8]) -> Result<Vec<(String, String)>, OfficeError> {
     loop {
         match next_event(&mut r)? {
             Event::Start(e) if e.local_name().as_ref() == "sheet" => {
-                if let Some(rid) = attr(&e, "id") {
+                if let Some(rid) = attr_ns(&e, "id") {
                     let name = attr(&e, "name").unwrap_or_default();
                     let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
                     out.push((name.chars().take(MAX_NAME_CHARS).collect(), rid));

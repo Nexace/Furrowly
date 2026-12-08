@@ -281,6 +281,17 @@ pub fn attr(e: &BytesStart, local: &str) -> Option<String> {
         .map(|v| v.into_owned())
 }
 
+/// Like [`attr`], but only for a namespaced attribute such as `r:id`, so it is not
+/// confused with a plain `id` on the same element (`p:sldId` has both).
+pub fn attr_ns(e: &BytesStart, local: &str) -> Option<String> {
+    e.attributes()
+        .flatten()
+        .find(|a| a.key.local_name().as_ref() == local && a.key.prefix().is_some())?
+        .normalized_value_with(XmlVersion::Implicit1_0, 1, resolve_predefined_entity)
+        .ok()
+        .map(|v| v.into_owned())
+}
+
 /// Appends the text of a text, CDATA or entity-reference event; false for other events.
 /// Entities other than the five predefined ones and char refs are dropped, never expanded.
 pub fn push_text(ev: &Event, out: &mut String) -> bool {

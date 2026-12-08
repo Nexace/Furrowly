@@ -11,6 +11,7 @@ use crate::pdf::MAX_PDF_TEXT_BYTES;
 
 pub mod docx;
 pub mod package;
+pub mod pptx;
 pub mod xlsx;
 
 pub use package::Package;
