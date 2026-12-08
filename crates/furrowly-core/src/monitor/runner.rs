@@ -41,6 +41,8 @@ use crate::scrape::ScrapeOptions;
 const TICK: Duration = Duration::from_secs(30);
 /// Monitors taken from the store per pass.
 const DUE_BATCH: usize = 8;
+/// Most monitors one `check_due_once` pass takes.
+const MAX_DUE_ONCE: usize = 1_000;
 /// Delay before a paused or over-allowance monitor is looked at again.
 const SKIP_RETRY_SECS: i64 = 900;
 /// The error event comes at this many failures in a row.
@@ -691,6 +693,43 @@ impl MonitorRunner {
     pub async fn join(self) {
         let _ = self.task.await;
     }
+}
+
+/// Runs every monitor that is due now, once, and returns the reports. Takes the runner lock
+/// for the duration, so it refuses (`BadSpec("monitor runner already running")`) while a
+/// core's runner holds it.
+pub async fn check_due_once(engine: &Engine) -> Result<Vec<CheckReport>, MonitorError> {
+    let _lock = take_lock(engine)?;
+    let now = engine.clock.now();
+    let due = engine
+        .with_store(move |s| s.due_monitors(now, MAX_DUE_ONCE))
+        .await
+        .map_err(|e| match e {
+            EngineError::Store(e) => MonitorError::Store(e),
+            other => MonitorError::BadSpec(other.public_message()),
+        })?;
+    let mut reports = Vec::new();
+    for id in due {
+        match engine.check_monitor(&id).await {
+            Ok(report) => reports.push(report),
+            Err(_) => {
+                let retry = engine.clock.now() + SKIP_RETRY_SECS;
+                let _ = engine
+                    .with_store({
+                        let id = id.clone();
+                        move |s| s.defer_monitor(&id, retry)
+                    })
+                    .await;
+                reports.push(CheckReport {
+                    monitor_id: id,
+                    verdict: "error",
+                    event_id: None,
+                    reason: Some("the check could not run".to_owned()),
+                });
+            }
+        }
+    }
+    Ok(reports)
 }
 
 fn take_lock(engine: &Engine) -> Result<File, MonitorError> {

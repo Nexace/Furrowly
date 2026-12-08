@@ -127,6 +127,7 @@ pub async fn serve(
     let shutdown = CancellationToken::new();
     let http_busy = Arc::new(AtomicUsize::new(0));
     let jobs: Arc<Mutex<Option<RunnerActivity>>> = Arc::default();
+    let monitors: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::default();
     let http = tokio::spawn(http_supervisor(HttpSupervisor {
         ctx: ctx.clone(),
         token: live_token,
@@ -134,6 +135,7 @@ pub async fn serve(
         work: HttpWork {
             busy: http_busy.clone(),
             jobs: jobs.clone(),
+            monitors: monitors.clone(),
         },
         shutdown: shutdown.clone(),
     }));
@@ -167,6 +169,12 @@ pub async fn serve(
                     .unwrap_or_else(PoisonError::into_inner)
                     .as_ref()
                     .is_some_and(RunnerActivity::busy)
+                // A monitor only fires while a core runs, so an enabled one keeps it up.
+                || monitors
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .as_ref()
+                    .is_some_and(|any| any.load(Ordering::Relaxed))
         }, idle_timeout()) => None,
         () = crate::signal::shutdown() => None,
     };
@@ -333,8 +341,9 @@ async fn start_http(
         })),
     };
     Some(tokio::spawn(async move {
-        let ready = |runner: Option<RunnerActivity>| {
+        let ready = |runner: Option<RunnerActivity>, any_monitor: Option<Arc<AtomicBool>>| {
             *work.jobs.lock().unwrap_or_else(PoisonError::into_inner) = runner;
+            *work.monitors.lock().unwrap_or_else(PoisonError::into_inner) = any_monitor;
         };
         match crate::api_cmd::run_http(state, listener, shutdown, ready).await {
             Ok(()) => set(false, port, None),
@@ -343,15 +352,18 @@ async fn start_http(
                 set(false, port, Some("the HTTP API stopped".to_owned()));
             }
         }
+        // The runner is gone with the API: its flag must not hold the core up.
+        *work.monitors.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }))
 }
 
-/// What keeps the core up on the HTTP side: requests in flight, and the job runner once
-/// `run_http` started one.
+/// What keeps the core up on the HTTP side: requests in flight, the job runner once
+/// `run_http` started one, and whether the monitor runner has an enabled monitor.
 #[derive(Clone)]
 struct HttpWork {
     busy: Arc<AtomicUsize>,
     jobs: Arc<Mutex<Option<RunnerActivity>>>,
+    monitors: Arc<Mutex<Option<Arc<AtomicBool>>>>,
 }
 
 /// HTTP requests are use of the core: each touches `activity`, and `busy` keeps `idle` from
@@ -866,6 +878,7 @@ mod tests {
             work: HttpWork {
                 busy: Arc::new(AtomicUsize::new(0)),
                 jobs: Arc::default(),
+                monitors: Arc::default(),
             },
             shutdown: shutdown.clone(),
         }));
