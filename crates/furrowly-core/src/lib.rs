@@ -26,6 +26,7 @@ pub mod map;
 pub mod merge;
 pub mod models;
 pub mod monitor;
+pub mod notify;
 pub mod pack;
 pub mod pdf;
 pub mod poller;
