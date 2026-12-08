@@ -1,5 +1,6 @@
 //! `api`, `api token`, `jobs` and `browser` commands.
 
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -12,6 +13,8 @@ use furrowly_core::engine::Engine;
 use furrowly_core::jobs::JobRow;
 use furrowly_core::jobs::JobsError;
 use furrowly_core::jobs::runner::{JobRunner, RunnerActivity};
+use furrowly_core::monitor::MonitorError;
+use furrowly_core::monitor::runner::MonitorRunner;
 use furrowly_core::secrets::secrets_path;
 use furrowly_core::urlnorm::canonicalize;
 use furrowly_http::token::{load_or_create_token, rotate_token};
@@ -76,7 +79,7 @@ pub async fn api(engine: Engine, config: &Config, port: Option<u16>) -> Result<(
         jobs_notify: Arc::new(tokio::sync::Notify::new()),
         hook: None,
     };
-    let server = run_http(state, listener, shutdown.clone(), |_| {
+    let server = run_http(state, listener, shutdown.clone(), |_, _| {
         println!(
             "Furrowly API on http://127.0.0.1:{port} (run \"furrowly api token\" for the key)"
         );
@@ -103,25 +106,58 @@ pub(crate) async fn bind_loopback(port: u16) -> Result<std::net::TcpListener, Ht
 }
 
 /// The HTTP side `furrowly api` and `furrowly serve` share once the port is bound: expired
-/// jobs dropped, the job runner started, `ready` called (with the runner's activity probe when
-/// one started), then the API served until `shutdown`
-/// (or a server error), after which the runner is stopped and joined.
+/// jobs dropped, the job and monitor runners started, `ready` called (with the job runner's
+/// activity probe and the monitor runner's "any enabled monitor" flag, each when one started),
+/// then the API served until `shutdown` (or a server error), after which the runners are
+/// stopped and joined.
 pub(crate) async fn run_http(
     state: ApiState,
     listener: std::net::TcpListener,
     shutdown: CancellationToken,
-    ready: impl FnOnce(Option<RunnerActivity>),
+    ready: impl FnOnce(Option<RunnerActivity>, Option<Arc<AtomicBool>>),
 ) -> Result<()> {
     // Expired job rows can hold hundreds of MB; drop them before serving, not a minute later.
     state.engine.expire_jobs().await?;
     let runner = start_runner(&state.engine, &state.jobs_notify, &shutdown)?;
-    ready(runner.as_ref().map(JobRunner::activity));
+    let monitors = match start_monitors(&state.engine, &shutdown) {
+        Ok(monitors) => monitors,
+        Err(error) => {
+            // Do not leave the job runner (and its lock) running behind a failed start.
+            shutdown.cancel();
+            if let Some(runner) = runner {
+                runner.join().await;
+            }
+            return Err(error);
+        }
+    };
+    ready(
+        runner.as_ref().map(JobRunner::activity),
+        monitors.as_ref().map(MonitorRunner::active),
+    );
     let outcome = furrowly_http::serve_listener(state, listener, shutdown.clone()).await;
     shutdown.cancel();
     if let Some(runner) = runner {
         runner.join().await;
     }
+    if let Some(monitors) = monitors {
+        monitors.join().await;
+    }
     Ok(outcome?)
+}
+
+/// Like [`start_runner`]: a monitor runner held by another process is not an error.
+fn start_monitors(
+    engine: &Arc<Engine>,
+    shutdown: &CancellationToken,
+) -> Result<Option<MonitorRunner>> {
+    match MonitorRunner::start(Arc::clone(engine), shutdown.clone()) {
+        Ok(runner) => Ok(Some(runner)),
+        Err(MonitorError::AlreadyRunning) => {
+            eprintln!("notice: another process is running monitors; this one serves without them");
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// A second signal during the shutdown drain (requests, jobs, webhooks) ends the process at

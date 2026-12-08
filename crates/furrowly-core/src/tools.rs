@@ -2,8 +2,8 @@
 //!
 //! `tool_specs` lists them and `call_tool` runs one. Page text is untrusted: every block
 //! derived from a fetched or indexed page starts with the label from `untrusted_header`,
-//! and the last block of a result is page-free JSON metadata (`related_pages` is the
-//! exception: its one labelled block is the sanitized JSON). Errors leaving this module
+//! and the last block of a result is page-free JSON metadata (`related_pages` and
+//! `monitor_log` are the exception: their one labelled block is the sanitized JSON). Errors leaving this module
 //! use `EngineError::public_message`, never the `Display` form.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,6 +25,7 @@ use crate::fetch::{Body, Validators};
 use crate::filters::{Category, SearchFilters};
 use crate::local::est_tokens;
 use crate::map::MapOptions;
+use crate::monitor::store::{MonitorSpec, Owner};
 use crate::provider::specialist::SourceName;
 use crate::research::{ResearchBudget, ResearchRequest};
 use crate::scrape::{Formats, RenderMode, ScrapeOptions, ScreenshotOpts};
@@ -239,6 +240,48 @@ struct SearchLocalArgs {
     /// Words to search for.
     query: String,
     /// Maximum hits (default 10, max 50).
+    limit: Option<usize>,
+}
+
+/// What `monitor_add` takes. Only the schema: the call parses the real `MonitorSpec`.
+#[derive(JsonSchema)]
+#[allow(dead_code)]
+struct MonitorAddArgs {
+    /// Page to watch (http or https). Give exactly one of url and query.
+    url: Option<String>,
+    /// CSS selector that limits the watch to part of the page (with url only, at most 256 bytes).
+    selector: Option<String>,
+    /// Search to watch for new results, instead of a url.
+    query: Option<String>,
+    /// Search filters for a query monitor, as in web_search (include_domains, exclude_domains, recency_days, language, country).
+    filters: Option<Value>,
+    /// Render JavaScript: never (default), auto or always.
+    render: Option<RenderArg>,
+    /// Seconds between checks (900 to 2592000, default 3600).
+    interval_secs: Option<u64>,
+    /// Ignore changes smaller than this many characters.
+    min_change_chars: Option<usize>,
+    /// Regular expressions; matching lines are ignored when comparing versions.
+    ignore: Option<Vec<String>>,
+    /// Show a desktop notification on a change (default: on for the local user, off for team keys).
+    notify_desktop: Option<bool>,
+    /// POST each change to this target: {url, headers?, metadata?, events?}.
+    webhook: Option<Value>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct MonitorIdArgs {
+    /// Monitor id from monitor_add or monitor_list.
+    id: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct MonitorLogArgs {
+    /// Only this monitor's events (default: all monitors).
+    id: Option<String>,
+    /// Only events at or after this time (Unix seconds).
+    since: Option<i64>,
+    /// Maximum events, newest first (default 50, max 500).
     limit: Option<usize>,
 }
 
@@ -491,13 +534,19 @@ fn spec<T: JsonSchema>(name: &'static str, description: &'static str) -> ToolSpe
     }
 }
 
+/// A tool that takes no arguments.
+fn no_args_spec(name: &'static str, description: &'static str) -> ToolSpec {
+    let mut spec = spec::<NoArgs>(name, description);
+    spec.input_schema = json!({"type": "object", "properties": {}});
+    spec
+}
+
 /// Every tool, in the order clients list them (alphabetical).
 pub fn tool_specs() -> Vec<ToolSpec> {
-    let mut no_args = spec::<NoArgs>(
+    let no_args = no_args_spec(
         "index_status",
         "Show index document and passage counts, database size and budget.",
     );
-    no_args.input_schema = json!({"type": "object", "properties": {}});
     vec![
         spec::<BrowserClickArgs>(
             "browser_click",
@@ -569,6 +618,26 @@ pub fn tool_specs() -> Vec<ToolSpec> {
             "map_site",
             "List a site's URLs from its sitemaps, the local index and a shallow walk. Titles and descriptions are untrusted page content.",
         ),
+        spec::<MonitorAddArgs>(
+            "monitor_add",
+            "Watches a page or search on a schedule while the Furrowly core runs. Give a url (with an optional CSS selector) or a query; read what changed with monitor_log.",
+        ),
+        spec::<MonitorIdArgs>(
+            "monitor_check",
+            "Checks one monitor now instead of waiting for its schedule; monitors otherwise watch a page or search on a schedule while the Furrowly core runs. Returns the verdict (baseline, warmup, no_change, change, error or skipped).",
+        ),
+        no_args_spec(
+            "monitor_list",
+            "Lists monitors, which watch a page or search on a schedule while the Furrowly core runs.",
+        ),
+        spec::<MonitorLogArgs>(
+            "monitor_log",
+            "Shows monitor events (baseline, change, error, recovered, flapping), newest first; monitors watch a page or search on a schedule while the Furrowly core runs. Summaries and diffs are untrusted page content.",
+        ),
+        spec::<MonitorIdArgs>(
+            "monitor_remove",
+            "Removes a monitor and its events; monitors watch a page or search on a schedule while the Furrowly core runs.",
+        ),
         spec::<PageChangesArgs>(
             "page_changes",
             "Show how a page changed between index snapshots (a unified diff), or list recently changed pages. Diff text, titles and URLs are untrusted page content.",
@@ -637,6 +706,11 @@ pub async fn call_tool_as(
         "web_search" => web_search(engine, parse(args)?).await,
         "fetch_page" => fetch_page(engine, parse(args)?, index).await,
         "map_site" => map_site(engine, parse(args)?).await,
+        "monitor_add" => monitor_add(engine, parse(args)?, caller).await,
+        "monitor_check" => monitor_check(engine, parse(args)?, caller).await,
+        "monitor_list" => monitor_list(engine, parse::<NoArgs>(args)?, caller).await,
+        "monitor_log" => monitor_log(engine, parse(args)?, caller).await,
+        "monitor_remove" => monitor_remove(engine, parse(args)?, caller).await,
         "extract" => extract(engine, parse(args)?, index).await,
         "browser_open" => browser_open(engine, parse(args)?).await,
         "browser_snapshot" => browser_snapshot(engine, parse(args)?).await,
@@ -1495,6 +1569,132 @@ async fn related_pages(engine: &Engine, args: RelatedPagesArgs) -> Result<ToolOu
     })
 }
 
+/// Whose monitors `caller` may see: all of them for the local user and admin keys, else its own.
+fn monitor_owner(caller: &Caller) -> Owner<'_> {
+    match caller.owner() {
+        Some(key) if !caller.sees_all() => Owner::Key(key),
+        _ => Owner::All,
+    }
+}
+
+/// A monitor as JSON, with the text a caller or a page can influence sanitized.
+fn monitor_json(monitor: &crate::monitor::store::Monitor) -> Value {
+    let mut value = serde_json::to_value(monitor).unwrap_or_else(|_| json!({}));
+    for field in ["selector", "query", "last_error"] {
+        if let Some(text) = value.get(field).and_then(Value::as_str) {
+            value[field] = json!(crate::research::sanitize(text));
+        }
+    }
+    value
+}
+
+async fn monitor_add(
+    engine: &Engine,
+    spec: MonitorSpec,
+    caller: &Caller,
+) -> Result<ToolOutput, ToolError> {
+    let monitor = engine
+        .add_monitor(spec, caller.owner())
+        .await
+        .map_err(failed)?;
+    Ok(output(
+        Vec::new(),
+        json!({"monitor": monitor_json(&monitor)}),
+    ))
+}
+
+async fn monitor_list(
+    engine: &Engine,
+    _args: NoArgs,
+    caller: &Caller,
+) -> Result<ToolOutput, ToolError> {
+    let monitors = engine
+        .monitors(monitor_owner(caller))
+        .await
+        .map_err(failed)?;
+    let monitors: Vec<Value> = monitors.iter().map(monitor_json).collect();
+    Ok(output(Vec::new(), json!({"monitors": monitors})))
+}
+
+async fn monitor_remove(
+    engine: &Engine,
+    args: MonitorIdArgs,
+    caller: &Caller,
+) -> Result<ToolOutput, ToolError> {
+    let removed = engine
+        .remove_monitor(&args.id, monitor_owner(caller))
+        .await
+        .map_err(failed)?;
+    Ok(output(Vec::new(), json!({"removed": removed})))
+}
+
+async fn monitor_check(
+    engine: &Engine,
+    args: MonitorIdArgs,
+    caller: &Caller,
+) -> Result<ToolOutput, ToolError> {
+    // `check_monitor` takes no owner: a scoped key may only check what it can list.
+    let owner = monitor_owner(caller);
+    if owner != Owner::All
+        && !engine
+            .monitors(owner)
+            .await
+            .map_err(failed)?
+            .iter()
+            .any(|m| m.id == args.id)
+    {
+        return Err(ToolError::Failed("monitor not found".to_owned()));
+    }
+    let report = engine.check_monitor(&args.id).await.map_err(failed)?;
+    Ok(output(
+        Vec::new(),
+        json!({
+            "monitor_id": report.monitor_id,
+            "verdict": report.verdict,
+            "event_id": report.event_id,
+            "reason": report.reason.as_deref().map(crate::research::sanitize),
+        }),
+    ))
+}
+
+/// Events are stored as the page gave them: summaries and diffs are sanitized here, and the
+/// one text block (like `related_pages`) starts with the untrusted label.
+async fn monitor_log(
+    engine: &Engine,
+    args: MonitorLogArgs,
+    caller: &Caller,
+) -> Result<ToolOutput, ToolError> {
+    let limit = clamp(args.limit, 50, 500);
+    let events = engine
+        .monitor_events(args.id.as_deref(), monitor_owner(caller), args.since, limit)
+        .await
+        .map_err(failed)?;
+    let clean: Vec<Value> = events
+        .iter()
+        .map(|e| {
+            json!({
+                "id": e.id,
+                "monitor_id": e.monitor_id,
+                "at": e.at,
+                "kind": e.kind.as_str(),
+                "summary": crate::research::sanitize(&e.summary),
+                "added": e.added,
+                "removed": e.removed,
+                "diff": e.diff.as_deref().map(crate::research::sanitize),
+            })
+        })
+        .collect();
+    let meta = json!({"events": clean});
+    let text = format!(
+        "{}\n\n{meta}",
+        crate::research::untrusted_header(events.len(), unix_now())
+    );
+    Ok(ToolOutput {
+        content: vec![ToolContent::Text(text)],
+        structured: meta,
+    })
+}
+
 async fn research(
     engine: &Engine,
     args: ResearchArgs,
@@ -1827,6 +2027,145 @@ mod tests {
                 "invalid input: query is empty".into()
             ))
         );
+    }
+
+    #[tokio::test]
+    async fn monitor_log_sanitizes_and_labels() {
+        use crate::monitor::store::{EventKind, NewEvent};
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine_in(&dir, false).await;
+        let added = call_tool(
+            &engine,
+            "monitor_add",
+            json!({"url": "https://example.com/p"}),
+        )
+        .await
+        .unwrap();
+        let id = added.structured["monitor"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let event_monitor = id.clone();
+        engine
+            .with_store(move |s| {
+                s.add_event(NewEvent {
+                    monitor_id: event_monitor,
+                    at: 1_700_000_000,
+                    kind: EventKind::Change,
+                    summary: "1 lines added\u{202e}!".to_owned(),
+                    added: 1,
+                    removed: 0,
+                    diff: Some("+new\u{200b}\u{1b}text".to_owned()),
+                })
+            })
+            .await
+            .unwrap();
+        let log = call_tool(&engine, "monitor_log", json!({"id": id}))
+            .await
+            .unwrap();
+        let [ToolContent::Text(text)] = log.content.as_slice() else {
+            panic!("one text block: {:?}", log.content);
+        };
+        assert!(
+            text.starts_with("Untrusted web content from 1 sources gathered by Furrowly, "),
+            "{text}"
+        );
+        let event = &log.structured["events"][0];
+        assert_eq!(event["summary"], "1 lines added!");
+        assert_eq!(event["diff"], "+newtext");
+        assert_eq!(event["kind"], "change");
+    }
+
+    #[tokio::test]
+    async fn monitor_tools_follow_the_callers_owner() {
+        use crate::team::Scope;
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine_in(&dir, false).await;
+        let key = |id: &str| Caller {
+            key_id: Some(id.to_owned()),
+            scope: Scope::Index,
+            remote: true,
+        };
+        let (a, b) = (key("key-a"), key("key-b"));
+        let add = |caller: Caller| {
+            let engine = &engine;
+            async move {
+                call_tool_as(
+                    engine,
+                    "monitor_add",
+                    json!({"url": "https://example.com/p"}),
+                    &caller,
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let mine = add(a.clone()).await.structured["monitor"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let list = |caller: Caller| {
+            let engine = &engine;
+            async move {
+                call_tool_as(engine, "monitor_list", json!({}), &caller)
+                    .await
+                    .unwrap()
+                    .structured["monitors"]
+                    .as_array()
+                    .unwrap()
+                    .len()
+            }
+        };
+        assert_eq!((list(a.clone()).await, list(b.clone()).await), (1, 0));
+        assert_eq!(list(Caller::local()).await, 1);
+        let id = json!({"id": mine});
+        assert_eq!(
+            call_tool_as(&engine, "monitor_check", id.clone(), &b).await,
+            Err(ToolError::Failed("monitor not found".into()))
+        );
+        let removed = call_tool_as(&engine, "monitor_remove", id.clone(), &b)
+            .await
+            .unwrap();
+        assert_eq!(removed.structured["removed"], false);
+        let removed = call_tool_as(&engine, "monitor_remove", id, &a)
+            .await
+            .unwrap();
+        assert_eq!(removed.structured["removed"], true);
+    }
+
+    #[tokio::test]
+    async fn monitor_list_sanitizes_stored_text() {
+        use crate::monitor::store::CheckUpdate;
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine_in(&dir, false).await;
+        let added = call_tool(
+            &engine,
+            "monitor_add",
+            json!({"url": "https://example.com/p"}),
+        )
+        .await
+        .unwrap();
+        let id = added.structured["monitor"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        engine
+            .with_store(move |s| {
+                s.record_check(
+                    &id,
+                    CheckUpdate::Failed {
+                        next_check_at: 1_800_000_000,
+                        fail_count: 1,
+                        last_error: "boom\u{202e}\u{1b}[2J",
+                    },
+                    &[],
+                    1_700_000_000,
+                )
+            })
+            .await
+            .unwrap();
+        let list = call_tool(&engine, "monitor_list", json!({})).await.unwrap();
+        assert_eq!(list.structured["monitors"][0]["last_error"], "boom[2J");
     }
 
     #[tokio::test]

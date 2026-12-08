@@ -7,6 +7,7 @@ mod imports;
 mod manage;
 mod mcp;
 mod models_cmd;
+mod monitor_cmd;
 mod serve;
 mod service;
 mod signal;
@@ -307,6 +308,11 @@ enum Command {
     Jobs {
         #[command(subcommand)]
         action: api_cmd::JobsAction,
+    },
+    /// Watch pages and searches for changes while the core runs.
+    Monitor {
+        #[command(subcommand)]
+        action: monitor_cmd::MonitorAction,
     },
     /// Inspect and manage browser profiles.
     Browser {
@@ -662,6 +668,9 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
         Command::Pack { action } => docs_pack::pack(&engine, action).await?,
         Command::Api { action: None, port } => api_cmd::api(engine, &config, port).await?,
         Command::Jobs { action } => api_cmd::jobs(&engine, action).await?,
+        Command::Monitor { action } => {
+            monitor_cmd::run(&engine, &config, cli.config.as_deref(), action).await?;
+        }
         Command::Browser { action } => api_cmd::browser(&engine, action).await?,
         Command::Mcp => mcp::serve(engine).await?,
         Command::Serve { .. } => anyhow::bail!("serve is dispatched before the engine opens"),

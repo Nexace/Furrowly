@@ -41,6 +41,8 @@ use crate::scrape::ScrapeOptions;
 const TICK: Duration = Duration::from_secs(30);
 /// Monitors taken from the store per pass.
 const DUE_BATCH: usize = 8;
+/// Most monitors one `check_due_once` pass takes.
+const MAX_DUE_ONCE: usize = 1_000;
 /// Delay before a paused or over-allowance monitor is looked at again.
 const SKIP_RETRY_SECS: i64 = 900;
 /// The error event comes at this many failures in a row.
@@ -671,7 +673,7 @@ pub struct MonitorRunner {
 
 impl MonitorRunner {
     /// Takes `<data_dir>/monitors.lock`. When another runner holds it the error is
-    /// `BadSpec("monitor runner already running")`.
+    /// `AlreadyRunning`.
     pub fn start(
         engine: Arc<Engine>,
         shutdown: CancellationToken,
@@ -693,6 +695,43 @@ impl MonitorRunner {
     }
 }
 
+/// Runs every monitor that is due now, once, and returns the reports. Takes the runner lock
+/// for the duration, so it refuses (`AlreadyRunning`) while a
+/// core's runner holds it.
+pub async fn check_due_once(engine: &Engine) -> Result<Vec<CheckReport>, MonitorError> {
+    let _lock = take_lock(engine)?;
+    let now = engine.clock.now();
+    let due = engine
+        .with_store(move |s| s.due_monitors(now, MAX_DUE_ONCE))
+        .await
+        .map_err(|e| match e {
+            EngineError::Store(e) => MonitorError::Store(e),
+            other => MonitorError::BadSpec(other.public_message()),
+        })?;
+    let mut reports = Vec::new();
+    for id in due {
+        match engine.check_monitor(&id).await {
+            Ok(report) => reports.push(report),
+            Err(_) => {
+                let retry = engine.clock.now() + SKIP_RETRY_SECS;
+                let _ = engine
+                    .with_store({
+                        let id = id.clone();
+                        move |s| s.defer_monitor(&id, retry)
+                    })
+                    .await;
+                reports.push(CheckReport {
+                    monitor_id: id,
+                    verdict: "error",
+                    event_id: None,
+                    reason: Some("the check could not run".to_owned()),
+                });
+            }
+        }
+    }
+    Ok(reports)
+}
+
 fn take_lock(engine: &Engine) -> Result<File, MonitorError> {
     let path = engine.config.data_dir.join("monitors.lock");
     let bad = |msg: &str| MonitorError::BadSpec(msg.to_owned());
@@ -704,7 +743,7 @@ fn take_lock(engine: &Engine) -> Result<File, MonitorError> {
         .map_err(|_| bad("cannot open the monitor runner lock"))?;
     match file.try_lock() {
         Ok(()) => Ok(file),
-        Err(TryLockError::WouldBlock) => Err(bad("monitor runner already running")),
+        Err(TryLockError::WouldBlock) => Err(MonitorError::AlreadyRunning),
         Err(TryLockError::Error(_)) => Err(bad("cannot take the monitor runner lock")),
     }
 }

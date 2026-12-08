@@ -303,11 +303,6 @@ fn scope_matrix() {
 
 /// Tools later Phase 7 tasks add; listed so a misspelt entry fails once they land.
 const FUTURE_TOOLS: &[&str] = &[
-    "monitor_add",
-    "monitor_remove",
-    "monitor_check",
-    "monitor_list",
-    "monitor_log",
     "dataset_start",
     "dataset_get",
     "dataset_cancel",
@@ -317,7 +312,7 @@ const FUTURE_TOOLS: &[&str] = &[
 #[test]
 fn every_tool_has_a_scope_decision() {
     let specs = tool_specs();
-    assert!(specs.len() >= 26);
+    assert!(specs.len() >= 31);
     for name in specs
         .iter()
         .map(|s| s.name)

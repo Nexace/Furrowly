@@ -127,6 +127,7 @@ pub async fn serve(
     let shutdown = CancellationToken::new();
     let http_busy = Arc::new(AtomicUsize::new(0));
     let jobs: Arc<Mutex<Option<RunnerActivity>>> = Arc::default();
+    let monitors: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::default();
     let http = tokio::spawn(http_supervisor(HttpSupervisor {
         ctx: ctx.clone(),
         token: live_token,
@@ -134,6 +135,7 @@ pub async fn serve(
         work: HttpWork {
             busy: http_busy.clone(),
             jobs: jobs.clone(),
+            monitors: monitors.clone(),
         },
         shutdown: shutdown.clone(),
     }));
@@ -167,6 +169,12 @@ pub async fn serve(
                     .unwrap_or_else(PoisonError::into_inner)
                     .as_ref()
                     .is_some_and(RunnerActivity::busy)
+                // A monitor only fires while a core runs, so an enabled one keeps it up.
+                || monitors
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .as_ref()
+                    .is_some_and(|any| any.load(Ordering::Relaxed))
         }, idle_timeout()) => None,
         () = crate::signal::shutdown() => None,
     };
@@ -254,6 +262,12 @@ async fn http_supervisor(s: HttpSupervisor) {
                 task.abort();
             }
         }
+        // The runner stopped with the API (an aborted task cannot clear this itself): its
+        // flag must not hold the core up.
+        *s.work
+            .monitors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
         if !again {
             return;
         }
@@ -333,8 +347,9 @@ async fn start_http(
         })),
     };
     Some(tokio::spawn(async move {
-        let ready = |runner: Option<RunnerActivity>| {
+        let ready = |runner: Option<RunnerActivity>, any_monitor: Option<Arc<AtomicBool>>| {
             *work.jobs.lock().unwrap_or_else(PoisonError::into_inner) = runner;
+            *work.monitors.lock().unwrap_or_else(PoisonError::into_inner) = any_monitor;
         };
         match crate::api_cmd::run_http(state, listener, shutdown, ready).await {
             Ok(()) => set(false, port, None),
@@ -346,12 +361,13 @@ async fn start_http(
     }))
 }
 
-/// What keeps the core up on the HTTP side: requests in flight, and the job runner once
-/// `run_http` started one.
+/// What keeps the core up on the HTTP side: requests in flight, the job runner once
+/// `run_http` started one, and whether the monitor runner has an enabled monitor.
 #[derive(Clone)]
 struct HttpWork {
     busy: Arc<AtomicUsize>,
     jobs: Arc<Mutex<Option<RunnerActivity>>>,
+    monitors: Arc<Mutex<Option<Arc<AtomicBool>>>>,
 }
 
 /// HTTP requests are use of the core: each touches `activity`, and `busy` keeps `idle` from
@@ -843,6 +859,21 @@ mod tests {
         on: bool,
         inherited: Option<std::net::TcpListener>,
     ) -> (ServerContext, CancellationToken, JoinHandle<()>) {
+        let work = HttpWork {
+            busy: Arc::new(AtomicUsize::new(0)),
+            jobs: Arc::default(),
+            monitors: Arc::default(),
+        };
+        supervisor_with(dir, port, on, inherited, work).await
+    }
+
+    async fn supervisor_with(
+        dir: &Path,
+        port: u16,
+        on: bool,
+        inherited: Option<std::net::TcpListener>,
+        work: HttpWork,
+    ) -> (ServerContext, CancellationToken, JoinHandle<()>) {
         let token = Arc::new(FileToken::open(secrets_path(dir)).unwrap());
         let live = token.live.clone();
         let ctx = ServerContext {
@@ -863,10 +894,7 @@ mod tests {
             ctx: ctx.clone(),
             token: live,
             inherited,
-            work: HttpWork {
-                busy: Arc::new(AtomicUsize::new(0)),
-                jobs: Arc::default(),
-            },
+            work,
             shutdown: shutdown.clone(),
         }));
         (ctx, shutdown, task)
@@ -923,6 +951,26 @@ mod tests {
         ctx.http_enabled.send_replace(true);
         assert!(wait_until(Duration::from_secs(10), || listening(&ctx)).await);
         assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
+        shutdown.cancel();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn monitor_flag_is_cleared_when_http_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = HttpWork {
+            busy: Arc::new(AtomicUsize::new(0)),
+            jobs: Arc::default(),
+            monitors: Arc::default(),
+        };
+        let slot = work.monitors.clone();
+        let (ctx, shutdown, task) =
+            supervisor_with(dir.path(), free_port(), true, None, work).await;
+        assert!(wait_until(Duration::from_secs(10), || listening(&ctx)).await);
+        // The real runner filled the slot; make it a flag that would hold the core up.
+        *slot.lock().unwrap() = Some(Arc::new(AtomicBool::new(true)));
+        ctx.http_enabled.send_replace(false);
+        assert!(wait_until(Duration::from_secs(10), || slot.lock().unwrap().is_none()).await);
         shutdown.cancel();
         task.await.unwrap();
     }
