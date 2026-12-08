@@ -28,20 +28,29 @@ sign_app() {
   mkdir -p "$out"
   local signed_core="$out/furrowly"
   cp "$core" "$signed_core"
+  # The reranker worker rides next to the core (Contents/MacOS/furrowly-rerank) with its own identifier.
+  local rerank="$repo/target/universal/furrowly-rerank"
+  [ -x "$rerank" ] || die "$rerank not found; run scripts/macos/build-core-universal.sh first"
+  local signed_rerank="$out/furrowly-rerank"
+  cp "$rerank" "$signed_rerank"
 
   local xcode_sign
   if [ "$identity" = "-" ]; then
     echo "ad-hoc signing (dry run): the result will not pass Gatekeeper"
     codesign --force --options runtime --identifier dev.furrowly.core --sign - "$signed_core"
+    codesign --force --options runtime --identifier dev.furrowly.rerank --sign - "$signed_rerank"
     xcode_sign=(CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=)
   else
     [ -n "${FURROWLY_TEAM_ID:-}" ] || die "FURROWLY_TEAM_ID is required for Developer ID signing"
     codesign --force --timestamp --options runtime --identifier dev.furrowly.core \
       --sign "$identity" "$signed_core"
+    codesign --force --timestamp --options runtime --identifier dev.furrowly.rerank \
+      --sign "$identity" "$signed_rerank"
     xcode_sign=(CODE_SIGN_STYLE=Manual "CODE_SIGN_IDENTITY=Developer ID Application"
       "DEVELOPMENT_TEAM=$FURROWLY_TEAM_ID" "OTHER_CODE_SIGN_FLAGS=--timestamp --options runtime")
   fi
   codesign --verify --strict --verbose=2 "$signed_core"
+  codesign --verify --strict --verbose=2 "$signed_rerank"
 
   # The .xcodeproj is generated from project.yml and not checked in.
   if command -v xcodegen >/dev/null 2>&1; then
@@ -57,6 +66,7 @@ sign_app() {
     -archivePath "$out/Furrowly.xcarchive" \
     ONLY_ACTIVE_ARCH=NO \
     "FURROWLY_CORE_BINARY=$signed_core" \
+    "FURROWLY_RERANK_BINARY=$signed_rerank" \
     "${xcode_sign[@]}"
 
   mkdir -p "$out/export"
@@ -89,6 +99,9 @@ EOF
   local core_info
   core_info="$(codesign --display --verbose=2 "$app/Contents/MacOS/furrowly" 2>&1)"
   grep -qx "Identifier=dev.furrowly.core" <<<"$core_info" || die "bundled core lost its dev.furrowly.core signature"
+  local rerank_info
+  rerank_info="$(codesign --display --verbose=2 "$app/Contents/MacOS/furrowly-rerank" 2>&1)"
+  grep -qx "Identifier=dev.furrowly.rerank" <<<"$rerank_info" || die "bundled furrowly-rerank lost its dev.furrowly.rerank signature"
   echo "app ready: $app"
 }
 

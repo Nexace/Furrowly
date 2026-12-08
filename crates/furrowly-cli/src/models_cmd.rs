@@ -38,9 +38,9 @@ fn mb(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / 1_000_000.0)
 }
 
-/// The reranker worker is built from source only; release downloads do not contain it.
+/// Release downloads ship the worker (macOS: Apple Silicon only); a cargo-built `furrowly` needs it built too.
 const WORKER_MISSING: &str = "the furrowly-rerank worker is not installed next to furrowly \
-(it is not part of the release downloads yet); build it with: \
+(release downloads include it); on a source build run: \
 cargo build --release -p furrowly-rerank";
 
 /// What to print after an install: how to turn the model on.
@@ -88,7 +88,7 @@ pub async fn run(action: &ModelsAction, config: &Config, config_path: &Path) -> 
                 if worker_present() {
                     "present"
                 } else {
-                    "missing (source build only: cargo build --release -p furrowly-rerank)"
+                    "missing (release downloads include it; source builds: cargo build --release -p furrowly-rerank)"
                 }
             );
         }

@@ -28,6 +28,9 @@ command -v xdotool >/dev/null || { echo "measure-ui-memory.sh: xdotool is requir
 runs=3
 wait_s=10
 [ "$no_gpu" -eq 1 ] && export WEBKIT_DISABLE_COMPOSITING_MODE=1
+# The bubblewrap sandbox makes the web-view children non-dumpable, so a normal user cannot read their
+# /proc/<pid>/smaps_rollup and they were silently skipped (web content read 0.0 MB). Measure unsandboxed.
+export WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1
 
 descendants() {
   local c
@@ -44,9 +47,9 @@ sample() {
   local pid comm kb
   local total=0 app=0 web=0 gpu=0 net=0 other=0
   for pid in $(descendants "$app_pid"); do
-    kb=$(awk '/^Pss:/ {print $2}' "/proc/$pid/smaps_rollup" 2>/dev/null) || continue
-    [ -n "$kb" ] || continue
     comm=$(cat "/proc/$pid/comm" 2>/dev/null) || continue
+    kb=$(awk '/^Pss:/ {print $2}' "/proc/$pid/smaps_rollup" 2>/dev/null) || kb=
+    if [ -z "$kb" ]; then echo "measure-ui-memory.sh: cannot read PSS of $comm ($pid); skipped" >&2; continue; fi
     total=$((total + kb))
     if [ "$pid" = "$app_pid" ]; then app=$((app + kb))
     else
@@ -75,7 +78,11 @@ for i in $(seq "$runs"); do
   xdotool type --delay 50 furrowly
   xdotool key Return
   sleep "$wait_s"
-  results+=("$(sample)")
+  row=$(sample)
+  # A WebKitGTK app always has a web-content child; zero means the tree walk or /proc read failed.
+  awk -v w="$(echo "$row" | cut -d' ' -f3)" 'BEGIN {exit !(w > 0)}' ||
+    { echo "measure-ui-memory.sh: no WebKitWebProcess memory counted; refusing to report an undercount." >&2; exit 1; }
+  results+=("$row")
   cleanup
   wait "$app_pid" 2>/dev/null || true
   app_pid=
