@@ -20,7 +20,7 @@ const IGNORE_SIZE_LIMIT: usize = 65_536;
 /// Versions (and search result sets) kept for comparison.
 const HISTORY: usize = 5;
 /// Checks after the baseline that only collect history and never alert.
-const WARMUP: u32 = 3;
+pub(crate) const WARMUP: u32 = 3;
 const TRUNCATED: &str = "… (diff truncated)";
 
 /// What a monitor remembers between checks.

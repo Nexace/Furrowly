@@ -1,6 +1,7 @@
 //! Page and search monitors: normalization and change verdicts.
 
 pub mod normalize;
+pub mod runner;
 pub mod store;
 
 /// Monitor failures.

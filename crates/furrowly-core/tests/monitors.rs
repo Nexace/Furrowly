@@ -1,0 +1,511 @@
+//! Monitor runner tests: a wiremock site, a manual clock and in-process parsing. Checks are
+//! driven with `Engine::check_monitor` after moving the clock by hand.
+
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use furrowly_core::config::{Config, ProviderConfig};
+use furrowly_core::engine::{Engine, EngineOptions};
+use furrowly_core::fetch::FetchLimits;
+use furrowly_core::governor::{FixedPower, PowerState};
+use furrowly_core::monitor::runner::{CheckReport, MonitorRunner};
+use furrowly_core::monitor::store::{EventKind, MonitorEvent, MonitorSpec, Owner};
+use furrowly_core::schedule::ManualClock;
+use furrowly_core::scrape::RenderMode;
+use serde_json::Value;
+use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+const T0: i64 = 1_800_000_000;
+const BASE: &str = "Ownership is the central idea of Rust. Every value has a single owner, and \
+the value is dropped when its owner goes out of scope. Borrowing lets other code read the value \
+safely without taking it over, which is checked at compile time by the borrow checker.";
+const V2_EXTRA: &str = "<p>The second release adds a streaming parser and fixes the cache bug.</p>";
+
+fn page(extra: &str) -> String {
+    format!(
+        "<html><head><title>Notes</title></head><body><article><h1>Release notes</h1>\
+         <p>{BASE}</p>{extra}</article></body></html>"
+    )
+}
+
+/// A page whose body and status the test changes between checks.
+#[derive(Clone)]
+struct Site {
+    body: Arc<Mutex<String>>,
+    status: Arc<AtomicU16>,
+}
+
+impl Site {
+    fn set(&self, body: String) {
+        *self.body.lock().unwrap() = body;
+    }
+}
+
+impl Respond for Site {
+    fn respond(&self, _: &Request) -> ResponseTemplate {
+        match self.status.load(Ordering::SeqCst) {
+            200 => ResponseTemplate::new(200).set_body_raw(
+                self.body.lock().unwrap().clone(),
+                "text/html; charset=utf-8",
+            ),
+            status => ResponseTemplate::new(status),
+        }
+    }
+}
+
+async fn site(body: String) -> (MockServer, Site) {
+    let server = MockServer::start().await;
+    let site = Site {
+        body: Arc::new(Mutex::new(body)),
+        status: Arc::new(AtomicU16::new(200)),
+    };
+    Mock::given(method("GET"))
+        .and(path("/page"))
+        .respond_with(site.clone())
+        .mount(&server)
+        .await;
+    (server, site)
+}
+
+struct Rig {
+    engine: Arc<Engine>,
+    clock: Arc<ManualClock>,
+    _dir: TempDir,
+}
+
+async fn rig_with(config: impl FnOnce(&mut Config), power: PowerState) -> Rig {
+    let dir = TempDir::new().unwrap();
+    let mut c = Config {
+        data_dir: dir.path().to_path_buf(),
+        ..Config::default()
+    };
+    c.providers.clear();
+    c.crawl.per_host_delay_ms = 0;
+    config(&mut c);
+    let clock = Arc::new(ManualClock::new(T0));
+    let options = EngineOptions {
+        limits: FetchLimits {
+            allow_private: true,
+            timeout: Duration::from_secs(5),
+            ..FetchLimits::default()
+        },
+        power: Arc::new(FixedPower(power)),
+        clock: clock.clone(),
+        ..EngineOptions::default()
+    };
+    let engine = Engine::open_with_options(c, options)
+        .await
+        .unwrap()
+        .with_secrets_file(dir.path().join("credentials.toml"));
+    Rig {
+        engine: Arc::new(engine),
+        clock,
+        _dir: dir,
+    }
+}
+
+async fn rig() -> Rig {
+    rig_with(|_| {}, PowerState::default()).await
+}
+
+fn spec(url: &str) -> MonitorSpec {
+    MonitorSpec {
+        url: Some(url.into()),
+        selector: None,
+        query: None,
+        filters: Default::default(),
+        render: RenderMode::Never,
+        interval_secs: Some(900),
+        min_change_chars: None,
+        ignore: Vec::new(),
+        // No test may raise a real desktop notification.
+        notify_desktop: Some(false),
+        webhook: None,
+    }
+}
+
+/// Events oldest first.
+async fn events(rig: &Rig, id: &str) -> Vec<MonitorEvent> {
+    let mut all = rig
+        .engine
+        .monitor_events(Some(id), Owner::All, None, 500)
+        .await
+        .unwrap();
+    all.reverse();
+    all
+}
+
+fn kinds(events: &[MonitorEvent]) -> Vec<EventKind> {
+    events.iter().map(|e| e.kind).collect()
+}
+
+/// Checks `n` times, 900 s apart, and returns the verdicts.
+async fn check_n(rig: &Rig, id: &str, n: usize) -> Vec<&'static str> {
+    let mut verdicts = Vec::new();
+    for _ in 0..n {
+        rig.clock.advance(900);
+        verdicts.push(rig.engine.check_monitor(id).await.unwrap().verdict);
+    }
+    verdicts
+}
+
+async fn count_requests(server: &MockServer) -> usize {
+    server.received_requests().await.unwrap().len()
+}
+
+#[tokio::test]
+async fn baseline_then_change_event_and_webhook() {
+    let (server, site) = site(page("")).await;
+    let hook = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/hook"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&hook)
+        .await;
+    let r = rig_with(
+        |c| c.api.webhook_allow_local = vec![hook.uri()],
+        PowerState::default(),
+    )
+    .await;
+    let mut s = spec(&format!("{}/page", server.uri()));
+    s.webhook =
+        serde_json::from_value(serde_json::json!({ "url": format!("{}/hook", hook.uri()) })).ok();
+    assert!(s.webhook.is_some());
+    let m = r.engine.add_monitor(s, None).await.unwrap();
+
+    let verdicts = check_n(&r, &m.id, 4).await;
+    assert_eq!(verdicts, ["baseline", "warmup", "warmup", "no_change"]);
+    site.set(page(V2_EXTRA));
+    r.clock.advance(900);
+    let report = r.engine.check_monitor(&m.id).await.unwrap();
+    assert_eq!(report.verdict, "change");
+    assert!(report.event_id.is_some());
+
+    let ev = events(&r, &m.id).await;
+    assert_eq!(kinds(&ev), [EventKind::Baseline, EventKind::Change]);
+    assert!(
+        ev[1]
+            .summary
+            .starts_with("1 lines added, 0 removed on 127.0.0.1"),
+        "{}",
+        ev[1].summary
+    );
+    assert!(ev[1].diff.as_deref().unwrap().contains("streaming parser"));
+    let posts: Vec<_> = hook
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|q| q.url.path() == "/hook")
+        .collect();
+    assert_eq!(posts.len(), 1);
+    let body: Value = serde_json::from_slice(&posts[0].body).unwrap();
+    assert_eq!(body["type"], "monitor.change");
+}
+
+#[tokio::test]
+async fn flip_flop_page_mutes_after_flapping_event() {
+    let (server, site) = site(page("")).await;
+    let r = rig().await;
+    let m = r
+        .engine
+        .add_monitor(spec(&format!("{}/page", server.uri())), None)
+        .await
+        .unwrap();
+    check_n(&r, &m.id, 4).await;
+    for i in 0..4 {
+        site.set(page(if i % 2 == 0 { V2_EXTRA } else { "" }));
+        check_n(&r, &m.id, 1).await;
+    }
+    let ev = events(&r, &m.id).await;
+    let flaps = ev.iter().filter(|e| e.kind == EventKind::Flapping).count();
+    assert_eq!(flaps, 1, "{:?}", kinds(&ev));
+    assert_eq!(ev.last().unwrap().kind, EventKind::Flapping);
+    let mon = &r.engine.monitors(Owner::All).await.unwrap()[0];
+    assert_eq!(mon.muted_until, Some(r.clock_now() + 86_400));
+    assert!(mon.next_check_at >= r.clock_now() + 86_400);
+}
+
+#[tokio::test]
+async fn selector_scopes_the_watch() {
+    let body = |price: &str, stock: &str| {
+        format!(
+            "<html><head><title>Shop</title></head><body><main><div id=\"price\"><p>{price}</p></div>\
+             <p id=\"stock\">{stock}</p></main></body></html>"
+        )
+    };
+    let (server, site) = site(body(
+        "Price: ten dollars and fifty cents",
+        "Stock: plenty of units available",
+    ))
+    .await;
+    let r = rig().await;
+    let mut s = spec(&format!("{}/page", server.uri()));
+    s.selector = Some("#price".into());
+    let m = r.engine.add_monitor(s, None).await.unwrap();
+    check_n(&r, &m.id, 4).await;
+
+    site.set(body(
+        "Price: ten dollars and fifty cents",
+        "Stock: only a handful of units are left now",
+    ));
+    assert_eq!(check_n(&r, &m.id, 1).await, ["no_change"]);
+    site.set(body(
+        "Price: twelve dollars and ninety cents",
+        "Stock: only a handful of units are left now",
+    ));
+    assert_eq!(check_n(&r, &m.id, 1).await, ["change"]);
+    assert_eq!(
+        kinds(&events(&r, &m.id).await),
+        [EventKind::Baseline, EventKind::Change]
+    );
+}
+
+#[tokio::test]
+async fn selector_matching_nothing_is_an_error() {
+    let (server, _site) = site(page("")).await;
+    let r = rig().await;
+    let mut s = spec(&format!("{}/page", server.uri()));
+    s.selector = Some("#absent".into());
+    let m = r.engine.add_monitor(s, None).await.unwrap();
+    let report = r.engine.check_monitor(&m.id).await.unwrap();
+    assert_eq!(report.verdict, "error");
+    assert_eq!(
+        report.reason.as_deref(),
+        Some("extract: selector matched nothing")
+    );
+}
+
+#[tokio::test]
+async fn paused_on_battery_skips_without_fetch() {
+    let (server, _site) = site(page("")).await;
+    let r = rig_with(
+        |c| c.resources.pause_on_battery = true,
+        PowerState {
+            on_battery: true,
+            ..PowerState::default()
+        },
+    )
+    .await;
+    let m = r
+        .engine
+        .add_monitor(spec(&format!("{}/page", server.uri())), None)
+        .await
+        .unwrap();
+    let report = r.engine.check_monitor(&m.id).await.unwrap();
+    assert_eq!(report.verdict, "skipped");
+    assert!(report.reason.unwrap().contains("battery"));
+    assert_eq!(count_requests(&server).await, 0);
+    let mon = &r.engine.monitors(Owner::All).await.unwrap()[0];
+    assert_eq!(mon.next_check_at, r.clock_now() + 900);
+    assert_eq!(mon.checks, 0);
+}
+
+#[tokio::test]
+async fn used_up_bandwidth_allowance_skips_without_fetch() {
+    let (server, _site) = site(page("")).await;
+    // Under the 64 KiB minimum a fetch needs, so the day's allowance is gone from the start.
+    let r = rig_with(
+        |c| c.resources.daily_bandwidth_bytes = 1_000,
+        PowerState::default(),
+    )
+    .await;
+    let m = r
+        .engine
+        .add_monitor(spec(&format!("{}/page", server.uri())), None)
+        .await
+        .unwrap();
+    let report = r.engine.check_monitor(&m.id).await.unwrap();
+    assert_eq!(report.verdict, "skipped");
+    assert_eq!(count_requests(&server).await, 0);
+}
+
+#[tokio::test]
+async fn third_failure_emits_error_then_recovered() {
+    let (server, site) = site(page("")).await;
+    let r = rig().await;
+    let m = r
+        .engine
+        .add_monitor(spec(&format!("{}/page", server.uri())), None)
+        .await
+        .unwrap();
+    assert_eq!(check_n(&r, &m.id, 4).await[3], "no_change");
+    site.status.store(500, Ordering::SeqCst);
+    for n in 1..=3 {
+        r.clock.advance(3_600);
+        let report = r.engine.check_monitor(&m.id).await.unwrap();
+        assert_eq!(report.verdict, "error");
+        assert_eq!(report.event_id.is_some(), n == 3, "failure {n}");
+        let mon = &r.engine.monitors(Owner::All).await.unwrap()[0];
+        assert_eq!(mon.fail_count, n);
+        // max(interval 900, min(url_failure_backoff, 3600)): hours, not a day.
+        assert_eq!(mon.next_check_at, r.clock_now() + 3_600);
+        assert!(mon.last_error.as_deref().unwrap().contains("500"));
+    }
+    site.status.store(200, Ordering::SeqCst);
+    r.clock.advance(3_600);
+    let report = r.engine.check_monitor(&m.id).await.unwrap();
+    assert_eq!(report.verdict, "no_change");
+    assert_eq!(
+        kinds(&events(&r, &m.id).await),
+        [EventKind::Baseline, EventKind::Error, EventKind::Recovered]
+    );
+    let mon = &r.engine.monitors(Owner::All).await.unwrap()[0];
+    assert_eq!((mon.fail_count, mon.last_error.clone()), (0, None));
+}
+
+#[tokio::test]
+async fn warm_up_checks_run_at_the_short_interval() {
+    let (server, _site) = site(page("")).await;
+    let r = rig().await;
+    let mut s = spec(&format!("{}/page", server.uri()));
+    s.interval_secs = Some(86_400);
+    let m = r.engine.add_monitor(s, None).await.unwrap();
+    for _ in 0..3 {
+        r.clock.advance(900);
+        r.engine.check_monitor(&m.id).await.unwrap();
+        let mon = &r.engine.monitors(Owner::All).await.unwrap()[0];
+        assert_eq!(mon.next_check_at, r.clock_now() + 900);
+    }
+    r.clock.advance(900);
+    r.engine.check_monitor(&m.id).await.unwrap();
+    let mon = &r.engine.monitors(Owner::All).await.unwrap()[0];
+    let wait = mon.next_check_at - r.clock_now();
+    assert!(
+        (77_760..=95_040).contains(&wait),
+        "jittered day, got {wait}"
+    );
+}
+
+#[tokio::test]
+async fn second_runner_refused_by_lock() {
+    let r = rig().await;
+    let stop = CancellationToken::new();
+    let first = MonitorRunner::start(r.engine.clone(), stop.clone()).unwrap();
+    let second = MonitorRunner::start(r.engine.clone(), stop.clone());
+    let err = second.err().expect("the lock is held").to_string();
+    assert!(err.contains("monitor runner already running"), "{err}");
+    stop.cancel();
+    first.join().await;
+    // The lock goes with the runner.
+    let again = MonitorRunner::start(r.engine.clone(), CancellationToken::new()).unwrap();
+    drop(again);
+}
+
+#[tokio::test]
+async fn webhook_to_private_ip_refused_at_add() {
+    let r = rig().await;
+    let mut s = spec("https://example.com/");
+    s.webhook = serde_json::from_value(serde_json::json!({ "url": "http://127.0.0.1:9/x" })).ok();
+    assert!(r.engine.add_monitor(s, None).await.is_err());
+    assert!(r.engine.monitors(Owner::All).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn search_monitor_new_result_alerts() {
+    let search = MockServer::start().await;
+    let hits = |urls: &[&str]| {
+        urls.iter()
+            .map(|u| (u.to_string(), format!("Title {u}"), "Snippet".to_string()))
+            .collect::<Vec<_>>()
+    };
+    furrowly_testkit::mount_searxng(
+        &search,
+        &hits(&["https://a.test/1", "https://a.test/2", "https://a.test/3"]),
+    )
+    .await;
+    let r = rig_with(
+        |c| {
+            c.providers = vec![ProviderConfig::Searxng {
+                base_url: search.uri(),
+            }]
+        },
+        PowerState::default(),
+    )
+    .await;
+    let m = r
+        .engine
+        .add_monitor(
+            MonitorSpec {
+                url: None,
+                query: Some("rust ownership".into()),
+                ..spec("https://unused.test/")
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let verdicts = check_n(&r, &m.id, 4).await;
+    assert_eq!(verdicts, ["baseline", "warmup", "warmup", "no_change"]);
+
+    search.reset().await;
+    furrowly_testkit::mount_searxng(
+        &search,
+        &hits(&[
+            "https://a.test/1",
+            "https://a.test/2",
+            "https://a.test/3",
+            "https://a.test/new",
+        ]),
+    )
+    .await;
+    assert_eq!(check_n(&r, &m.id, 1).await, ["change"]);
+    let ev = events(&r, &m.id).await;
+    assert_eq!(kinds(&ev), [EventKind::Baseline, EventKind::Change]);
+    assert_eq!(ev[1].summary, "1 new results for \"rust ownership\"");
+    assert!(
+        ev[1]
+            .diff
+            .as_deref()
+            .unwrap()
+            .contains("https://a.test/new")
+    );
+}
+
+#[tokio::test]
+async fn runner_checks_new_monitors() {
+    let (server, _site) = site(page("")).await;
+    let r = rig().await;
+    let stop = CancellationToken::new();
+    let runner = MonitorRunner::start(r.engine.clone(), stop.clone()).unwrap();
+    let active = runner.active();
+    let m = r
+        .engine
+        .add_monitor(spec(&format!("{}/page", server.uri())), None)
+        .await
+        .unwrap();
+    let start = Instant::now();
+    loop {
+        if kinds(&events(&r, &m.id).await) == [EventKind::Baseline] {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "no baseline from the runner"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(active.load(Ordering::SeqCst));
+    stop.cancel();
+    runner.join().await;
+}
+
+#[tokio::test]
+async fn unknown_monitor_is_an_error() {
+    let r = rig().await;
+    assert!(r.engine.check_monitor("nope").await.is_err());
+}
+
+impl Rig {
+    fn clock_now(&self) -> i64 {
+        use furrowly_core::schedule::Clock;
+        self.clock.now()
+    }
+}
+
+#[allow(dead_code)]
+fn _types(_: CheckReport) {}
