@@ -77,6 +77,11 @@ fn main() {
         eprintln!("furrowly-rerank: {e}");
         exit(2)
     });
+    // Fallback cap for the tokenizers (rayon) pool when the parent did not set one.
+    if std::env::var_os("RAYON_NUM_THREADS").is_none() {
+        // SAFETY: no other thread exists yet, so nothing reads the environment concurrently.
+        unsafe { std::env::set_var("RAYON_NUM_THREADS", args.threads.to_string()) };
+    }
     let started = Instant::now();
     let mut model = verify_dir(&args.model_dir)
         .and_then(|()| CrossEncoder::load(&args.model_dir, args.threads))

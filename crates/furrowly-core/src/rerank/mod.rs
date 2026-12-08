@@ -28,6 +28,17 @@ const FAILURE_WINDOW: Duration = Duration::from_secs(5 * 60);
 /// Longest worker-reported error kept.
 const MAX_ERROR_CHARS: usize = 1024;
 
+/// Threads the worker scores with: its own default, at most 4.
+fn worker_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+}
+
+/// Caps the tokenizers (rayon) pool at the worker's thread count; the worker's
+/// environment is otherwise empty, so this must always be passed.
+fn rayon_env() -> (String, String) {
+    ("RAYON_NUM_THREADS".into(), worker_threads().to_string())
+}
+
 /// How to run the reranker worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RerankerSpec {
@@ -131,7 +142,8 @@ impl Reranker {
                 args,
                 MEMORY_MB,
                 spec.idle_unload + IDLE_GRACE,
-            ),
+            )
+            .with_env(vec![rayon_env()]),
             exe: spec.exe,
             timeout: spec.timeout,
             failures: tokio::sync::Mutex::new(VecDeque::new()),
@@ -139,8 +151,10 @@ impl Reranker {
         }
     }
 
-    /// The worker's whole environment (the parent's is not inherited).
-    pub fn with_env(mut self, env: Vec<(String, String)>) -> Self {
+    /// The worker's whole environment besides `RAYON_NUM_THREADS` (the parent's is not
+    /// inherited).
+    pub fn with_env(mut self, mut env: Vec<(String, String)>) -> Self {
+        env.push(rayon_env());
         self.worker = self.worker.with_env(env);
         self
     }

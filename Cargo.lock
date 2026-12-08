@@ -1943,6 +1943,7 @@ dependencies = [
  "sha2 0.11.2",
  "tempfile",
  "tokenizers",
+ "tokio",
 ]
 
 [[package]]

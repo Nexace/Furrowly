@@ -201,5 +201,5 @@ Caveats: only 20 queries; most grades are 1 or 2, so nDCG@10 sits near its ceili
 - The random filler documents are easier than real web noise, and Wikipedia passages stand in for web pages.
 - The shipped setting was chosen on the same data it was measured on (see above).
 - The release binary is over its 15 MB target (see Install sizes).
-- Numbers come from one machine. Windows and Linux are not measured. The worker's 600 MiB address-space limit on Linux has not been tested with the real model.
+- Numbers come from one machine. Windows and Linux are not measured. The worker's 600 MiB address-space limit (`RLIMIT_AS`, Linux only) is exercised by the model-gated test `crates/furrowly-rerank/tests/limits.rs` (64 documents through the real client and child limits), which enforces that limit only when it runs on Linux CI; CI has not run yet.
 - p95 varies between runs (the same config measured +52.0, +54.2 and +63.4 ms added).
