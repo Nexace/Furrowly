@@ -29,8 +29,6 @@ const EVENT_RETENTION_SECS: i64 = 180 * 86_400;
 const EVENT_TEXT_CAP: i64 = 20_000_000;
 /// Longest state a stored blob may decompress to.
 const MAX_STATE_BYTES: usize = 64 * 1024 * 1024;
-/// Marks the summary of a change that returned to an earlier version, for flap counting.
-pub const REVERTED_MARK: &str = " (reverted)";
 
 str_enum! {
     /// What a monitor watches.
@@ -276,6 +274,51 @@ fn enforce_text_cap(conn: &Connection) -> Result<(), StoreError> {
     }
 }
 
+/// What a finished check leaves in the monitor row.
+pub enum CheckUpdate<'a> {
+    /// The check ran: new state, counted, failures cleared.
+    Done {
+        state: &'a MonitorState,
+        next_check_at: i64,
+        muted_until: Option<i64>,
+    },
+    /// The check failed: the state is kept and the check is not counted.
+    Failed {
+        next_check_at: i64,
+        fail_count: u32,
+        last_error: &'a str,
+    },
+}
+
+/// Inserts an event and prunes (500 newest per monitor, 180 days, 20 MB of text in all).
+fn insert_event(conn: &Connection, e: &NewEvent) -> Result<i64, StoreError> {
+    conn.execute(
+        "INSERT INTO monitor_events (monitor_id, at, kind, summary, added, removed, diff)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            e.monitor_id,
+            e.at,
+            e.kind,
+            e.summary,
+            e.added,
+            e.removed,
+            e.diff
+        ],
+    )?;
+    let id = conn.last_insert_rowid();
+    conn.execute(
+        "DELETE FROM monitor_events WHERE monitor_id = ?1 AND id NOT IN
+           (SELECT id FROM monitor_events WHERE monitor_id = ?1 ORDER BY at DESC, id DESC LIMIT ?2)",
+        params![e.monitor_id, EVENTS_PER_MONITOR],
+    )?;
+    conn.execute(
+        "DELETE FROM monitor_events WHERE at < ?1",
+        [e.at.saturating_sub(EVENT_RETENTION_SECS)],
+    )?;
+    enforce_text_cap(conn)?;
+    Ok(id)
+}
+
 impl Store {
     /// Validates and stores a monitor whose first check is due `now`. `max` caps the
     /// monitors of the whole data dir. Webhook targets are validated by the caller.
@@ -296,7 +339,8 @@ impl Store {
         };
         let interval = spec.interval_secs.unwrap_or(DEFAULT_INTERVAL_SECS);
         let min_change = spec.min_change_chars.unwrap_or(DEFAULT_MIN_CHANGE_CHARS);
-        let notify = spec.notify_desktop.unwrap_or(notify_default);
+        // A desktop belongs to its local user: a key's monitors never raise notifications.
+        let notify = owner.is_none() && spec.notify_desktop.unwrap_or(notify_default);
         let filters = match kind {
             MonitorKind::Page => None,
             MonitorKind::Search => {
@@ -476,42 +520,57 @@ impl Store {
         )? != 0)
     }
 
-    /// Stores the state of a completed check (zstd JSON) and schedules the next one.
-    #[allow(clippy::too_many_arguments)]
-    pub fn save_check(
+    /// Stores a check's events and its outcome in one transaction, so a crash leaves either
+    /// all of it or none (never an event without the state that explains it). Returns the
+    /// event ids in order.
+    pub fn record_check(
         &mut self,
         id: &str,
-        state: &MonitorState,
-        next_check_at: i64,
-        fail_count: u32,
-        last_error: Option<&str>,
-        muted_until: Option<i64>,
+        update: CheckUpdate<'_>,
+        events: &[NewEvent],
         now: i64,
-    ) -> Result<(), StoreError> {
-        let blob = encode_state(state)?;
-        self.conn().execute(
-            "UPDATE monitors SET state = ?2, checks = checks + 1, next_check_at = ?3, last_check_at = ?4,
-               fail_count = ?5, last_error = ?6, muted_until = ?7 WHERE id = ?1",
-            params![id, blob, next_check_at, now, fail_count, last_error, muted_until],
-        )?;
-        Ok(())
-    }
-
-    /// Records a failed check: the state is kept, the check is not counted.
-    pub fn save_failure(
-        &mut self,
-        id: &str,
-        next_check_at: i64,
-        fail_count: u32,
-        last_error: &str,
-        now: i64,
-    ) -> Result<(), StoreError> {
-        self.conn().execute(
-            "UPDATE monitors SET next_check_at = ?2, last_check_at = ?3, fail_count = ?4, last_error = ?5
-             WHERE id = ?1",
-            params![id, next_check_at, now, fail_count, last_error],
-        )?;
-        Ok(())
+    ) -> Result<Vec<i64>, StoreError> {
+        // Compress before the write lock is taken.
+        let blob = match &update {
+            CheckUpdate::Done { state, .. } => Some(encode_state(state)?),
+            CheckUpdate::Failed { .. } => None,
+        };
+        let tx = self
+            .conn_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ids = events
+            .iter()
+            .map(|e| insert_event(&tx, e))
+            .collect::<Result<Vec<_>, _>>()?;
+        match (&update, blob) {
+            (
+                CheckUpdate::Done {
+                    next_check_at,
+                    muted_until,
+                    ..
+                },
+                Some(blob),
+            ) => tx.execute(
+                "UPDATE monitors SET state = ?2, checks = checks + 1, next_check_at = ?3, last_check_at = ?4,
+                   fail_count = 0, last_error = NULL, muted_until = ?5 WHERE id = ?1",
+                params![id, blob, next_check_at, now, muted_until],
+            )?,
+            (
+                CheckUpdate::Failed {
+                    next_check_at,
+                    fail_count,
+                    last_error,
+                },
+                _,
+            ) => tx.execute(
+                "UPDATE monitors SET next_check_at = ?2, last_check_at = ?3, fail_count = ?4, last_error = ?5
+                 WHERE id = ?1",
+                params![id, next_check_at, now, fail_count, last_error],
+            )?,
+            (CheckUpdate::Done { .. }, None) => 0,
+        };
+        tx.commit()?;
+        Ok(ids)
     }
 
     /// Moves the next check without recording one (paused, over the bandwidth allowance).
@@ -528,30 +587,7 @@ impl Store {
         let tx = self
             .conn_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT INTO monitor_events (monitor_id, at, kind, summary, added, removed, diff)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                e.monitor_id,
-                e.at,
-                e.kind,
-                e.summary,
-                e.added,
-                e.removed,
-                e.diff
-            ],
-        )?;
-        let id = tx.last_insert_rowid();
-        tx.execute(
-            "DELETE FROM monitor_events WHERE monitor_id = ?1 AND id NOT IN
-               (SELECT id FROM monitor_events WHERE monitor_id = ?1 ORDER BY at DESC, id DESC LIMIT ?2)",
-            params![e.monitor_id, EVENTS_PER_MONITOR],
-        )?;
-        tx.execute(
-            "DELETE FROM monitor_events WHERE at < ?1",
-            [e.at.saturating_sub(EVENT_RETENTION_SECS)],
-        )?;
-        enforce_text_cap(&tx)?;
+        let id = insert_event(&tx, &e)?;
         tx.commit()?;
         Ok(id)
     }
@@ -609,17 +645,6 @@ impl Store {
             params![id, i64::from(desktop), i64::from(webhook)],
         )?;
         Ok(())
-    }
-
-    /// Change events since `since` that went back to an earlier version.
-    pub fn recent_change_reverts(&self, id: &str, since: i64) -> Result<u32, StoreError> {
-        let n: i64 = self.conn().query_row(
-            "SELECT count(*) FROM monitor_events
-             WHERE monitor_id = ?1 AND kind = 'change' AND at >= ?2 AND summary LIKE '%' || ?3",
-            params![id, since, REVERTED_MARK],
-            |r| r.get(0),
-        )?;
-        Ok(u32::try_from(n).unwrap_or(u32::MAX))
     }
 }
 
@@ -773,8 +798,17 @@ mod tests {
             .map(|i| format!("line number {i} same"))
             .collect();
         crate::monitor::normalize::advance(&mut state, lines.clone());
-        s.save_check(&m.id, &state, NOW + 900, 0, None, None, NOW)
-            .unwrap();
+        s.record_check(
+            &m.id,
+            CheckUpdate::Done {
+                state: &state,
+                next_check_at: NOW + 900,
+                muted_until: None,
+            },
+            &[],
+            NOW,
+        )
+        .unwrap();
         let blob: Vec<u8> = s
             .conn()
             .query_row("SELECT state FROM monitors WHERE id = ?1", [&m.id], |r| {
@@ -809,8 +843,17 @@ mod tests {
             .add_monitor(&page("https://a.test/d"), None, true, 10, NOW)
             .unwrap();
         let st = MonitorState::default();
-        s.save_check(&c.id, &st, NOW, 0, None, Some(NOW + 500), NOW)
-            .unwrap();
+        s.record_check(
+            &c.id,
+            CheckUpdate::Done {
+                state: &st,
+                next_check_at: NOW,
+                muted_until: Some(NOW + 500),
+            },
+            &[],
+            NOW,
+        )
+        .unwrap();
         s.conn()
             .execute("UPDATE monitors SET enabled = 0 WHERE id = ?1", [&d.id])
             .unwrap();
@@ -971,24 +1014,77 @@ mod tests {
     }
 
     #[test]
-    fn reverted_changes_counted_in_window() {
+    fn owned_monitors_never_notify_the_desktop() {
+        let (_d, mut s) = open();
+        let spec = MonitorSpec {
+            notify_desktop: Some(true),
+            ..page("https://a.test/")
+        };
+        let owned = s.add_monitor(&spec, Some("key1"), true, 10, NOW).unwrap();
+        let local = s.add_monitor(&spec, None, true, 10, NOW).unwrap();
+        let flag = |s: &Store, id: &str| s.monitor(id).unwrap().unwrap().1.notify_desktop;
+        assert_eq!(flag(&s, &owned.id), Some(false));
+        assert_eq!(flag(&s, &local.id), Some(true));
+        let unset = MonitorSpec {
+            notify_desktop: None,
+            ..page("https://a.test/2")
+        };
+        let m = s.add_monitor(&unset, Some("key1"), true, 10, NOW).unwrap();
+        assert_eq!(flag(&s, &m.id), Some(false));
+    }
+
+    #[test]
+    fn a_check_and_its_events_commit_together() {
         let (_d, mut s) = open();
         let m = s
             .add_monitor(&page("https://a.test/"), None, true, 10, NOW)
             .unwrap();
-        let mut ev = |at: i64, mark: bool, kind| {
-            let mut e = event(&m.id, at, kind, None);
-            if mark {
-                e.summary = format!("1 lines added, 1 removed on a.test{REVERTED_MARK}");
-            }
-            s.add_event(e).unwrap();
+        let mut state = MonitorState::default();
+        crate::monitor::normalize::advance(&mut state, vec!["a line".into()]);
+        let update = CheckUpdate::Done {
+            state: &state,
+            next_check_at: NOW + 900,
+            muted_until: None,
         };
-        ev(NOW, true, EventKind::Change);
-        ev(NOW + 100, false, EventKind::Change);
-        ev(NOW + 200, true, EventKind::Change);
-        ev(NOW + 300, true, EventKind::Error);
-        assert_eq!(s.recent_change_reverts(&m.id, NOW).unwrap(), 2);
-        assert_eq!(s.recent_change_reverts(&m.id, NOW + 150).unwrap(), 1);
+        // The second event names a monitor that does not exist: the foreign key fails, and
+        // neither the first event nor the check may remain.
+        let events = [
+            event(&m.id, NOW, EventKind::Baseline, None),
+            event("ghost", NOW, EventKind::Change, None),
+        ];
+        assert!(s.record_check(&m.id, update, &events, NOW).is_err());
+        assert!(s.events(None, Owner::All, None, 10).unwrap().is_empty());
+        let (mon, _, back) = s.monitor(&m.id).unwrap().unwrap();
+        assert_eq!((mon.checks, mon.last_check_at), (0, None));
+        assert!(back.text.is_empty());
+
+        let update = CheckUpdate::Done {
+            state: &state,
+            next_check_at: NOW + 900,
+            muted_until: None,
+        };
+        let ids = s.record_check(&m.id, update, &events[..1], NOW).unwrap();
+        assert_eq!(ids.len(), 1);
+        let failed = CheckUpdate::Failed {
+            next_check_at: NOW + 3_600,
+            fail_count: 1,
+            last_error: "boom",
+        };
+        assert!(
+            s.record_check(&m.id, failed, &[], NOW + 1)
+                .unwrap()
+                .is_empty()
+        );
+        let (mon, _, back) = s.monitor(&m.id).unwrap().unwrap();
+        assert_eq!(
+            (mon.checks, mon.fail_count, mon.last_error.as_deref()),
+            (1, 1, Some("boom"))
+        );
+        assert_eq!(
+            back.text,
+            vec!["a line".to_string()],
+            "a failure keeps the state"
+        );
     }
 
     #[test]

@@ -177,8 +177,11 @@ async fn baseline_then_change_event_and_webhook() {
     assert!(s.webhook.is_some());
     let m = r.engine.add_monitor(s, None).await.unwrap();
 
-    let verdicts = check_n(&r, &m.id, 4).await;
-    assert_eq!(verdicts, ["baseline", "warmup", "warmup", "no_change"]);
+    let verdicts = check_n(&r, &m.id, 5).await;
+    assert_eq!(
+        verdicts,
+        ["baseline", "warmup", "warmup", "warmup", "no_change"]
+    );
     site.set(page(V2_EXTRA));
     r.clock.advance(900);
     let report = r.engine.check_monitor(&m.id).await.unwrap();
@@ -333,7 +336,7 @@ async fn third_failure_emits_error_then_recovered() {
         .add_monitor(spec(&format!("{}/page", server.uri())), None)
         .await
         .unwrap();
-    assert_eq!(check_n(&r, &m.id, 4).await[3], "no_change");
+    assert_eq!(check_n(&r, &m.id, 5).await[4], "no_change");
     site.status.store(500, Ordering::SeqCst);
     for n in 1..=3 {
         r.clock.advance(3_600);
@@ -439,8 +442,11 @@ async fn search_monitor_new_result_alerts() {
         )
         .await
         .unwrap();
-    let verdicts = check_n(&r, &m.id, 4).await;
-    assert_eq!(verdicts, ["baseline", "warmup", "warmup", "no_change"]);
+    let verdicts = check_n(&r, &m.id, 5).await;
+    assert_eq!(
+        verdicts,
+        ["baseline", "warmup", "warmup", "warmup", "no_change"]
+    );
 
     search.reset().await;
     furrowly_testkit::mount_searxng(
@@ -492,6 +498,108 @@ async fn runner_checks_new_monitors() {
     assert!(active.load(Ordering::SeqCst));
     stop.cancel();
     runner.join().await;
+}
+
+/// A page with a rotating ad slot, an "Updated" stamp and a cache-busted link: all noise.
+fn noisy_page(i: usize, edit: bool) -> String {
+    let ads = [
+        "Buy the amazing widget now and save big on every order!!",
+        "Visit our sponsor for the best deals ever offered online!!",
+        "Try the new service with a free month and no obligations!!",
+    ];
+    let extra = if edit {
+        "<p>The maintainers announced a second release with a streaming parser.</p>"
+    } else {
+        ""
+    };
+    format!(
+        "<html><head><title>Notes</title></head><body><article><h1>Release notes</h1>\
+         <p>{BASE}</p>{extra}<p>Updated 2026-12-{:02} 1{}:15</p>\
+         <p>Read the <a href=\"/guide.html?v={}\">install guide</a> before you start.</p>\
+         <p>{}</p></article></body></html>",
+        1 + i % 28,
+        i % 10,
+        1_000 + i,
+        ads[i % 3]
+    )
+}
+
+#[tokio::test]
+async fn rotating_ad_page_stays_quiet_and_a_real_edit_alerts_once() {
+    let (server, site) = site(noisy_page(0, false)).await;
+    let r = rig().await;
+    let m = r
+        .engine
+        .add_monitor(spec(&format!("{}/page", server.uri())), None)
+        .await
+        .unwrap();
+    let mut verdicts = Vec::new();
+    for i in 0..12 {
+        site.set(noisy_page(i, false));
+        verdicts.extend(check_n(&r, &m.id, 1).await);
+    }
+    assert_eq!(
+        verdicts[..5],
+        ["baseline", "warmup", "warmup", "warmup", "no_change"]
+    );
+    assert!(
+        verdicts[4..].iter().all(|v| *v == "no_change"),
+        "{verdicts:?}"
+    );
+    assert_eq!(kinds(&events(&r, &m.id).await), [EventKind::Baseline]);
+
+    let mut after = Vec::new();
+    for i in 12..20 {
+        site.set(noisy_page(i, true));
+        after.extend(check_n(&r, &m.id, 1).await);
+    }
+    assert_eq!(after[0], "change", "{after:?}");
+    assert!(after[1..].iter().all(|v| *v == "no_change"), "{after:?}");
+    let ev = events(&r, &m.id).await;
+    assert_eq!(
+        kinds(&ev),
+        [EventKind::Baseline, EventKind::Change],
+        "{ev:?}"
+    );
+    assert!(!ev[1].summary.contains("reverted"));
+    assert_eq!(
+        r.engine.monitors(Owner::All).await.unwrap()[0].muted_until,
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_monitor_is_never_checked_twice_at_once() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/page"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(400))
+                .set_body_raw(page(""), "text/html; charset=utf-8"),
+        )
+        .mount(&server)
+        .await;
+    let r = rig().await;
+    let m = r
+        .engine
+        .add_monitor(spec(&format!("{}/page", server.uri())), None)
+        .await
+        .unwrap();
+    let (a, b) = tokio::join!(r.engine.check_monitor(&m.id), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        r.engine.check_monitor(&m.id).await
+    });
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_eq!(a.verdict, "baseline");
+    assert_eq!(b.verdict, "skipped");
+    assert_eq!(b.reason.as_deref(), Some("already checking"));
+    assert_eq!(count_requests(&server).await, 1);
+    // The slot is free again once the first check is done.
+    assert_ne!(
+        r.engine.check_monitor(&m.id).await.unwrap().verdict,
+        "skipped"
+    );
 }
 
 #[tokio::test]

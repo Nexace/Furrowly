@@ -6,7 +6,7 @@
 //! (see `normalize`), stores an event when something is worth saying and delivers it to the
 //! desktop and the webhook. Delivery failures never fail a check.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -25,7 +25,7 @@ use super::normalize::{
     compile_ignores, normalize, unified_diff,
 };
 use super::store::{
-    EventKind, Monitor, MonitorEvent, MonitorKind, MonitorSpec, NewEvent, Owner, REVERTED_MARK,
+    CheckUpdate, EventKind, Monitor, MonitorEvent, MonitorKind, MonitorSpec, NewEvent, Owner,
 };
 use crate::budget::{fetch_allowance, utc_day};
 use crate::engine::{Engine, EngineError, Mode};
@@ -36,7 +36,6 @@ use crate::notify::desktop_notify;
 use crate::research::sanitize;
 use crate::schedule::url_failure_backoff;
 use crate::scrape::ScrapeOptions;
-use crate::store::StoreError;
 
 /// Longest the runner sleeps when nothing wakes it.
 const TICK: Duration = Duration::from_secs(30);
@@ -50,7 +49,7 @@ const FAILURES_BEFORE_ERROR: u32 = 3;
 /// at an hour, so the third failure arrives within hours rather than a day).
 const MAX_FAILURE_DELAY_SECS: i64 = 3_600;
 /// Three reverted changes within a day are a flap; the monitor then mutes for a day.
-const FLAP_REVERTS: u32 = 3;
+const FLAP_REVERTS: usize = 3;
 const FLAP_WINDOW_SECS: i64 = 86_400;
 const MUTE_SECS: i64 = 86_400;
 const MAX_DIFF_BYTES: usize = 16_384;
@@ -77,9 +76,40 @@ pub(crate) struct MonitorShared {
     /// Host to the start time (ms) of the last check slot handed out for it.
     hosts: Mutex<HashMap<String, i64>>,
     sender: Mutex<Option<Arc<WebhookSender>>>,
+    /// Ids being checked now, so the runner and a manual check never overlap.
+    in_flight: Mutex<HashSet<String>>,
+}
+
+/// Holds a monitor's check slot until dropped.
+struct Claim<'a> {
+    shared: &'a MonitorShared,
+    id: String,
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.shared
+            .in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.id);
+    }
 }
 
 impl MonitorShared {
+    /// `None` when `id` is already being checked.
+    fn claim(&self, id: &str) -> Option<Claim<'_>> {
+        let fresh = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id.to_owned());
+        fresh.then(|| Claim {
+            shared: self,
+            id: id.to_owned(),
+        })
+    }
+
     /// Reserves the next slot for `host`, at least `delay_ms` after the previous one, and
     /// returns how long to wait for it.
     fn reserve(&self, host: &str, now_ms: i64, delay_ms: i64) -> Duration {
@@ -198,6 +228,14 @@ impl Engine {
     /// Runs one check now, whatever `next_check_at` and a mute say. It still obeys the power
     /// governor, the daily bandwidth allowance and the per-host delay.
     pub async fn check_monitor(&self, id: &str) -> Result<CheckReport, EngineError> {
+        let Some(_claim) = self.monitor.claim(id) else {
+            return Ok(CheckReport {
+                monitor_id: id.to_owned(),
+                verdict: "skipped",
+                event_id: None,
+                reason: Some("already checking".to_owned()),
+            });
+        };
         let lookup = id.to_owned();
         let Some((monitor, spec, state)) = self.with_store(move |s| s.monitor(&lookup)).await?
         else {
@@ -350,12 +388,16 @@ impl Engine {
             removed: 0,
             diff: None,
         });
-        let (id, text, stored) = (monitor.id.clone(), message.clone(), event.clone());
+        let (id, text) = (monitor.id.clone(), message.clone());
+        let stored: Vec<NewEvent> = event.iter().cloned().collect();
         let event_id = self
             .with_store(move |s| {
-                let event_id = stored.map(|e| s.add_event(e)).transpose()?;
-                s.save_failure(&id, next, failures, &text, now)?;
-                Ok(event_id)
+                let update = CheckUpdate::Failed {
+                    next_check_at: next,
+                    fail_count: failures,
+                    last_error: &text,
+                };
+                Ok(s.record_check(&id, update, &stored, now)?.first().copied())
             })
             .await?;
         if let (Some(event), Some(event_id)) = (event, event_id) {
@@ -439,14 +481,17 @@ impl Engine {
                 reverted,
                 ..
             } => {
-                let reverts = if reverted {
-                    let (id, since) = (monitor.id.clone(), now - FLAP_WINDOW_SECS);
-                    self.with_store(move |s| s.recent_change_reverts(&id, since))
-                        .await?
-                } else {
-                    0
-                };
-                if reverted && reverts + 1 >= FLAP_REVERTS {
+                let mut flapping = false;
+                if reverted {
+                    state.reverts.retain(|&at| at >= now - FLAP_WINDOW_SECS);
+                    if state.reverts.len() + 1 >= FLAP_REVERTS {
+                        flapping = true;
+                        state.reverts.clear();
+                    } else {
+                        state.reverts.push_back(now);
+                    }
+                }
+                if flapping {
                     muted_until = Some(now + MUTE_SECS);
                     events.push(event(
                         EventKind::Flapping,
@@ -473,18 +518,14 @@ impl Engine {
                         Some(diff.chars().take(MAX_DIFF_BYTES).collect()),
                     ));
                 } else {
-                    let mut summary = format!(
-                        "{} lines added, {} removed on {}",
-                        added.len(),
-                        removed.len(),
-                        self.host_label(monitor)
-                    );
-                    if reverted {
-                        summary.push_str(REVERTED_MARK);
-                    }
                     events.push(event(
                         EventKind::Change,
-                        summary,
+                        format!(
+                            "{} lines added, {} removed on {}",
+                            added.len(),
+                            removed.len(),
+                            self.host_label(monitor)
+                        ),
                         added.len(),
                         removed.len(),
                         Some(unified_diff(&old_text, &new_lines, MAX_DIFF_BYTES)),
@@ -506,11 +547,12 @@ impl Engine {
         let (id, day, stored) = (monitor.id.clone(), utc_day(now), events.clone());
         let ids = self
             .with_store(move |s| {
-                let ids = stored
-                    .into_iter()
-                    .map(|e| s.add_event(e))
-                    .collect::<Result<Vec<_>, StoreError>>()?;
-                s.save_check(&id, &state, next, 0, None, muted_until, now)?;
+                let update = CheckUpdate::Done {
+                    state: &state,
+                    next_check_at: next,
+                    muted_until,
+                };
+                let ids = s.record_check(&id, update, &stored, now)?;
                 if bytes > 0 {
                     s.add_bandwidth(&day, bytes)?;
                 }
@@ -547,7 +589,7 @@ impl Engine {
         event: &NewEvent,
     ) {
         let mut desktop = false;
-        if spec.notify_desktop == Some(true) {
+        if spec.notify_desktop == Some(true) && monitor.owner.is_none() {
             let title = match event.kind {
                 EventKind::Change => "Furrowly: page changed",
                 EventKind::Flapping => "Furrowly: page keeps changing",
@@ -685,6 +727,7 @@ async fn main_loop(
             .with_store(move |s| s.due_monitors(now, DUE_BATCH))
             .await
             .unwrap_or_default();
+        let full_batch = due.len() >= DUE_BATCH;
         let mut checks = JoinSet::new();
         for id in due {
             let (engine, slots) = (Arc::clone(&engine), Arc::clone(&slots));
@@ -713,6 +756,10 @@ async fn main_loop(
                     }
                 }
             }
+        }
+        // A full batch means more may be due: go again without waiting.
+        if full_batch {
+            continue;
         }
         tokio::select! {
             () = shutdown.cancelled() => {}
