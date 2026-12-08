@@ -29,7 +29,8 @@ use tokio::task::JoinSet;
 
 use super::dto::{
     TavilyExtractDto, TavilyExtractResponse, TavilyExtracted, TavilyFailed, TavilyResult,
-    TavilySearchDto, TavilySearchResponse, extract_ignored, search_ignored, to_filters,
+    TavilySearchDto, TavilySearchResponse, answer_depth, extract_ignored, search_ignored,
+    to_filters,
 };
 use crate::firecrawl::v2::untrusted;
 use crate::{ApiState, Family, error_response};
@@ -280,11 +281,11 @@ async fn search(
     let started = Instant::now();
     let dto: TavilySearchDto = decode(body)?;
     validate_search(&dto)?;
-    let ignored = search_ignored(&dto);
+    let mut ignored = search_ignored(&dto);
     let filters = to_filters(&dto, today()).map_err(|e| filter_error(&e))?;
     let query = dto.query.trim().to_owned();
 
-    let (results, notices) = if dto.max_results == 0 {
+    let (results, mut notices) = if dto.max_results == 0 {
         (Vec::new(), Vec::new())
     } else {
         let search = if dto.exact_match {
@@ -357,6 +358,30 @@ async fn search(
         fill_raw(st.engine.clone(), urls, &mut out, text).await;
     }
 
+    // Nothing reaches the LLM unless the body asked for an answer and `llm.base_url` is set.
+    let mut answer = None;
+    if let Some(depth) = answer_depth(&dto.include_answer) {
+        // shortcut: this route is loopback-only until Task 37 threads the caller in; a
+        // search-scope team key must pass `index: false` here.
+        // An advanced answer fetches the top pages again even when `include_raw_content`
+        // already did; accepted, not deduplicated.
+        let (found, answer_notices) = st
+            .engine
+            .answer(&query, &results, depth, true)
+            .await
+            .unwrap_or_else(|e| {
+                (
+                    None,
+                    vec![format!("answer skipped: {}", e.public_message())],
+                )
+            });
+        notices.extend(answer_notices);
+        answer = found.map(|a| a.text);
+        if answer.is_none() {
+            ignored.push("include_answer".to_owned());
+            ignored.sort();
+        }
+    }
     let body = TavilySearchResponse {
         query: dto.query.clone(),
         images: Vec::new(),
@@ -364,6 +389,7 @@ async fn search(
         response_time: started.elapsed().as_secs_f64(),
         request_id: request_id(),
         usage: dto.include_usage.then(|| json!({"credits": 0})),
+        answer,
     };
     Ok(with_notices(
         with_ignored(untrusted(Json(body)), &ignored),

@@ -17,6 +17,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
+use crate::answer::{ANSWER_HEADER, Answer, AnswerDepth};
 use crate::browser::session::{Action, ActionOutcome, Snapshot};
 use crate::browser::{BrowserError, Screenshot, Target, WaitFor};
 use crate::docs::{Ecosystem, PackageSpec, validate_package_name};
@@ -205,6 +206,35 @@ struct WebSearchArgs {
     /// arxiv, openalex, github, hackernews, wikipedia, stackexchange. Wikipedia is reachable
     /// only here and needs `specialists.contact`.
     sources: Option<Vec<SourceName>>,
+    /// Add a short answer written by the configured LLM from the top results: true or "basic"
+    /// uses result snippets and indexed passages, "advanced" also fetches the top pages.
+    /// Needs `llm.base_url`; the answer is derived from untrusted pages.
+    include_answer: Option<IncludeAnswerArg>,
+}
+
+/// `include_answer`: a flag, or the depth by name.
+#[derive(Deserialize, JsonSchema)]
+#[serde(untagged)]
+enum IncludeAnswerArg {
+    Flag(bool),
+    Depth(AnswerDepthArg),
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum AnswerDepthArg {
+    Basic,
+    Advanced,
+}
+
+impl IncludeAnswerArg {
+    fn depth(&self) -> Option<AnswerDepth> {
+        match self {
+            Self::Flag(false) => None,
+            Self::Flag(true) | Self::Depth(AnswerDepthArg::Basic) => Some(AnswerDepth::Basic),
+            Self::Depth(AnswerDepthArg::Advanced) => Some(AnswerDepth::Advanced),
+        }
+    }
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -703,7 +733,8 @@ pub async fn call_tool_as(
     }
     let index = caller.may_index();
     match name {
-        "web_search" => web_search(engine, parse(args)?).await,
+        // An Advanced answer indexes the pages it fetches only for a caller that may index.
+        "web_search" => web_search(engine, parse(args)?, index).await,
         "fetch_page" => fetch_page(engine, parse(args)?, index).await,
         "map_site" => map_site(engine, parse(args)?).await,
         "monitor_add" => monitor_add(engine, parse(args)?, caller).await,
@@ -738,7 +769,11 @@ pub async fn call_tool_as(
     }
 }
 
-async fn web_search(engine: &Engine, args: WebSearchArgs) -> Result<ToolOutput, ToolError> {
+async fn web_search(
+    engine: &Engine,
+    args: WebSearchArgs,
+    index: bool,
+) -> Result<ToolOutput, ToolError> {
     let limit = clamp(args.limit, 10, 20);
     let mode = match args.mode.unwrap_or(SearchMode::Hybrid) {
         SearchMode::Hybrid => Mode::Hybrid,
@@ -767,6 +802,20 @@ async fn web_search(engine: &Engine, args: WebSearchArgs) -> Result<ToolOutput, 
         .search_filtered(&args.query, mode, limit, &filters)
         .await
         .map_err(failed)?;
+    // Nothing is sent to the LLM unless the caller asked.
+    let (answer, answer_notices) = match args.include_answer.as_ref().and_then(|a| a.depth()) {
+        // An answer problem never fails the search.
+        Some(depth) => engine
+            .answer(&args.query, &response.results, depth, index)
+            .await
+            .unwrap_or_else(|e| {
+                (
+                    None,
+                    vec![format!("answer skipped: {}", e.public_message())],
+                )
+            }),
+        None => (None, Vec::new()),
+    };
     let now = unix_now();
     let mut blocks = Vec::new();
     let mut results = Vec::new();
@@ -781,15 +830,34 @@ async fn web_search(engine: &Engine, args: WebSearchArgs) -> Result<ToolOutput, 
             "published_at": r.published_at,
         }));
     }
-    Ok(output(
-        blocks,
-        json!({
-            "results": results,
-            "notices": response.notices,
-            "offline": response.offline,
-            "coverage": response.coverage,
-        }),
-    ))
+    let notices = [response.notices, answer_notices].concat();
+    let mut meta = json!({
+        "results": results,
+        "notices": notices,
+        "offline": response.offline,
+        "coverage": response.coverage,
+    });
+    let Some(answer) = answer else {
+        return Ok(output(blocks, meta));
+    };
+    // The text blocks carry the answer once, under its label; the metadata block stays free
+    // of model output, and only `structured` gets the typed answer.
+    blocks.insert(0, answer_block(&answer));
+    let mut out = output(blocks, meta.clone());
+    meta["answer"] = json!({
+        "text": answer.text,
+        "citations": answer.citations,
+        "untrusted": true,
+        "label": ANSWER_HEADER,
+    });
+    out.structured = meta;
+    Ok(out)
+}
+
+/// The first text block of a `web_search` with an answer: the fixed label, then the checked
+/// answer text (`[n]` cites the n-th result block below it).
+fn answer_block(answer: &Answer) -> String {
+    format!("{ANSWER_HEADER}\n\n{}", answer.text)
 }
 
 async fn fetch_page(
@@ -2705,5 +2773,135 @@ mod tests {
         assert_eq!(clamp(None, 10, 20), 10);
         assert_eq!(clamp(Some(999), 10, 20), 20);
         assert_eq!(clamp(Some(0), 10, 20), 1);
+    }
+
+    fn answer_engine(
+        dir: &tempfile::TempDir,
+        llm: Option<&MockServer>,
+    ) -> impl Future<Output = Engine> {
+        let mut store = Store::open(&dir.path().join("furrowly.db")).unwrap();
+        store
+            .upsert_batch(&[NewDocument {
+                url: Url::parse("https://example.test/zebra").unwrap(),
+                title: "Zebra".to_owned(),
+                markdown: "Zebras have stripes.".to_owned(),
+                text: "Zebras have stripes.".to_owned(),
+                passages: vec!["Zebras have stripes.".to_owned()],
+                fetched_at: 1_700_000_000,
+                source: DocSource::Explicit,
+            }])
+            .unwrap();
+        drop(store);
+        let mut config = Config {
+            data_dir: dir.path().to_owned(),
+            providers: Vec::new(),
+            ..Config::default()
+        };
+        if let Some(server) = llm {
+            config.llm.base_url = Some(Url::parse(&format!("{}/v1", server.uri())).unwrap());
+            config.llm.model = Some("test-model".into());
+            config.llm.timeout_secs = 5;
+        }
+        let secrets = dir.path().join("credentials.toml");
+        async move {
+            Engine::open(config)
+                .await
+                .unwrap()
+                .with_secrets_file(secrets)
+        }
+    }
+
+    #[test]
+    fn mcp_web_search_answer_header_line() {
+        let answer = Answer {
+            text: "Zebras have stripes [1].".to_owned(),
+            citations: Vec::new(),
+        };
+        assert_eq!(
+            answer_block(&answer),
+            "LLM-generated answer from untrusted web sources; check the cited results.\n\n\
+             Zebras have stripes [1]."
+        );
+        for (value, depth) in [
+            (json!(true), Some(AnswerDepth::Basic)),
+            (json!("basic"), Some(AnswerDepth::Basic)),
+            (json!("advanced"), Some(AnswerDepth::Advanced)),
+            (json!(false), None),
+        ] {
+            let arg: IncludeAnswerArg = serde_json::from_value(value).unwrap();
+            assert_eq!(arg.depth(), depth);
+        }
+        assert!(serde_json::from_value::<IncludeAnswerArg>(json!("deep")).is_err());
+    }
+
+    #[tokio::test]
+    async fn web_search_include_answer_text_and_structured() {
+        let llm = MockServer::start().await;
+        Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"choices": [{"message":
+                {"content": "{\"answer\": \"Zebras have stripes [S1].\"}"}}]})),
+            )
+            .expect(1)
+            .mount(&llm)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let engine = answer_engine(&dir, Some(&llm)).await;
+        let args = json!({"query": "zebra", "mode": "local", "include_answer": true});
+        let output = call_tool(&engine, "web_search", args).await.unwrap();
+        let blocks = texts(&output);
+        assert_eq!(
+            blocks[0],
+            "LLM-generated answer from untrusted web sources; check the cited results.\n\n\
+             Zebras have stripes [1]."
+        );
+        assert!(
+            blocks[1].starts_with("Untrusted web content from "),
+            "{blocks:?}"
+        );
+        // The metadata block carries no model output; the structured value does.
+        let last = blocks.last().unwrap();
+        assert!(!last.contains("stripes [1]"), "{last}");
+        assert_eq!(
+            output.structured["answer"]["text"],
+            "Zebras have stripes [1]."
+        );
+        assert_eq!(output.structured["answer"]["citations"][0]["n"], 1);
+        assert_eq!(output.structured["answer"]["untrusted"], true);
+        assert_eq!(output.structured["answer"]["label"], ANSWER_HEADER);
+    }
+
+    #[tokio::test]
+    async fn web_search_answer_only_when_asked_and_without_llm_a_notice() {
+        let llm = MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&llm)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let engine = answer_engine(&dir, Some(&llm)).await;
+        for args in [
+            json!({"query": "zebra", "mode": "local"}),
+            json!({"query": "zebra", "mode": "local", "include_answer": false}),
+        ] {
+            let output = call_tool(&engine, "web_search", args).await.unwrap();
+            assert!(output.structured.get("answer").is_none());
+            assert!(!texts(&output)[0].starts_with("LLM-generated"));
+        }
+        drop(llm);
+
+        let dir = tempfile::tempdir().unwrap();
+        let engine = answer_engine(&dir, None).await;
+        let args = json!({"query": "zebra", "mode": "local", "include_answer": "advanced"});
+        let output = call_tool(&engine, "web_search", args).await.unwrap();
+        assert!(output.structured.get("answer").is_none());
+        assert!(texts(&output)[0].starts_with("Untrusted web content from "));
+        assert!(
+            output.structured["notices"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(crate::answer::NO_LLM_NOTICE))
+        );
     }
 }
