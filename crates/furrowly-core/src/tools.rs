@@ -673,6 +673,7 @@ async fn web_search(engine: &Engine, args: WebSearchArgs) -> Result<ToolOutput, 
         language: args.language,
         country: args.country,
         category: args.category.map(Into::into),
+        sources: Vec::new(),
     };
     let response = engine
         .search_filtered(&args.query, mode, limit, &filters)

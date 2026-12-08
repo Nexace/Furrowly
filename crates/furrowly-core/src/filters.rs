@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::provider::WebResult;
+use crate::provider::specialist::SourceName;
 
 /// Tavily's limits, used for every provider.
 const MAX_INCLUDE_DOMAINS: usize = 300;
@@ -170,6 +171,9 @@ pub struct SearchFilters {
     pub language: Option<String>,
     pub country: Option<String>,
     pub category: Option<Category>,
+    /// Specialist sources named by the caller (at most 6, deduped by `normalized`).
+    #[serde(default)]
+    pub sources: Vec<SourceName>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -247,8 +251,19 @@ impl SearchFilters {
                 .transpose()?,
             country: self.country.as_deref().map(normalize_country).transpose()?,
             category: self.category,
+            sources: dedupe_sources(self.sources),
         })
     }
+}
+
+fn dedupe_sources(raw: Vec<SourceName>) -> Vec<SourceName> {
+    let mut sources: Vec<SourceName> = Vec::new();
+    for source in raw {
+        if !sources.contains(&source) {
+            sources.push(source);
+        }
+    }
+    sources
 }
 
 fn normalize_domains(raw: Vec<String>, limit: usize) -> Result<Vec<String>, FilterError> {
@@ -640,6 +655,18 @@ mod tests {
         assert_eq!(category_boost("github.com", Category::Code), 2.0);
         assert_eq!(category_boost("arxiv.org", Category::Code), 1.0);
         assert_eq!(category_boost("example.com", Category::News), 1.0);
+    }
+
+    #[test]
+    fn sources_deduped_in_normalized() {
+        let f = SearchFilters {
+            sources: vec![SourceName::Arxiv, SourceName::Github, SourceName::Arxiv],
+            ..SearchFilters::default()
+        };
+        assert_eq!(
+            f.normalized().unwrap().sources,
+            [SourceName::Arxiv, SourceName::Github]
+        );
     }
 
     #[test]
