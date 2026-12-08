@@ -1,8 +1,9 @@
 //! Page and search monitors: normalization and change verdicts.
 
 pub mod normalize;
+pub mod store;
 
-/// Monitor failures. Task 4 adds the store variant.
+/// Monitor failures.
 #[derive(Debug, thiserror::Error)]
 pub enum MonitorError {
     #[error("bad monitor spec: {0}")]
@@ -13,4 +14,6 @@ pub enum MonitorError {
     TooMany(u32),
     #[error("monitor not found")]
     NotFound,
+    #[error("{0}")]
+    Store(#[from] crate::store::StoreError),
 }

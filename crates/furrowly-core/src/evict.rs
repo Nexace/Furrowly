@@ -150,7 +150,7 @@ impl Store {
         }
         let db_bytes = db_bytes(self.conn())?;
         let job_bytes = job_bytes(self.conn())?;
-        let over_budget = db_bytes.saturating_sub(job_bytes) > budget;
+        let over_budget = index_bytes(self.conn())? > budget;
         let pinned_bytes = if over_budget {
             let sum: i64 = self.conn().query_row(
                 "SELECT coalesce(sum(length(CAST(markdown AS BLOB))), 0)
