@@ -152,7 +152,6 @@ impl EngineError {
             | EngineError::Docs(_)
             | EngineError::Settings(
                 SettingsError::InvalidBudget(_)
-                | SettingsError::NoProviders
                 | SettingsError::MissingKey(_)
                 | SettingsError::InvalidDomain(_),
             )
@@ -244,6 +243,10 @@ pub struct Coverage {
 
 /// Exact text of the notice added when live search failed only on the network.
 pub const OFFLINE_NOTICE: &str = "Offline: showing cached results only.";
+/// Live or Hybrid search with no provider configured.
+pub const NO_PROVIDER_NOTICE: &str = "No search provider configured; showing local results. \
+     Configure one under [[providers]] in furrowly.toml (searxng, tavily or brave), or use \
+     --mode local.";
 /// Live results enqueued by `crawl.discover_from_search`.
 const DISCOVER_TOP: usize = 3;
 
@@ -266,8 +269,6 @@ pub struct FetchOutput {
 /// Everything `Engine::open_with_options` can inject (tests, the CLI and the MCP server).
 pub struct EngineOptions {
     pub limits: FetchLimits,
-    /// Replaces the DuckDuckGo base URL (tests).
-    pub provider_base_override: Option<Url>,
     /// Where untrusted HTML and PDF bytes are parsed.
     pub isolation: Isolation,
     pub power: Arc<dyn PowerProbe>,
@@ -286,7 +287,6 @@ impl Default for EngineOptions {
     fn default() -> Self {
         EngineOptions {
             limits: FetchLimits::default(),
-            provider_base_override: None,
             isolation: Isolation::InProcess,
             power: Arc::new(FixedPower(PowerState::default())),
             clock: Arc::new(SystemClock),
@@ -381,7 +381,6 @@ pub struct Engine {
     pub(crate) store: Arc<Mutex<Store>>,
     /// The settings an update can change while the engine runs.
     live: RwLock<Live>,
-    provider_base_override: Option<Url>,
     config_path: Option<PathBuf>,
     /// Serializes `update_settings` end to end.
     settings_lock: tokio::sync::Mutex<()>,
@@ -431,28 +430,10 @@ fn build_reranker(config: &Config) -> Option<Arc<Reranker>> {
         .map(|spec| Arc::new(Reranker::new(spec)))
 }
 
-fn build_providers(
-    configs: &[ProviderConfig],
-    config: &Config,
-    client: &reqwest::Client,
-    base_override: Option<&Url>,
-) -> Vec<Provider> {
+fn build_providers(configs: &[ProviderConfig], client: &reqwest::Client) -> Vec<Provider> {
     configs
         .iter()
-        .map(|cfg| {
-            let interval = config.ddg_min_interval();
-            let state_file = Some(config.data_dir.join("ddg_state.json"));
-            match base_override {
-                Some(base) => Provider::from_config_with_ddg_base(
-                    cfg,
-                    client.clone(),
-                    interval,
-                    base.as_str(),
-                    state_file,
-                ),
-                None => Provider::from_config(cfg, client.clone(), interval, state_file),
-            }
-        })
+        .map(|cfg| Provider::from_config(cfg, client.clone()))
         .collect()
 }
 
@@ -472,17 +453,12 @@ impl Engine {
         .await
     }
 
-    /// `provider_base_override` replaces the DuckDuckGo base URL (tests).
-    pub async fn open_with(
-        config: Config,
-        limits: FetchLimits,
-        provider_base_override: Option<Url>,
-    ) -> Result<Engine, EngineError> {
+    /// [`Engine::open_with_options`] with only the fetch limits changed (tests).
+    pub async fn open_with(config: Config, limits: FetchLimits) -> Result<Engine, EngineError> {
         Self::open_with_options(
             config,
             EngineOptions {
                 limits,
-                provider_base_override,
                 ..EngineOptions::default()
             },
         )
@@ -495,7 +471,6 @@ impl Engine {
     ) -> Result<Engine, EngineError> {
         let EngineOptions {
             limits,
-            provider_base_override,
             isolation,
             power,
             clock,
@@ -504,12 +479,7 @@ impl Engine {
         } = opts;
         let allow_private = limits.allow_private;
         let fetcher = Fetcher::new(limits)?;
-        let providers = build_providers(
-            &config.providers,
-            &config,
-            fetcher.client(),
-            provider_base_override.as_ref(),
-        );
+        let providers = build_providers(&config.providers, fetcher.client());
         let live = Live {
             chain: Arc::new(ProviderChain::new(providers)),
             providers: config.providers.clone(),
@@ -542,7 +512,6 @@ impl Engine {
             robots: Arc::new(RobotsCache::new()),
             store: Arc::new(Mutex::new(store)),
             live: RwLock::new(live),
-            provider_base_override,
             config_path: None,
             settings_lock: tokio::sync::Mutex::new(()),
             workers: Arc::new(WorkerPool::new(isolation)),
@@ -654,8 +623,11 @@ impl Engine {
         let wide = limit.saturating_mul(2);
         let personalize = self.config.ranking.personalize;
         let prefs = Arc::new(self.prefs().await?);
+        let chain = self.live_chain();
+        // No provider: the live half has nothing to ask, so Live answers from the index.
+        let no_provider = !matches!(mode, Mode::Local | Mode::Offline) && chain.is_empty();
         let local = async {
-            if mode == Mode::Live {
+            if mode == Mode::Live && !no_provider {
                 return Ok::<_, EngineError>((Vec::new(), None));
             }
             // With reranking on, the BM25 pool is `max(limit, candidates)` and the reranker picks
@@ -688,13 +660,16 @@ impl Engine {
             Ok((pool.into_iter().map(|c| c.hit).collect(), notice))
         };
         let live = async {
-            if matches!(mode, Mode::Local | Mode::Offline) {
+            if matches!(mode, Mode::Local | Mode::Offline) || no_provider {
                 return None;
             }
-            Some(self.live_chain().search_with(query, wide, &f).await)
+            Some(chain.search_with(query, wide, &f).await)
         };
         let (local, live) = tokio::join!(local, live);
         let mut notices = Vec::new();
+        if no_provider {
+            notices.push(NO_PROVIDER_NOTICE.to_owned());
+        }
         let local = match local {
             Ok((hits, notice)) => {
                 notices.extend(notice);
@@ -1625,12 +1600,7 @@ impl Engine {
         let to_save = next.clone();
         join_blocking(move || to_save.save(&path)).await??;
         let chain = patch.providers.is_some().then(|| {
-            let providers = build_providers(
-                &next.providers,
-                &self.config,
-                self.fetcher.client(),
-                self.provider_base_override.as_ref(),
-            );
+            let providers = build_providers(&next.providers, self.fetcher.client());
             Arc::new(ProviderChain::new(providers))
         });
         {
@@ -1919,7 +1889,6 @@ async fn join<T>(handle: tokio::task::JoinHandle<T>) -> Result<T, EngineError> {
 
 fn display_name(provider: &str) -> &str {
     match provider {
-        "duckduckgo" => "DuckDuckGo",
         "searxng" => "SearXNG",
         "brave" => "Brave",
         "tavily" => "Tavily",
@@ -2258,7 +2227,7 @@ mod tests {
             storage_budget_bytes: 1_000_000_000,
             ..Config::default()
         };
-        let engine = Engine::open_with(config, FetchLimits::default(), None)
+        let engine = Engine::open_with(config, FetchLimits::default())
             .await
             .unwrap()
             .with_config_path(dir.path().join("config.toml"));
@@ -2320,7 +2289,7 @@ mod tests {
             allow_private: true,
             ..FetchLimits::default()
         };
-        let engine = Engine::open_with(config, limits, None).await.unwrap();
+        let engine = Engine::open_with(config, limits).await.unwrap();
         engine
             .store
             .lock()

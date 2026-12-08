@@ -645,8 +645,8 @@ mod tests {
     #[test]
     fn notice_wording() {
         assert_eq!(
-            notice("duckduckgo", FilterKind::Language),
-            "duckduckgo: language filter not supported; results may include other languages"
+            notice("tavily", FilterKind::Language),
+            "tavily: language filter not supported; results may include other languages"
         );
         assert_eq!(
             notice("searxng", FilterKind::IncludeDomains),

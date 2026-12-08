@@ -688,7 +688,6 @@ async fn open_engine(config: Config) -> anyhow::Result<Engine> {
                     allow_private: true,
                     ..furrowly_core::fetch::FetchLimits::default()
                 },
-                None,
             )
             .await?);
         }

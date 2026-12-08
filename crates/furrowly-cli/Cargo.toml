@@ -33,4 +33,5 @@ rmcp = { version = "2.2.0", features = ["client", "transport-child-process"] }
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 tempfile = "3"
 url = "2"
+furrowly-testkit = { path = "../furrowly-testkit" }
 wiremock = "0.6"

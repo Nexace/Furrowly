@@ -1,11 +1,9 @@
 //! Search providers that turn a query into web results.
 
 pub mod brave;
-pub mod duckduckgo;
 pub mod searxng;
 pub mod tavily;
 
-use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime};
@@ -16,11 +14,9 @@ use crate::config::ProviderConfig;
 use crate::filters::{FilterKind, SearchFilters};
 
 pub use brave::Brave;
-pub use duckduckgo::DuckDuckGo;
 pub use searxng::Searxng;
 pub use tavily::Tavily;
 
-const DUCKDUCKGO_BASE: &str = "https://html.duckduckgo.com/html/";
 const BRAVE_BASE: &str = "https://api.search.brave.com";
 const TAVILY_BASE: &str = "https://api.tavily.com";
 const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(60);
@@ -45,8 +41,6 @@ pub struct ProviderSearch {
 pub enum ProviderError {
     #[error("rate limited, retry after {retry_after:?}")]
     RateLimited { retry_after: Duration },
-    #[error("provider blocked the request")]
-    Blocked,
     #[error("HTTP status {0}")]
     Http(u16),
     #[error("failed to parse results: {0}")]
@@ -70,7 +64,6 @@ impl ProviderError {
 }
 
 pub enum Provider {
-    DuckDuckGo(DuckDuckGo),
     Searxng(Searxng),
     Brave(Brave),
     Tavily(Tavily),
@@ -79,47 +72,16 @@ pub enum Provider {
 impl Provider {
     pub fn name(&self) -> &'static str {
         match self {
-            Provider::DuckDuckGo(_) => "duckduckgo",
             Provider::Searxng(_) => "searxng",
             Provider::Brave(_) => "brave",
             Provider::Tavily(_) => "tavily",
         }
     }
 
-    /// Builds the configured provider. Brave, Tavily and DuckDuckGo reuse the
-    /// caller's guarded client; SearXNG is user-configured and trusted, so it gets
-    /// its own unguarded client.
-    pub fn from_config(
-        cfg: &ProviderConfig,
-        client: reqwest::Client,
-        ddg_min_interval: Duration,
-        ddg_state_file: Option<PathBuf>,
-    ) -> Provider {
-        Self::from_config_with_ddg_base(
-            cfg,
-            client,
-            ddg_min_interval,
-            DUCKDUCKGO_BASE,
-            ddg_state_file,
-        )
-    }
-
-    /// Like [`Provider::from_config`] with a different DuckDuckGo base URL (tests).
-    pub fn from_config_with_ddg_base(
-        cfg: &ProviderConfig,
-        client: reqwest::Client,
-        ddg_min_interval: Duration,
-        ddg_base: &str,
-        ddg_state_file: Option<PathBuf>,
-    ) -> Provider {
+    /// Builds the configured provider. Brave and Tavily reuse the caller's guarded client;
+    /// SearXNG is user-configured and trusted, so it gets its own unguarded client.
+    pub fn from_config(cfg: &ProviderConfig, client: reqwest::Client) -> Provider {
         match cfg {
-            ProviderConfig::DuckDuckGo => {
-                let ddg = DuckDuckGo::new(client, ddg_base, ddg_min_interval);
-                Provider::DuckDuckGo(match ddg_state_file {
-                    Some(path) => ddg.with_state_file(path),
-                    None => ddg,
-                })
-            }
             ProviderConfig::Searxng { base_url } => {
                 Provider::Searxng(Searxng::new(searxng::trusted_client(), base_url.clone()))
             }
@@ -147,7 +109,6 @@ impl Provider {
         filters: &SearchFilters,
     ) -> Result<ProviderSearch, ProviderError> {
         match self {
-            Provider::DuckDuckGo(provider) => provider.search_with(query, limit, filters).await,
             Provider::Searxng(provider) => provider.search_with(query, limit, filters).await,
             Provider::Brave(provider) => provider.search_with(query, limit, filters).await,
             Provider::Tavily(provider) => provider.search_with(query, limit, filters).await,
@@ -175,6 +136,11 @@ pub struct ProviderChain {
 impl ProviderChain {
     pub fn new(providers: Vec<Provider>) -> Self {
         ProviderChain { providers }
+    }
+
+    /// No provider is configured: live search has nothing to ask.
+    pub fn is_empty(&self) -> bool {
+        self.providers.is_empty()
     }
 
     /// Tries providers in configured order and stops at the first non-empty success.
@@ -297,14 +263,6 @@ mod tests {
         {"url": "https://example.com/a", "title": "A", "content": "first"}
     ]}"#;
 
-    fn ddg(server: &MockServer) -> Provider {
-        Provider::DuckDuckGo(DuckDuckGo::new(
-            reqwest::Client::new(),
-            Url::parse(&server.uri()).unwrap(),
-            Duration::ZERO,
-        ))
-    }
-
     fn searxng(server: &MockServer) -> Provider {
         Provider::Searxng(Searxng::new(reqwest::Client::new(), server.uri()))
     }
@@ -333,14 +291,14 @@ mod tests {
             .await;
         let later = MockServer::start().await;
 
-        let chain = ProviderChain::new(vec![ddg(&blocked), searxng(&ok), searxng(&later)]);
+        let chain = ProviderChain::new(vec![brave(&blocked), searxng(&ok), searxng(&later)]);
         let result = chain.search("rust", 5).await;
 
         assert_eq!(result.provider, Some("searxng"));
         assert_eq!(result.results.len(), 1);
         assert_eq!(result.errors.len(), 1);
-        assert_eq!(result.errors[0].0, "duckduckgo");
-        assert!(matches!(result.errors[0].1, ProviderError::Blocked));
+        assert_eq!(result.errors[0].0, "brave");
+        assert!(matches!(result.errors[0].1, ProviderError::NotConfigured));
         blocked.verify().await;
         ok.verify().await;
         assert!(later.received_requests().await.unwrap().is_empty());
@@ -359,13 +317,13 @@ mod tests {
             .mount(&broken)
             .await;
 
-        let chain = ProviderChain::new(vec![ddg(&blocked), searxng(&broken)]);
+        let chain = ProviderChain::new(vec![brave(&blocked), searxng(&broken)]);
         let result = chain.search("rust", 5).await;
 
         assert!(result.results.is_empty());
         assert_eq!(result.provider, None);
         assert_eq!(result.errors.len(), 2);
-        assert_eq!(result.errors[0].0, "duckduckgo");
+        assert_eq!(result.errors[0].0, "brave");
         assert_eq!(result.errors[1].0, "searxng");
         assert!(matches!(result.errors[1].1, ProviderError::Http(500)));
     }
@@ -401,7 +359,6 @@ mod tests {
     #[test]
     fn from_config_names_match_variants() {
         let cases = [
-            (ProviderConfig::DuckDuckGo, "duckduckgo"),
             (
                 ProviderConfig::Searxng {
                     base_url: "http://localhost:8888".into(),
@@ -422,8 +379,7 @@ mod tests {
             ),
         ];
         for (cfg, name) in cases {
-            let provider =
-                Provider::from_config(&cfg, reqwest::Client::new(), Duration::ZERO, None);
+            let provider = Provider::from_config(&cfg, reqwest::Client::new());
             assert_eq!(provider.name(), name);
         }
     }
@@ -441,8 +397,6 @@ mod tests {
                 base_url: server.uri(),
             },
             reqwest::Client::new(),
-            Duration::ZERO,
-            None,
         );
         let results = provider.search("rust", 5).await.unwrap();
         assert_eq!(results.len(), 1);
@@ -511,9 +465,5 @@ mod tests {
             "failed to parse results"
         );
         assert_eq!(ProviderError::Http(503).public_message(), "HTTP status 503");
-        assert_eq!(
-            ProviderError::Blocked.public_message(),
-            "provider blocked the request"
-        );
     }
 }

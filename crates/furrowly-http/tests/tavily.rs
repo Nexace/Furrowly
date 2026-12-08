@@ -1,4 +1,4 @@
-//! Tavily-compatible `POST /search` and `POST /extract`: wiremock DuckDuckGo for live
+//! Tavily-compatible `POST /search` and `POST /extract`: a wiremock SearXNG for live
 //! results and a wiremock site for the pages they point at.
 
 use std::net::SocketAddr;
@@ -9,11 +9,11 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, Response, StatusCode};
 use furrowly_core::browser::proxy::EgressPolicy;
-use furrowly_core::config::Config;
+use furrowly_core::config::{Config, ProviderConfig};
 use furrowly_core::engine::{Engine, EngineOptions};
 use furrowly_core::fetch::FetchLimits;
-use furrowly_core::urlnorm::Url;
 use furrowly_http::{ApiState, router};
+use furrowly_testkit::searxng_response;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
@@ -39,7 +39,7 @@ A second sentence makes sure the paragraph survives the readability pass.</p>\
 struct Env {
     app: Router,
     site: MockServer,
-    _ddg: MockServer,
+    live: MockServer,
     _dir: TempDir,
 }
 
@@ -61,18 +61,6 @@ fn zebra() -> String {
     )
 }
 
-fn ddg_html(links: &[(String, &str, &str)]) -> String {
-    let mut html = String::from("<html><body>");
-    for (url, title, snippet) in links {
-        html.push_str(&format!(
-            "<div class=\"result\"><a class=\"result__a\" href=\"{url}\">{title}</a>\
-             <a class=\"result__snippet\">{snippet}</a></div>"
-        ));
-    }
-    html.push_str("</body></html>");
-    html
-}
-
 async fn env() -> Env {
     let site = MockServer::start().await;
     for (p, body) in [
@@ -90,28 +78,35 @@ async fn env() -> Env {
             .await;
     }
 
-    let ddg = MockServer::start().await;
+    let live = MockServer::start().await;
     let links = [
-        (format!("{}/a", site.uri()), "Alpha", "Alpha snippet"),
-        (format!("{}/b", site.uri()), "Beta", "Beta snippet"),
+        (
+            format!("{}/a", site.uri()),
+            "Alpha".to_owned(),
+            "Alpha snippet".to_owned(),
+        ),
+        (
+            format!("{}/b", site.uri()),
+            "Beta".to_owned(),
+            "Beta snippet".to_owned(),
+        ),
         (
             "https://elsewhere.example/x".to_owned(),
-            "Elsewhere",
-            "Other site snippet",
+            "Elsewhere".to_owned(),
+            "Other site snippet".to_owned(),
         ),
     ];
     Mock::given(method("GET"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_raw(ddg_html(&links).into_bytes(), "text/html; charset=utf-8"),
-        )
-        .mount(&ddg)
+        .respond_with(searxng_response(&links))
+        .mount(&live)
         .await;
 
     let dir = TempDir::new().unwrap();
     let config = Config {
         data_dir: dir.path().to_path_buf(),
-        ddg_min_interval_secs: 0,
+        providers: vec![ProviderConfig::Searxng {
+            base_url: live.uri(),
+        }],
         ..Config::default()
     };
     let addr: SocketAddr = *site.address();
@@ -124,7 +119,6 @@ async fn env() -> Env {
                     timeout: Duration::from_secs(5),
                     ..FetchLimits::default()
                 },
-                provider_base_override: Some(Url::parse(&format!("{}/html/", ddg.uri())).unwrap()),
                 egress_policy: EgressPolicy {
                     allow: vec![addr],
                     ..EgressPolicy::default()
@@ -145,7 +139,7 @@ async fn env() -> Env {
     Env {
         app: router(state),
         site,
-        _ddg: ddg,
+        live,
         _dir: dir,
     }
 }
@@ -252,10 +246,10 @@ async fn include_raw_content_fetches_pages() {
 #[tokio::test]
 async fn failed_provider_is_named_in_the_notices_header() {
     let e = env().await;
-    e._ddg.reset().await;
+    e.live.reset().await;
     Mock::given(method("GET"))
         .respond_with(ResponseTemplate::new(500))
-        .mount(&e._ddg)
+        .mount(&e.live)
         .await;
     let (status, resp) = call(&e.app, "/search", json!({"query": "rust"})).await;
     assert_eq!(status, StatusCode::OK);

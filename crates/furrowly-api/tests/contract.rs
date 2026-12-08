@@ -181,10 +181,10 @@ fn provider_dto_has_no_key_field() {
 fn origin_serializes_with_kind_tag() {
     assert_eq!(
         serde_json::to_value(OriginDto::Live {
-            provider: "duckduckgo".into()
+            provider: "searxng".into()
         })
         .unwrap(),
-        json!({"kind": "live", "provider": "duckduckgo"})
+        json!({"kind": "live", "provider": "searxng"})
     );
     assert_eq!(
         serde_json::to_value(OriginDto::Local).unwrap(),

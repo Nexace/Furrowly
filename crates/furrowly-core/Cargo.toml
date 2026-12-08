@@ -64,6 +64,7 @@ escargot = "1.0.1"
 insta = "1.49.0"
 sysinfo = { version = "0.38.4", default-features = false, features = ["system"] }
 tokio = { version = "1", features = ["test-util"] }
+furrowly-testkit = { path = "../furrowly-testkit" }
 wiremock = "0.6"
 
 [[bench]]

@@ -27,7 +27,7 @@ async fn state_on(port: u16) -> (ApiState, TempDir) {
         data_dir: dir.path().to_path_buf(),
         ..Config::default()
     };
-    let engine = Engine::open_with(config, FetchLimits::default(), None)
+    let engine = Engine::open_with(config, FetchLimits::default())
         .await
         .unwrap();
     let state = ApiState {

@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use url::Url;
 
-use crate::config::{CONFIG_FILE, Config, ConfigError, ProviderConfig, config_dir};
+use crate::config::{
+    CONFIG_FILE, Config, ConfigError, ProviderConfig, config_dir, de_opt_provider_list,
+};
 
 /// Storage budget presets offered by the settings UI.
 pub const BUDGET_OPTIONS: [u64; 4] = [500_000_000, 1_000_000_000, 5_000_000_000, 10_000_000_000];
@@ -15,6 +17,8 @@ pub const BUDGET_OPTIONS: [u64; 4] = [500_000_000, 1_000_000_000, 5_000_000_000,
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct SettingsPatch {
+    /// An empty list turns live search off; a removed provider type is dropped.
+    #[serde(deserialize_with = "de_opt_provider_list")]
     pub providers: Option<Vec<ProviderPatch>>,
     pub storage_budget_bytes: Option<u64>,
     pub crawl_allowlist: Option<Vec<String>>,
@@ -28,7 +32,6 @@ pub struct SettingsPatch {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ProviderPatch {
-    DuckDuckGo,
     Searxng { base_url: String },
     Brave { api_key: Option<String> },
     Tavily { api_key: Option<String> },
@@ -40,8 +43,6 @@ pub enum SettingsError {
     InvalidBudget(u64),
     #[error("provider URL {0:?} must be http or https")]
     InvalidUrl(String),
-    #[error("at least one search provider is required")]
-    NoProviders,
     #[error("{0} needs an API key")]
     MissingKey(&'static str),
     #[error("invalid domain {0:?}")]
@@ -84,13 +85,9 @@ impl Config {
     pub fn apply(&self, patch: &SettingsPatch) -> Result<Config, SettingsError> {
         let mut config = self.clone();
         if let Some(providers) = &patch.providers {
-            if providers.is_empty() {
-                return Err(SettingsError::NoProviders);
-            }
             let mut stored = Vec::with_capacity(providers.len());
             for provider in providers {
                 stored.push(match provider {
-                    ProviderPatch::DuckDuckGo => ProviderConfig::DuckDuckGo,
                     ProviderPatch::Searxng { base_url } => {
                         let url = Url::parse(base_url)
                             .map_err(|_| SettingsError::InvalidUrl(base_url.clone()))?;
@@ -218,7 +215,6 @@ fn provider_rank(provider: &ProviderConfig) -> u8 {
         ProviderConfig::Searxng { .. } => 0,
         ProviderConfig::Brave { .. } => 1,
         ProviderConfig::Tavily { .. } => 2,
-        ProviderConfig::DuckDuckGo => 3,
     }
 }
 
@@ -226,9 +222,6 @@ fn provider_value(provider: &ProviderConfig) -> toml::Value {
     let text = |s: &str| toml::Value::String(s.to_owned());
     let mut table = toml::Table::new();
     match provider {
-        ProviderConfig::DuckDuckGo => {
-            let _ = table.insert("type".to_owned(), text("duckduckgo"));
-        }
         ProviderConfig::Searxng { base_url } => {
             let _ = table.insert("type".to_owned(), text("searxng"));
             let _ = table.insert("base_url".to_owned(), text(base_url));
@@ -313,10 +306,9 @@ mod tests {
     }
 
     #[test]
-    fn providers_are_ordered_searxng_brave_tavily_ddg() {
+    fn providers_are_ordered_searxng_brave_tavily() {
         let patch = SettingsPatch {
             providers: Some(vec![
-                ProviderPatch::DuckDuckGo,
                 ProviderPatch::Tavily {
                     api_key: Some("t".into()),
                 },
@@ -342,7 +334,6 @@ mod tests {
                 ProviderConfig::Tavily {
                     api_key: "t".into()
                 },
-                ProviderConfig::DuckDuckGo,
             ]
         );
     }
@@ -461,15 +452,33 @@ mod tests {
     }
 
     #[test]
-    fn empty_providers_rejected() {
+    fn empty_providers_turn_live_search_off() {
+        let base = searxng_config("https://host/");
         let patch = SettingsPatch {
             providers: Some(Vec::new()),
             ..SettingsPatch::default()
         };
-        assert!(matches!(
-            Config::default().apply(&patch),
-            Err(SettingsError::NoProviders)
-        ));
+        assert!(base.apply(&patch).unwrap().providers.is_empty());
+    }
+
+    #[test]
+    fn removed_duckduckgo_in_a_patch_is_dropped() {
+        let patch: SettingsPatch = serde_json::from_value(serde_json::json!({
+            "providers": [{"type": "duckduckgo"}, {"type": "tavily", "api_key": "t"}]
+        }))
+        .unwrap();
+        assert_eq!(
+            Config::default().apply(&patch).unwrap().providers,
+            vec![ProviderConfig::Tavily {
+                api_key: "t".into()
+            }]
+        );
+        let absent: SettingsPatch = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(absent.providers.is_none());
+        let bad = serde_json::from_value::<SettingsPatch>(serde_json::json!({
+            "providers": [{"type": "bing"}]
+        }));
+        assert!(bad.is_err());
     }
 
     #[test]
@@ -504,7 +513,6 @@ mod tests {
                 ProviderConfig::Tavily {
                     api_key: "t".into(),
                 },
-                ProviderConfig::DuckDuckGo,
             ],
             storage_budget_bytes: 5_000_000_000,
             record_history: false,

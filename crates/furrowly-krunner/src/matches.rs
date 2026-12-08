@@ -89,7 +89,6 @@ fn provenance(origin: &OriginDto) -> String {
 
 fn provider_name(provider: &str) -> String {
     match provider {
-        "duckduckgo" => "DuckDuckGo".to_owned(),
         "searxng" => "SearXNG".to_owned(),
         "brave" => "Brave".to_owned(),
         "tavily" => "Tavily".to_owned(),
@@ -148,7 +147,7 @@ mod tests {
         assert_eq!(matches[1].4, 0.95);
         assert_eq!(matches[2].4, 0.9);
         assert!(matches.windows(2).all(|w| w[0].4 > w[1].4));
-        assert_eq!(subtext(&matches[0]), "Live · DuckDuckGo · tokio.rs");
+        assert_eq!(subtext(&matches[0]), "Live · SearXNG · tokio.rs");
         assert_eq!(subtext(&matches[1]), "Cached · doc.rust-lang.org");
         assert_eq!(subtext(&matches[2]), "Cached · also on Brave · docs.rs");
     }

@@ -551,7 +551,7 @@ mod tests {
         let notices = [
             "blocked request to http://10.0.0.1/secret?k=v (private or local address)".to_owned(),
             "blocked request to http://evil.example/\u{7}x (scheme)".to_owned(),
-            "duckduckgo: rate limited".to_owned(),
+            "searxng: rate limited".to_owned(),
             "render failed: blocked: navigation to https://evil.example/a was blocked".to_owned(),
             "\u{1b}[31m\n".repeat(400),
         ];
@@ -571,6 +571,6 @@ mod tests {
                 .count(),
             1
         );
-        assert!(value.contains("duckduckgo: rate limited"), "{value}");
+        assert!(value.contains("searxng: rate limited"), "{value}");
     }
 }

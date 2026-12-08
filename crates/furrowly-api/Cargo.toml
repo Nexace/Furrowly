@@ -25,6 +25,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 [dev-dependencies]
 tempfile = "3"
 tokio = { version = "1", features = ["rt", "macros", "test-util"] }
+furrowly-testkit = { path = "../furrowly-testkit" }
 wiremock = "0.6"
 
 # Run with `cargo test -p furrowly-api --features server`; `cargo test --workspace` enables the

@@ -1778,6 +1778,7 @@ name = "furrowly-api"
 version = "0.1.0"
 dependencies = [
  "furrowly-core",
+ "furrowly-testkit",
  "libc",
  "serde",
  "serde_json",
@@ -1799,6 +1800,7 @@ dependencies = [
  "furrowly-api",
  "furrowly-core",
  "furrowly-http",
+ "furrowly-testkit",
  "insta",
  "libc",
  "reqwest",
@@ -1831,6 +1833,7 @@ dependencies = [
  "escargot",
  "feed-rs",
  "flate2",
+ "furrowly-testkit",
  "futures-util",
  "getrandom 0.3.4",
  "htmd",
@@ -1904,6 +1907,7 @@ dependencies = [
  "form_urlencoded",
  "furrowly-api",
  "furrowly-core",
+ "furrowly-testkit",
  "getrandom 0.3.4",
  "quick-xml",
  "serde",
@@ -1946,6 +1950,8 @@ name = "furrowly-testkit"
 version = "0.1.0"
 dependencies = [
  "furrowly-core",
+ "serde_json",
+ "wiremock",
 ]
 
 [[package]]
