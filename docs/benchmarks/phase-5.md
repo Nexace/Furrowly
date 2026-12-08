@@ -90,15 +90,109 @@ The test sets `idle_unload_secs = 5` (the default is 60), so the wait was 10 s. 
 
 ## Link table disk cost
 
-The live index was not available (see Live track), so there is no measurement on a real index. A synthetic estimate with the real schema (`WITHOUT ROWID`, primary key `(src_doc_id, dst_url)`, plus the `links_dst` index): 80,000 links over 2,000 documents, random URLs of about 50 characters and 1 to 4 short anchor words, came to **about 134 bytes per link** in total (`scripts/link-cost-estimate.py`). At the 100-links-per-document cap that is roughly 13 KB per document for URLs of that length, and more for longer URLs. The table counts toward the storage budget.
+Measured on the live index (171 documents): the `links` table and its `links_dst` index take **737,280 bytes for 2,564 links, about 288 bytes per link, 8.8% of that 8.4 MB database**. `graph rebuild` changed nothing in size, because links are written when a page is indexed. A synthetic estimate with random 50-character URLs gave about 134 bytes per link (`scripts/link-cost-estimate.py`); real URLs are longer and the table is small, so use the measured figure. At the 100-links-per-document cap this is roughly 29 KB per document. The table counts toward the storage budget.
 
 ## Research budget
 
-Not measured with live search (see Live track). The budget invariants are covered by wiremock tests: `max_tokens` holds for the final `to_agent_text()` at budgets from 500 to 16,000 (including a 500-character escape-heavy query), `max_fetches` is never exceeded, and a 5 s budget returned within 6 s (the test's bound). The `max_tokens` cases are unit tests and the others use wiremock. These test the loop, not the real web.
+`furrowly research --json` with the default budget (8 fetches, 6,000 tokens, 45 s) on the first 10 live queries, via Tavily, against an index already seeded with most of those pages (so many sources came from the local cache, not new fetches). All 10 stayed within the limits (`used.est_tokens` at most 5,957, wall time at most 31.1 s against the 46 s bound):
 
-## Live track
+| Query | elapsed ms | est_tokens | fetches | sources | comparisons |
+| --- | --- | --- | --- | --- | --- |
+| rust std collections hashmap documentation | 3,470 | 5,945 | 6 | 10 | 6 |
+| python asyncio task group documentation | 2,665 | 5,911 | 4 | 10 | 2 |
+| sqlite foreign key pragma documentation | 5,700 | 5,580 | 6 | 10 | 1 |
+| git rebase interactive documentation | 4,114 | 5,957 | 3 | 10 | 0 |
+| javascript array reduce mdn | 815 | 4,943 | 3 | 10 | 1 |
+| kubernetes liveness probe configuration | 1,307 | 5,626 | 4 | 8 | 4 |
+| postgresql index types documentation | 7,010 | 5,140 | 1 | 7 | 1 |
+| photosynthesis light dependent reactions | 31,039 | 5,789 | 4 | 10 | 0 |
+| periodic table atomic number definition | 2,618 | 5,296 | 4 | 10 | 3 |
+| plate tectonics subduction zone | 470 | 3,852 | 4 | 10 | 0 |
 
-Not run. DuckDuckGo, the default search provider, blocked this machine's requests ("provider blocked the request"), so `furrowly-eval live seed` indexed 0 pages from the 20 queries. Because of that, the live-index link cost, the research budget on real queries and the three-judge comparison are all missing from this report. 
+One run took 31 s; I did not investigate why. Cold-index timings (every page fetched fresh) were not measured.
+
+## Live track (informational, 2026-12-08)
+
+Does the offline gain carry over to real search results? Twenty fixed public queries (`eval/live-queries.txt`: programming docs, science, how-to) were searched live through Tavily, and every result page was fetched and indexed into a throwaway local index (160 pages indexed, 16 skipped, 24 failed, mostly 403s from sites that block automated fetches). Three systems then answered the 20 queries: `metasearch-baseline` (live results only), `furrowly-hybrid` (local index merged with live results) and `furrowly-hybrid-rerank` (the same with the reranker, 10 candidates and 128 tokens). The top 10 of each were pooled (236 distinct query-page pairs, shuffled, no system labels) and graded 0, 1 or 2 by three independent **model** judges: a Claude Sonnet 5.5 subagent, DeepSeek V4.1 Flash (max effort, via OpenCode) and Gemini 4 Neon (medium effort, via the Antigravity CLI). Each judge saw the query, title, URL and a page excerpt of up to 1,500 characters; 90 of the 236 pairs had no page text (their pages could not be fetched), so those were graded from the URL alone.
+
+**Result: the reranker's gain does not show up here.** Against plain hybrid, reranked hybrid is +0.003 to +0.009 nDCG@10 under every judge, and every 95% confidence interval includes zero. Both beat the metasearch baseline by about +0.11 to +0.13 with intervals above zero, but that comparison is flattered: the local index was seeded from the baseline's own results, so hybrid holds the same pages and mainly differs in ranking and merging.
+
+### Scores per judge
+
+#### claude
+
+236 graded pairs.
+
+| system | nDCG@10 | MRR@10 | judged coverage | queries scored | queries excluded |
+|---|---|---|---|---|---|
+| furrowly-hybrid | 0.930 | 0.967 | 1.000 | 20 | 0 |
+| furrowly-hybrid-rerank | 0.937 | 1.000 | 1.000 | 20 | 0 |
+| metasearch-baseline | 0.806 | 1.000 | 1.000 | 20 | 0 |
+
+Paired bootstrap of nDCG@10, furrowly-hybrid-rerank minus the system (10000 resamples, seed 42, 95% CI).
+
+| versus | mean difference | 95% CI |
+|---|---|---|
+| furrowly-hybrid | +0.007 | [-0.009, +0.029] |
+| metasearch-baseline | +0.132 | [+0.079, +0.184] |
+
+#### deepseek
+
+236 graded pairs.
+
+| system | nDCG@10 | MRR@10 | judged coverage | queries scored | queries excluded |
+|---|---|---|---|---|---|
+| furrowly-hybrid | 0.915 | 0.967 | 1.000 | 20 | 0 |
+| furrowly-hybrid-rerank | 0.925 | 1.000 | 1.000 | 20 | 0 |
+| metasearch-baseline | 0.819 | 1.000 | 1.000 | 20 | 0 |
+
+Paired bootstrap of nDCG@10, furrowly-hybrid-rerank minus the system (10000 resamples, seed 42, 95% CI).
+
+| versus | mean difference | 95% CI |
+|---|---|---|
+| furrowly-hybrid | +0.009 | [-0.013, +0.036] |
+| metasearch-baseline | +0.106 | [+0.053, +0.158] |
+
+#### gemini
+
+236 graded pairs.
+
+| system | nDCG@10 | MRR@10 | judged coverage | queries scored | queries excluded |
+|---|---|---|---|---|---|
+| furrowly-hybrid | 0.930 | 0.967 | 1.000 | 20 | 0 |
+| furrowly-hybrid-rerank | 0.934 | 1.000 | 1.000 | 20 | 0 |
+| metasearch-baseline | 0.827 | 1.000 | 1.000 | 20 | 0 |
+
+Paired bootstrap of nDCG@10, furrowly-hybrid-rerank minus the system (10000 resamples, seed 42, 95% CI).
+
+| versus | mean difference | 95% CI |
+|---|---|---|
+| furrowly-hybrid | +0.003 | [-0.013, +0.026] |
+| metasearch-baseline | +0.107 | [+0.054, +0.157] |
+
+#### consensus (majority grade over the three judges)
+
+| system | nDCG@10 | MRR@10 | judged coverage |
+|---|---|---|---|
+| furrowly-hybrid | 0.929 | 0.967 | 1.000 |
+| furrowly-hybrid-rerank | 0.934 | 1.000 | 1.000 |
+| metasearch-baseline | 0.817 | 1.000 | 1.000 |
+
+Reranked minus hybrid: +0.005, 95% CI [-0.012, +0.028]. Reranked minus baseline: +0.117, [+0.062, +0.171].
+
+### Judge agreement
+
+| judge A | judge B | pairs graded by both | exact agreement | Cohen's kappa |
+|---|---|---|---|---|
+| claude | deepseek | 236 | 0.890 | 0.800 |
+| claude | gemini | 236 | 0.886 | 0.793 |
+| deepseek | gemini | 236 | 0.886 | 0.785 |
+
+All 3 judges, pairs graded by all: n = 236, exact agreement 0.831, Fleiss' kappa 0.792.
+
+The judges are models and often share training data, so their agreement is not human inter-annotator agreement.
+
+Caveats: only 20 queries; most grades are 1 or 2, so nDCG@10 sits near its ceiling (0.92 to 0.94) and has little room to separate the two Furrowly systems; the pool contains only pages returned by these three systems, so it cannot show gains from pages none of them returned; the 90 URL-only pairs are weaker evidence; and the three systems ran their live searches minutes apart, so live results may differ between runs. Because the offline gate passed and this check shows no gain on real results, treat the reranker as a measured improvement on a controlled benchmark that has not been confirmed on live search.
 
 ## Known limitations
 

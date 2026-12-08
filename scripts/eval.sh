@@ -283,13 +283,28 @@ EOT
   after=$(sqlite_bytes "$db")
   rows=$(python3 -c 'import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); print(c.execute("SELECT count(*) FROM links").fetchone()[0]); c.close()' "$db") || { links_verdict=FAIL; return 1; }
   delta=$((after - before))
-  share=$(awk -v d="$delta" -v a="$after" 'BEGIN { printf "%.2f", a > 0 ? 100 * d / a : 0 }')
+  share=$(awk -v d="$delta" -v a="$after" 'BEGIN { printf "%.2f", (a > 0) ? 100 * d / a : 0 }')
+  # Links are written at ingest, so a rebuild changes nothing; the cost is the size of the table
+  # and its index, from SQLite's dbstat (page bytes), when that module is compiled in.
+  local tbl
+  tbl=$(python3 -c '
+import sqlite3, sys
+c = sqlite3.connect("file:%s?mode=ro" % sys.argv[1], uri=True)
+try:
+    print(c.execute("SELECT coalesce(sum(pgsize), 0) FROM dbstat WHERE name IN (\x27links\x27, \x27links_dst\x27)").fetchone()[0])
+except sqlite3.Error:
+    print("n/a")
+' "$db")
   printf '\n| links row | value |\n| --- | --- |\n'
   printf '| sqlite bytes before `graph rebuild` | %s |\n' "$before"
   printf '| sqlite bytes after `graph rebuild` | %s |\n' "$after"
-  printf '| delta | %s bytes |\n' "$delta"
+  printf '| delta (links are already written at ingest) | %s bytes |\n' "$delta"
   printf '| links rows | %s |\n' "$rows"
-  printf '| delta share of the database | %s%% |\n' "$share"
+  if [ "$tbl" != "n/a" ] && [ "$rows" -gt 0 ]; then
+    printf '| links table + index bytes (dbstat) | %s |\n' "$tbl"
+    printf '| bytes per link | %s |\n' "$(awk -v t="$tbl" -v r="$rows" 'BEGIN { printf "%.1f", t / r }')"
+    printf '| share of the database | %s%% |\n' "$(awk -v t="$tbl" -v a="$after" 'BEGIN { printf "%.2f", (a > 0) ? 100 * t / a : 0 }')"
+  fi
   links_verdict=PASS
 }
 
