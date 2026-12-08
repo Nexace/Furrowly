@@ -1,0 +1,12 @@
+{
+  "source_url": "https://public.ukp.informatik.tu-darmstadt.de/thakur/BEIR/datasets/nq.zip",
+  "source_sha256": "2553bf7bfbab47b1436ca00a34bce57320e18e611fd00999a2a3a1b4714be752",
+  "seed": 42,
+  "size": 10000,
+  "queries": 964,
+  "files": {
+    "corpus.jsonl": "3d9c09e35c4631daa057b4f9bb34d96e296af2f7e0a399eeb899c0ffde0501e2",
+    "qrels.tsv": "58de02859980460f4ef7784cd56960bcb2a8c612b3cf0a40dab6f834df2634ec",
+    "queries.jsonl": "1d8053d234497b2496f26f2c14c147b360a8ddfed3a31b2afb3486cb035ad47d"
+  }
+}

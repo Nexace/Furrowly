@@ -19,7 +19,7 @@ sha256sums=('@SHA256@')
 
 package() {
   cd "$srcdir/furrowly-$_ver-linux-x86_64/usr"
-  install -Dm755 bin/furrowly bin/furrowly-desktop bin/furrowly-krunner -t "$pkgdir/usr/bin"
+  install -Dm755 bin/furrowly bin/furrowly-rerank bin/furrowly-desktop bin/furrowly-krunner -t "$pkgdir/usr/bin"
   install -Dm644 share/krunner/dbusplugins/furrowly.desktop -t "$pkgdir/usr/share/krunner/dbusplugins"
   install -Dm644 share/dbus-1/services/dev.furrowly.KRunner.service -t "$pkgdir/usr/share/dbus-1/services"
   install -Dm644 share/applications/furrowly.desktop -t "$pkgdir/usr/share/applications"

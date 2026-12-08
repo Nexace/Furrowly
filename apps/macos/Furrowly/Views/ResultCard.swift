@@ -123,7 +123,7 @@ enum SearchSampleData {
           "snippet": "Tokio is an asynchronous runtime for Rust: multithreaded, work-stealing, and built for network applications.",
           "origin": {
             "kind": "live",
-            "provider": "duckduckgo"
+            "provider": "searxng"
           }
         },
         {

@@ -1,0 +1,25 @@
+[[model]]
+name = "minilm-l6-int8"
+display_name = "ms-marco-MiniLM-L6-v2 cross-encoder (int8 ONNX)"
+license = "Apache-2.0"
+homepage = "https://huggingface.co/cross-encoder/ms-marco-MiniLM-L6-v2"
+
+[[model.files]]
+path = "tokenizer.json"
+url = "https://huggingface.co/cross-encoder/ms-marco-MiniLM-L6-v2/resolve/233902d25c440f23af6f7d6e94d2946bac0bee0a/tokenizer.json"
+sha256 = "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66"
+size = 711396
+
+[[model.files]]
+path = "model.onnx"
+url = "https://huggingface.co/cross-encoder/ms-marco-MiniLM-L6-v2/resolve/233902d25c440f23af6f7d6e94d2946bac0bee0a/onnx/model_qint8_arm64.onnx"
+sha256 = "3573b6b9593cb2f75987a31815d409ca3dd8808629118fd20451bb1a5d90cec7"
+size = 23200716
+arch = "aarch64"
+
+[[model.files]]
+path = "model.onnx"
+url = "https://huggingface.co/cross-encoder/ms-marco-MiniLM-L6-v2/resolve/233902d25c440f23af6f7d6e94d2946bac0bee0a/onnx/model_quint8_avx2.onnx"
+sha256 = "c80a8b34256ea453093d612e3ac48d3d965a0c0a48c7906709af8b8e28461bf9"
+size = 23200716
+arch = "x86_64"

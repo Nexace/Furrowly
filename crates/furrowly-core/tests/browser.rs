@@ -860,6 +860,8 @@ async fn oversized_cdp_messages_fail_only_their_owner() {
         .unwrap();
     assert_eq!(ev.method, "Furrowly.oversized");
     assert_eq!(ev.session.as_deref(), Some("ABC123"));
+    // The paused request's id survives, so it can be failed before the page closes.
+    assert_eq!(ev.params["requestId"], "r");
     let second = conn.call(None, "B.b", serde_json::json!({})).await.unwrap();
     assert_eq!(second["ok"], true);
     assert!(!conn.is_closed());

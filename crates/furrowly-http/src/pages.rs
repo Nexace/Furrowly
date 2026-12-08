@@ -575,7 +575,7 @@ mod tests {
             title: "T".into(),
             snippet: "S".into(),
             origin: Origin::Live {
-                provider: "duckduckgo",
+                provider: "searxng",
             },
             fetched_at: None,
             published_at: None,

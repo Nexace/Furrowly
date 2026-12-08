@@ -16,7 +16,7 @@ dom_smoothie = "0.20.0"
 encoding_rs = "0.8"
 feed-rs = "3.1.0"
 flate2 = "1.1.11"
-futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "alloc"] }
 getrandom = "0.3"
 htmd = "0.6.1"
 httparse = "1"
@@ -60,8 +60,11 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 
 [dev-dependencies]
 criterion = "0.5"
+escargot = "1.0.1"
 insta = "1.49.0"
+sysinfo = { version = "0.38.4", default-features = false, features = ["system"] }
 tokio = { version = "1", features = ["test-util"] }
+furrowly-testkit = { path = "../furrowly-testkit" }
 wiremock = "0.6"
 
 [[bench]]

@@ -403,16 +403,15 @@ pub struct HistoryEntryDto {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ProviderDto {
-    DuckDuckGo,
     Searxng { base_url: String },
     Brave { key_set: bool },
     Tavily { key_set: bool },
+    Marginalia { key_set: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ProviderPatch {
-    DuckDuckGo,
     Searxng {
         base_url: String,
     },
@@ -421,6 +420,10 @@ pub enum ProviderPatch {
         api_key: Option<String>,
     },
     Tavily {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        api_key: Option<String>,
+    },
+    Marginalia {
         #[serde(skip_serializing_if = "Option::is_none")]
         api_key: Option<String>,
     },
@@ -441,7 +444,13 @@ pub struct SettingsDto {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SettingsPatchDto {
+    /// An empty list turns live search off. On the server a `duckduckgo` entry (a removed
+    /// provider) is accepted and dropped so older clients keep working.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "server",
+        serde(deserialize_with = "furrowly_core::config::de_opt_provider_list")
+    )]
     pub providers: Option<Vec<ProviderPatch>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub storage_budget_bytes: Option<u64>,

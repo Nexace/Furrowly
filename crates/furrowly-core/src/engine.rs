@@ -2,7 +2,9 @@
 
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::{Duration, Instant};
 
 use chrono::DateTime;
 use rusqlite::{OptionalExtension, params};
@@ -25,15 +27,19 @@ use crate::frontier::{
     SkipReason,
 };
 use crate::governor::{FixedPower, PowerProbe, PowerState};
+use crate::graph::Related;
 use crate::imports::github::fetch_github_stars;
 use crate::imports::raindrop_api::fetch_raindrop;
 use crate::imports::{ImportError, ImportItem, ImportKind};
 use crate::local::{self, LocalFilter, PassageHit};
 use crate::merge::{Origin, SearchResult, rrf_merge};
+use crate::models::{ModelState, model_state, models_dir};
 use crate::pack::PackError;
 use crate::poller::FeedKind;
 use crate::prefs::{Prefs, RuleAction, Topic, apply_ranking_boosted};
 use crate::provider::{Provider, ProviderChain, ProviderError};
+use crate::rerank::proto::MAX_DOCS;
+use crate::rerank::{Reranker, RerankerSpec, RerankerState, RerankerStatus};
 use crate::robots::RobotsCache;
 use crate::schedule::{Clock, SystemClock, priority};
 use crate::scrape::{RenderMode, ScrapeOptions};
@@ -114,6 +120,9 @@ pub enum EngineError {
     /// A bad schema or selector, too many URLs, or nothing to extract with.
     #[error("extract: {0}")]
     Extract(String),
+    /// A request argument the caller must fix (an empty research query).
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
 }
 
 impl EngineError {
@@ -143,12 +152,12 @@ impl EngineError {
             | EngineError::Docs(_)
             | EngineError::Settings(
                 SettingsError::InvalidBudget(_)
-                | SettingsError::NoProviders
                 | SettingsError::MissingKey(_)
                 | SettingsError::InvalidDomain(_),
             )
             | EngineError::Shape(_)
             | EngineError::Extract(_)
+            | EngineError::InvalidInput(_)
             | EngineError::HistoryDisabled => self.to_string(),
             // Launch and protocol messages can carry local paths and OS text.
             EngineError::Browser(B::Launch(_) | B::Cdp(_)) => {
@@ -234,6 +243,10 @@ pub struct Coverage {
 
 /// Exact text of the notice added when live search failed only on the network.
 pub const OFFLINE_NOTICE: &str = "Offline: showing cached results only.";
+/// Live or Hybrid search with no provider configured.
+pub const NO_PROVIDER_NOTICE: &str = "No search provider configured; showing local results. \
+     Configure one under [[providers]] in furrowly.toml (searxng, tavily or brave), or use \
+     --mode local.";
 /// Live results enqueued by `crawl.discover_from_search`.
 const DISCOVER_TOP: usize = 3;
 
@@ -256,8 +269,6 @@ pub struct FetchOutput {
 /// Everything `Engine::open_with_options` can inject (tests, the CLI and the MCP server).
 pub struct EngineOptions {
     pub limits: FetchLimits,
-    /// Replaces the DuckDuckGo base URL (tests).
-    pub provider_base_override: Option<Url>,
     /// Where untrusted HTML and PDF bytes are parsed.
     pub isolation: Isolation,
     pub power: Arc<dyn PowerProbe>,
@@ -276,7 +287,6 @@ impl Default for EngineOptions {
     fn default() -> Self {
         EngineOptions {
             limits: FetchLimits::default(),
-            provider_base_override: None,
             isolation: Isolation::InProcess,
             power: Arc::new(FixedPower(PowerState::default())),
             clock: Arc::new(SystemClock),
@@ -371,7 +381,6 @@ pub struct Engine {
     pub(crate) store: Arc<Mutex<Store>>,
     /// The settings an update can change while the engine runs.
     live: RwLock<Live>,
-    provider_base_override: Option<Url>,
     config_path: Option<PathBuf>,
     /// Serializes `update_settings` end to end.
     settings_lock: tokio::sync::Mutex<()>,
@@ -384,7 +393,22 @@ pub struct Engine {
     secrets_file: PathBuf,
     pub(crate) docs_endpoints: DocsEndpoints,
     browser: BrowserManager,
+    /// Present iff `rerank.enabled` and the model is installed; see [`Engine::reranker`].
+    reranker: Mutex<RerankerSlot>,
 }
+
+/// The reranker, if built, and when its construction was last tried.
+struct RerankerSlot {
+    reranker: Option<Arc<Reranker>>,
+    tried: Instant,
+}
+
+/// How often a missing model is looked for again.
+const RERANK_RETRY: Duration = Duration::from_secs(30);
+
+/// Notice when reranking is on but the model is not installed.
+const RERANK_MISSING: &str =
+    "Reranker enabled but model not installed; run: furrowly models install minilm-l6-int8";
 
 /// The live-mutable part of the settings; everything else in `config` needs a restart.
 struct Live {
@@ -396,28 +420,20 @@ struct Live {
     http_enabled: bool,
 }
 
-fn build_providers(
-    configs: &[ProviderConfig],
-    config: &Config,
-    client: &reqwest::Client,
-    base_override: Option<&Url>,
-) -> Vec<Provider> {
+/// Never spawns: the worker starts on the first rerank call.
+fn build_reranker(config: &Config) -> Option<Arc<Reranker>> {
+    if !config.rerank.enabled {
+        return None;
+    }
+    RerankerSpec::from_config(config)
+        .ok()
+        .map(|spec| Arc::new(Reranker::new(spec)))
+}
+
+fn build_providers(configs: &[ProviderConfig], client: &reqwest::Client) -> Vec<Provider> {
     configs
         .iter()
-        .map(|cfg| {
-            let interval = config.ddg_min_interval();
-            let state_file = Some(config.data_dir.join("ddg_state.json"));
-            match base_override {
-                Some(base) => Provider::from_config_with_ddg_base(
-                    cfg,
-                    client.clone(),
-                    interval,
-                    base.as_str(),
-                    state_file,
-                ),
-                None => Provider::from_config(cfg, client.clone(), interval, state_file),
-            }
-        })
+        .map(|cfg| Provider::from_config(cfg, client.clone()))
         .collect()
 }
 
@@ -437,17 +453,12 @@ impl Engine {
         .await
     }
 
-    /// `provider_base_override` replaces the DuckDuckGo base URL (tests).
-    pub async fn open_with(
-        config: Config,
-        limits: FetchLimits,
-        provider_base_override: Option<Url>,
-    ) -> Result<Engine, EngineError> {
+    /// [`Engine::open_with_options`] with only the fetch limits changed (tests).
+    pub async fn open_with(config: Config, limits: FetchLimits) -> Result<Engine, EngineError> {
         Self::open_with_options(
             config,
             EngineOptions {
                 limits,
-                provider_base_override,
                 ..EngineOptions::default()
             },
         )
@@ -460,7 +471,6 @@ impl Engine {
     ) -> Result<Engine, EngineError> {
         let EngineOptions {
             limits,
-            provider_base_override,
             isolation,
             power,
             clock,
@@ -469,12 +479,7 @@ impl Engine {
         } = opts;
         let allow_private = limits.allow_private;
         let fetcher = Fetcher::new(limits)?;
-        let providers = build_providers(
-            &config.providers,
-            &config,
-            fetcher.client(),
-            provider_base_override.as_ref(),
-        );
+        let providers = build_providers(&config.providers, fetcher.client());
         let live = Live {
             chain: Arc::new(ProviderChain::new(providers)),
             providers: config.providers.clone(),
@@ -496,6 +501,10 @@ impl Engine {
             config.data_dir.clone(),
             egress_policy,
         );
+        let reranker = RerankerSlot {
+            reranker: build_reranker(&config),
+            tried: Instant::now(),
+        };
         Ok(Engine {
             browser,
             config: Arc::new(config),
@@ -503,7 +512,6 @@ impl Engine {
             robots: Arc::new(RobotsCache::new()),
             store: Arc::new(Mutex::new(store)),
             live: RwLock::new(live),
-            provider_base_override,
             config_path: None,
             settings_lock: tokio::sync::Mutex::new(()),
             workers: Arc::new(WorkerPool::new(isolation)),
@@ -513,7 +521,39 @@ impl Engine {
             allow_private,
             secrets_file: secrets_path(&crate::config::config_dir()),
             docs_endpoints: DocsEndpoints::default(),
+            reranker: Mutex::new(reranker),
         })
+    }
+
+    /// Tests only: runs the reranker worker from `exe` with exactly `env`. Does nothing unless
+    /// reranking is enabled and the model is installed.
+    #[doc(hidden)]
+    pub fn with_rerank_worker(mut self, exe: PathBuf, env: Vec<(String, String)>) -> Self {
+        let slot = self
+            .reranker
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        if slot.reranker.is_some()
+            && let Ok(mut spec) = RerankerSpec::from_config(&self.config)
+        {
+            spec.exe = exe;
+            slot.reranker = Some(Arc::new(Reranker::new(spec).with_env(env)));
+        }
+        self
+    }
+
+    /// The reranker when reranking is on and the model is installed. A model installed after
+    /// the engine opened is picked up on a later call, checked at most every 30 seconds.
+    fn reranker(&self) -> Option<Arc<Reranker>> {
+        if !self.config.rerank.enabled {
+            return None;
+        }
+        let mut slot = self.reranker.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot.reranker.is_none() && slot.tried.elapsed() >= RERANK_RETRY {
+            slot.tried = Instant::now();
+            slot.reranker = build_reranker(&self.config);
+        }
+        slot.reranker.clone()
     }
 
     /// Points docs indexing at other docs.rs, sparse-index and npm registry hosts (tests).
@@ -583,35 +623,59 @@ impl Engine {
         let wide = limit.saturating_mul(2);
         let personalize = self.config.ranking.personalize;
         let prefs = Arc::new(self.prefs().await?);
+        let chain = self.live_chain();
+        // No provider: the live half has nothing to ask, so Live answers from the index.
+        let no_provider = !matches!(mode, Mode::Local | Mode::Offline) && chain.is_empty();
         let local = async {
-            if mode == Mode::Live {
-                return Ok(Vec::new());
+            if mode == Mode::Live && !no_provider {
+                return Ok::<_, EngineError>((Vec::new(), None));
             }
-            let (query, prefs) = (query.to_owned(), Arc::clone(&prefs));
-            self.with_store(move |store| {
-                local::search_docs_matching(
-                    store,
-                    &query,
-                    wide,
-                    &local_filter,
-                    &|host| prefs.is_blocked(host),
-                    personalize,
-                )
-            })
-            .await
+            // The reranker reorders the head of the same `wide` pool (deeper when `candidates`
+            // is larger); the tail keeps BM25 order, so ranking rules still see the whole pool.
+            let depth = if self.reranker().is_some() {
+                wide.max(self.config.rerank.candidates)
+            } else {
+                wide
+            };
+            let (q, prefs) = (query.to_owned(), Arc::clone(&prefs));
+            let pool = self
+                .with_store(move |store| {
+                    local::candidates_matching(
+                        store,
+                        &q,
+                        depth,
+                        &local_filter,
+                        &|host| prefs.is_blocked(host),
+                        personalize,
+                    )
+                })
+                .await?;
+            let (pool, notice) = self
+                .rerank_head(query, pool, |c| format!("{}\n{}", c.hit.title, c.passage))
+                .await;
+            Ok((pool.into_iter().map(|c| c.hit).collect(), notice))
         };
         let live = async {
-            if matches!(mode, Mode::Local | Mode::Offline) {
+            if matches!(mode, Mode::Local | Mode::Offline) || no_provider {
                 return None;
             }
-            Some(self.live_chain().search_with(query, wide, &f).await)
+            Some(chain.search_with(query, wide, &f).await)
         };
         let (local, live) = tokio::join!(local, live);
         let mut notices = Vec::new();
-        let local = local.unwrap_or_else(|err| {
-            notices.push(format!("local index: {}", err.public_message()));
-            Vec::new()
-        });
+        if no_provider {
+            notices.push(NO_PROVIDER_NOTICE.to_owned());
+        }
+        let local = match local {
+            Ok((hits, notice)) => {
+                notices.extend(notice);
+                hits
+            }
+            Err(err) => {
+                notices.push(format!("local index: {}", err.public_message()));
+                Vec::new()
+            }
+        };
         let mut offline = false;
         let (web, provider) = match live {
             Some(chain) => {
@@ -845,22 +909,117 @@ impl Engine {
         let query = query.to_owned();
         let prefs = self.prefs().await?;
         let personalize = self.config.ranking.personalize;
-        self.with_store(move |store| {
-            local::search_passages_with(
-                store,
-                &query,
-                token_budget,
-                max_passages,
-                &|host| prefs.is_blocked(host),
-                personalize,
-            )
-        })
-        .await
+        if !self.config.rerank.enabled {
+            return self
+                .with_store(move |store| {
+                    local::search_passages_with(
+                        store,
+                        &query,
+                        token_budget,
+                        max_passages,
+                        &|host| prefs.is_blocked(host),
+                        personalize,
+                    )
+                })
+                .await;
+        }
+        // Rerank a BM25 pool, then apply the budget to the reranked order.
+        let depth = max_passages.max(self.config.rerank.candidates);
+        let q = query.clone();
+        let hits = self
+            .with_store(move |store| {
+                local::search_passages_with(
+                    store,
+                    &q,
+                    usize::MAX,
+                    depth,
+                    &|host| prefs.is_blocked(host),
+                    personalize,
+                )
+            })
+            .await?;
+        let (hits, notice) = self.rerank_head(&query, hits, |h| h.text.clone()).await;
+        if let Some(notice) = notice {
+            // Said once per process: with the model missing every call would repeat it.
+            static MISSING_SAID: AtomicBool = AtomicBool::new(false);
+            if notice != RERANK_MISSING || !MISSING_SAID.swap(true, Ordering::Relaxed) {
+                eprintln!("furrowly: {notice}");
+            }
+        }
+        Ok(local::take_within_budget(hits, token_budget, max_passages))
+    }
+
+    /// Reorders the first `min(items.len(), candidates, 64)` items by reranker score; the rest
+    /// keep their order. Returns a notice when reranking is on but could not run, with `items`
+    /// unchanged. Off, or with fewer than 2 items, nothing happens.
+    pub(crate) async fn rerank_head<T>(
+        &self,
+        query: &str,
+        mut items: Vec<T>,
+        text: impl Fn(&T) -> String,
+    ) -> (Vec<T>, Option<String>) {
+        let head = items.len().min(self.config.rerank.candidates).min(MAX_DOCS);
+        if !self.config.rerank.enabled || head < 2 {
+            return (items, None);
+        }
+        let docs: Vec<String> = items[..head].iter().map(&text).collect();
+        match self.rerank_scores(query, &docs).await {
+            Some(Ok(scores)) => {
+                let tail = items.split_off(head);
+                items = local::apply_scores(items, &scores);
+                items.extend(tail);
+                (items, None)
+            }
+            Some(Err(notice)) => (items, Some(notice)),
+            None => (items, None),
+        }
+    }
+
+    /// Scores for `docs` from the reranker. `None` when reranking is off; `Some(Err(notice))`
+    /// when it is on but cannot run, in which case the caller keeps the BM25 order.
+    pub(crate) async fn rerank_scores(
+        &self,
+        query: &str,
+        docs: &[String],
+    ) -> Option<Result<Vec<f32>, String>> {
+        if !self.config.rerank.enabled {
+            return None;
+        }
+        let Some(reranker) = self.reranker() else {
+            return Some(Err(RERANK_MISSING.to_owned()));
+        };
+        Some(reranker.rerank(query, docs).await.map_err(|err| {
+            let reason: String = redact_urls(&err.to_string())
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(200)
+                .collect();
+            format!("Reranker unavailable ({reason}); showing keyword ranking.")
+        }))
     }
 
     pub async fn status(&self) -> Result<IndexStatus, EngineError> {
         let budget = self.storage_budget();
-        self.with_store(move |store| store.status(budget)).await
+        let mut status = self.with_store(move |store| store.status(budget)).await?;
+        let rerank = &self.config.rerank;
+        let installed = model_state(&models_dir(&self.config), &rerank.model);
+        let (running, disabled_reason) = match self.reranker().map(|r| r.state()) {
+            Some(RerankerState::Running { .. }) => (true, None),
+            Some(RerankerState::Disabled { reason }) => (false, Some(reason)),
+            _ => (false, None),
+        };
+        status.reranker = RerankerStatus {
+            enabled: rerank.enabled,
+            installed: matches!(installed, ModelState::Installed { .. }),
+            running,
+            disabled_reason,
+        };
+        if let ModelState::Installed { bytes, .. } = installed {
+            status.model_bytes = bytes;
+        }
+        Ok(status)
     }
 
     // ---- imports -------------------------------------------------------------------------
@@ -1097,6 +1256,18 @@ impl Engine {
             }))
         })
         .await
+    }
+
+    /// Outbound links, backlinks and co-cited pages of `url`, each capped at `limit`.
+    pub async fn related(&self, url: &str, limit: usize) -> Result<Related, EngineError> {
+        let url = canonicalize(url)?;
+        self.with_store(move |store| store.related(&url, limit))
+            .await
+    }
+
+    /// Rebuilds the link graph from every stored document. Returns the links written.
+    pub async fn rebuild_links(&self) -> Result<u64, EngineError> {
+        self.with_store(Store::rebuild_links).await
     }
 
     /// Deletes the cached documents in `scope`, keeping pinned ones and crawl approvals.
@@ -1425,12 +1596,7 @@ impl Engine {
         let to_save = next.clone();
         join_blocking(move || to_save.save(&path)).await??;
         let chain = patch.providers.is_some().then(|| {
-            let providers = build_providers(
-                &next.providers,
-                &self.config,
-                self.fetcher.client(),
-                self.provider_base_override.as_ref(),
-            );
+            let providers = build_providers(&next.providers, self.fetcher.client());
             Arc::new(ProviderChain::new(providers))
         });
         {
@@ -1719,10 +1885,10 @@ async fn join<T>(handle: tokio::task::JoinHandle<T>) -> Result<T, EngineError> {
 
 fn display_name(provider: &str) -> &str {
     match provider {
-        "duckduckgo" => "DuckDuckGo",
         "searxng" => "SearXNG",
         "brave" => "Brave",
         "tavily" => "Tavily",
+        "marginalia" => "Marginalia",
         other => other,
     }
 }
@@ -2058,7 +2224,7 @@ mod tests {
             storage_budget_bytes: 1_000_000_000,
             ..Config::default()
         };
-        let engine = Engine::open_with(config, FetchLimits::default(), None)
+        let engine = Engine::open_with(config, FetchLimits::default())
             .await
             .unwrap()
             .with_config_path(dir.path().join("config.toml"));
@@ -2120,7 +2286,7 @@ mod tests {
             allow_private: true,
             ..FetchLimits::default()
         };
-        let engine = Engine::open_with(config, limits, None).await.unwrap();
+        let engine = Engine::open_with(config, limits).await.unwrap();
         engine
             .store
             .lock()

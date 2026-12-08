@@ -24,6 +24,7 @@ use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::get;
 use furrowly_core::engine::Engine;
+use furrowly_core::research::ResearchBudget;
 use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
@@ -31,7 +32,9 @@ use tokio_util::sync::CancellationToken;
 
 const BODY_LIMIT: usize = 1_048_576;
 const MAX_IN_FLIGHT: usize = 16;
-const TIMEOUT: Duration = Duration::from_secs(120);
+/// Longer than the largest research `max_seconds`, so the route never cuts off a call the tool
+/// still allows (research finishes within about `max_seconds` plus a short grace).
+const TIMEOUT: Duration = Duration::from_secs(ResearchBudget::MAX_SECONDS + 30);
 /// Body limit of the extension endpoints and the browser page routes.
 pub const SMALL_BODY_LIMIT: usize = 16 * 1024;
 /// Sent with every response.
@@ -415,6 +418,18 @@ async fn serve_on(
 mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
+
+    #[test]
+    fn route_timeout_outlasts_the_largest_research_budget() {
+        let largest = ResearchBudget {
+            max_fetches: 1,
+            max_tokens: 500,
+            max_seconds: u64::MAX,
+        }
+        .clamped()
+        .max_seconds;
+        assert!(TIMEOUT > Duration::from_secs(largest) + Duration::from_secs(10));
+    }
 
     #[tokio::test]
     async fn shutdown_drain_is_bounded_for_a_request_that_never_ends() {

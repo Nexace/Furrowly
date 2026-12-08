@@ -24,4 +24,5 @@ quick-xml = "0.42"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-util", "test-util"] }
 tower = { version = "0.5", features = ["util"] }
+furrowly-testkit = { path = "../furrowly-testkit" }
 wiremock = "0.6"

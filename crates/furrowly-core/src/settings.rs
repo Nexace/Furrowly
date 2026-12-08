@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use url::Url;
 
-use crate::config::{CONFIG_FILE, Config, ConfigError, ProviderConfig, config_dir};
+use crate::config::{
+    CONFIG_FILE, Config, ConfigError, ProviderConfig, config_dir, de_opt_provider_list,
+};
 
 /// Storage budget presets offered by the settings UI.
 pub const BUDGET_OPTIONS: [u64; 4] = [500_000_000, 1_000_000_000, 5_000_000_000, 10_000_000_000];
@@ -15,6 +17,8 @@ pub const BUDGET_OPTIONS: [u64; 4] = [500_000_000, 1_000_000_000, 5_000_000_000,
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct SettingsPatch {
+    /// An empty list turns live search off; a removed provider type is dropped.
+    #[serde(deserialize_with = "de_opt_provider_list")]
     pub providers: Option<Vec<ProviderPatch>>,
     pub storage_budget_bytes: Option<u64>,
     pub crawl_allowlist: Option<Vec<String>>,
@@ -28,10 +32,19 @@ pub struct SettingsPatch {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ProviderPatch {
-    DuckDuckGo,
-    Searxng { base_url: String },
-    Brave { api_key: Option<String> },
-    Tavily { api_key: Option<String> },
+    Searxng {
+        base_url: String,
+    },
+    Brave {
+        api_key: Option<String>,
+    },
+    Tavily {
+        api_key: Option<String>,
+    },
+    /// `None` keeps the stored key, or the shared public key when none is stored.
+    Marginalia {
+        api_key: Option<String>,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -40,8 +53,6 @@ pub enum SettingsError {
     InvalidBudget(u64),
     #[error("provider URL {0:?} must be http or https")]
     InvalidUrl(String),
-    #[error("at least one search provider is required")]
-    NoProviders,
     #[error("{0} needs an API key")]
     MissingKey(&'static str),
     #[error("invalid domain {0:?}")]
@@ -84,13 +95,9 @@ impl Config {
     pub fn apply(&self, patch: &SettingsPatch) -> Result<Config, SettingsError> {
         let mut config = self.clone();
         if let Some(providers) = &patch.providers {
-            if providers.is_empty() {
-                return Err(SettingsError::NoProviders);
-            }
             let mut stored = Vec::with_capacity(providers.len());
             for provider in providers {
                 stored.push(match provider {
-                    ProviderPatch::DuckDuckGo => ProviderConfig::DuckDuckGo,
                     ProviderPatch::Searxng { base_url } => {
                         let url = Url::parse(base_url)
                             .map_err(|_| SettingsError::InvalidUrl(base_url.clone()))?;
@@ -136,6 +143,19 @@ impl Config {
                                 .ok_or(SettingsError::MissingKey("tavily"))?,
                         },
                     },
+                    ProviderPatch::Marginalia { api_key } => {
+                        let stored = self.providers.iter().find_map(|provider| match provider {
+                            ProviderConfig::Marginalia { api_key, base_url } => {
+                                Some((api_key.clone(), base_url.clone()))
+                            }
+                            _ => None,
+                        });
+                        let (old_key, base_url) = stored.unwrap_or_default();
+                        ProviderConfig::Marginalia {
+                            api_key: api_key.clone().or(old_key),
+                            base_url,
+                        }
+                    }
                 });
             }
             stored.sort_by_key(provider_rank);
@@ -183,8 +203,14 @@ impl Config {
                 });
             }
         };
-        let providers = self.providers.iter().map(provider_value).collect();
-        let _ = table.insert("providers".to_owned(), toml::Value::Array(providers));
+        // No providers is the default, so the key is left out: an inline `providers = []`
+        // would clash with a `[[providers]]` block the user appends later.
+        if self.providers.is_empty() {
+            let _ = table.remove("providers");
+        } else {
+            let providers = self.providers.iter().map(provider_value).collect();
+            let _ = table.insert("providers".to_owned(), toml::Value::Array(providers));
+        }
         let budget = i64::try_from(self.storage_budget_bytes).map_err(|_| {
             ConfigError::Invalid(format!(
                 "storage_budget_bytes {} is too large to save",
@@ -218,7 +244,7 @@ fn provider_rank(provider: &ProviderConfig) -> u8 {
         ProviderConfig::Searxng { .. } => 0,
         ProviderConfig::Brave { .. } => 1,
         ProviderConfig::Tavily { .. } => 2,
-        ProviderConfig::DuckDuckGo => 3,
+        ProviderConfig::Marginalia { .. } => 3,
     }
 }
 
@@ -226,9 +252,6 @@ fn provider_value(provider: &ProviderConfig) -> toml::Value {
     let text = |s: &str| toml::Value::String(s.to_owned());
     let mut table = toml::Table::new();
     match provider {
-        ProviderConfig::DuckDuckGo => {
-            let _ = table.insert("type".to_owned(), text("duckduckgo"));
-        }
         ProviderConfig::Searxng { base_url } => {
             let _ = table.insert("type".to_owned(), text("searxng"));
             let _ = table.insert("base_url".to_owned(), text(base_url));
@@ -240,6 +263,15 @@ fn provider_value(provider: &ProviderConfig) -> toml::Value {
         ProviderConfig::Tavily { api_key } => {
             let _ = table.insert("type".to_owned(), text("tavily"));
             let _ = table.insert("api_key".to_owned(), text(api_key));
+        }
+        ProviderConfig::Marginalia { api_key, base_url } => {
+            let _ = table.insert("type".to_owned(), text("marginalia"));
+            if let Some(api_key) = api_key {
+                let _ = table.insert("api_key".to_owned(), text(api_key));
+            }
+            if let Some(base_url) = base_url {
+                let _ = table.insert("base_url".to_owned(), text(base_url));
+            }
         }
     }
     toml::Value::Table(table)
@@ -313,10 +345,33 @@ mod tests {
     }
 
     #[test]
-    fn providers_are_ordered_searxng_brave_tavily_ddg() {
+    fn marginalia_patch_keeps_stored_key_and_base_url() {
+        let config = Config {
+            providers: vec![ProviderConfig::Marginalia {
+                api_key: Some("m".into()),
+                base_url: Some("http://localhost:9".into()),
+            }],
+            ..Config::default()
+        };
+        let patch = SettingsPatch {
+            providers: Some(vec![ProviderPatch::Marginalia { api_key: None }]),
+            ..SettingsPatch::default()
+        };
+        assert_eq!(config.apply(&patch).unwrap().providers, config.providers);
+        let fresh = Config::default().apply(&patch).unwrap();
+        assert_eq!(
+            fresh.providers,
+            vec![ProviderConfig::Marginalia {
+                api_key: None,
+                base_url: None
+            }]
+        );
+    }
+
+    #[test]
+    fn providers_are_ordered_searxng_brave_tavily() {
         let patch = SettingsPatch {
             providers: Some(vec![
-                ProviderPatch::DuckDuckGo,
                 ProviderPatch::Tavily {
                     api_key: Some("t".into()),
                 },
@@ -342,7 +397,6 @@ mod tests {
                 ProviderConfig::Tavily {
                     api_key: "t".into()
                 },
-                ProviderConfig::DuckDuckGo,
             ]
         );
     }
@@ -461,15 +515,33 @@ mod tests {
     }
 
     #[test]
-    fn empty_providers_rejected() {
+    fn empty_providers_turn_live_search_off() {
+        let base = searxng_config("https://host/");
         let patch = SettingsPatch {
             providers: Some(Vec::new()),
             ..SettingsPatch::default()
         };
-        assert!(matches!(
-            Config::default().apply(&patch),
-            Err(SettingsError::NoProviders)
-        ));
+        assert!(base.apply(&patch).unwrap().providers.is_empty());
+    }
+
+    #[test]
+    fn removed_duckduckgo_in_a_patch_is_dropped() {
+        let patch: SettingsPatch = serde_json::from_value(serde_json::json!({
+            "providers": [{"type": "duckduckgo"}, {"type": "tavily", "api_key": "t"}]
+        }))
+        .unwrap();
+        assert_eq!(
+            Config::default().apply(&patch).unwrap().providers,
+            vec![ProviderConfig::Tavily {
+                api_key: "t".into()
+            }]
+        );
+        let absent: SettingsPatch = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(absent.providers.is_none());
+        let bad = serde_json::from_value::<SettingsPatch>(serde_json::json!({
+            "providers": [{"type": "bing"}]
+        }));
+        assert!(bad.is_err());
     }
 
     #[test]
@@ -504,7 +576,6 @@ mod tests {
                 ProviderConfig::Tavily {
                     api_key: "t".into(),
                 },
-                ProviderConfig::DuckDuckGo,
             ],
             storage_budget_bytes: 5_000_000_000,
             record_history: false,
@@ -519,6 +590,33 @@ mod tests {
         assert_eq!(loaded.record_history, config.record_history);
         assert_eq!(loaded.browsing_integration, config.browsing_integration);
         assert_eq!(loaded.http_enabled, config.http_enabled);
+    }
+
+    #[test]
+    fn saved_empty_providers_accept_an_appended_providers_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("furrowly.toml");
+        write_config(&path, "[[providers]]\ntype = \"brave\"\napi_key = \"b\"\n");
+        Config::default().save(&path).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains("providers"), "{saved}");
+        assert!(Config::load(Some(&path)).unwrap().providers.is_empty());
+
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        std::io::Write::write_all(
+            &mut file,
+            b"\n[[providers]]\ntype = \"searxng\"\nbase_url = \"http://localhost:8888\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            Config::load(Some(&path)).unwrap().providers,
+            vec![ProviderConfig::Searxng {
+                base_url: "http://localhost:8888".into()
+            }]
+        );
     }
 
     #[test]

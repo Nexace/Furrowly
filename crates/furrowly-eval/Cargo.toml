@@ -1,0 +1,29 @@
+[package]
+name = "furrowly-eval"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "furrowly-eval"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+furrowly-core = { path = "../furrowly-core" }
+rand = "0.9"
+rand_chacha = "0.9"
+rusqlite = { version = "0.40.2", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+# Dev-only comparison engine; never a dependency of a shipped crate.
+tantivy = { version = "0.27", default-features = false, features = ["mmap", "lz4-compression"] }
+thiserror = "2"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+
+[dev-dependencies]
+escargot = "1.0.1"
+tempfile = "3"

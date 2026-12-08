@@ -69,7 +69,6 @@ async fn engine_for(site: &MockServer, tweak: impl FnOnce(&mut Config)) -> (Engi
     let dir = TempDir::new().unwrap();
     let mut config = Config {
         data_dir: dir.path().to_path_buf(),
-        ddg_min_interval_secs: 0,
         ..Config::default()
     };
     tweak(&mut config);

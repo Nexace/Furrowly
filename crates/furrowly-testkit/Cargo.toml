@@ -1,0 +1,11 @@
+[package]
+name = "furrowly-testkit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+furrowly-core = { path = "../furrowly-core" }
+serde_json = "1"
+wiremock = "0.6"

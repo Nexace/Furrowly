@@ -67,8 +67,32 @@ jobs:
             echo "crates/ must not reference the dead Pocket API"
             exit 1
           fi
+      - name: Locate the test model cache
+        shell: bash
+        run: echo "FURROWLY_TEST_CACHE=$(cd ~ && (pwd -W 2>/dev/null || pwd))/.cache/furrowly-test-model" >> "$GITHUB_ENV"
+      - name: Cache the rerank test model
+        id: test-model
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.FURROWLY_TEST_CACHE }}
+          key: furrowly-test-model-${{ runner.os }}-${{ hashFiles('crates/furrowly-core/src/models.toml') }}
+      - name: Install the rerank test model
+        if: steps.test-model.outputs.cache-hit != 'true'
+        shell: bash
+        run: FURROWLY_DATA_DIR="$FURROWLY_TEST_CACHE" cargo run -p furrowly-cli -- models install minilm-l6-int8 --yes --no-worker-check
+      - name: Point tests at the test model
+        shell: bash
+        run: echo "FURROWLY_TEST_MODEL_DIR=$FURROWLY_TEST_CACHE/models/minilm-l6-int8" >> "$GITHUB_ENV"
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
+      # Workspace builds unify features, so furrowly-cli's `server` hides a broken build of
+      # furrowly-api without it, which the Tauri app and launchers use. `--features server`
+      # is covered by the workspace test run below.
+      - name: Check furrowly-api without the server feature, and its launcher users
+        if: runner.os == 'Linux'
+        run: |
+          cargo check -p furrowly-api --no-default-features --tests
+          cargo check -p furrowly-krunner
       - run: cargo test --workspace
 
   macos-app:

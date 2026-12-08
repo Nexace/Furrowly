@@ -200,11 +200,20 @@ impl Interceptor {
                 // A message of this session was skipped unread; it may have been a request
                 // or a commit the guards needed, so the page goes. Unknown session: kill.
                 OVERSIZED => {
-                    let Some(target) = ev.session.as_deref().and_then(|s| self.oversized(s)) else {
+                    let Some(sid) = ev.session else { return };
+                    let Some(target) = self.oversized(&sid) else {
                         return;
                     };
                     let me = self.clone();
-                    tokio::spawn(async move { me.close_target(&target).await });
+                    tokio::spawn(async move {
+                        // Closing detaches the session, and the browser lets a paused request
+                        // go out when its interceptor detaches: fail it first.
+                        if let Some(id) = ev.params["requestId"].as_str() {
+                            let fail = json!({"requestId": id, "errorReason": "BlockedByClient"});
+                            let _ = me.conn.call(Some(&sid), "Fetch.failRequest", fail).await;
+                        }
+                        me.close_target(&target).await
+                    });
                 }
                 // Backstop for pages that never auto-attach: a page in a context with
                 // no Furrowly page registered is not ours.

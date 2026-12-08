@@ -54,6 +54,9 @@ targets:
           [ -x "$core" ] || { echo "error: core binary not found at $core (set FURROWLY_CORE_BINARY)" >&2; exit 1; }
           mkdir -p "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Library/LaunchAgents"
           cp "$core" "$TARGET_BUILD_DIR/$EXECUTABLE_FOLDER_PATH/furrowly"
+          # The reranker worker (Apple Silicon only) goes next to the core when one was built.
+          rerank="${FURROWLY_RERANK_BINARY:-$(dirname "$core")/furrowly-rerank}"
+          if [ -x "$rerank" ]; then cp "$rerank" "$TARGET_BUILD_DIR/$EXECUTABLE_FOLDER_PATH/furrowly-rerank"; fi
           cp "$SRCROOT/Furrowly/LaunchAgents/dev.furrowly.core.plist" "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Library/LaunchAgents/"
 schemes:
   Furrowly:

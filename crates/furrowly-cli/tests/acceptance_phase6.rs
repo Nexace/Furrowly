@@ -22,11 +22,11 @@ use std::time::{Duration, Instant};
 
 use furrowly_core::browser::discover::discover;
 use furrowly_core::browser::proxy::EgressPolicy;
-use furrowly_core::config::Config;
+use furrowly_core::config::{Config, ProviderConfig};
 use furrowly_core::engine::{Engine, EngineOptions};
 use furrowly_core::fetch::FetchLimits;
-use furrowly_core::urlnorm::Url;
 use furrowly_http::ApiState;
+use furrowly_testkit::mount_searxng;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
@@ -178,11 +178,15 @@ impl Drop for Local {
 }
 
 /// An in-process API on a free port whose engine may fetch and render `site` on loopback.
-async fn local_api(site: &MockServer, provider: Option<Url>) -> Local {
+/// `searxng` is the base URL of the only live provider; `None` configures none.
+async fn local_api(site: &MockServer, searxng: Option<String>) -> Local {
     let dir = TempDir::new().unwrap();
     let mut config = Config {
         data_dir: dir.path().to_path_buf(),
-        ddg_min_interval_secs: 0,
+        providers: searxng
+            .map(|base_url| ProviderConfig::Searxng { base_url })
+            .into_iter()
+            .collect(),
         ..Config::default()
     };
     config.crawl.per_host_delay_ms = 0;
@@ -195,7 +199,6 @@ async fn local_api(site: &MockServer, provider: Option<Url>) -> Local {
                     timeout: Duration::from_secs(5),
                     ..FetchLimits::default()
                 },
-                provider_base_override: provider,
                 egress_policy: EgressPolicy {
                     allow: vec![*site.address()],
                     ..EgressPolicy::default()
@@ -412,18 +415,17 @@ compile time. This second sentence makes the paragraph long enough to survive re
 async fn tavily_search_then_extract() {
     let site = MockServer::start().await;
     serve_page(&site, "/a", html(ALPHA.to_owned())).await;
-    let ddg = MockServer::start().await;
-    let results = format!(
-        "<html><body><div class=\"result\"><a class=\"result__a\" href=\"{}/a\">Alpha</a>\
-         <a class=\"result__snippet\">Alpha snippet</a></div></body></html>",
-        site.uri()
-    );
-    Mock::given(method("GET"))
-        .respond_with(html(results))
-        .mount(&ddg)
-        .await;
-    let provider = Url::parse(&format!("{}/html/", ddg.uri())).unwrap();
-    let api = local_api(&site, Some(provider)).await;
+    let live = MockServer::start().await;
+    mount_searxng(
+        &live,
+        &[(
+            format!("{}/a", site.uri()).as_str(),
+            "Alpha",
+            "Alpha snippet",
+        )],
+    )
+    .await;
+    let api = local_api(&site, Some(live.uri())).await;
 
     let (status, found) = post(api.port, TOK, "/search", json!({"query": "rust"})).await;
     assert_eq!(status, 200, "{found}");

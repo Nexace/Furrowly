@@ -6,6 +6,7 @@ mod docs_pack;
 mod imports;
 mod manage;
 mod mcp;
+mod models_cmd;
 mod serve;
 mod service;
 mod signal;
@@ -227,6 +228,42 @@ enum Command {
         #[command(subcommand)]
         action: RuleArg,
     },
+    /// Show pages linked to and from one page.
+    Related {
+        /// Page whose links to show.
+        url: String,
+        /// Maximum pages per list.
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+        /// Print the untrusted-labelled JSON the MCP tool returns.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Gather and compare web sources for a question within a budget.
+    Research {
+        /// Question to research.
+        query: String,
+        /// Related query to search too (repeatable, at most 4).
+        #[arg(long = "sub", value_name = "Q")]
+        subqueries: Vec<String>,
+        /// Maximum pages to fetch.
+        #[arg(long, default_value_t = 8)]
+        max_fetches: usize,
+        /// Maximum tokens returned.
+        #[arg(long, default_value_t = 6000)]
+        max_tokens: usize,
+        /// Maximum seconds the run may take.
+        #[arg(long, default_value_t = 45)]
+        max_seconds: u64,
+        /// Print the untrusted-labelled JSON the MCP tool returns.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Maintain the link graph.
+    Graph {
+        #[command(subcommand)]
+        action: GraphAction,
+    },
     /// Topics whose terms boost matching results.
     Topic {
         #[command(subcommand)]
@@ -284,9 +321,20 @@ enum Command {
         #[arg(long)]
         detach: bool,
     },
+    /// List, install and remove optional downloadable models.
+    Models {
+        #[command(subcommand)]
+        action: models_cmd::ModelsAction,
+    },
     /// Internal: isolated parse worker speaking the worker protocol on stdio.
     #[command(name = "__worker", hide = true)]
     Worker,
+}
+
+#[derive(Subcommand)]
+enum GraphAction {
+    /// Rebuild the link graph from every stored document.
+    Rebuild,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -383,7 +431,8 @@ async fn run_main(cli: Cli, inherited: Option<std::net::TcpListener>) -> ExitCod
                         | EngineError::Refused(_)
                         | EngineError::Domain(_)
                         | EngineError::InvalidFilter(_)
-                        | EngineError::Extract(_) => 2,
+                        | EngineError::Extract(_)
+                        | EngineError::InvalidInput(_) => 2,
                         _ => 1,
                     };
                     ExitCode::from(code)
@@ -419,6 +468,10 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
             let path = cli.config.clone().unwrap_or_else(Config::default_path);
             serve::serve(config, path, inherited).await
         };
+    }
+    if let Command::Models { action } = &cli.command {
+        let path = cli.config.clone().unwrap_or_else(Config::default_path);
+        return models_cmd::run(action, &config, &path).await;
     }
     match &cli.command {
         Command::Service { action } => return manage::service(action, &config),
@@ -544,6 +597,31 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
         }
         Command::Changes { url, since, json } => manage::changes(&engine, url, since, json).await?,
         Command::Rule { action } => manage::rule(&engine, action).await?,
+        Command::Related { url, limit, json } => {
+            manage::related(&engine, &url, limit, json).await?
+        }
+        Command::Research {
+            query,
+            subqueries,
+            max_fetches,
+            max_tokens,
+            max_seconds,
+            json,
+        } => {
+            manage::research(
+                &engine,
+                &query,
+                subqueries,
+                max_fetches,
+                max_tokens,
+                max_seconds,
+                json,
+            )
+            .await?
+        }
+        Command::Graph { action } => match action {
+            GraphAction::Rebuild => manage::graph_rebuild(&engine).await?,
+        },
         Command::Topic { action } => manage::topic(&engine, action).await?,
         Command::Prefs { action } => manage::prefs(&engine, action).await?,
         Command::Status { json } => {
@@ -564,6 +642,19 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
                 if status.job_bytes > 0 {
                     println!("{} MB of job results (not counted)", mb(status.job_bytes));
                 }
+                if status.model_bytes > 0 {
+                    println!("{} MB of models (not counted)", mb(status.model_bytes));
+                }
+                let r = &status.reranker;
+                if r.enabled {
+                    let state = match (&r.disabled_reason, r.installed, r.running) {
+                        (Some(why), _, _) => format!("disabled ({why})"),
+                        (None, false, _) => "model not installed".to_owned(),
+                        (None, true, true) => "running".to_owned(),
+                        (None, true, false) => "idle".to_owned(),
+                    };
+                    println!("reranker: {state}");
+                }
                 manage::print_crawl_status(&crawl);
             }
         }
@@ -574,7 +665,7 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
         Command::Browser { action } => api_cmd::browser(&engine, action).await?,
         Command::Mcp => mcp::serve(engine).await?,
         Command::Serve { .. } => anyhow::bail!("serve is dispatched before the engine opens"),
-        Command::Secret { .. } | Command::Service { .. } => {
+        Command::Secret { .. } | Command::Service { .. } | Command::Models { .. } => {
             anyhow::bail!("dispatched before the engine opens")
         }
         Command::Api {
@@ -597,7 +688,6 @@ async fn open_engine(config: Config) -> anyhow::Result<Engine> {
                     allow_private: true,
                     ..furrowly_core::fetch::FetchLimits::default()
                 },
-                None,
             )
             .await?);
         }

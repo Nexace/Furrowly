@@ -84,10 +84,10 @@ public enum Labels {
     /// The provider id as shown to the user; an id this build does not know is shown as it is.
     private static func providerName(_ id: String) -> String {
         switch id {
-        case "duckduckgo": return "DuckDuckGo"
         case "searxng": return "SearXNG"
         case "brave": return "Brave"
         case "tavily": return "Tavily"
+        case "marginalia": return "Marginalia"
         default: return id
         }
     }

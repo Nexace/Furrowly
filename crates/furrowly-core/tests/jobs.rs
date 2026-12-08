@@ -55,7 +55,6 @@ async fn serve(site: &MockServer, p: &str, body: String) {
 fn config(dir: &TempDir, delay_ms: u64) -> Config {
     let mut c = Config {
         data_dir: dir.path().to_path_buf(),
-        ddg_min_interval_secs: 0,
         ..Config::default()
     };
     c.providers.clear();

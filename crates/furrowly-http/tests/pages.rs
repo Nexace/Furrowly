@@ -1,5 +1,5 @@
 //! Browser pages: search, reader, feedback, OpenSearch and the stylesheet, through the full
-//! `router()` (guard included) with a wiremock DuckDuckGo and a wiremock site.
+//! `router()` (guard included) with a wiremock SearXNG provider and a wiremock site.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
@@ -9,12 +9,12 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, Response, StatusCode};
 use furrowly_core::browser::proxy::EgressPolicy;
-use furrowly_core::config::Config;
+use furrowly_core::config::{Config, ProviderConfig};
 use furrowly_core::engine::{Engine, EngineOptions, Mode};
 use furrowly_core::fetch::FetchLimits;
 use furrowly_core::schedule::ManualClock;
-use furrowly_core::urlnorm::Url;
 use furrowly_http::{ApiState, router};
+use furrowly_testkit::searxng_response;
 use tempfile::TempDir;
 use tower::ServiceExt;
 use wiremock::matchers::{method, path};
@@ -58,13 +58,6 @@ fn now_secs() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs() as i64
-}
-
-fn escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
 }
 
 /// What a browser makes of text or an attribute value: numeric entities (askama writes
@@ -144,19 +137,13 @@ fn link(url: &str, title: &str, snippet: &str) -> Link {
     }
 }
 
-fn ddg_html(links: &[Link]) -> String {
-    let mut html = String::from("<html><body>");
-    for l in links {
-        html.push_str(&format!(
-            "<div class=\"result\"><a class=\"result__a\" href=\"{}\">{}</a>\
-             <a class=\"result__snippet\">{}</a></div>",
-            escape(&l.url),
-            escape(&l.title),
-            escape(&l.snippet)
-        ));
-    }
-    html.push_str("</body></html>");
-    html
+/// A SearXNG reply listing `links`.
+fn live_reply(links: &[Link]) -> ResponseTemplate {
+    let hits: Vec<_> = links
+        .iter()
+        .map(|l| (l.url.as_str(), l.title.as_str(), l.snippet.as_str()))
+        .collect();
+    searxng_response(&hits)
 }
 
 struct Opts {
@@ -164,8 +151,8 @@ struct Opts {
     clock: Option<Arc<ManualClock>>,
     record_history: bool,
     allow_private: bool,
-    /// DuckDuckGo answers with this status instead of results.
-    ddg_status: Option<u16>,
+    /// The live provider answers with this status instead of results.
+    live_status: Option<u16>,
 }
 
 impl Default for Opts {
@@ -175,7 +162,7 @@ impl Default for Opts {
             clock: None,
             record_history: true,
             allow_private: true,
-            ddg_status: None,
+            live_status: None,
         }
     }
 }
@@ -184,7 +171,7 @@ struct Env {
     app: Router,
     engine: Arc<Engine>,
     site: MockServer,
-    ddg: MockServer,
+    live: MockServer,
     _dir: TempDir,
 }
 
@@ -209,21 +196,22 @@ async fn env_with(opts: Opts, links: &[Link]) -> Env {
             .mount(&site)
             .await;
     }
-    let ddg = MockServer::start().await;
-    let reply = match opts.ddg_status {
+    let live = MockServer::start().await;
+    let reply = match opts.live_status {
         Some(code) => ResponseTemplate::new(code),
-        None => ResponseTemplate::new(200)
-            .set_body_raw(ddg_html(links).into_bytes(), "text/html; charset=utf-8"),
+        None => live_reply(links),
     };
     Mock::given(method("GET"))
         .respond_with(reply)
-        .mount(&ddg)
+        .mount(&live)
         .await;
 
     let dir = TempDir::new().unwrap();
     let config = Config {
         data_dir: dir.path().to_path_buf(),
-        ddg_min_interval_secs: 0,
+        providers: vec![ProviderConfig::Searxng {
+            base_url: live.uri(),
+        }],
         record_history: opts.record_history,
         ..Config::default()
     };
@@ -234,7 +222,6 @@ async fn env_with(opts: Opts, links: &[Link]) -> Env {
             timeout: Duration::from_secs(5),
             ..FetchLimits::default()
         },
-        provider_base_override: Some(Url::parse(&format!("{}/html/", ddg.uri())).unwrap()),
         egress_policy: EgressPolicy {
             allow: vec![addr],
             ..EgressPolicy::default()
@@ -256,7 +243,7 @@ async fn env_with(opts: Opts, links: &[Link]) -> Env {
         app: router(state),
         engine,
         site,
-        ddg,
+        live,
         _dir: dir,
     }
 }
@@ -270,8 +257,8 @@ impl Env {
         self.engine.fetch_page(&self.url(p), true).await.unwrap();
     }
 
-    async fn ddg_calls(&self) -> usize {
-        self.ddg.received_requests().await.unwrap().len()
+    async fn live_calls(&self) -> usize {
+        self.live.received_requests().await.unwrap().len()
     }
 
     async fn site_calls(&self) -> usize {
@@ -466,7 +453,7 @@ async fn cross_site_search_is_not_executed() {
         assert!(hrefs(&html).contains(&next.to_owned()), "{html}");
         assert_no_active_content(&html);
     }
-    assert_eq!(e.ddg_calls().await, 0, "no live search");
+    assert_eq!(e.live_calls().await, 0, "no live search");
     assert_eq!(e.site_calls().await, calls, "no fetch");
     assert!(e.history().await.is_empty(), "no history");
     // The link, followed from the page, is a same-origin request and runs.
@@ -476,7 +463,7 @@ async fn cross_site_search_is_not_executed() {
         .unwrap();
     let html = text(e.send(r).await).await;
     assert!(html.contains("class=\"result\""), "{html}");
-    assert_eq!(e.ddg_calls().await, 1);
+    assert_eq!(e.live_calls().await, 1);
     assert_eq!(e.history().await, ["rust <b>"]);
 }
 
@@ -513,7 +500,7 @@ async fn omnibox_search_executes_and_records() {
     let html = text(e.send(r).await).await;
     assert!(html.contains("Alpha result"), "{html}");
     assert_eq!(e.history().await, ["rust"], "trimmed");
-    assert_eq!(e.ddg_calls().await, 1);
+    assert_eq!(e.live_calls().await, 1);
 }
 
 #[tokio::test]
@@ -557,7 +544,7 @@ async fn empty_and_oversized_queries_run_nothing() {
         e.get(&format!("/search?q={fits}")).await.status(),
         StatusCode::OK
     );
-    assert_eq!(e.ddg_calls().await, 1, "only the 512-character query ran");
+    assert_eq!(e.live_calls().await, 1, "only the 512-character query ran");
 }
 
 #[tokio::test]
@@ -572,7 +559,7 @@ async fn results_show_provenance_and_dates() {
     )
     .await;
     e.index("/doc").await;
-    e.ddg.reset().await;
+    e.live.reset().await;
     let links = [
         link(
             "https://elsewhere.example/page",
@@ -582,16 +569,13 @@ async fn results_show_provenance_and_dates() {
         link(&e.url("/doc"), "Ownership live title", "live snippet"),
     ];
     Mock::given(method("GET"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_raw(ddg_html(&links).into_bytes(), "text/html; charset=utf-8"),
-        )
-        .mount(&e.ddg)
+        .respond_with(live_reply(&links))
+        .mount(&e.live)
         .await;
     let html = text(e.get("/search?q=ownership").await).await;
-    assert!(html.contains("Live · DuckDuckGo"), "{html}");
+    assert!(html.contains("Live · SearXNG"), "{html}");
     assert!(
-        html.contains("Cached · 3 days ago · also on DuckDuckGo"),
+        html.contains("Cached · 3 days ago · also on SearXNG"),
         "{html}"
     );
     assert!(
@@ -663,14 +647,14 @@ async fn result_urls_with_other_schemes_are_never_hrefs() {
 async fn notices_rendered() {
     let e = env_with(
         Opts {
-            ddg_status: Some(403),
+            live_status: Some(403),
             ..Opts::default()
         },
         &[],
     )
     .await;
     let html = text(e.get("/search?q=rust&mode=live").await).await;
-    assert!(html.contains(r#"<p class="notice">DuckDuckGo: "#), "{html}");
+    assert!(html.contains(r#"<p class="notice">SearXNG: "#), "{html}");
     assert!(html.contains("No results"), "{html}");
 }
 
@@ -682,13 +666,13 @@ async fn modes_filter_and_unknown_mode_is_hybrid() {
     )
     .await;
     e.index("/doc").await;
-    let calls = e.ddg_calls().await;
+    let calls = e.live_calls().await;
     for mode in ["local", "offline"] {
         let html = text(e.get(&format!("/search?q=ownership&mode={mode}")).await).await;
         assert!(html.contains("Rust ownership guide") && !html.contains("Live one"));
     }
     assert_eq!(
-        e.ddg_calls().await,
+        e.live_calls().await,
         calls,
         "local and offline never go online"
     );
@@ -1246,7 +1230,7 @@ async fn suggest_returns_opensearch_json() {
             "no history dump for an empty prefix"
         );
     }
-    assert_eq!(e.ddg_calls().await, 0, "suggestions never search");
+    assert_eq!(e.live_calls().await, 0, "suggestions never search");
     assert_eq!(e.site_calls().await, 0);
 }
 

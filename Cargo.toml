@@ -6,6 +6,9 @@ members = [
     "crates/furrowly-http",
     "crates/furrowly-api",
     "crates/furrowly-krunner",
+    "crates/furrowly-testkit",
+    "crates/furrowly-eval",
+    "crates/furrowly-rerank",
 ]
 
 [workspace.package]

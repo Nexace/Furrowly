@@ -11,19 +11,18 @@ use furrowly_api::{
     Activity, Dispatcher, HttpStatus, MAX_PAGE_MARKDOWN, MAX_RESPONSE_FRAME, ServerContext,
     TokenProvider, read_frame, serve_connection, write_frame,
 };
-use furrowly_core::config::Config;
+use furrowly_core::config::{Config, ProviderConfig};
 use furrowly_core::engine::Engine;
 use furrowly_core::fetch::FetchLimits;
 use furrowly_core::governor::ProcessSampler;
 use furrowly_core::store::{DocSource, NewDocument, Store};
 use furrowly_core::urlnorm::{Url, canonicalize};
+use furrowly_testkit::{RUST_RESULTS, mount_searxng};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::DuplexStream;
 use wiremock::matchers::{method as http_method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
-
-const DDG_RESULTS: &str = include_str!("../../furrowly-core/tests/fixtures/ddg/results.html");
 
 const ARTICLE: &str = "<html><head><title>Rust ownership guide</title></head><body><article>\
 <h1>Rust ownership guide</h1>\
@@ -72,7 +71,8 @@ struct Env {
     next_id: u64,
     hello: Value,
     engine: Arc<Engine>,
-    ddg: MockServer,
+    /// The SearXNG provider the engine is configured with.
+    live: MockServer,
     site: MockServer,
     status: Arc<RwLock<HttpStatus>>,
     token: Arc<FakeToken>,
@@ -87,21 +87,22 @@ impl Env {
 
     async fn start(tweak: impl FnOnce(&mut Config), caps: Option<Vec<&'static str>>) -> Env {
         let dir = TempDir::new().unwrap();
+        let live = MockServer::start().await;
         let mut config = Config {
             data_dir: dir.path().to_path_buf(),
-            ddg_min_interval_secs: 0,
+            providers: vec![ProviderConfig::Searxng {
+                base_url: live.uri(),
+            }],
             ..Config::default()
         };
         tweak(&mut config);
-        let ddg = MockServer::start().await;
-        let base = Url::parse(&format!("{}/html/", ddg.uri())).unwrap();
         let limits = FetchLimits {
             allow_private: true,
             timeout: Duration::from_secs(10),
             ..FetchLimits::default()
         };
         let engine = Arc::new(
-            Engine::open_with(config, limits, Some(base))
+            Engine::open_with(config, limits)
                 .await
                 .unwrap()
                 .with_config_path(dir.path().join("furrowly.toml")),
@@ -136,7 +137,7 @@ impl Env {
             next_id: 0,
             hello: Value::Null,
             engine,
-            ddg,
+            live,
             site: MockServer::start().await,
             status,
             token,
@@ -187,15 +188,8 @@ impl Env {
         }
     }
 
-    async fn serve_ddg(&self) {
-        Mock::given(http_method("GET"))
-            .and(path("/html/"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_raw(DDG_RESULTS.as_bytes().to_vec(), "text/html; charset=utf-8"),
-            )
-            .mount(&self.ddg)
-            .await;
+    async fn serve_live(&self) {
+        mount_searxng(&self.live, RUST_RESULTS).await;
     }
 
     /// Serves `body` at `at` on the env's site and returns its URL.
@@ -256,7 +250,7 @@ async fn invalid_params_is_32602() {
 #[tokio::test]
 async fn limits_clamped() {
     let mut env = Env::new().await;
-    env.serve_ddg().await;
+    env.serve_live().await;
     let found = env
         .ok(
             method::SEARCH,
@@ -277,7 +271,7 @@ async fn limits_clamped() {
 #[tokio::test]
 async fn search_records_history_only_when_asked() {
     let mut env = Env::new().await;
-    env.serve_ddg().await;
+    env.serve_live().await;
     let quiet = json!({"query": "private words", "mode": "live", "record_history": false});
     env.ok(method::SEARCH, quiet).await;
     assert_eq!(
@@ -447,9 +441,9 @@ async fn bad_url_is_invalid_params() {
 async fn provider_failure_is_upstream_or_notice() {
     let mut env = Env::new().await;
     Mock::given(http_method("GET"))
-        .and(path("/html/"))
+        .and(path("/search"))
         .respond_with(ResponseTemplate::new(403))
-        .mount(&env.ddg)
+        .mount(&env.live)
         .await;
     let found = env
         .ok(method::SEARCH, json!({"query": "rust", "mode": "live"}))
@@ -459,7 +453,7 @@ async fn provider_failure_is_upstream_or_notice() {
     assert!(
         notices
             .iter()
-            .any(|n| n.as_str().unwrap().contains("DuckDuckGo")),
+            .any(|n| n.as_str().unwrap().contains("SearXNG")),
         "{notices:?}"
     );
 
@@ -485,16 +479,18 @@ async fn settings_get_never_returns_keys() {
             method::SETTINGS_UPDATE,
             json!({"providers": [
                 {"type": "brave", "api_key": "secret-k"},
-                {"type": "duckduckgo"}
+                {"type": "tavily", "api_key": "secret-t"}
             ]}),
         )
         .await;
     assert!(!updated.to_string().contains("secret-k"), "{updated}");
+    assert!(!updated.to_string().contains("secret-t"), "{updated}");
     let got = env.ok(method::SETTINGS_GET, json!({})).await;
     assert!(!got.to_string().contains("secret-k"), "{got}");
+    assert!(!got.to_string().contains("secret-t"), "{got}");
     assert_eq!(
         got["providers"],
-        json!([{"type": "brave", "key_set": true}, {"type": "duckduckgo"}])
+        json!([{"type": "brave", "key_set": true}, {"type": "tavily", "key_set": true}])
     );
     assert_eq!(got["http_port"], 47615);
     assert_eq!(got["budget_options"][0], 500_000_000);
@@ -502,7 +498,7 @@ async fn settings_get_never_returns_keys() {
     // A provider URL never comes back with its credentials, query or fragment.
     let with_secrets = json!({"providers": [
         {"type": "searxng", "base_url": "https://u:p@searx.example/?token=x#f"},
-        {"type": "duckduckgo"}
+        {"type": "tavily"}
     ]});
     let updated = env.ok(method::SETTINGS_UPDATE, with_secrets).await;
     let got = env.ok(method::SETTINGS_GET, json!({})).await;
@@ -517,7 +513,7 @@ async fn settings_get_never_returns_keys() {
     // Echoing the displayed (redacted) URL keeps the stored credentials; a new URL replaces it.
     let echoed = json!({"providers": [
         {"type": "searxng", "base_url": "https://searx.example/"},
-        {"type": "duckduckgo"}
+        {"type": "tavily"}
     ]});
     let after = env.ok(method::SETTINGS_UPDATE, echoed).await;
     assert_eq!(after["providers"][0]["base_url"], "https://searx.example/");
@@ -529,7 +525,7 @@ async fn settings_get_never_returns_keys() {
     // Restore a key-less setup for the next check.
     env.ok(
         method::SETTINGS_UPDATE,
-        json!({"providers": [{"type": "brave", "api_key": "secret-k"}, {"type": "duckduckgo"}]}),
+        json!({"providers": [{"type": "brave", "api_key": "secret-k"}]}),
     )
     .await;
 
@@ -537,13 +533,49 @@ async fn settings_get_never_returns_keys() {
     let again = env
         .ok(
             method::SETTINGS_UPDATE,
-            json!({"providers": [{"type": "brave"}, {"type": "duckduckgo"}]}),
+            json!({"providers": [{"type": "brave"}]}),
         )
         .await;
     assert_eq!(
-        again["providers"][0],
-        json!({"type": "brave", "key_set": true})
+        again["providers"],
+        json!([{"type": "brave", "key_set": true}])
     );
+}
+
+#[tokio::test]
+async fn settings_update_drops_removed_duckduckgo_and_allows_none() {
+    let mut env = Env::new().await;
+    // Older clients may still send DuckDuckGo: accepted and dropped, not an error.
+    let updated = env
+        .ok(
+            method::SETTINGS_UPDATE,
+            json!({"providers": [{"type": "duckduckgo"}, {"type": "brave", "api_key": "k"}]}),
+        )
+        .await;
+    assert_eq!(
+        updated["providers"],
+        json!([{"type": "brave", "key_set": true}])
+    );
+    let cfg = std::fs::read_to_string(env._dir.path().join("furrowly.toml")).unwrap();
+    assert!(!cfg.contains("duckduckgo"), "{cfg}");
+
+    // No provider at all is a valid setting: live search answers from the index.
+    let none = env
+        .ok(
+            method::SETTINGS_UPDATE,
+            json!({"providers": [{"type": "duckduckgo"}]}),
+        )
+        .await;
+    assert_eq!(none["providers"], json!([]));
+    let found = env
+        .ok(method::SEARCH, json!({"query": "rust", "mode": "live"}))
+        .await;
+    assert_eq!(found["results"], json!([]));
+    assert_eq!(
+        found["notices"],
+        json!([furrowly_core::engine::NO_PROVIDER_NOTICE])
+    );
+    assert!(env.live.received_requests().await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -635,7 +667,7 @@ async fn index_clear_domain_removes_only_that_domain() {
 #[tokio::test]
 async fn feedback_set_changes_order() {
     let mut env = Env::new().await;
-    env.serve_ddg().await;
+    env.serve_live().await;
     let query = json!({"query": "rust programming", "mode": "live", "record_history": false});
     let before = urls(&env.ok(method::SEARCH, query.clone()).await);
     assert!(before.len() > 2, "{before:?}");
@@ -784,7 +816,7 @@ fn missing(fixture: &Value, live: &Value, at: &str, out: &mut Vec<String>) {
 #[tokio::test]
 async fn responses_match_fixture_shapes() {
     let mut env = Env::new().await;
-    env.serve_ddg().await;
+    env.serve_live().await;
     let page = env.serve_page("/article", ARTICLE).await;
     // An approved domain also queues its home page, which fills crawl.queue and
     // settings.crawl_allowlist.
@@ -816,8 +848,7 @@ async fn responses_match_fixture_shapes() {
             Some(json!({"providers": [
                 {"type": "searxng", "base_url": "https://searx.example"},
                 {"type": "brave", "api_key": "k"},
-                {"type": "tavily", "api_key": "k"},
-                {"type": "duckduckgo"}
+                {"type": "tavily", "api_key": "k"}
             ]})),
         ),
         (method::SETTINGS_GET, None),

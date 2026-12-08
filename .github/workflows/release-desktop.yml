@@ -92,9 +92,9 @@ jobs:
       - name: Build furrowly (sidecar)
         shell: bash
         run: |
-          cargo build --release -p furrowly-cli
+          cargo build --release -p furrowly-cli -p furrowly-rerank
           mkdir -p sign-sidecar
-          cp target/release/furrowly.exe sign-sidecar/
+          cp target/release/furrowly.exe target/release/furrowly-rerank.exe sign-sidecar/
 
       - name: Sign furrowly.exe (before it is bundled)
         if: steps.mode.outputs.sign == 'true'
@@ -117,7 +117,9 @@ jobs:
         run: |
           # TAURI-DEPENDENT (Task 24 gate): apps/desktop does not exist yet.
           mkdir -p apps/desktop/src-tauri/binaries
+          # furrowly-rerank must land next to furrowly (externalBin entry in tauri.conf.json, Task 35).
           cp sign-sidecar/furrowly.exe apps/desktop/src-tauri/binaries/furrowly-x86_64-pc-windows-msvc.exe
+          cp sign-sidecar/furrowly-rerank.exe apps/desktop/src-tauri/binaries/furrowly-rerank-x86_64-pc-windows-msvc.exe
 
       # TAURI-DEPENDENT (Task 24 gate): needs apps/desktop and the tauri.conf.json bundle.windows
       # WiX/NSIS settings from Task 35 (not yet written because the file is absent).
@@ -139,7 +141,7 @@ jobs:
           b=$(ls -d target/release/bundle apps/desktop/src-tauri/target/release/bundle 2>/dev/null | head -1)
           cp "$b"/msi/*.msi "dist/Furrowly-$V-windows-x64.msi"
           cp "$b"/nsis/*-setup.exe "dist/Furrowly-$V-windows-x64-setup.exe"
-          cp sign-sidecar/furrowly.exe stage/furrowly/
+          cp sign-sidecar/furrowly.exe sign-sidecar/furrowly-rerank.exe stage/furrowly/
           cp "$(dirname "$b")/furrowly-desktop.exe" stage/furrowly/
           # PowerToys Run plugin (Task 30)
           dotnet publish apps/powertoys/Community.PowerToys.Run.Plugin.Furrowly -c Release -o stage/furrowly/PowerToysRunPlugin
@@ -160,7 +162,7 @@ jobs:
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
       # Sign only Furrowly-owned files (never third-party DLLs from dotnet publish).
-      # furrowly.exe was signed before bundling.
+      # furrowly.exe and furrowly-rerank.exe were signed before bundling.
       - name: Stage Furrowly-owned zip files for signing
         if: steps.mode.outputs.sign == 'true'
         shell: bash
@@ -226,17 +228,17 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libfuse2 patchelf
 
-      - name: Build furrowly and furrowly-krunner (sidecars)
+      - name: Build furrowly, furrowly-rerank and furrowly-krunner (sidecars)
         run: |
-          cargo build --release -p furrowly-cli -p furrowly-krunner
+          cargo build --release -p furrowly-cli -p furrowly-rerank -p furrowly-krunner
           # TAURI-DEPENDENT (Task 24 gate): apps/desktop does not exist yet.
           mkdir -p apps/desktop/src-tauri/binaries
-          for b in furrowly furrowly-krunner; do
+          for b in furrowly furrowly-rerank furrowly-krunner; do
             cp "target/release/$b" "apps/desktop/src-tauri/binaries/$b-x86_64-unknown-linux-gnu"
           done
 
       # TAURI-DEPENDENT (Task 24 gate): needs apps/desktop and tauri.conf.json bundle.linux.deb.files
-      # (KRunner runner plus its two files), which Task 35 would add but the file is absent.
+      # (furrowly-rerank, the KRunner runner plus its two files), which Task 35 would add but the file is absent.
       - name: Tauri build (appimage, deb)
         working-directory: apps/desktop
         run: |
@@ -253,13 +255,13 @@ jobs:
           cp "$b"/appimage/*.AppImage "$out/Furrowly-$V-linux-x86_64.AppImage"
           cp "$b"/deb/*.deb "$out/furrowly_${V}_amd64.deb"
           dpkg-deb -c "$out/furrowly_${V}_amd64.deb" > deb.lst
-          for p in ./usr/bin/furrowly ./usr/bin/furrowly-krunner ./usr/share/krunner/dbusplugins/furrowly.desktop; do
+          for p in ./usr/bin/furrowly ./usr/bin/furrowly-rerank ./usr/bin/furrowly-krunner ./usr/share/krunner/dbusplugins/furrowly.desktop; do
             grep -q " $p\$" deb.lst || { echo "deb is missing $p" >&2; exit 1; }
           done
           # tar.gz mirrors the filesystem under usr/ (consumed by the AUR PKGBUILD)
           t="furrowly-$V-linux-x86_64"
           s="stage/$t/usr"
-          install -Dm755 target/release/furrowly target/release/furrowly-krunner -t "$s/bin"
+          install -Dm755 target/release/furrowly target/release/furrowly-rerank target/release/furrowly-krunner -t "$s/bin"
           install -Dm755 "$(dirname "$b")/furrowly-desktop" -t "$s/bin"
           install -Dm644 packaging/linux/krunner/furrowly.desktop -t "$s/share/krunner/dbusplugins"
           install -Dm644 packaging/linux/krunner/dev.furrowly.KRunner.service -t "$s/share/dbus-1/services"

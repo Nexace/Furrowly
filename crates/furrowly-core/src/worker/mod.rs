@@ -10,6 +10,7 @@
 //! next job spawns a fresh one.
 
 mod limits;
+pub mod program;
 pub mod proto;
 
 use std::io::{self, BufWriter, Read, Write};
@@ -290,18 +291,7 @@ fn spawn(
     memory_mb: u32,
     env: &[(String, String)],
 ) -> Result<Worker, WorkerError> {
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .kill_on_drop(true);
-    limits::configure(&mut cmd, memory_mb);
-    cmd.envs(env.iter().map(|(k, v)| (k, v)));
-    let spawn_err = |e: io::Error| WorkerError::Spawn(e.to_string());
-    let mut child = cmd.spawn().map_err(spawn_err)?;
-    // On error `child` drops here and kill_on_drop kills it.
-    let guard = limits::attach(&child, memory_mb).map_err(spawn_err)?;
+    let (mut child, guard) = spawn_limited(program, args, memory_mb, env, Stdio::inherit())?;
     let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
         return Err(WorkerError::Spawn("worker pipes missing".into()));
     };
@@ -313,6 +303,31 @@ fn spawn(
         jobs: 0,
         in_flight: false,
     })
+}
+
+/// Spawn `program` with the worker limits applied: an environment of only `env`,
+/// lower priority, the memory limit, piped stdin/stdout, killed on drop. The guard
+/// must outlive the child (on Windows dropping it kills the child).
+fn spawn_limited(
+    program: &Path,
+    args: &[String],
+    memory_mb: u32,
+    env: &[(String, String)],
+    stderr: Stdio,
+) -> Result<(Child, limits::ChildGuard), WorkerError> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(stderr)
+        .kill_on_drop(true);
+    limits::configure(&mut cmd, memory_mb);
+    cmd.envs(env.iter().map(|(k, v)| (k, v)));
+    let spawn_err = |e: io::Error| WorkerError::Spawn(e.to_string());
+    let child = cmd.spawn().map_err(spawn_err)?;
+    // On error `child` drops here and kill_on_drop kills it.
+    let guard = limits::attach(&child, memory_mb).map_err(spawn_err)?;
+    Ok((child, guard))
 }
 
 /// Kill and reap a child; returns its exit status for error messages.
