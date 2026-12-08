@@ -3,6 +3,7 @@
 pub mod brave;
 pub mod marginalia;
 pub mod searxng;
+pub mod specialist;
 pub mod tavily;
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

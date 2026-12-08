@@ -95,6 +95,7 @@ pub async fn search(
         language: options.lang,
         country: options.country,
         category: options.category,
+        sources: Vec::new(),
     };
     // Validate here, so a bad flag is a usage error (exit 2) rather than an engine error.
     let filters = filters
