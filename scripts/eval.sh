@@ -4,8 +4,22 @@
 # query, then apply the reranker gate and write the report.
 #
 # Usage:
-#   scripts/eval.sh
+#   scripts/eval.sh                     # the offline eval below (same as 'offline')
+#   scripts/eval.sh offline             # the offline eval below
+#   scripts/eval.sh idle                # idle RSS of `furrowly mcp`, rerank off then on
+#   scripts/eval.sh research            # research budget on the first 10 live queries
+#   scripts/eval.sh install-size        # release binary and model dir bytes
+#   scripts/eval.sh links               # links table cost of `graph rebuild` on the live index
+#   scripts/eval.sh all-extra           # idle, research, install-size, links + summary table
 #   MODEL_DIR=/path/to/minilm-l6-int8 scripts/eval.sh   # override the installed model
+#
+# `research` and `links` write into target/eval/live-data (fetched pages, rebuilt links), so run
+# them AFTER `furrowly-eval live run` has produced the runs for judging, or on a copy.
+#
+# Only the offline mode builds and needs the model. The extra sections run an existing
+# target/release/furrowly, print Markdown, and exit non-zero when a check fails; `research`
+# needs network (DuckDuckGo) and the live index from `furrowly-eval live seed`, `links`
+# skips without that index.
 #
 # Writes target/eval/{nq-1k,nq-10k} (datasets), target/eval/index/<dataset>/<system>,
 # target/eval/results/<dataset>.<system>.json and target/eval/results-time/*.time.txt.
@@ -27,6 +41,305 @@ datasets=(nq-1k nq-10k)
 systems=(furrowly-bm25 tantivy-bm25 furrowly-rerank)
 results_dir=target/eval/results
 time_dir=target/eval/results-time
+
+# --- extra sections (Task 21, Step 1) ----------------------------------------------------
+# Separate modes: they never build and never run with the offline eval. Each prints its own
+# Markdown and sets `<name>_verdict` to PASS, FAIL, skip or MISS. `all-extra` runs the four
+# in order and prints one summary table.
+mode=${1:-offline}
+idle_verdict=skip
+research_verdict=skip
+install_verdict=skip
+links_verdict=skip
+
+case "$mode" in
+  offline) ;;
+  idle | research | install-size | links | all-extra)
+    work=$(mktemp -d)
+    trap 'rm -rf "$work"' EXIT
+    if [ ! -x "$bin" ]; then
+      echo "eval.sh $mode: no release binary at $bin; build it with 'cargo build --release -p furrowly-cli -p furrowly-rerank'." >&2
+      exit 2
+    fi
+    # The temp configs set data_dir themselves, so keep FURROWLY_DATA_DIR only for locating
+    # the installed model and drop it before any child starts.
+    installed_data=${FURROWLY_DATA_DIR:-}
+    if [ -z "$installed_data" ]; then
+      case "$(uname -s)" in
+        Darwin) installed_data="$HOME/Library/Application Support/dev.furrowly.furrowly" ;;
+        *) installed_data="${XDG_DATA_HOME:-$HOME/.local/share}/furrowly" ;;
+      esac
+    fi
+    unset FURROWLY_DATA_DIR
+    ;;
+  *)
+    echo "eval.sh: unknown mode '$mode'; use offline, idle, research, install-size, links or all-extra." >&2
+    exit 2
+    ;;
+esac
+
+# Bytes of a SQLite file plus its -wal sidecar, where recent pages live.
+sqlite_bytes() {
+  local total=0 part n
+  for part in "$1" "$1-wal"; do
+    [ -f "$part" ] || continue
+    n=$(wc -c <"$part" | tr -d ' ')
+    total=$((total + n))
+  done
+  printf '%s\n' "$total"
+}
+
+dir_bytes() {
+  python3 -c 'import os, sys; print(sum(os.path.getsize(os.path.join(r, f)) for r, _, fs in os.walk(sys.argv[1]) for f in fs))' "$1"
+}
+
+mb() {
+  awk -v b="$1" 'BEGIN { printf "%.1f", b / 1048576 }'
+}
+
+# (a) idle: RSS with rerank off, then with rerank on, one search, and the unload after
+# idle_unload_secs + 5 s. The worker must exit and the core must not grow by more than 5 MB.
+section_idle() {
+  idle_verdict=FAIL
+  local model_dir
+  model_dir="$installed_data/models/minilm-l6-int8"
+  if [ ! -d "$model_dir" ]; then
+    echo "eval.sh idle: no reranker model at $model_dir; install it with 'furrowly models install minilm-l6-int8 --yes', or set FURROWLY_DATA_DIR." >&2
+    idle_verdict=MISS
+    return 1
+  fi
+  if [ ! -x target/release/furrowly-rerank ]; then
+    echo "eval.sh idle: target/release/furrowly-rerank is missing; build it with 'cargo build --release -p furrowly-rerank'." >&2
+    idle_verdict=MISS
+    return 1
+  fi
+
+  local off_toml="$work/idle-off.toml" on_toml="$work/idle-on.toml"
+  cat >"$off_toml" <<EOT
+data_dir = "$work/idle-off-data"
+
+[rerank]
+enabled = false
+EOT
+  cat >"$on_toml" <<EOT
+data_dir = "$work/idle-on-data"
+
+[rerank]
+enabled = true
+idle_unload_secs = 5
+EOT
+  mkdir -p "$work/idle-on-data"
+  # The model is installed in the real data dir; the temp index only links to it.
+  ln -s "$installed_data/models" "$work/idle-on-data/models"
+  # `status` creates and migrates the schema; `seed` then writes three documents.
+  if ! "$bin" --config "$on_toml" status >/dev/null; then
+    echo "eval.sh idle: 'furrowly --config $on_toml status' failed; cannot create the temp index." >&2
+    idle_verdict=MISS
+    return 1
+  fi
+  python3 scripts/mcp_idle_probe.py seed --data-dir "$work/idle-on-data" || return 1
+  if python3 scripts/mcp_idle_probe.py idle \
+    --bin "$bin" \
+    --disabled-config "$off_toml" \
+    --enabled-config "$on_toml" \
+    --idle-secs 5 \
+    --work "$work"; then
+    idle_verdict=PASS
+    return 0
+  fi
+  sed -n '1,20p' "$work/idle-on.err" >&2 || true
+  return 1
+}
+
+# (b) research: default budget on the first 10 live queries; elapsed_ms <= 46000, est_tokens
+# <= 6000 and wall <= 46 s. Needs network and the live index from `furrowly-eval live seed`.
+section_research() {
+  research_verdict=FAIL
+  if [ ! -f eval/live-queries.txt ]; then
+    echo "eval.sh research: no eval/live-queries.txt" >&2
+    return 1
+  fi
+  local cfg="$work/live.toml"
+  cat >"$cfg" <<EOT
+# The index comes from \`furrowly-eval live seed\`; providers are DuckDuckGo unless a Tavily key
+# file exists (see below).
+data_dir = "$PWD/target/eval/live-data"
+EOT
+  local keyfile="${FURROWLY_EVAL_TAVILY_KEY_FILE:-$HOME/.config/furrowly-eval/tavily.key}"
+  if [ -s "$keyfile" ]; then
+    chmod 600 "$cfg"
+    # Tavily only, so a failed search never falls back to a blocked DuckDuckGo. The key goes
+    # into this temp config (mode 600, removed by the exit trap) and is never printed.
+    { printf '\n[[providers]]\ntype = "tavily"\napi_key = "'; tr -d '\r\n' <"$keyfile"; printf '"\n'; } >>"$cfg"
+  fi
+  head -n 10 eval/live-queries.txt >"$work/queries.txt"
+  printf '\n| Query | elapsed_ms | est_tokens | fetches | sources | comparisons | wall s | Result |\n'
+  printf '| --- | --- | --- | --- | --- | --- | --- | --- |\n'
+  local fails=0 n=0 query out err rc t0 t1 wall row
+  while IFS= read -r query; do
+    [ -n "$query" ] || continue
+    n=$((n + 1))
+    out="$work/research-$n.out"
+    err="$work/research-$n.err"
+    rc=0
+    t0=$(python3 -c 'import time; print(time.time())')
+    "$bin" --config "$cfg" research --json "$query" >"$out" 2>"$err" || rc=$?
+    t1=$(python3 -c 'import time; print(time.time())')
+    wall=$(awk -v a="$t0" -v b="$t1" 'BEGIN { printf "%.1f", b - a }')
+    if [ "$rc" -ne 0 ]; then
+      printf '| %s | - | - | - | - | - | %s | FAIL (exit %s) |\n' "$query" "$wall" "$rc"
+      sed -n '1,3p' "$err" >&2
+      fails=$((fails + 1))
+      continue
+    fi
+    # The tool prints the untrusted header, a blank line, then one line of compact JSON.
+    row=$(python3 - "$out" "$wall" "$query" <<'PY'
+import json, sys
+
+path, wall, query = sys.argv[1], float(sys.argv[2]), sys.argv[3]
+text = open(path, encoding="utf-8", errors="replace").read()
+body = text.split("\n\n", 1)[1] if "\n\n" in text else ""
+try:
+    data = json.loads(body)
+except ValueError as err:
+    print("| %s | - | - | - | - | - | %.1f | FAIL (bad JSON: %s) |" % (query, wall, err))
+    sys.exit(0)
+used = data.get("used") or {}
+elapsed = int(used.get("elapsed_ms", -1))
+tokens = int(used.get("est_tokens", -1))
+fetches = int(used.get("fetches", -1))
+sources = len(data.get("sources") or [])
+comparisons = len(data.get("comparisons") or [])
+ok = 0 <= elapsed <= 46000 and wall <= 46.0 and 0 <= tokens <= 6000
+print(
+    "| %s | %d | %d | %d | %d | %d | %.1f | %s |"
+    % (query, elapsed, tokens, fetches, sources, comparisons, wall, "PASS" if ok else "FAIL")
+)
+PY
+)
+    printf '%s\n' "$row"
+    case "$row" in *"| FAIL"*) fails=$((fails + 1)) ;; esac
+  done <"$work/queries.txt"
+  if [ "$n" -eq 0 ]; then
+    echo "eval.sh research: no queries in eval/live-queries.txt" >&2
+    return 1
+  fi
+  if [ "$fails" -eq 0 ]; then
+    research_verdict=PASS
+    return 0
+  fi
+  echo "eval.sh research: $fails of $n runs over budget (elapsed_ms <= 46000, est_tokens <= 6000, wall <= 46 s)" >&2
+  return 1
+}
+
+# (c) install-size: bytes of the two release binaries and of the installed model dir.
+section_install_size() {
+  install_verdict=PASS
+  local model_dir bytes
+  model_dir="$installed_data/models/minilm-l6-int8"
+  printf '\n| Artifact | Bytes | MB |\n| --- | --- | --- |\n'
+  if [ -f "$bin" ]; then
+    bytes=$(wc -c <"$bin" | tr -d ' ')
+    printf '| `furrowly` (target under 15,000,000) | %s | %s |\n' "$bytes" "$(mb "$bytes")"
+    if [ "$bytes" -ge 15000000 ]; then
+      install_verdict=FAIL
+    fi
+  else
+    printf '| `furrowly` | missing | - |\n'
+    install_verdict=MISS
+  fi
+  if [ -f target/release/furrowly-rerank ]; then
+    bytes=$(wc -c <target/release/furrowly-rerank | tr -d ' ')
+    printf '| `furrowly-rerank` | %s | %s |\n' "$bytes" "$(mb "$bytes")"
+  else
+    printf '| `furrowly-rerank` | missing | - |\n'
+    install_verdict=MISS
+  fi
+  if [ -d "$model_dir" ]; then
+    bytes=$(dir_bytes "$model_dir")
+    printf '| model `minilm-l6-int8` | %s | %s |\n' "$bytes" "$(mb "$bytes")"
+  else
+    printf '| model `minilm-l6-int8` | missing | - |\n'
+    install_verdict=MISS
+  fi
+  [ "$install_verdict" = PASS ]
+}
+
+# (d) links: database bytes before and after `graph rebuild` on the live index, the links
+# row count, and the delta as a share of the database.
+section_links() {
+  links_verdict=skip
+  local db=target/eval/live-data/furrowly.db
+  if [ ! -f "$db" ]; then
+    printf '\nlinks: no live index at %s; run `target/release/furrowly-eval live seed` first (skipped)\n' "$db"
+    return 0
+  fi
+  local cfg="$work/links.toml" before after delta rows share
+  cat >"$cfg" <<EOT
+data_dir = "$PWD/target/eval/live-data"
+EOT
+  before=$(sqlite_bytes "$db")
+  "$bin" --config "$cfg" graph rebuild >/dev/null || { links_verdict=FAIL; return 1; }
+  after=$(sqlite_bytes "$db")
+  rows=$(python3 -c 'import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); print(c.execute("SELECT count(*) FROM links").fetchone()[0]); c.close()' "$db") || { links_verdict=FAIL; return 1; }
+  delta=$((after - before))
+  share=$(awk -v d="$delta" -v a="$after" 'BEGIN { printf "%.2f", (a > 0) ? 100 * d / a : 0 }')
+  # Links are written at ingest, so a rebuild changes nothing; the cost is the size of the table
+  # and its index, from SQLite's dbstat (page bytes), when that module is compiled in.
+  local tbl
+  tbl=$(python3 -c '
+import sqlite3, sys
+c = sqlite3.connect("file:%s?mode=ro" % sys.argv[1], uri=True)
+try:
+    print(c.execute("SELECT coalesce(sum(pgsize), 0) FROM dbstat WHERE name IN (\x27links\x27, \x27links_dst\x27)").fetchone()[0])
+except sqlite3.Error:
+    print("n/a")
+' "$db")
+  printf '\n| links row | value |\n| --- | --- |\n'
+  printf '| sqlite bytes before `graph rebuild` | %s |\n' "$before"
+  printf '| sqlite bytes after `graph rebuild` | %s |\n' "$after"
+  printf '| delta (links are already written at ingest) | %s bytes |\n' "$delta"
+  printf '| links rows | %s |\n' "$rows"
+  if [ "$tbl" != "n/a" ] && [ "$rows" -gt 0 ]; then
+    printf '| links table + index bytes (dbstat) | %s |\n' "$tbl"
+    printf '| bytes per link | %s |\n' "$(awk -v t="$tbl" -v r="$rows" 'BEGIN { printf "%.1f", t / r }')"
+    printf '| share of the database | %s%% |\n' "$(awk -v t="$tbl" -v a="$after" 'BEGIN { printf "%.2f", (a > 0) ? 100 * t / a : 0 }')"
+  fi
+  links_verdict=PASS
+}
+
+case "$mode" in
+  offline) ;;  # fall through to the offline eval below
+  idle)
+    section_idle
+    exit $?
+    ;;
+  research)
+    section_research
+    exit $?
+    ;;
+  install-size)
+    section_install_size
+    exit $?
+    ;;
+  links)
+    section_links
+    exit $?
+    ;;
+  all-extra)
+    status=0
+    section_idle || status=1
+    section_research || status=1
+    section_install_size || status=1
+    section_links || status=1
+    printf '\n| Section | Result |\n| --- | --- |\n'
+    printf '| idle | %s |\n' "$idle_verdict"
+    printf '| research | %s |\n' "$research_verdict"
+    printf '| install-size | %s |\n' "$install_verdict"
+    printf '| links | %s |\n' "$links_verdict"
+    exit "$status"
+    ;;
+esac
 
 # --- 1. the reranker model ---------------------------------------------------------------
 # The eval binary passes this to `furrowly-rerank`. Default matches

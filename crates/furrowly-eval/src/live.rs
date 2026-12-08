@@ -6,11 +6,12 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use furrowly_core::config::{Config, ProviderConfig};
-use furrowly_core::engine::{Engine, IndexOutcome, Mode};
+use furrowly_core::engine::{Engine, EngineOptions, IndexOutcome, Mode};
+use furrowly_core::research::sanitize;
 use rand::SeedableRng;
 use rand::seq::SliceRandom;
 use rand_chacha::ChaCha8Rng;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use crate::metrics::{EvalError, Qrels, Runs, write_trec_run};
 
@@ -97,6 +98,12 @@ fn config(data_dir: &Path, system: LiveSystem) -> Result<Config, EvalError> {
     Ok(config)
 }
 
+/// Opens the engine with pages parsed in this process: `Engine::open` would spawn this binary
+/// with `__worker`, a subcommand only the `furrowly` CLI has. Dev-only tool, trusted queries.
+async fn open_engine(config: Config) -> Result<Engine, furrowly_core::engine::EngineError> {
+    Engine::open_with_options(config, EngineOptions::default()).await
+}
+
 /// Read one query per line; ids are `L01`, `L02`, … in file order.
 pub fn read_queries(path: &Path) -> Result<Vec<(String, String)>, EvalError> {
     let text = fs::read_to_string(path)?;
@@ -116,7 +123,7 @@ pub fn read_queries(path: &Path) -> Result<Vec<(String, String)>, EvalError> {
 /// A per-URL index failure is reported and counted, not fatal, so one dead page cannot stop
 /// the seed. Counts go to stderr; the return value is the number of indexed pages.
 pub async fn seed(queries: &[(String, String)], data_dir: &Path) -> Result<u32, EvalError> {
-    let engine = Engine::open(config(data_dir, LiveSystem::MetasearchBaseline)?)
+    let engine = open_engine(config(data_dir, LiveSystem::MetasearchBaseline)?)
         .await
         .map_err(engine_error)?;
     let mut indexed = 0;
@@ -148,7 +155,7 @@ pub async fn run(
     queries: &[(String, String)],
     data_dir: &Path,
 ) -> Result<Runs, EvalError> {
-    let engine = Engine::open(config(data_dir, system)?)
+    let engine = open_engine(config(data_dir, system)?)
         .await
         .map_err(engine_error)?;
     let mut runs = Runs::new();
@@ -158,8 +165,10 @@ pub async fn run(
             .await
             .map_err(engine_error)?;
         if system == LiveSystem::FurrowlyHybridRerank {
-            for notice in &response.notices {
-                eprintln!("{qid}: {notice}");
+            // A reranker notice means this query fell back to BM25 order, which would make
+            // this system silently equal to plain hybrid. Refuse to write such a run.
+            if let Some(notice) = response.notices.iter().find(|n| n.starts_with("Reranker")) {
+                return Err(EvalError::Rerank(format!("{qid}: {notice}")));
             }
         }
         let docs = response
@@ -225,6 +234,67 @@ fn title_of(conn: Option<&Connection>, url: &str) -> Option<String> {
             row.get(0)
         })
         .ok()
+}
+
+/// One pooled pair for an external judge. No system label or rank, so judging stays blind.
+#[derive(serde::Serialize)]
+struct PoolEntry<'a> {
+    qid: &'a str,
+    query: &'a str,
+    url: &'a str,
+    title: Option<String>,
+    excerpt: Option<String>,
+}
+
+/// Write the blind pool as `out` (JSON lines) and `out` with the `.tsv` extension (`qid<TAB>url`),
+/// both in the shuffled pooled order. Title and excerpt come from the read-only index at `db`;
+/// the excerpt is the first `excerpt_chars` characters of the sanitized page markdown.
+pub fn write_pool(
+    queries: &[(String, String)],
+    runs: &[Runs],
+    db: &Path,
+    depth: usize,
+    excerpt_chars: usize,
+    out: &Path,
+) -> Result<usize, EvalError> {
+    let conn =
+        Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(db_error)?;
+    let mut stmt = conn
+        .prepare("SELECT title, markdown FROM documents WHERE url = ?1")
+        .map_err(db_error)?;
+    let pooled = pool(runs, depth, JUDGE_SEED);
+    let (mut jsonl, mut tsv, mut count) = (String::new(), String::new(), 0);
+    for (qid, query) in queries {
+        for url in pooled.get(qid).into_iter().flatten() {
+            let doc = stmt
+                .query_row([url], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .optional()
+                .map_err(db_error)?;
+            let (title, excerpt) = match doc {
+                Some((title, markdown)) => (
+                    Some(sanitize(&title)),
+                    Some(sanitize(&markdown).chars().take(excerpt_chars).collect()),
+                ),
+                None => (None, None),
+            };
+            let entry = PoolEntry {
+                qid,
+                query,
+                url,
+                title,
+                excerpt,
+            };
+            jsonl.push_str(&serde_json::to_string(&entry).expect("pool entry serializes"));
+            jsonl.push('\n');
+            tsv.push_str(&format!("{qid}\t{url}\n"));
+            count += 1;
+        }
+    }
+    fs::write(out, jsonl)?;
+    fs::write(out.with_extension("tsv"), tsv)?;
+    Ok(count)
 }
 
 /// Blind judging: show each unjudged pair, append its grade at once, resume where left off.
@@ -536,6 +606,104 @@ mod tests {
             tavily_provider(Some(dir.path())),
             Err(EvalError::KeyFileUnreadable { .. })
         ));
+    }
+
+    fn pool_db(dir: &Path, docs: &[(&str, &str, &str)]) -> PathBuf {
+        let db = dir.join("furrowly.db");
+        drop(Store::open(&db).unwrap());
+        let conn = Connection::open(&db).unwrap();
+        for (url, title, markdown) in docs {
+            conn.execute(
+                "INSERT INTO documents (url, title, markdown, content_hash, source, fetched_at, last_accessed)
+                 VALUES (?1, ?2, ?3, 'h', 'test', 0, 0)",
+                [url, title, markdown],
+            )
+            .unwrap();
+        }
+        db
+    }
+
+    #[test]
+    fn pool_file_is_blind_cut_on_char_boundary_and_sanitized() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = pool_db(
+            dir.path(),
+            &[
+                ("https://e.com/1", "T\u{202E}itle\u{7}", "日本語テキスト"),
+                (
+                    "https://e.com/2",
+                    "Two",
+                    "a\u{7}b\u{200B}c\u{FEFF}d\ne\tf\u{85}",
+                ),
+            ],
+        );
+        let queries = vec![("L01".to_owned(), "rust docs".to_owned())];
+        let mut hybrid = Runs::new();
+        hybrid.insert(
+            "L01".to_owned(),
+            vec!["https://e.com/1".to_owned(), "https://e.com/2".to_owned()],
+        );
+        let mut baseline = Runs::new();
+        baseline.insert(
+            "L01".to_owned(),
+            vec!["https://e.com/3".to_owned(), "https://e.com/1".to_owned()],
+        );
+        let out = dir.path().join("pool.jsonl");
+        let n = write_pool(
+            &queries,
+            &[hybrid.clone(), baseline.clone()],
+            &db,
+            10,
+            2,
+            &out,
+        )
+        .unwrap();
+        assert_eq!(n, 3);
+        let text = fs::read_to_string(&out).unwrap();
+        for forbidden in ["metasearch", "hybrid", "rank", "system"] {
+            assert!(!text.contains(forbidden), "{forbidden} leaked");
+        }
+        let rows: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let by_url = |url: &str| rows.iter().find(|r| r["url"] == url).unwrap();
+        assert_eq!(by_url("https://e.com/1")["excerpt"], "日本");
+        assert_eq!(by_url("https://e.com/1")["title"], "Title");
+        assert_eq!(by_url("https://e.com/1")["query"], "rust docs");
+        assert!(by_url("https://e.com/3")["title"].is_null());
+        assert!(by_url("https://e.com/3")["excerpt"].is_null());
+        let out2 = dir.path().join("pool-long.jsonl");
+        write_pool(
+            &queries,
+            &[hybrid.clone(), baseline.clone()],
+            &db,
+            10,
+            1000,
+            &out2,
+        )
+        .unwrap();
+        let long = fs::read_to_string(&out2).unwrap();
+        assert!(long.contains(r#""excerpt":"abcd\ne\tf""#));
+        // the tsv lists the same pairs in the same order
+        let tsv = fs::read_to_string(out.with_extension("tsv")).unwrap();
+        let expected: String = rows
+            .iter()
+            .map(|r| {
+                format!(
+                    "{}\t{}\n",
+                    r["qid"].as_str().unwrap(),
+                    r["url"].as_str().unwrap()
+                )
+            })
+            .collect();
+        assert_eq!(tsv, expected);
+        // depth limits each run's contribution
+        let shallow = dir.path().join("shallow.jsonl");
+        assert_eq!(
+            write_pool(&queries, &[hybrid, baseline], &db, 1, 5, &shallow).unwrap(),
+            2
+        );
     }
 
     #[tokio::test]

@@ -13,6 +13,7 @@ use furrowly_eval::dataset::{
 };
 use furrowly_eval::gate::{GATE_DATASETS, GateInputs, GateVerdict, gate};
 use furrowly_eval::live::{self, LiveSystem, read_queries};
+use furrowly_eval::livescore;
 use furrowly_eval::metrics::{
     Bootstrap, Qrels, mrr_at, ndcg_at, paired_bootstrap, per_query, recall_at,
 };
@@ -55,6 +56,34 @@ enum Cmd {
         runs: Vec<PathBuf>,
         #[arg(long)]
         out: PathBuf,
+    },
+    /// Write the blind judging pool (JSON lines plus a `.tsv` of pairs) for external judges.
+    Pool {
+        #[arg(long)]
+        queries: PathBuf,
+        #[arg(long, required = true, num_args = 1..)]
+        runs: Vec<PathBuf>,
+        /// Seeded index; opened read-only for titles and excerpts.
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 10)]
+        depth: usize,
+        #[arg(long, default_value_t = 1500)]
+        excerpt_chars: usize,
+    },
+    /// Score the live runs per judge, with judge agreement and a consensus judge.
+    LiveScore {
+        #[arg(long)]
+        queries: PathBuf,
+        #[arg(long, required = true, num_args = 1..)]
+        runs: Vec<PathBuf>,
+        /// `NAME=FILE` of a `qid<TAB>url<TAB>grade` file; repeat per judge.
+        #[arg(long, required = true, num_args = 1.., value_parser = parse_judgments)]
+        judgments: Vec<(String, PathBuf)>,
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// Build one system's index over a dataset.
     Ingest {
@@ -231,6 +260,52 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             let input = io::stdin();
             let judged = live::judge(&queries, &runs, &out, input.lock(), io::stdout())?;
             println!("judged {judged} pairs");
+        }
+        Cmd::Pool {
+            queries,
+            runs,
+            data_dir,
+            out,
+            depth,
+            excerpt_chars,
+        } => {
+            let queries = read_queries(&queries)?;
+            let runs = runs
+                .iter()
+                .map(|path| read_trec_run(path))
+                .collect::<Result<Vec<_>, _>>()?;
+            let db = data_dir.join("furrowly.db");
+            let pairs = live::write_pool(&queries, &runs, &db, depth, excerpt_chars, &out)?;
+            println!("wrote {pairs} pairs to {}", out.display());
+        }
+        Cmd::LiveScore {
+            queries,
+            runs,
+            judgments,
+            out,
+        } => {
+            let queries = read_queries(&queries)?;
+            let runs = runs
+                .iter()
+                .map(|path| {
+                    let system = path.file_stem().unwrap_or_default().to_string_lossy();
+                    Ok((system.into_owned(), read_trec_run(path)?))
+                })
+                .collect::<Result<Vec<_>, EvalError>>()?;
+            let mut names: Vec<&String> = judgments.iter().map(|(name, _)| name).collect();
+            names.sort();
+            if names.windows(2).any(|w| w[0] == w[1]) {
+                return Err(EvalError::Parse("duplicate judge name".to_owned()).into());
+            }
+            let judges = judgments
+                .iter()
+                .map(|(name, path)| Ok((name.clone(), livescore::read_grades(path)?)))
+                .collect::<Result<Vec<_>, EvalError>>()?;
+            let report = livescore::render(&queries, &runs, &judges);
+            print!("{report}");
+            if let Some(out) = out {
+                fs::write(out, report)?;
+            }
         }
         Cmd::Ingest {
             dataset,
@@ -501,6 +576,15 @@ fn parse_size(value: &str) -> Result<usize, String> {
     match value.parse::<usize>() {
         Ok(size @ (1000 | 10000)) => Ok(size),
         _ => Err("size must be 1000 or 10000".to_string()),
+    }
+}
+
+fn parse_judgments(value: &str) -> Result<(String, PathBuf), String> {
+    match value.split_once('=') {
+        Some((name, path)) if !name.is_empty() && !path.is_empty() => {
+            Ok((name.to_owned(), PathBuf::from(path)))
+        }
+        _ => Err("expected NAME=FILE".to_owned()),
     }
 }
 
