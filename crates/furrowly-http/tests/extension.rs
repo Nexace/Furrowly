@@ -39,7 +39,7 @@ async fn state_with(port: u16, browsing: bool, allow_private: bool) -> (ApiState
         allow_private,
         ..FetchLimits::default()
     };
-    let engine = Engine::open_with(config, limits, None).await.unwrap();
+    let engine = Engine::open_with(config, limits).await.unwrap();
     let state = ApiState {
         engine: Arc::new(engine),
         token: Arc::new(RwLock::new(TOK.to_string())),

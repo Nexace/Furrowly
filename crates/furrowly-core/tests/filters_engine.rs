@@ -1,5 +1,5 @@
 //! Filtered engine search: domains, dates, language, category and unapplied-filter notices.
-//! Wiremock DuckDuckGo and SearXNG providers, wiremock sites, a temp data dir.
+//! Wiremock SearXNG providers, wiremock sites, a temp data dir.
 
 use std::time::Duration;
 
@@ -9,12 +9,10 @@ use furrowly_core::crawler::RunMode;
 use furrowly_core::engine::{Engine, EngineError, Mode, SearchResponse};
 use furrowly_core::fetch::FetchLimits;
 use furrowly_core::filters::{Category, FilterError, SearchFilters};
-use furrowly_core::urlnorm::Url;
+use furrowly_testkit::{RUST_RESULTS, mount_searxng};
 use tempfile::TempDir;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
-
-const DDG_RESULTS: &str = include_str!("fixtures/ddg/results.html");
 
 struct Env {
     engine: Engine,
@@ -22,21 +20,23 @@ struct Env {
 }
 
 impl Env {
-    async fn new(ddg_base: &str, tweak: impl FnOnce(&mut Config)) -> Env {
+    /// `live_base` is the SearXNG provider's base URL.
+    async fn new(live_base: &str, tweak: impl FnOnce(&mut Config)) -> Env {
         let dir = TempDir::new().unwrap();
         let mut config = Config {
             data_dir: dir.path().to_path_buf(),
-            ddg_min_interval_secs: 0,
+            providers: vec![ProviderConfig::Searxng {
+                base_url: live_base.to_owned(),
+            }],
             ..Config::default()
         };
         tweak(&mut config);
-        let base = Url::parse(&format!("{ddg_base}/html/")).unwrap();
         let limits = FetchLimits {
             allow_private: true,
             timeout: Duration::from_secs(5),
             ..FetchLimits::default()
         };
-        let engine = Engine::open_with(config, limits, Some(base)).await.unwrap();
+        let engine = Engine::open_with(config, limits).await.unwrap();
         Env { engine, dir }
     }
 
@@ -45,16 +45,10 @@ impl Env {
     }
 }
 
-async fn ddg() -> MockServer {
+/// A SearXNG mock answering every search with the same ten "rust" results.
+async fn live() -> MockServer {
     let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/html/"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_raw(DDG_RESULTS.as_bytes().to_vec(), "text/html; charset=utf-8"),
-        )
-        .mount(&server)
-        .await;
+    mount_searxng(&server, RUST_RESULTS).await;
     server
 }
 
@@ -119,8 +113,8 @@ fn hosts(response: &SearchResponse) -> Vec<String> {
 #[tokio::test]
 async fn default_filters_match_phase1_search() {
     let site = site(&[("/page", page("", "Rust ownership guide"))]).await;
-    let ddg = ddg().await;
-    let env = Env::new(&ddg.uri(), |_| {}).await;
+    let live = live().await;
+    let env = Env::new(&live.uri(), |_| {}).await;
     env.engine
         .index_url(&format!("{}/page", site.uri()))
         .await
@@ -153,8 +147,8 @@ async fn default_filters_match_phase1_search() {
 #[tokio::test]
 async fn include_domain_filters_live_and_local() {
     let site = site(&[("/page", page("", "Rust ownership guide"))]).await;
-    let ddg = ddg().await;
-    let env = Env::new(&ddg.uri(), |_| {}).await;
+    let live = live().await;
+    let env = Env::new(&live.uri(), |_| {}).await;
     env.engine
         .index_url(&format!("{}/page", site.uri()))
         .await
@@ -208,10 +202,11 @@ async fn include_domain_filters_live_and_local() {
 
 #[tokio::test]
 async fn unapplied_filter_produces_notice() {
-    let ddg = ddg().await;
-    let env = Env::new(&ddg.uri(), |_| {}).await;
+    let live = live().await;
+    let env = Env::new(&live.uri(), |_| {}).await;
+    // SearXNG takes a country only alongside a language.
     let filters = SearchFilters {
-        language: Some("de".into()),
+        country: Some("DE".into()),
         ..SearchFilters::default()
     };
     let found = env
@@ -222,7 +217,7 @@ async fn unapplied_filter_produces_notice() {
     assert!(!found.results.is_empty());
     assert_eq!(
         found.notices,
-        ["duckduckgo: language filter not supported; results may include other languages"]
+        ["searxng: country filter not supported; results may not match it"]
     );
 }
 
@@ -234,8 +229,8 @@ async fn local_mode_date_filter_needs_published() {
     );
     let undated = page("", "Undated ownership note");
     let site = site(&[("/dated", dated), ("/undated", undated)]).await;
-    let ddg = ddg().await;
-    let env = Env::new(&ddg.uri(), |_| {}).await;
+    let live = live().await;
+    let env = Env::new(&live.uri(), |_| {}).await;
     for at in ["dated", "undated"] {
         env.engine
             .index_url(&format!("{}/{at}", site.uri()))
@@ -297,8 +292,8 @@ async fn papers_category_boosts_arxiv() {
 
 #[tokio::test]
 async fn invalid_filter_is_error() {
-    let ddg = ddg().await;
-    let env = Env::new(&ddg.uri(), |_| {}).await;
+    let live = live().await;
+    let env = Env::new(&live.uri(), |_| {}).await;
     let filters = SearchFilters {
         recency_days: Some(7),
         date_from: NaiveDate::from_ymd_opt(2023, 1, 1),
@@ -323,8 +318,8 @@ sentence for good measure.</p></article></body></html>"#;
 #[tokio::test]
 async fn index_paths_store_lang_and_published_at() {
     let site = site(&[("/page", META_PAGE.to_owned())]).await;
-    let ddg = ddg().await;
-    let env = Env::new(&ddg.uri(), |_| {}).await;
+    let live = live().await;
+    let env = Env::new(&live.uri(), |_| {}).await;
     env.engine
         .index_url(&format!("{}/page", site.uri()))
         .await

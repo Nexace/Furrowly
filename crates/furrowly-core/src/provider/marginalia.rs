@@ -220,8 +220,6 @@ mod tests {
                     base_url: Some(server.uri()),
                 },
                 reqwest::Client::new(),
-                Duration::ZERO,
-                None,
             );
             assert_eq!(provider.name(), "marginalia");
             assert_eq!(provider.search("rust", 5).await.unwrap().len(), 2);

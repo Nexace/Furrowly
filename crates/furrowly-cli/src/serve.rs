@@ -605,7 +605,7 @@ mod tests {
             allow_private: true,
             ..FetchLimits::default()
         };
-        Arc::new(Engine::open_with(config, limits, None).await.unwrap())
+        Arc::new(Engine::open_with(config, limits).await.unwrap())
     }
 
     fn loop_state(engine: Arc<Engine>, interval: Duration) -> (CrawlLoop, Arc<Activity>) {

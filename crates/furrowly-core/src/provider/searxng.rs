@@ -86,7 +86,6 @@ impl Searxng {
 
 /// Builds SearXNG's `q` and extra params, plus the filters it cannot apply.
 // SearXNG takes `language` as a language-region tag, so country rides along with it.
-// The tuple shape matches `ddg_params`.
 #[allow(clippy::type_complexity)]
 fn searxng_params(
     query: &str,

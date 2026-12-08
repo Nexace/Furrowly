@@ -23,6 +23,13 @@ pub enum EvalError {
     Engine(String),
     #[error("rerank: {0}")]
     Rerank(String),
+    #[error(
+        "no search provider: put a Tavily API key in ~/.config/furrowly-eval/tavily.key \
+         (or set FURROWLY_EVAL_TAVILY_KEY_FILE to another key file)"
+    )]
+    NoProvider,
+    #[error("cannot read the Tavily key file {path}: {reason}")]
+    KeyFileUnreadable { path: String, reason: String },
 }
 
 /// Read a TREC qrels file (`qid iter docid rel`). The iterator column is ignored.

@@ -308,7 +308,6 @@ impl SettingsDto {
             .providers
             .iter()
             .map(|p| match p {
-                ProviderConfig::DuckDuckGo => ProviderDto::DuckDuckGo,
                 ProviderConfig::Searxng { base_url } => ProviderDto::Searxng {
                     base_url: furrowly_core::settings::redact_url(base_url),
                 },
@@ -756,7 +755,6 @@ mod tests {
                 ProviderConfig::Tavily {
                     api_key: String::new(),
                 },
-                ProviderConfig::DuckDuckGo,
             ],
             ..Config::default()
         };
@@ -768,7 +766,6 @@ mod tests {
             vec![
                 ProviderDto::Brave { key_set: true },
                 ProviderDto::Tavily { key_set: false },
-                ProviderDto::DuckDuckGo
             ]
         );
         assert_eq!(dto.http_port, config.api.port);

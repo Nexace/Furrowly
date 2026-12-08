@@ -10,7 +10,6 @@ export interface Origin {
 }
 
 const PROVIDERS: Record<string, string> = {
-  duckduckgo: "DuckDuckGo",
   searxng: "SearXNG",
   brave: "Brave",
   tavily: "Tavily",

@@ -3,9 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use furrowly_core::config::Config;
+use furrowly_core::config::{Config, ProviderConfig};
 use furrowly_core::engine::{Engine, IndexOutcome, Mode};
 use rand::SeedableRng;
 use rand::seq::SliceRandom;
@@ -47,13 +47,54 @@ fn engine_error(error: furrowly_core::engine::EngineError) -> EvalError {
     EvalError::Engine(error.public_message())
 }
 
-fn config(data_dir: &Path, system: LiveSystem) -> Config {
+/// Overrides the Tavily key file's default path, `~/.config/furrowly-eval/tavily.key`.
+const TAVILY_KEY_FILE_ENV: &str = "FURROWLY_EVAL_TAVILY_KEY_FILE";
+
+fn tavily_key_file() -> Option<PathBuf> {
+    std::env::var_os(TAVILY_KEY_FILE_ENV)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(|home| PathBuf::from(home).join(".config/furrowly-eval/tavily.key"))
+        })
+}
+
+/// Furrowly configures no provider by default, so the live track brings its own: Tavily, keyed
+/// from `key_file`. A missing or empty file means no provider; a file that exists but cannot be
+/// read is its own error. The key is never printed.
+fn tavily_provider(key_file: Option<&Path>) -> Result<ProviderConfig, EvalError> {
+    let Some(path) = key_file else {
+        return Err(EvalError::NoProvider);
+    };
+    let key = match fs::read_to_string(path) {
+        Ok(key) => key.trim().to_owned(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(EvalError::NoProvider);
+        }
+        Err(error) => {
+            return Err(EvalError::KeyFileUnreadable {
+                path: path.display().to_string(),
+                reason: error.kind().to_string(),
+            });
+        }
+    };
+    if key.is_empty() {
+        return Err(EvalError::NoProvider);
+    }
+    Ok(ProviderConfig::Tavily { api_key: key })
+}
+
+/// Fails fast without a provider, rather than seeding or scoring zero live results.
+fn config(data_dir: &Path, system: LiveSystem) -> Result<Config, EvalError> {
     let mut config = Config {
         data_dir: data_dir.to_path_buf(),
+        providers: vec![tavily_provider(tavily_key_file().as_deref())?],
         ..Config::default()
     };
     config.rerank.enabled = system == LiveSystem::FurrowlyHybridRerank;
-    config
+    Ok(config)
 }
 
 /// Read one query per line; ids are `L01`, `L02`, … in file order.
@@ -75,7 +116,7 @@ pub fn read_queries(path: &Path) -> Result<Vec<(String, String)>, EvalError> {
 /// A per-URL index failure is reported and counted, not fatal, so one dead page cannot stop
 /// the seed. Counts go to stderr; the return value is the number of indexed pages.
 pub async fn seed(queries: &[(String, String)], data_dir: &Path) -> Result<u32, EvalError> {
-    let engine = Engine::open(config(data_dir, LiveSystem::MetasearchBaseline))
+    let engine = Engine::open(config(data_dir, LiveSystem::MetasearchBaseline)?)
         .await
         .map_err(engine_error)?;
     let mut indexed = 0;
@@ -107,7 +148,7 @@ pub async fn run(
     queries: &[(String, String)],
     data_dir: &Path,
 ) -> Result<Runs, EvalError> {
-    let engine = Engine::open(config(data_dir, system))
+    let engine = Engine::open(config(data_dir, system)?)
         .await
         .map_err(engine_error)?;
     let mut runs = Runs::new();
@@ -464,11 +505,44 @@ mod tests {
         assert_eq!(qrels["F002"]["https://example.com/a"], 0);
     }
 
+    #[test]
+    fn live_track_needs_a_tavily_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("tavily.key");
+        assert!(matches!(tavily_provider(None), Err(EvalError::NoProvider)));
+        assert!(matches!(
+            tavily_provider(Some(&key)),
+            Err(EvalError::NoProvider)
+        ));
+        fs::write(&key, " \n").unwrap();
+        assert!(matches!(
+            tavily_provider(Some(&key)),
+            Err(EvalError::NoProvider)
+        ));
+        fs::write(&key, "tvly-test\n").unwrap();
+        assert_eq!(
+            tavily_provider(Some(&key)).unwrap(),
+            ProviderConfig::Tavily {
+                api_key: "tvly-test".into()
+            }
+        );
+        assert!(
+            EvalError::NoProvider
+                .to_string()
+                .contains("FURROWLY_EVAL_TAVILY_KEY_FILE")
+        );
+        // A directory exists but cannot be read as a key file.
+        assert!(matches!(
+            tavily_provider(Some(dir.path())),
+            Err(EvalError::KeyFileUnreadable { .. })
+        ));
+    }
+
     #[tokio::test]
     #[ignore]
     async fn live_smoke() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = Engine::open(config(dir.path(), LiveSystem::MetasearchBaseline))
+        let engine = Engine::open(config(dir.path(), LiveSystem::MetasearchBaseline).unwrap())
             .await
             .unwrap();
         let response = engine

@@ -79,8 +79,9 @@ struct SettingsView: View {
     private var searchTab: some View {
         Form {
             Section("Search engines") {
-                Toggle("DuckDuckGo", isOn: $model.ddgEnabled)
-                    .onChange(of: model.ddgEnabled) { _, _ in save() }
+                Text("None is on by default. Without one, Web and Hybrid searches show local results.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 TextField("SearXNG URL", text: $model.searxngURL)
                     .focused($focus, equals: .searxng)
                     .onSubmit { save() }

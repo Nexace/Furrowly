@@ -45,7 +45,6 @@ public static class Labels
     /// <summary>The provider id as shown to the user; an id this build does not know is shown as it is.</summary>
     public static string ProviderName(string id) => id switch
     {
-        "duckduckgo" => "DuckDuckGo",
         "searxng" => "SearXNG",
         "brave" => "Brave",
         "tavily" => "Tavily",

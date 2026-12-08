@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use furrowly_core::budget::utc_day;
-use furrowly_core::config::Config;
+use furrowly_core::config::{Config, ProviderConfig};
 use furrowly_core::crawler::{CrawlReport, RunMode};
 use furrowly_core::engine::{Engine, EngineOptions, Mode, OFFLINE_NOTICE};
 use furrowly_core::fetch::FetchLimits;
@@ -53,7 +53,9 @@ impl Env {
         let dir = TempDir::new().unwrap();
         let mut config = Config {
             data_dir: dir.path().to_path_buf(),
-            ddg_min_interval_secs: 0,
+            providers: vec![ProviderConfig::Searxng {
+                base_url: provider_base.to_owned(),
+            }],
             ..Config::default()
         };
         config.crawl.per_host_delay_ms = 10;
@@ -67,9 +69,6 @@ impl Env {
                     timeout: Duration::from_secs(5),
                     ..FetchLimits::default()
                 },
-                provider_base_override: Some(
-                    Url::parse(&format!("{provider_base}/html/")).unwrap(),
-                ),
                 isolation: Isolation::InProcess,
                 clock: clock.clone(),
                 ..EngineOptions::default()

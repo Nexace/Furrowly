@@ -1,11 +1,11 @@
 //! `Engine::research`: budgets, dedupe, origin caps, cache use, sanitizing and the envelope.
-//! Wiremock DuckDuckGo plus one wiremock page server per origin; no real network.
+//! A wiremock SearXNG provider plus one wiremock page server per origin; no real network.
 
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-use furrowly_core::config::Config;
+use furrowly_core::config::{Config, ProviderConfig};
 use furrowly_core::engine::{Engine, EngineError, EngineOptions};
 use furrowly_core::fetch::FetchLimits;
 use furrowly_core::local::est_tokens;
@@ -14,8 +14,8 @@ use furrowly_core::research::{
     untrusted_header,
 };
 use furrowly_core::schedule::ManualClock;
-use furrowly_core::urlnorm::Url;
 use furrowly_core::worker::Isolation;
+use furrowly_testkit::{mount_searxng, numbered_hits, searxng_response};
 use tempfile::TempDir;
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -30,11 +30,13 @@ struct Env {
 }
 
 impl Env {
-    async fn new(ddg: &MockServer) -> Env {
+    async fn new(live: &MockServer) -> Env {
         let dir = TempDir::new().unwrap();
         let config = Config {
             data_dir: dir.path().to_path_buf(),
-            ddg_min_interval_secs: 0,
+            providers: vec![ProviderConfig::Searxng {
+                base_url: live.uri(),
+            }],
             ..Config::default()
         };
         let clock = Arc::new(ManualClock::new(NOW));
@@ -46,7 +48,6 @@ impl Env {
                     timeout: Duration::from_secs(30),
                     ..FetchLimits::default()
                 },
-                provider_base_override: Some(Url::parse(&format!("{}/html/", ddg.uri())).unwrap()),
                 isolation: Isolation::InProcess,
                 clock: clock.clone(),
                 ..EngineOptions::default()
@@ -104,28 +105,10 @@ async fn site(pages: &[(&str, String)]) -> MockServer {
     server
 }
 
-fn ddg_html(urls: &[String]) -> String {
-    let results: String = urls
-        .iter()
-        .enumerate()
-        .map(|(i, url)| {
-            format!(
-                "<div class=\"result\"><a class=\"result__a\" href=\"{url}\">Result {i}</a>\
-                 <a class=\"result__snippet\">Snippet {i}</a></div>"
-            )
-        })
-        .collect();
-    format!("<html><body>{results}</body></html>")
-}
-
-/// DuckDuckGo answering every query with `urls`.
-async fn ddg(urls: &[String]) -> MockServer {
+/// SearXNG answering every query with `urls`.
+async fn live(urls: &[String]) -> MockServer {
     let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/html/"))
-        .respond_with(html(ddg_html(urls)))
-        .mount(&server)
-        .await;
+    mount_searxng(&server, &numbered_hits(urls)).await;
     server
 }
 
@@ -164,8 +147,8 @@ async fn stops_at_max_fetches() {
         .iter()
         .map(|s| format!("{}/page", s.uri()))
         .collect();
-    let ddg = ddg(&urls).await;
-    let env = Env::new(&ddg).await;
+    let live = live(&urls).await;
+    let env = Env::new(&live).await;
 
     let bundle = env.research("otter", &[], budget(3, 6000, 45)).await;
 
@@ -200,8 +183,8 @@ async fn stops_at_deadline() {
         .iter()
         .map(|s| format!("{}/page", s.uri()))
         .collect();
-    let ddg = ddg(&urls).await;
-    let env = Env::new(&ddg).await;
+    let live = live(&urls).await;
+    let env = Env::new(&live).await;
 
     let started = Instant::now();
     let bundle = env.research("slow", &[], budget(8, 6000, 1)).await;
@@ -237,12 +220,12 @@ async fn bundle_never_exceeds_max_tokens() {
         .iter()
         .flat_map(|s| [format!("{}/a", s.uri()), format!("{}/b", s.uri())])
         .collect();
-    let ddg = ddg(&urls).await;
-    let env = Env::new(&ddg).await;
+    let live = live(&urls).await;
+    let env = Env::new(&live).await;
 
     let query = "lynx ".repeat(100);
     let sub = "habitat ".repeat(40);
-    // DuckDuckGo is paced at 2 s per query, so keep to two; the maximal-query floor is a unit test.
+    // Two queries keep this fast; the maximal-query floor is a unit test.
     let subs = [sub.as_str()];
     for b in [500, 1000, 3000, 16000] {
         let bundle = env.research(&query, &subs, budget(25, b, 45)).await;
@@ -260,19 +243,19 @@ async fn bundle_never_exceeds_max_tokens() {
 #[tokio::test]
 async fn dedupes_same_canonical_url_across_queries() {
     let server = site(&[("/a", topic("heron"))]).await;
-    let ddg = MockServer::start().await;
+    let live = MockServer::start().await;
     for (q, url) in [
         ("heron", format!("{}/a?utm_source=x", server.uri())),
         ("wading bird", format!("{}/a", server.uri())),
     ] {
         Mock::given(method("GET"))
-            .and(path("/html/"))
+            .and(path("/search"))
             .and(query_param("q", q))
-            .respond_with(html(ddg_html(&[url])))
-            .mount(&ddg)
+            .respond_with(searxng_response(&numbered_hits(&[url])))
+            .mount(&live)
             .await;
     }
-    let env = Env::new(&ddg).await;
+    let env = Env::new(&live).await;
 
     let bundle = env
         .research("heron", &["wading bird"], ResearchBudget::default())
@@ -300,8 +283,8 @@ async fn caps_two_sources_per_origin() {
         format!("{}/c", server.uri()),
         format!("{}/page", other.uri()),
     ];
-    let ddg = ddg(&urls).await;
-    let env = Env::new(&ddg).await;
+    let live = live(&urls).await;
+    let env = Env::new(&live).await;
 
     let bundle = env.research("bison", &[], ResearchBudget::default()).await;
     assert_eq!(bundle.sources.len(), 3);
@@ -325,8 +308,8 @@ async fn uses_cached_local_pages_without_fetching() {
         format!("{}/page", cached.uri()),
         format!("{}/page", fresh.uri()),
     ];
-    let ddg = ddg(&urls).await;
-    let env = Env::new(&ddg).await;
+    let live = live(&urls).await;
+    let env = Env::new(&live).await;
     env.clock.set(NOW - DAY);
     env.engine.index_url(&urls[0]).await.unwrap();
     env.clock.set(NOW);
@@ -354,8 +337,8 @@ async fn failed_fetch_counts_and_is_reported() {
         .respond_with(ResponseTemplate::new(500))
         .mount(&server)
         .await;
-    let ddg = ddg(&[format!("{}/page", server.uri())]).await;
-    let env = Env::new(&ddg).await;
+    let live = live(&[format!("{}/page", server.uri())]).await;
+    let env = Env::new(&live).await;
 
     let bundle = env.research("kiwi", &[], ResearchBudget::default()).await;
     assert_eq!(bundle.used.fetches, 1);
@@ -369,13 +352,13 @@ async fn failed_fetch_counts_and_is_reported() {
 #[tokio::test]
 async fn search_blocked_uses_local_only() {
     let server = site(&[("/page", topic("zebracorn"))]).await;
-    let ddg = MockServer::start().await;
+    let live = MockServer::start().await;
     Mock::given(method("GET"))
-        .and(path("/html/"))
+        .and(path("/search"))
         .respond_with(ResponseTemplate::new(403))
-        .mount(&ddg)
+        .mount(&live)
         .await;
-    let env = Env::new(&ddg).await;
+    let env = Env::new(&live).await;
     let url = format!("{}/page", server.uri());
     env.clock.set(NOW - DAY);
     env.engine.index_url(&url).await.unwrap();
@@ -385,7 +368,7 @@ async fn search_blocked_uses_local_only() {
         .research("zebracorn", &[], ResearchBudget::default())
         .await;
     assert!(
-        bundle.notices.iter().any(|n| n.contains("DuckDuckGo")),
+        bundle.notices.iter().any(|n| n.contains("SearXNG")),
         "{:?}",
         bundle.notices
     );
@@ -401,8 +384,8 @@ async fn strips_bidi_and_control_chars() {
         "The quokka is a marsupial; abc\u{202E}def gh\u{200B}ij bell\u{7}ring are markers.",
     );
     let server = site(&[("/page", body)]).await;
-    let ddg = ddg(&[format!("{}/page", server.uri())]).await;
-    let env = Env::new(&ddg).await;
+    let live = live(&[format!("{}/page", server.uri())]).await;
+    let env = Env::new(&live).await;
 
     let bundle = env.research("quokka", &[], ResearchBudget::default()).await;
     let text = bundle.to_agent_text();
@@ -425,8 +408,8 @@ async fn envelope_resists_injection() {
         article("Puffin facts", &format!("Puffin notes. {payload}")),
     )])
     .await;
-    let ddg = ddg(&[format!("{}/page", server.uri())]).await;
-    let env = Env::new(&ddg).await;
+    let live = live(&[format!("{}/page", server.uri())]).await;
+    let env = Env::new(&live).await;
 
     let bundle = env.research("puffin", &[], ResearchBudget::default()).await;
     let text = bundle.to_agent_text();
@@ -458,8 +441,8 @@ async fn envelope_resists_injection() {
 
 #[tokio::test]
 async fn budget_values_are_clamped() {
-    let ddg = ddg(&[]).await;
-    let env = Env::new(&ddg).await;
+    let live = live(&[]).await;
+    let env = Env::new(&live).await;
     let bundle = env.research("anything", &[], budget(1000, 1, 1000)).await;
     assert_eq!(bundle.budget, budget(25, 500, 120));
     assert_eq!(budget(0, 0, 0).clamped(), budget(1, 500, 5));
@@ -481,8 +464,8 @@ async fn cites_detects_links_between_sources() {
     )])
     .await;
     let a_url = format!("{}/page", a.uri());
-    let ddg = ddg(&[a_url.clone(), b_url.clone()]).await;
-    let env = Env::new(&ddg).await;
+    let live = live(&[a_url.clone(), b_url.clone()]).await;
+    let env = Env::new(&live).await;
 
     let bundle = env.research("marmot", &[], ResearchBudget::default()).await;
     let id = |u: &str| {
@@ -499,8 +482,8 @@ async fn cites_detects_links_between_sources() {
 
 #[tokio::test]
 async fn empty_query_is_invalid_input() {
-    let ddg = ddg(&[]).await;
-    let env = Env::new(&ddg).await;
+    let live = live(&[]).await;
+    let env = Env::new(&live).await;
     let err = env
         .engine
         .research(ResearchRequest {
@@ -535,7 +518,7 @@ async fn first_passage_source(mode: &str) -> (String, Vec<String>) {
     .await;
     let winner = site(&[("/b", article("Notes", "the winner uses async once"))]).await;
     let urls = [format!("{}/a", strong.uri()), format!("{}/b", winner.uri())];
-    let ddg = ddg(&urls).await;
+    let live = live(&urls).await;
     let dir = TempDir::new().unwrap();
     let model = dir.path().join("models").join("minilm-l6-int8");
     std::fs::create_dir_all(&model).unwrap();
@@ -547,7 +530,9 @@ async fn first_passage_source(mode: &str) -> (String, Vec<String>) {
     .unwrap();
     let mut config = Config {
         data_dir: dir.path().to_path_buf(),
-        ddg_min_interval_secs: 0,
+        providers: vec![ProviderConfig::Searxng {
+            base_url: live.uri(),
+        }],
         ..Config::default()
     };
     config.rerank.enabled = mode != "off";
@@ -559,7 +544,6 @@ async fn first_passage_source(mode: &str) -> (String, Vec<String>) {
                 timeout: Duration::from_secs(30),
                 ..FetchLimits::default()
             },
-            provider_base_override: Some(Url::parse(&format!("{}/html/", ddg.uri())).unwrap()),
             isolation: Isolation::InProcess,
             ..EngineOptions::default()
         },

@@ -20,7 +20,7 @@ async fn engine() -> (Engine, TempDir) {
         timeout: Duration::from_secs(5),
         ..FetchLimits::default()
     };
-    (Engine::open_with(config, limits, None).await.unwrap(), dir)
+    (Engine::open_with(config, limits).await.unwrap(), dir)
 }
 
 async fn serve(site: &MockServer, p: &str, body: &str, ctype: &str) {

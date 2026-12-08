@@ -14,9 +14,6 @@
       {
         "type": "tavily",
         "key_set": false
-      },
-      {
-        "type": "duckduckgo"
       }
     ],
     "storage_budget_bytes": 500000000,

@@ -44,7 +44,7 @@ async fn engine_with(
         timeout: Duration::from_secs(5),
         ..FetchLimits::default()
     };
-    let e = Engine::open_with(config, limits, None)
+    let e = Engine::open_with(config, limits)
         .await
         .unwrap()
         .with_secrets_file(dir.path().join("credentials.toml"));

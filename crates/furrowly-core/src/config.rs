@@ -3,10 +3,11 @@
 use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use directories::ProjectDirs;
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use url::Url;
 
 const QUALIFIER: &str = "dev";
@@ -20,7 +21,6 @@ pub(crate) const CONFIG_FILE: &str = "furrowly.toml";
 #[derive(Clone, PartialEq, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ProviderConfig {
-    DuckDuckGo,
     Searxng {
         base_url: String,
     },
@@ -43,7 +43,6 @@ pub enum ProviderConfig {
 impl fmt::Debug for ProviderConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ProviderConfig::DuckDuckGo => f.write_str("DuckDuckGo"),
             ProviderConfig::Searxng { base_url } => f
                 .debug_struct("Searxng")
                 .field("base_url", base_url)
@@ -72,8 +71,9 @@ pub struct Config {
     pub data_dir: PathBuf,
     #[serde(deserialize_with = "de_storage_budget")]
     pub storage_budget_bytes: u64,
+    /// Live search providers, tried in order. Empty (the default) means no live search.
+    #[serde(deserialize_with = "de_provider_list")]
     pub providers: Vec<ProviderConfig>,
-    pub ddg_min_interval_secs: u64,
     #[serde(default = "default_true")]
     pub record_history: bool,
     #[serde(default)]
@@ -97,8 +97,7 @@ impl Default for Config {
         Self {
             data_dir: default_data_dir(),
             storage_budget_bytes: 500_000_000,
-            providers: vec![ProviderConfig::DuckDuckGo],
-            ddg_min_interval_secs: 2,
+            providers: Vec::new(),
             record_history: true,
             browsing_integration: false,
             http_enabled: true,
@@ -428,11 +427,55 @@ impl Config {
     pub fn db_path(&self) -> PathBuf {
         self.data_dir.join("furrowly.db")
     }
+}
 
-    /// Never below 2 s, so a config of 0 cannot disable the DuckDuckGo rate limit.
-    pub fn ddg_min_interval(&self) -> Duration {
-        Duration::from_secs(self.ddg_min_interval_secs.max(2))
+/// Provider types that no longer exist. An entry naming one is dropped, with a warning, so an
+/// old config file or settings payload still loads.
+const REMOVED_PROVIDERS: [&str; 1] = ["duckduckgo"];
+
+/// Printed at most once per process.
+pub const REMOVED_PROVIDER_WARNING: &str = "warning: the DuckDuckGo search provider was removed; \
+     ignoring its [[providers]] entry. Configure searxng, tavily or brave in furrowly.toml, \
+     or use --mode local.";
+
+static REMOVED_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// Drops entries whose `type` is a removed provider, then parses the rest as `T`.
+fn known_providers<T: DeserializeOwned, E: serde::de::Error>(
+    raw: Vec<serde_json::Value>,
+) -> Result<Vec<T>, E> {
+    let mut kept = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let kind = entry.get("type").and_then(serde_json::Value::as_str);
+        if kind.is_some_and(|kind| REMOVED_PROVIDERS.contains(&kind)) {
+            if !REMOVED_WARNED.swap(true, Ordering::Relaxed) {
+                eprintln!("{REMOVED_PROVIDER_WARNING}");
+            }
+            continue;
+        }
+        kept.push(serde_json::from_value(entry).map_err(E::custom)?);
     }
+    Ok(kept)
+}
+
+/// A provider list (config file or settings patch) that tolerates removed provider types.
+pub fn de_provider_list<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    known_providers(Vec::deserialize(deserializer)?)
+}
+
+/// [`de_provider_list`] for an optional list; the field needs `#[serde(default)]`.
+pub fn de_opt_provider_list<'de, D, T>(deserializer: D) -> Result<Option<Vec<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    Option::<Vec<serde_json::Value>>::deserialize(deserializer)?
+        .map(known_providers)
+        .transpose()
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -547,19 +590,7 @@ mod tests {
     fn defaults_match_spec() {
         let c = Config::default();
         assert_eq!(c.storage_budget_bytes, 500_000_000);
-        assert_eq!(c.providers, vec![ProviderConfig::DuckDuckGo]);
-        assert_eq!(c.ddg_min_interval(), Duration::from_secs(2));
-    }
-
-    #[test]
-    fn ddg_min_interval_is_clamped_to_two_seconds() {
-        for (secs, want) in [(0, 2), (1, 2), (2, 2), (9, 9)] {
-            let c = Config {
-                ddg_min_interval_secs: secs,
-                ..Config::default()
-            };
-            assert_eq!(c.ddg_min_interval(), Duration::from_secs(want));
-        }
+        assert!(c.providers.is_empty());
     }
 
     #[test]
@@ -573,18 +604,60 @@ type = "searxng"
 base_url = "http://localhost:8888"
 
 [[providers]]
-type = "duckduckgo"
+type = "tavily"
+api_key = "k"
 "#,
         );
         let c = Config::load(Some(&file)).unwrap();
         assert_eq!(c.storage_budget_bytes, 1_000_000_000);
         assert_eq!(
-            c.providers[0],
-            ProviderConfig::Searxng {
-                base_url: "http://localhost:8888".into()
-            }
+            c.providers,
+            vec![
+                ProviderConfig::Searxng {
+                    base_url: "http://localhost:8888".into()
+                },
+                ProviderConfig::Tavily {
+                    api_key: "k".into()
+                },
+            ]
         );
-        assert_eq!(c.providers[1], ProviderConfig::DuckDuckGo);
+    }
+
+    #[test]
+    fn removed_duckduckgo_entry_is_dropped_not_an_error() {
+        let (_dir, file) = write_toml(
+            r#"
+ddg_min_interval_secs = 2
+
+[[providers]]
+type = "duckduckgo"
+
+[[providers]]
+type = "searxng"
+base_url = "http://localhost:8888"
+"#,
+        );
+        let c = Config::load(Some(&file)).unwrap();
+        assert_eq!(
+            c.providers,
+            vec![ProviderConfig::Searxng {
+                base_url: "http://localhost:8888".into()
+            }]
+        );
+        assert!(REMOVED_WARNED.load(Ordering::Relaxed));
+
+        let (_dir, file) = write_toml("[[providers]]\ntype = \"duckduckgo\"\n");
+        assert!(Config::load(Some(&file)).unwrap().providers.is_empty());
+    }
+
+    #[test]
+    fn unknown_provider_type_is_still_an_error() {
+        let (_dir, file) = write_toml("[[providers]]\ntype = \"bing\"\n");
+        let err = Config::load(Some(&file)).unwrap_err().to_string();
+        assert!(err.contains("bing"), "{err}");
+        let (_dir, file) = write_toml("[[providers]]\ntype = \"brave\"\n");
+        let err = Config::load(Some(&file)).unwrap_err().to_string();
+        assert!(err.contains("api_key"), "{err}");
     }
 
     #[test]
@@ -598,8 +671,7 @@ type = "duckduckgo"
     fn missing_fields_fall_back_to_defaults() {
         let (_dir, file) = write_toml("storage_budget_bytes = 500_000_000\n");
         let c = Config::load(Some(&file)).unwrap();
-        assert_eq!(c.providers, vec![ProviderConfig::DuckDuckGo]);
-        assert_eq!(c.ddg_min_interval(), Duration::from_secs(2));
+        assert!(c.providers.is_empty());
     }
 
     #[test]

@@ -1,10 +1,10 @@
 //! Engine search: block rules, personalized ranking, offline mode, coverage and discovery.
-//! Wiremock DuckDuckGo and local sites, in-process workers and a `ManualClock`.
+//! A wiremock SearXNG provider and local sites, in-process workers and a `ManualClock`.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use furrowly_core::config::Config;
+use furrowly_core::config::{Config, ProviderConfig};
 use furrowly_core::engine::{Engine, EngineOptions, Mode};
 use furrowly_core::fetch::FetchLimits;
 use furrowly_core::merge::Origin;
@@ -13,11 +13,11 @@ use furrowly_core::schedule::{ManualClock, priority};
 use furrowly_core::store::DocSource;
 use furrowly_core::urlnorm::Url;
 use furrowly_core::worker::Isolation;
+use furrowly_testkit::{RUST_RESULTS, mount_searxng};
 use tempfile::TempDir;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-const DDG_RESULTS: &str = include_str!("fixtures/ddg/results.html");
 const OFFLINE_NOTICE: &str = "Offline: showing cached results only.";
 const NOW: i64 = 1_700_000_000;
 const DAY: i64 = 86_400;
@@ -29,12 +29,14 @@ struct Env {
 }
 
 impl Env {
-    /// `ddg_base` replaces the DuckDuckGo endpoint (wiremock or a closed port).
-    async fn new(ddg_base: &str, tweak: impl FnOnce(&mut Config)) -> Env {
+    /// `live_base` is the SearXNG provider's base URL (wiremock or a closed port).
+    async fn new(live_base: &str, tweak: impl FnOnce(&mut Config)) -> Env {
         let dir = TempDir::new().unwrap();
         let mut config = Config {
             data_dir: dir.path().to_path_buf(),
-            ddg_min_interval_secs: 0,
+            providers: vec![ProviderConfig::Searxng {
+                base_url: live_base.to_owned(),
+            }],
             ..Config::default()
         };
         tweak(&mut config);
@@ -47,7 +49,6 @@ impl Env {
                     timeout: Duration::from_secs(5),
                     ..FetchLimits::default()
                 },
-                provider_base_override: Some(Url::parse(&format!("{ddg_base}/html/")).unwrap()),
                 isolation: Isolation::InProcess,
                 clock: clock.clone(),
                 ..EngineOptions::default()
@@ -67,17 +68,10 @@ impl Env {
     }
 }
 
-/// A DuckDuckGo mock that answers every query with the fixture's ten results.
-async fn ddg() -> MockServer {
+/// A SearXNG mock that answers every query with the same ten results.
+async fn live() -> MockServer {
     let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/html/"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_raw(DDG_RESULTS.as_bytes().to_vec(), "text/html; charset=utf-8"),
-        )
-        .mount(&server)
-        .await;
+    mount_searxng(&server, RUST_RESULTS).await;
     server
 }
 
@@ -130,8 +124,8 @@ async fn blocked_domain_hidden_from_live_and_local() {
         "Ownership and the borrow checker explained.",
     ))
     .await;
-    let ddg = ddg().await;
-    let env = Env::new(&ddg.uri(), |_| {}).await;
+    let live = live().await;
+    let env = Env::new(&live.uri(), |_| {}).await;
     env.index(&url).await;
     let local_url = Url::parse(&url).unwrap().as_str().to_owned();
 
@@ -196,8 +190,8 @@ async fn blocked_domain_hidden_from_live_and_local() {
 
 #[tokio::test]
 async fn boost_moves_result_up() {
-    let ddg = ddg().await;
-    let env = Env::new(&ddg.uri(), |_| {}).await;
+    let live = live().await;
+    let env = Env::new(&live.uri(), |_| {}).await;
     let baseline = env.engine.search("rust", Mode::Live, 10).await.unwrap();
     let base = urls(&baseline);
     assert!(base[0].contains("rust-lang.org"), "{base:?}");
@@ -248,7 +242,7 @@ async fn offline_sets_flag_notice_and_coverage() {
 async fn a_non_network_failure_is_not_offline() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
-        .and(path("/html/"))
+        .and(path("/search"))
         .respond_with(ResponseTemplate::new(403))
         .mount(&server)
         .await;
@@ -260,8 +254,8 @@ async fn a_non_network_failure_is_not_offline() {
 
 #[tokio::test]
 async fn coverage_counts_and_ages() {
-    let ddg = ddg().await;
-    let env = Env::new(&ddg.uri(), |_| {}).await;
+    let live = live().await;
+    let env = Env::new(&live.uri(), |_| {}).await;
     let (_a, url_a) = site(&article("Okapi one", "The okapi first page.")).await;
     let (_b, url_b) = site(&article("Okapi two", "The okapi second page.")).await;
     let (_c, url_c) = site(&article("Unrelated", "Nothing about that animal here.")).await;
@@ -296,8 +290,8 @@ async fn queued(env: &Env) -> Vec<furrowly_core::frontier::QueuedUrl> {
 
 #[tokio::test]
 async fn discover_from_search_enqueues_top3_when_enabled() {
-    let ddg = ddg().await;
-    let env = Env::new(&ddg.uri(), |c| c.crawl.discover_from_search = true).await;
+    let live = live().await;
+    let env = Env::new(&live.uri(), |c| c.crawl.discover_from_search = true).await;
     let found = env.engine.search("rust", Mode::Hybrid, 10).await.unwrap();
     let live = urls(&found);
     assert!(live.len() >= 3);
@@ -324,16 +318,16 @@ async fn discover_from_search_enqueues_top3_when_enabled() {
 
 #[tokio::test]
 async fn discover_off_by_default() {
-    let ddg = ddg().await;
-    let env = Env::new(&ddg.uri(), |_| {}).await;
+    let live = live().await;
+    let env = Env::new(&live.uri(), |_| {}).await;
     env.engine.search("rust", Mode::Hybrid, 10).await.unwrap();
     assert!(queued(&env).await.is_empty());
 }
 
 #[tokio::test]
 async fn discovery_respects_block_rules() {
-    let ddg = ddg().await;
-    let env = Env::new(&ddg.uri(), |c| c.crawl.discover_from_search = true).await;
+    let live = live().await;
+    let env = Env::new(&live.uri(), |c| c.crawl.discover_from_search = true).await;
     env.engine
         .set_rule("rust-lang.org", RuleAction::Block)
         .await
@@ -351,8 +345,8 @@ async fn discovery_respects_block_rules() {
 #[tokio::test]
 async fn personalize_off_keeps_recency_but_not_access_counts() {
     for (personalize, expected) in [(true, 1), (false, 0)] {
-        let ddg = ddg().await;
-        let env = Env::new(&ddg.uri(), |c| c.ranking.personalize = personalize).await;
+        let live = live().await;
+        let env = Env::new(&live.uri(), |c| c.ranking.personalize = personalize).await;
         let (_site, url) = site(&article("Okapi guide", "The okapi lives in forests.")).await;
         env.index(&url).await;
         let url = Url::parse(&url).unwrap().as_str().to_owned();

@@ -44,7 +44,6 @@ pub const MODES: [Mode; 4] = [Mode::Hybrid, Mode::Live, Mode::Local, Mode::Offli
 /// A provider id as shown to the user; an id this build does not know is shown as it is.
 pub fn provider_name(id: &str) -> &str {
     match id {
-        "duckduckgo" => "DuckDuckGo",
         "searxng" => "SearXNG",
         "brave" => "Brave",
         "tavily" => "Tavily",
@@ -132,7 +131,6 @@ mod tests {
 
     #[test]
     fn providers_have_display_names() {
-        assert_eq!(provider_name("duckduckgo"), "DuckDuckGo");
         assert_eq!(provider_name("searxng"), "SearXNG");
         assert_eq!(provider_name("brave"), "Brave");
         assert_eq!(provider_name("tavily"), "Tavily");
@@ -181,12 +179,12 @@ mod tests {
     #[test]
     fn provenance_labels() {
         let live = Origin::Live {
-            provider: "duckduckgo",
+            provider: "searxng",
         };
         let both = Origin::Both { provider: "brave" };
         let at = Some(NOW - 3 * DAY);
-        assert_eq!(provenance(&live, None, NOW), "Live · DuckDuckGo");
-        assert_eq!(provenance(&live, at, NOW), "Live · DuckDuckGo");
+        assert_eq!(provenance(&live, None, NOW), "Live · SearXNG");
+        assert_eq!(provenance(&live, at, NOW), "Live · SearXNG");
         assert_eq!(provenance(&Origin::Local, at, NOW), "Cached · 3 days ago");
         assert_eq!(provenance(&Origin::Local, None, NOW), "Cached");
         assert_eq!(

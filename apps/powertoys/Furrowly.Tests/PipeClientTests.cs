@@ -58,7 +58,7 @@ public class PipeClientTests
         Assert.Equal(3, response.Results.Count);
         Assert.Equal("Tokio - An asynchronous Rust runtime", response.Results[0].Title);
         Assert.Equal("live", response.Results[0].Origin.Kind);
-        Assert.Equal("duckduckgo", response.Results[0].Origin.Provider);
+        Assert.Equal("searxng", response.Results[0].Origin.Provider);
         Assert.Equal(1764806400L, response.Results[1].FetchedAt);
     }
 

@@ -8,7 +8,6 @@ import Observation
 @MainActor
 @Observable
 public final class SettingsViewModel {
-    public var ddgEnabled = false
     public var searxngURL = ""
     public var braveKey = ""
     public var tavilyKey = ""
@@ -111,9 +110,6 @@ public final class SettingsViewModel {
     private func validationMessage() -> String? {
         let url = trimmedSearxngURL
         if !url.isEmpty && !Self.isWebURL(url) { return "Enter an http or https URL." }
-        if !ddgEnabled && url.isEmpty && !braveEnabled && !tavilyEnabled {
-            return "Turn on at least one search provider."
-        }
         if normalizedAllowlist().contains(where: { !Self.isDomain($0) }) {
             return "Enter bare domains like docs.rs."
         }
@@ -136,15 +132,13 @@ public final class SettingsViewModel {
     private func providersPatch(against baseline: SettingsDTO) -> [ProviderPatch]? {
         let base = Self.providerState(baseline.providers)
         let url = trimmedSearxngURL
-        let changed = ddgEnabled != baseline.providers.contains(.duckduckgo)
-            || url != base.searxng
+        let changed = url != base.searxng
             || braveEnabled != base.brave
             || tavilyEnabled != base.tavily
             || !braveKey.isEmpty
             || !tavilyKey.isEmpty
         guard changed else { return nil }
         var list: [ProviderPatch] = []
-        if ddgEnabled { list.append(.duckduckgo) }
         if !url.isEmpty { list.append(.searxng(baseUrl: url)) }
         if braveEnabled { list.append(.brave(apiKey: braveKey.isEmpty ? nil : braveKey)) }
         if tavilyEnabled { list.append(.tavily(apiKey: tavilyKey.isEmpty ? nil : tavilyKey)) }
@@ -205,7 +199,6 @@ public final class SettingsViewModel {
     private func apply(_ settings: SettingsDTO, preserving snapshot: Editable?) {
         let user = editableState()
         let providers = Self.providerState(settings.providers)
-        ddgEnabled = settings.providers.contains(.duckduckgo)
         searxngURL = providers.searxng
         braveEnabled = providers.brave
         braveKeySet = providers.braveKey
@@ -224,7 +217,6 @@ public final class SettingsViewModel {
     }
 
     private func restore(_ user: Editable, over snapshot: Editable) {
-        if user.ddgEnabled != snapshot.ddgEnabled { ddgEnabled = user.ddgEnabled }
         if user.searxngURL != snapshot.searxngURL { searxngURL = user.searxngURL }
         if user.braveKey != snapshot.braveKey { braveKey = user.braveKey }
         if user.tavilyKey != snapshot.tavilyKey { tavilyKey = user.tavilyKey }
@@ -252,7 +244,6 @@ public final class SettingsViewModel {
     }
 
     private struct Editable: Equatable {
-        var ddgEnabled: Bool
         var searxngURL: String
         var braveKey: String
         var tavilyKey: String
@@ -267,7 +258,6 @@ public final class SettingsViewModel {
 
     private func editableState() -> Editable {
         Editable(
-            ddgEnabled: ddgEnabled,
             searxngURL: searxngURL,
             braveKey: braveKey,
             tavilyKey: tavilyKey,
@@ -299,8 +289,6 @@ public final class SettingsViewModel {
         var state = (searxng: "", brave: false, braveKey: false, tavily: false, tavilyKey: false)
         for provider in providers {
             switch provider {
-            case .duckduckgo:
-                break
             case .searxng(let url):
                 state.searxng = url
             case .brave(let keySet):
