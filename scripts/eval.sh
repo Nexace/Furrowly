@@ -18,8 +18,8 @@
 #
 # Only the offline mode builds and needs the model. The extra sections run an existing
 # target/release/furrowly, print Markdown, and exit non-zero when a check fails; `research`
-# needs network (DuckDuckGo) and the live index from `furrowly-eval live seed`, `links`
-# skips without that index.
+# needs network (a Tavily key file, see section_research) and the live index from
+# `furrowly-eval live seed`; `links` skips without that index.
 #
 # Writes target/eval/{nq-1k,nq-10k} (datasets), target/eval/index/<dataset>/<system>,
 # target/eval/results/<dataset>.<system>.json and target/eval/results-time/*.time.txt.
@@ -161,15 +161,15 @@ section_research() {
   fi
   local cfg="$work/live.toml"
   cat >"$cfg" <<EOT
-# The index comes from \`furrowly-eval live seed\`; providers are DuckDuckGo unless a Tavily key
-# file exists (see below).
+# The index comes from \`furrowly-eval live seed\`; there is no live provider (local index
+# only) unless a Tavily key file exists (see below).
 data_dir = "$PWD/target/eval/live-data"
 EOT
   local keyfile="${FURROWLY_EVAL_TAVILY_KEY_FILE:-$HOME/.config/furrowly-eval/tavily.key}"
   if [ -s "$keyfile" ]; then
     chmod 600 "$cfg"
-    # Tavily only, so a failed search never falls back to a blocked DuckDuckGo. The key goes
-    # into this temp config (mode 600, removed by the exit trap) and is never printed.
+    # Tavily is the only provider. The key goes into this temp config (mode 600, removed by
+    # the exit trap) and is never printed.
     { printf '\n[[providers]]\ntype = "tavily"\napi_key = "'; tr -d '\r\n' <"$keyfile"; printf '"\n'; } >>"$cfg"
   fi
   head -n 10 eval/live-queries.txt >"$work/queries.txt"
