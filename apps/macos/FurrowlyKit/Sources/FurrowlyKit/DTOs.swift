@@ -437,7 +437,6 @@ public struct HistoryEntryDTO: Codable, Sendable, Equatable {
 
 /// A configured search provider as reported by the core. It reports only whether a key is set.
 public enum ProviderDTO: Sendable, Equatable {
-    case duckduckgo
     case searxng(baseUrl: String)
     case brave(keySet: Bool)
     case tavily(keySet: Bool)
@@ -449,14 +448,12 @@ extension ProviderDTO: Codable {
     }
 
     private enum Kind: String, Codable {
-        case duckduckgo, searxng, brave, tavily
+        case searxng, brave, tavily
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         switch try container.decode(Kind.self, forKey: .type) {
-        case .duckduckgo:
-            self = .duckduckgo
         case .searxng:
             self = .searxng(baseUrl: try container.decode(String.self, forKey: .baseUrl))
         case .brave:
@@ -469,8 +466,6 @@ extension ProviderDTO: Codable {
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         switch self {
-        case .duckduckgo:
-            try container.encode(Kind.duckduckgo, forKey: .type)
         case .searxng(let baseUrl):
             try container.encode(Kind.searxng, forKey: .type)
             try container.encode(baseUrl, forKey: .baseUrl)
@@ -487,7 +482,6 @@ extension ProviderDTO: Codable {
 /// A provider update. API keys are write-only: this type holds them, so its description and
 /// debug description redact them.
 public enum ProviderPatch: Sendable, Equatable {
-    case duckduckgo
     case searxng(baseUrl: String)
     case brave(apiKey: String?)
     case tavily(apiKey: String?)
@@ -499,14 +493,12 @@ extension ProviderPatch: Codable {
     }
 
     private enum Kind: String, Codable {
-        case duckduckgo, searxng, brave, tavily
+        case searxng, brave, tavily
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         switch try container.decode(Kind.self, forKey: .type) {
-        case .duckduckgo:
-            self = .duckduckgo
         case .searxng:
             self = .searxng(baseUrl: try container.decode(String.self, forKey: .baseUrl))
         case .brave:
@@ -519,8 +511,6 @@ extension ProviderPatch: Codable {
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         switch self {
-        case .duckduckgo:
-            try container.encode(Kind.duckduckgo, forKey: .type)
         case .searxng(let baseUrl):
             try container.encode(Kind.searxng, forKey: .type)
             try container.encode(baseUrl, forKey: .baseUrl)
@@ -537,7 +527,6 @@ extension ProviderPatch: Codable {
 extension ProviderPatch: CustomStringConvertible, CustomDebugStringConvertible {
     public var description: String {
         switch self {
-        case .duckduckgo: "duckduckgo"
         case .searxng(let baseUrl): "searxng(baseUrl: \(baseUrl))"
         case .brave(let apiKey): "brave(apiKey: \(apiKey == nil ? "nil" : "<redacted>"))"
         case .tavily(let apiKey): "tavily(apiKey: \(apiKey == nil ? "nil" : "<redacted>"))"

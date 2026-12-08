@@ -14,8 +14,8 @@ const DAY = 86_400;
 
 test("provenance labels match shared copy", () => {
   assert.equal(
-    provenance({ kind: "live", provider: "duckduckgo" }, undefined, NOW),
-    "Live · DuckDuckGo",
+    provenance({ kind: "live", provider: "searxng" }, undefined, NOW),
+    "Live · SearXNG",
   );
   assert.equal(
     provenance({ kind: "local" }, NOW - 3 * DAY, NOW),

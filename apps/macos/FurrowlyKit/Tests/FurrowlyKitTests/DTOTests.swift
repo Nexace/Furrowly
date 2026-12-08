@@ -116,7 +116,7 @@ final class DTOTests: XCTestCase {
             case "search.response.json":
                 let response = try decodeResult(file, as: SearchResponseDTO.self)
                 XCTAssertEqual(response.results.map(\.origin), [
-                    .live(provider: "duckduckgo"),
+                    .live(provider: "searxng"),
                     .local,
                     .both(provider: "brave"),
                 ])
@@ -128,7 +128,6 @@ final class DTOTests: XCTestCase {
                     .searxng(baseUrl: "https://searx.be"),
                     .brave(keySet: true),
                     .tavily(keySet: false),
-                    .duckduckgo,
                 ])
                 XCTAssertEqual(settings.httpPort, 47615)
                 XCTAssertEqual(settings.budgetOptions.count, 4)
@@ -141,7 +140,7 @@ final class DTOTests: XCTestCase {
     func testDecodesFutureFieldsAndUnknownOrigin() throws {
         let response = try decodeResult("search.response.future.json", as: SearchResponseDTO.self)
         XCTAssertEqual(response.results.count, 4)
-        XCTAssertEqual(response.results[0].origin, .live(provider: "duckduckgo"))
+        XCTAssertEqual(response.results[0].origin, .live(provider: "searxng"))
         XCTAssertEqual(response.results[3].origin, .other(kind: "future"))
         XCTAssertEqual(response.notices, [])
     }
@@ -154,7 +153,6 @@ final class DTOTests: XCTestCase {
 
     func testProviderPatchesEncodeAndRedactKeys() throws {
         let patch = SettingsPatch(providers: [
-            .duckduckgo,
             .searxng(baseUrl: "https://searx.be"),
             .brave(apiKey: "brave-secret"),
             .tavily(apiKey: nil),
@@ -162,13 +160,13 @@ final class DTOTests: XCTestCase {
         let data = try encoder.encode(patch)
         let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         let providers = try XCTUnwrap(object["providers"] as? [[String: Any]])
-        XCTAssertEqual(providers[0]["type"] as? String, "duckduckgo")
-        XCTAssertEqual(providers[1]["type"] as? String, "searxng")
-        XCTAssertEqual(providers[1]["base_url"] as? String, "https://searx.be")
-        XCTAssertEqual(providers[2]["type"] as? String, "brave")
-        XCTAssertEqual(providers[2]["api_key"] as? String, "brave-secret")
-        XCTAssertEqual(providers[3]["type"] as? String, "tavily")
-        XCTAssertNil(providers[3]["api_key"])
+        XCTAssertEqual(providers.count, 3)
+        XCTAssertEqual(providers[0]["type"] as? String, "searxng")
+        XCTAssertEqual(providers[0]["base_url"] as? String, "https://searx.be")
+        XCTAssertEqual(providers[1]["type"] as? String, "brave")
+        XCTAssertEqual(providers[1]["api_key"] as? String, "brave-secret")
+        XCTAssertEqual(providers[2]["type"] as? String, "tavily")
+        XCTAssertNil(providers[2]["api_key"])
 
         XCTAssertFalse(String(describing: patch).contains("brave-secret"))
         XCTAssertFalse(String(reflecting: patch).contains("brave-secret"))

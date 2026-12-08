@@ -19,7 +19,7 @@ public class MappingTests
         {
             Results =
             [
-                Hit("https://tokio.rs/", "Tokio", "live", "duckduckgo"),
+                Hit("https://tokio.rs/", "Tokio", "live", "searxng"),
                 Hit("javascript:alert(1)", "Script", "local"),
                 Hit("file:///etc/passwd", "File", "local"),
                 Hit("ftp://example.com/x", "Ftp", "local"),
@@ -33,7 +33,7 @@ public class MappingTests
 
         Assert.Equal(3, results.Count);
         Assert.Equal("Tokio", results[0].Title);
-        Assert.Equal("Live · DuckDuckGo · tokio.rs", results[0].SubTitle);
+        Assert.Equal("Live · SearXNG · tokio.rs", results[0].SubTitle);
         Assert.Equal("a b c", results[1].Title); // control and bidi characters become spaces
         Assert.Equal("Cached · 10 min ago · example.com", results[1].SubTitle);
         Assert.Equal("docs.rs", results[2].Title); // a missing title falls back to the host
@@ -51,7 +51,7 @@ public class MappingTests
         var results = Main.Map(response, now);
 
         Assert.Equal(4, results.Count);
-        Assert.Equal("Live · DuckDuckGo · tokio.rs", results[0].SubTitle);
+        Assert.Equal("Live · SearXNG · tokio.rs", results[0].SubTitle);
         Assert.Equal("Cached · 4 Dec 2025 · doc.rust-lang.org", results[1].SubTitle);
         Assert.Equal("Cached · 2 Dec 2025 · also on Brave · docs.rs", results[2].SubTitle);
         Assert.Equal("future · future.example.com", results[3].SubTitle); // an unknown origin kind reads as itself

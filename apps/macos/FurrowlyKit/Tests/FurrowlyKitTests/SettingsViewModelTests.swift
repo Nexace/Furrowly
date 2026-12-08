@@ -4,7 +4,6 @@ import XCTest
 @MainActor
 final class SettingsViewModelTests: XCTestCase {
     private func settingsJSON(
-        ddg: Bool = true,
         searxng: String? = nil,
         brave: Bool = false,
         braveKeySet: Bool = false,
@@ -18,7 +17,6 @@ final class SettingsViewModelTests: XCTestCase {
         httpPort: UInt16 = 47615
     ) -> Data {
         var providers: [String] = []
-        if ddg { providers.append(#"{"type":"duckduckgo"}"#) }
         if let searxng { providers.append(#"{"type":"searxng","base_url":"\#(searxng)"}"#) }
         if brave { providers.append(#"{"type":"brave","key_set":\#(braveKeySet)}"#) }
         if tavily { providers.append(#"{"type":"tavily","key_set":\#(tavilyKeySet)}"#) }
@@ -60,8 +58,7 @@ final class SettingsViewModelTests: XCTestCase {
     // MARK: - load
 
     func testLoadMapsProviders() async {
-        let (vm, core) = await loaded(settingsJSON(ddg: true, brave: true, braveKeySet: true))
-        XCTAssertTrue(vm.ddgEnabled)
+        let (vm, core) = await loaded(settingsJSON(brave: true, braveKeySet: true))
         XCTAssertTrue(vm.braveEnabled)
         XCTAssertTrue(vm.braveKeySet)
         XCTAssertEqual(vm.searxngURL, "")
@@ -154,10 +151,10 @@ final class SettingsViewModelTests: XCTestCase {
     }
 
     func testEchoOfRedactedSearxngURLSentWhenProvidersChange() async throws {
-        let (vm, core) = await loaded(settingsJSON(ddg: true, searxng: "https://searx.be"))
-        core.responses["settings.update"] = .success(
-            settingsJSON(ddg: false, searxng: "https://searx.be"))
-        vm.ddgEnabled = false
+        let (vm, core) = await loaded(
+            settingsJSON(searxng: "https://searx.be", brave: true, braveKeySet: true))
+        core.responses["settings.update"] = .success(settingsJSON(searxng: "https://searx.be"))
+        vm.braveEnabled = false
         await vm.save()
         let providers = try XCTUnwrap(try params(core)["providers"] as? [[String: Any]])
         XCTAssertEqual(providers.count, 1)
@@ -211,15 +208,14 @@ final class SettingsViewModelTests: XCTestCase {
         XCTAssertTrue(updates(core).isEmpty)
     }
 
-    func testNoProvidersRejectedLocally() async {
-        let (vm, core) = await loaded()
-        vm.ddgEnabled = false
+    func testTurningEveryProviderOffIsSaved() async throws {
+        let (vm, core) = await loaded(settingsJSON(searxng: "https://searx.be"))
+        core.responses["settings.update"] = .success(settingsJSON())
         vm.searxngURL = ""
-        vm.braveEnabled = false
-        vm.tavilyEnabled = false
         await vm.save()
-        XCTAssertEqual(vm.errorMessage, "Turn on at least one search provider.")
-        XCTAssertTrue(updates(core).isEmpty)
+        let providers = try XCTUnwrap(try params(core)["providers"] as? [[String: Any]])
+        XCTAssertTrue(providers.isEmpty)
+        XCTAssertNil(vm.errorMessage)
     }
 
     func testInvalidAllowlistRejected() async {

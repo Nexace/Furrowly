@@ -8,12 +8,12 @@ final class LabelsTests: XCTestCase {
 
     func testProvenanceLabels() {
         XCTAssertEqual(
-            Labels.provenance(.live(provider: "duckduckgo"), fetchedAt: nil, now: now),
-            "Live · DuckDuckGo"
+            Labels.provenance(.live(provider: "searxng"), fetchedAt: nil, now: now),
+            "Live · SearXNG"
         )
         XCTAssertEqual(
-            Labels.provenance(.live(provider: "duckduckgo"), fetchedAt: nowSeconds - 3 * 86_400, now: now),
-            "Live · DuckDuckGo"
+            Labels.provenance(.live(provider: "searxng"), fetchedAt: nowSeconds - 3 * 86_400, now: now),
+            "Live · SearXNG"
         )
         XCTAssertEqual(
             Labels.provenance(.local, fetchedAt: nowSeconds - 3 * 86_400, now: now),
