@@ -271,6 +271,9 @@ async fn papers_category_boosts_arxiv() {
     let base = searx.uri();
     let env = Env::new(&idle.uri(), move |c| {
         c.providers = vec![ProviderConfig::Searxng { base_url: base }];
+        // This test is about the provider's own ranking boost; the papers category would
+        // otherwise also query the real arXiv and OpenAlex endpoints.
+        c.specialists.enabled = false;
     })
     .await;
 
@@ -287,7 +290,15 @@ async fn papers_category_boosts_arxiv() {
         .await
         .unwrap();
     assert_eq!(hosts(&found)[0], "arxiv.org");
-    assert!(found.notices.is_empty(), "{:?}", found.notices);
+    // Only the "specialist disabled" notices: nothing about the provider or the filter.
+    assert!(
+        found
+            .notices
+            .iter()
+            .all(|n| n.ends_with("disabled in [specialists]")),
+        "{:?}",
+        found.notices
+    );
 }
 
 #[tokio::test]

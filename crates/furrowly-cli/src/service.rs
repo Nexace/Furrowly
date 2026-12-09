@@ -183,9 +183,13 @@ fn validate_exe(exe: &Path) -> Result<()> {
     if text.contains('"') {
         bail!("refusing an executable path containing a double quote: {text:?}");
     }
-    if exe
-        .components()
-        .any(|component| component.as_os_str() == "target")
+    // A shared `CARGO_TARGET_DIR` (for example `~/.cargo-target`) has no `target` component.
+    let in_target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .is_some_and(|dir| !dir.is_empty() && exe.starts_with(dir));
+    if in_target_dir
+        || exe
+            .components()
+            .any(|component| component.as_os_str() == "target")
     {
         bail!(
             "refusing to install a service for {text}: it is a cargo build under target/, \
