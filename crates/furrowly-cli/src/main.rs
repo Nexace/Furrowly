@@ -743,14 +743,19 @@ async fn open_engine(config: Config) -> anyhow::Result<Engine> {
     #[cfg(debug_assertions)]
     {
         if std::env::var_os("FURROWLY_TEST_ALLOW_PRIVATE").is_some() {
-            return Ok(Engine::open_with(
-                config,
-                furrowly_core::fetch::FetchLimits {
+            let mut options = furrowly_core::engine::EngineOptions {
+                limits: furrowly_core::fetch::FetchLimits {
                     allow_private: true,
                     ..furrowly_core::fetch::FetchLimits::default()
                 },
-            )
-            .await?);
+                ..furrowly_core::engine::EngineOptions::default()
+            };
+            // Opt-in: PDF and Office files parse only in the isolated `__worker` child.
+            if std::env::var_os("FURROWLY_TEST_ISOLATE").is_some() {
+                options.isolation =
+                    furrowly_core::crawler::worker_isolation(&config, std::env::current_exe()?);
+            }
+            return Ok(Engine::open_with_options(config, options).await?);
         }
     }
     Ok(Engine::open(config).await?)
