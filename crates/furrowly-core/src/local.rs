@@ -213,11 +213,29 @@ pub fn candidates_matching(
     blocked: &dyn Fn(&str) -> bool,
     count_access: bool,
 ) -> Result<Vec<Candidate>, StoreError> {
+    let candidates = candidates_untouched(store, query, limit, f, blocked)?;
+    touch_candidates(store, &candidates, count_access);
+    Ok(candidates)
+}
+
+/// [`candidates_matching`] without the `last_accessed` refresh: for a caller that fuses the
+/// candidates with others and touches what it returns with [`touch_candidates`].
+pub fn candidates_untouched(
+    store: &Store,
+    query: &str,
+    limit: usize,
+    f: &LocalFilter,
+    blocked: &dyn Fn(&str) -> bool,
+) -> Result<Vec<Candidate>, StoreError> {
     let rows = ranked_hits(store, &terms(query), None, f)?;
-    let candidates = take_candidates(rows, limit, blocked)?;
+    take_candidates(rows, limit, blocked)
+}
+
+/// What [`candidates_matching`] does to the documents it returns: refresh `last_accessed`, and
+/// count the access when `count_access` (`ranking.personalize`). Best-effort.
+pub fn touch_candidates(store: &Store, candidates: &[Candidate], count_access: bool) {
     let ids: Vec<i64> = candidates.iter().map(|c| c.doc_id).collect();
     touch(store, &ids, count_access);
-    Ok(candidates)
 }
 
 /// Like [`candidates_matching`] but a document matches when it holds any one of the words of

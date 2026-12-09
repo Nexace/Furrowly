@@ -244,6 +244,22 @@ pub struct IndexStatus {
     pub model_bytes: u64,
     /// Filled in by `Engine::status`; the store knows nothing about the reranker.
     pub reranker: crate::rerank::RerankerStatus,
+    /// Filled in by `Engine::status` when `semantic.enabled`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vectors: Option<VectorStatus>,
+}
+
+/// The semantic index: stored vectors, documents still to embed, and the embedding worker.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct VectorStatus {
+    pub model: String,
+    /// Documents with vectors for `model`.
+    pub docs: u64,
+    pub bytes: u64,
+    /// Documents with no vectors, or stale ones.
+    pub backlog: u64,
+    /// `idle`, `running`, `off: ...` or `unavailable: ...`.
+    pub state: String,
 }
 
 impl IndexStatus {
@@ -602,6 +618,7 @@ impl Store {
             budget_bytes: budget,
             model_bytes: 0,
             reranker: crate::rerank::RerankerStatus::default(),
+            vectors: None,
         })
     }
 

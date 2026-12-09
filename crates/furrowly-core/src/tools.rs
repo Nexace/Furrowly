@@ -34,6 +34,7 @@ use crate::provider::specialist::SourceName;
 use crate::research::{ResearchBudget, ResearchRequest};
 use crate::scrape::{Formats, RenderMode, ScrapeOptions, ScreenshotOpts};
 use crate::semantic::similar::SimilarRequest;
+use crate::store::IndexStatus;
 use crate::structured::extract::{ExtractRequest, ExtractTargets, MAX_EXTRACT_URLS};
 use crate::team::{Caller, tool_scope};
 use crate::urlnorm::Url;
@@ -2067,19 +2068,25 @@ async fn research(
 
 async fn index_status(engine: &Engine, _args: NoArgs) -> Result<ToolOutput, ToolError> {
     let status = engine.status().await.map_err(failed)?;
-    Ok(output(
-        Vec::new(),
-        json!({
-            "documents": status.documents,
-            "passages": status.passages,
-            "db_bytes": status.db_bytes,
-            "job_bytes": status.job_bytes,
-            "aux_bytes": status.aux_bytes,
-            "budget_bytes": status.budget_bytes,
-            "model_bytes": status.model_bytes,
-            "reranker": status.reranker,
-        }),
-    ))
+    Ok(output(Vec::new(), status_meta(&status)))
+}
+
+/// `vectors` is there only while semantic search is switched on.
+fn status_meta(status: &IndexStatus) -> Value {
+    let mut meta = json!({
+        "documents": status.documents,
+        "passages": status.passages,
+        "db_bytes": status.db_bytes,
+        "job_bytes": status.job_bytes,
+        "aux_bytes": status.aux_bytes,
+        "budget_bytes": status.budget_bytes,
+        "model_bytes": status.model_bytes,
+        "reranker": status.reranker,
+    });
+    if let Some(vectors) = &status.vectors {
+        meta["vectors"] = json!(vectors);
+    }
+    meta
 }
 
 /// Labelled page-derived `blocks`, then `images`, then the page-free `meta` as the last block.
@@ -2205,6 +2212,27 @@ mod tests {
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
     const PAGES: usize = 60;
+
+    #[test]
+    fn status_meta_has_vectors_only_when_present() {
+        use crate::store::VectorStatus;
+        let mut status = Store::open(std::path::Path::new(":memory:"))
+            .unwrap()
+            .status(50_000_000)
+            .unwrap();
+        assert!(status_meta(&status).get("vectors").is_none());
+        status.vectors = Some(VectorStatus {
+            model: "m".into(),
+            docs: 2,
+            bytes: 3,
+            backlog: 4,
+            state: "idle".into(),
+        });
+        assert_eq!(
+            status_meta(&status)["vectors"],
+            json!({"model": "m", "docs": 2, "bytes": 3, "backlog": 4, "state": "idle"})
+        );
+    }
 
     #[tokio::test]
     async fn failed_first_snapshot_frees_the_session_slot() {

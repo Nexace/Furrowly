@@ -34,7 +34,7 @@ use crate::imports::github::fetch_github_stars;
 use crate::imports::raindrop_api::fetch_raindrop;
 use crate::imports::{ImportError, ImportItem, ImportKind};
 use crate::local::{self, LocalFilter, PassageHit};
-use crate::merge::{Origin, SearchResult, rrf_merge};
+use crate::merge::{Origin, SearchResult, rrf_fuse_local, rrf_merge};
 use crate::models::{ModelState, model_state, models_dir};
 use crate::pack::PackError;
 use crate::poller::FeedKind;
@@ -55,7 +55,7 @@ use crate::snapshots::{
 };
 use crate::store::{
     Change, ClearScope, ContentKind, DocRecord, DocSource, EvictionReport, FetchMeta, IndexStatus,
-    NewDocument, Store, StoreError, compact_fts,
+    NewDocument, Store, StoreError, VectorStatus, compact_fts,
 };
 use crate::urlnorm::{Url, UrlError, canonicalize, host_key};
 use crate::urlpolicy::{
@@ -452,6 +452,10 @@ const RERANK_RETRY: Duration = Duration::from_secs(30);
 const RERANK_MISSING: &str =
     "Reranker enabled but model not installed; run: furrowly models install minilm-l6-int8";
 
+/// Documents the BM25 side of a hybrid search contributes: the evaluated system's depth
+/// (`FUSION_DEPTH` in furrowly-eval), or the fused cut when that is larger.
+const HYBRID_BM25_DEPTH: usize = 50;
+
 /// The live-mutable part of the settings; everything else in `config` needs a restart.
 struct Live {
     chain: Arc<ProviderChain>,
@@ -702,6 +706,31 @@ impl Engine {
         slot.built.clone()
     }
 
+    /// The query's vector for hybrid search. `None` when semantic search is off. `Some(Err(notice))`
+    /// when it is on but cannot embed (the caller keeps the keyword results and shows the
+    /// notice): no model, no worker, a timeout, a failure or a worker turned off.
+    ///
+    /// The embedder holds its failures lock across the worker call, so a query queued behind a
+    /// slow document batch would wait for it: the whole wait is bounded here by
+    /// `semantic.timeout_ms`. Giving up is not a worker failure and does not count toward
+    /// turning semantic search off. The embedder cuts the text to 4,000 characters.
+    async fn embed_query(&self, query: &str) -> Option<Result<Vec<f32>, String>> {
+        if !self.semantic_allowed() {
+            return None;
+        }
+        let embedded = async {
+            let embedder = self.embedder()?;
+            let wait = Duration::from_millis(self.config.semantic.timeout_ms);
+            let mut vectors = tokio::time::timeout(wait, embedder.embed(&[query.to_owned()]))
+                .await
+                .map_err(|_| SemanticError::Timeout)??;
+            vectors
+                .pop()
+                .ok_or_else(|| SemanticError::Protocol("no query vector".into()))
+        };
+        Some(embedded.await.map_err(|error| unavailable_notice(&error)))
+    }
+
     /// Semantic search is switched on, its model is installed and the worker is not turned off.
     pub fn semantic_active(&self) -> bool {
         self.embedder()
@@ -885,7 +914,7 @@ impl Engine {
         let no_provider = live_mode && chain.is_empty() && specialists.is_empty();
         let local = async {
             if mode == Mode::Live && !no_provider {
-                return Ok::<_, EngineError>((Vec::new(), None));
+                return Ok::<_, EngineError>((Vec::new(), Vec::new()));
             }
             // The reranker reorders the head of the same `wide` pool (deeper when `candidates`
             // is larger); the tail keeps BM25 order, so ranking rules still see the whole pool.
@@ -894,23 +923,66 @@ impl Engine {
             } else {
                 wide
             };
+            let mut notices = Vec::new();
+            // Hybrid search: a Live search never embeds, even when it answers from the index.
+            let query_vector = match mode {
+                Mode::Live => None,
+                _ => match self.embed_query(query).await {
+                    Some(Ok(vector)) => Some(vector),
+                    Some(Err(notice)) => {
+                        notices.push(notice);
+                        None
+                    }
+                    None => None,
+                },
+            };
             let (q, prefs) = (query.to_owned(), Arc::clone(&prefs));
+            let (model, vector_depth) = (
+                self.config.semantic.model.clone(),
+                self.config.semantic.candidates,
+            );
             let pool = self
                 .with_store(move |store| {
-                    local::candidates_matching(
+                    let blocked = |host: &str| prefs.is_blocked(host);
+                    let Some(vector) = query_vector else {
+                        return local::candidates_matching(
+                            store,
+                            &q,
+                            depth,
+                            &local_filter,
+                            &blocked,
+                            personalize,
+                        );
+                    };
+                    // The BM25 pool and the vector pool are fused as in the evaluated system
+                    // (furrowly-eval `furrowly-hybrid-vec`); `depth` is only the fused cut.
+                    let bm25 = local::candidates_untouched(
                         store,
                         &q,
-                        depth,
+                        depth.max(HYBRID_BM25_DEPTH),
                         &local_filter,
-                        &|host| prefs.is_blocked(host),
-                        personalize,
-                    )
+                        &blocked,
+                    )?;
+                    let ids = store.vector_search(&model, &vector, vector_depth, None)?;
+                    let nearest = local::hits_for_docs(
+                        store,
+                        &model,
+                        &vector,
+                        &ids,
+                        &local_filter,
+                        &blocked,
+                    )?;
+                    let fused = rrf_fuse_local(bm25, nearest, depth);
+                    // What `candidates_matching` does for the documents it returns.
+                    local::touch_candidates(store, &fused, personalize);
+                    Ok(fused)
                 })
                 .await?;
             let (pool, notice) = self
                 .rerank_head(query, pool, |c| format!("{}\n{}", c.hit.title, c.passage))
                 .await;
-            Ok((pool.into_iter().map(|c| c.hit).collect(), notice))
+            notices.extend(notice);
+            Ok((pool.into_iter().map(|c| c.hit).collect(), notices))
         };
         let live = async {
             if !live_mode || no_provider {
@@ -931,8 +1003,8 @@ impl Engine {
         }
         notices.extend(disabled);
         let local = match local {
-            Ok((hits, notice)) => {
-                notices.extend(notice);
+            Ok((hits, found)) => {
+                notices.extend(found);
                 hits
             }
             Err(err) => {
@@ -1298,6 +1370,30 @@ impl Engine {
     pub async fn status(&self) -> Result<IndexStatus, EngineError> {
         let budget = self.storage_budget();
         let mut status = self.with_store(move |store| store.status(budget)).await?;
+        if self.config.semantic.enabled {
+            let model = self.config.semantic.model.clone();
+            let ((docs, bytes), backlog) = {
+                let model = model.clone();
+                self.with_store(move |s| {
+                    Ok((s.vector_stats(&model)?, s.embed_backlog_count(&model)?))
+                })
+                .await?
+            };
+            let state = match self.embedder().map(|e| e.state()) {
+                Ok(RerankerState::Idle) => "idle".to_owned(),
+                Ok(RerankerState::Running { .. }) => "running".to_owned(),
+                // The reason can quote worker output; it stays out of status.
+                Ok(RerankerState::Disabled { .. }) => "off: repeated worker failures".to_owned(),
+                Err(error) => format!("unavailable: {}", semantic_reason(&error)),
+            };
+            status.vectors = Some(VectorStatus {
+                model,
+                docs,
+                bytes,
+                backlog,
+                state,
+            });
+        }
         let rerank = &self.config.rerank;
         let installed = model_state(&models_dir(&self.config), &rerank.model);
         let (running, disabled_reason) = match self.reranker().map(|r| r.state()) {
@@ -2165,6 +2261,25 @@ impl Engine {
         }))
         .await?
     }
+}
+
+/// Why semantic search cannot run, in words that may leave the process: a worker's stderr (in
+/// `Crashed` and `Protocol`) can carry local paths.
+fn semantic_reason(error: &SemanticError) -> String {
+    match error {
+        SemanticError::Off(_) => "turned off after repeated worker failures".to_owned(),
+        SemanticError::Crashed(_) | SemanticError::Protocol(_) => {
+            "the embedding worker failed".to_owned()
+        }
+        other => other.to_string(),
+    }
+}
+
+fn unavailable_notice(error: &SemanticError) -> String {
+    format!(
+        "semantic search unavailable ({}); keyword results only",
+        semantic_reason(error)
+    )
 }
 
 /// Evicts down to `budget` under `policy` plus the topics stored in the user's preferences.

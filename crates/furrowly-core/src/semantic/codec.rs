@@ -284,6 +284,19 @@ impl Store {
             .collect()
     }
 
+    /// How many documents [`Store::embed_backlog`] would list without a limit.
+    pub fn embed_backlog_count(&self, model: &str) -> Result<u64, StoreError> {
+        let n: i64 = self.conn().query_row(
+            "SELECT count(*) FROM documents d
+             LEFT JOIN doc_vectors v ON v.doc_id = d.id
+             WHERE v.doc_id IS NULL OR v.model != ?1 OR v.dims != ?2
+                OR v.content_hash != d.content_hash",
+            params![model, DIMS as i64],
+            |row| row.get(0),
+        )?;
+        Ok(n.unsigned_abs())
+    }
+
     /// Top `k` documents by best-passage cosine, best first; ties go to the lower doc id. Streams
     /// rows and keeps a size-`k` min-heap, so memory stays O(k) however many vectors are stored.
     /// A large table on a file-backed store is scanned by up to four threads, each with its own
@@ -523,6 +536,8 @@ mod tests {
         s.put_doc_vectors(id, "m", &hash, &v).unwrap();
         assert!(backlog(&s, "m").is_empty());
         assert_eq!(backlog(&s, "other").len(), 1);
+        assert_eq!(s.embed_backlog_count("m").unwrap(), 0);
+        assert_eq!(s.embed_backlog_count("other").unwrap(), 1);
         s.upsert(&doc("https://a.test/", "completely different text"))
             .unwrap();
         let changed = backlog(&s, "m");

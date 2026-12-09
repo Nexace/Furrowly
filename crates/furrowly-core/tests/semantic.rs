@@ -809,3 +809,343 @@ async fn private_url_refused() {
             .is_err()
     );
 }
+
+// --- hybrid ---
+
+use chrono::NaiveDate;
+use furrowly_core::engine::{Mode, SearchResponse};
+use furrowly_core::filters::SearchFilters;
+use furrowly_core::prefs::RuleAction;
+
+const CAR: (&str, &str) = ("https://garage.example/car", "car mechanic");
+const WATCH: (&str, &str) = ("https://time.example/watch", "watch repair shop");
+const WINNER: (&str, &str) = ("https://win.example/w", "winner car mechanic winner");
+const PARAPHRASE: &str = "automobile repair";
+const TIMEOUT_NOTICE: &str =
+    "semantic search unavailable (embedding timed out); keyword results only";
+
+fn alias() -> Vec<(String, String)> {
+    vec![("FURROWLY_FAKE_EMBED_ALIAS".into(), "automobile=car".into())]
+}
+
+fn urls(response: &SearchResponse) -> Vec<String> {
+    response.results.iter().map(|r| r.url.to_string()).collect()
+}
+
+fn with_host(response: &SearchResponse, host: &str) -> bool {
+    response
+        .results
+        .iter()
+        .any(|r| r.url.host_str() == Some(host))
+}
+
+/// Semantic search on with the fake worker (`worker_env`), the model installed, and five
+/// documents: the three of [`DOCS`] plus [`CAR`] and [`WATCH`]. `tweak` edits the config; a
+/// reranker it enables gets a fake model and the fake worker. Nothing is embedded yet.
+async fn hybrid(tweak: impl FnOnce(&mut Config), worker_env: Vec<(String, String)>) -> Env {
+    let dir = TempDir::new().unwrap();
+    {
+        let mut store = open_store(dir.path());
+        for (url, text) in DOCS.into_iter().chain([CAR, WATCH, WINNER]) {
+            store.upsert(&doc(url, text)).unwrap();
+        }
+    }
+    install_fake_model(dir.path());
+    let mut config = Config {
+        data_dir: dir.path().to_path_buf(),
+        ..Config::default()
+    };
+    config.semantic.enabled = true;
+    tweak(&mut config);
+    if config.rerank.enabled {
+        let model = dir.path().join("models").join(&config.rerank.model);
+        std::fs::create_dir_all(&model).unwrap();
+        std::fs::write(model.join("model.onnx"), b"").unwrap();
+        std::fs::write(
+            model.join("manifest.sha256"),
+            format!("{}  model.onnx\n", "0".repeat(64)),
+        )
+        .unwrap();
+    }
+    let engine = Engine::open_with_options(
+        config,
+        EngineOptions {
+            power: Arc::new(FixedPower(PowerState::default())),
+            ..EngineOptions::default()
+        },
+    )
+    .await
+    .unwrap()
+    .with_rerank_worker(FAKE.clone(), Vec::new())
+    .with_semantic_worker(FAKE.clone(), worker_env);
+    Env { engine, dir }
+}
+
+/// [`hybrid`] with the backlog embedded.
+async fn embedded(tweak: impl FnOnce(&mut Config), worker_env: Vec<(String, String)>) -> Env {
+    let e = hybrid(tweak, worker_env).await;
+    assert_eq!(e.engine.embed_backlog_tick(64).await.unwrap(), 6);
+    e
+}
+
+/// An engine over the same data with semantic search off: the keyword-only behaviour.
+async fn keyword_only(e: &Env) -> Engine {
+    Engine::open_with_options(
+        Config {
+            data_dir: e.dir.path().to_path_buf(),
+            ..Config::default()
+        },
+        EngineOptions::default(),
+    )
+    .await
+    .unwrap()
+}
+
+fn doc_record(e: &Env, url: &str) -> furrowly_core::store::DocRecord {
+    open_store(e.dir.path())
+        .doc_by_url(&Url::parse(url).unwrap())
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn hybrid_finds_paraphrase_bm25_misses() {
+    let e = embedded(|_| {}, alias()).await;
+    // Keyword only: the car page shares no word with the query.
+    let plain = keyword_only(&e)
+        .await
+        .search(PARAPHRASE, Mode::Local, 10)
+        .await
+        .unwrap();
+    assert_eq!(urls(&plain), [WATCH.0]);
+
+    let found = e.engine.search(PARAPHRASE, Mode::Local, 10).await.unwrap();
+    assert!(found.notices.is_empty(), "{:?}", found.notices);
+    let mut top: Vec<String> = urls(&found).into_iter().take(2).collect();
+    top.sort();
+    assert_eq!(top, [CAR.0, WATCH.0], "{:?}", urls(&found));
+    // The same through Hybrid mode with no provider: local results plus the usual notice.
+    let hybrid_mode = e.engine.search(PARAPHRASE, Mode::Hybrid, 10).await.unwrap();
+    assert!(urls(&hybrid_mode).iter().any(|u| u == CAR.0));
+    assert_eq!(hybrid_mode.notices, [NO_PROVIDER_NOTICE]);
+}
+
+#[tokio::test]
+async fn embed_timeout_falls_back_with_notice() {
+    // The reply takes 300 ms and semantic.timeout_ms is 100: the backlog (30 s floor) still
+    // embeds, a query does not.
+    let slow = [
+        alias(),
+        vec![("FAKE_RERANK_DELAY_MS".to_owned(), "300".to_owned())],
+    ]
+    .concat();
+    let e = embedded(|c| c.semantic.timeout_ms = 100, slow).await;
+    for _ in 0..4 {
+        let found = e.engine.search(PARAPHRASE, Mode::Local, 10).await.unwrap();
+        assert_eq!(urls(&found), [WATCH.0], "keyword results");
+        assert_eq!(found.notices, [TIMEOUT_NOTICE]);
+    }
+    // A timeout is not a worker failure: four of them do not turn semantic search off.
+    assert!(e.engine.semantic_active());
+    let state = e.engine.status().await.unwrap().vectors.unwrap().state;
+    assert_ne!(state, "off: repeated worker failures");
+}
+
+#[tokio::test]
+async fn crashes_give_a_public_notice_then_turn_semantic_off() {
+    let e = env(Some("crash"), true, PowerState::default()).await;
+    let failed = "semantic search unavailable (the embedding worker failed); keyword results only";
+    for _ in 0..3 {
+        let found = e.engine.search("bread", Mode::Local, 10).await.unwrap();
+        assert_eq!(urls(&found), [DOCS[0].0]);
+        assert_eq!(found.notices, [failed]);
+    }
+    let found = e.engine.search("bread", Mode::Local, 10).await.unwrap();
+    assert_eq!(urls(&found), [DOCS[0].0]);
+    assert_eq!(
+        found.notices,
+        [
+            "semantic search unavailable (turned off after repeated worker failures); keyword results only"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn missing_model_gives_one_notice() {
+    let e = env(None, false, PowerState::default()).await;
+    let found = e.engine.search("bread", Mode::Local, 10).await.unwrap();
+    assert_eq!(urls(&found), [DOCS[0].0]);
+    assert_eq!(
+        found.notices,
+        [format!(
+            "semantic search unavailable (embedding model not installed: {MODEL}); keyword results only"
+        )]
+    );
+}
+
+#[tokio::test]
+async fn blocked_domain_not_reintroduced_by_vectors() {
+    let e = embedded(|_| {}, alias()).await;
+    assert!(with_host(
+        &e.engine.search(PARAPHRASE, Mode::Local, 10).await.unwrap(),
+        "garage.example"
+    ));
+    e.engine
+        .set_rule("garage.example", RuleAction::Block)
+        .await
+        .unwrap();
+    let found = e.engine.search(PARAPHRASE, Mode::Local, 10).await.unwrap();
+    assert!(!with_host(&found, "garage.example"), "{:?}", urls(&found));
+    assert!(with_host(&found, "time.example"));
+    assert!(found.notices.is_empty(), "{:?}", found.notices);
+}
+
+#[tokio::test]
+async fn date_filter_applies_to_vector_hits() {
+    let e = embedded(|_| {}, alias()).await;
+    {
+        let mut store = open_store(e.dir.path());
+        for (url, published) in [
+            (CAR.0, 1_680_652_800),     // 2023-04-05
+            (WATCH.0, 1_590_969_600),   // 2020-06-01
+            (DOCS[1].0, 1_622_505_600), // 2021-06-01
+        ] {
+            let id = store
+                .doc_by_url(&Url::parse(url).unwrap())
+                .unwrap()
+                .unwrap()
+                .id;
+            store.set_doc_meta(id, None, Some(published)).unwrap();
+        }
+    }
+    let unfiltered = e.engine.search(PARAPHRASE, Mode::Local, 10).await.unwrap();
+    assert!(urls(&unfiltered).len() >= 5, "{:?}", urls(&unfiltered));
+    let filters = SearchFilters {
+        date_from: NaiveDate::from_ymd_opt(2023, 1, 1),
+        date_to: NaiveDate::from_ymd_opt(2023, 12, 31),
+        ..SearchFilters::default()
+    };
+    let found = e
+        .engine
+        .search_filtered(PARAPHRASE, Mode::Local, 10, &filters)
+        .await
+        .unwrap();
+    // The car page is a vector hit only, and the only dated page in range.
+    assert_eq!(urls(&found), [CAR.0]);
+    assert!(found.notices.is_empty(), "{:?}", found.notices);
+}
+
+#[tokio::test]
+async fn semantic_off_is_the_keyword_search_unchanged() {
+    // Model installed and worker attached, but `enabled = false`: nothing semantic happens.
+    let e = hybrid(
+        |c| c.semantic.enabled = false,
+        vec![("FAKE_RERANK_MODE".into(), "crash".into())],
+    )
+    .await;
+    let plain = keyword_only(&e).await;
+    for query in [PARAPHRASE, "repair", "mechanic car"] {
+        let off = e.engine.search(query, Mode::Local, 10).await.unwrap();
+        let reference = plain.search(query, Mode::Local, 10).await.unwrap();
+        assert!(off.notices.is_empty(), "{:?}", off.notices);
+        assert_eq!(
+            serde_json::to_string(&(&off.results, &off.notices)).unwrap(),
+            serde_json::to_string(&(&reference.results, &reference.notices)).unwrap(),
+            "{query}"
+        );
+    }
+    assert!(e.engine.status().await.unwrap().vectors.is_none());
+}
+
+#[tokio::test]
+async fn rerank_runs_on_the_fused_pool() {
+    // The "winner" page is a vector hit only; the fake reranker scores it highest.
+    let e = embedded(|c| c.rerank.enabled = true, alias()).await;
+    let found = e.engine.search(PARAPHRASE, Mode::Local, 10).await.unwrap();
+    assert!(found.notices.is_empty(), "{:?}", found.notices);
+    let order = urls(&found);
+    assert_eq!(order[0], WINNER.0, "{order:?}");
+    assert!(order.iter().any(|u| u == CAR.0 || u == WATCH.0));
+    let status = e.engine.status().await.unwrap();
+    assert!(status.reranker.running);
+    assert!(status.vectors.is_some());
+
+    // Without the reranker the winner page is not first.
+    let fused_only = embedded(|_| {}, alias()).await;
+    let found = fused_only
+        .engine
+        .search(PARAPHRASE, Mode::Local, 10)
+        .await
+        .unwrap();
+    assert_ne!(urls(&found)[0], WINNER.0);
+}
+
+#[tokio::test]
+async fn live_mode_never_embeds() {
+    // A worker that crashes on any request: an embedding would show as a notice and a failure.
+    let crash = vec![("FAKE_RERANK_MODE".to_owned(), "crash".to_owned())];
+    let e = hybrid(|_| {}, crash).await;
+    for _ in 0..4 {
+        let found = e.engine.search(PARAPHRASE, Mode::Live, 10).await.unwrap();
+        // No provider: Live answers from the index, still without embedding.
+        assert_eq!(found.notices, [NO_PROVIDER_NOTICE]);
+    }
+    let state = e.engine.status().await.unwrap().vectors.unwrap().state;
+    assert_eq!(state, "idle", "the worker was never started");
+    assert!(e.engine.semantic_active());
+    // Local mode does embed, and fails visibly.
+    let found = e.engine.search(PARAPHRASE, Mode::Local, 10).await.unwrap();
+    assert_eq!(found.notices.len(), 1, "{:?}", found.notices);
+}
+
+#[tokio::test]
+async fn hybrid_touches_each_returned_document_once() {
+    for personalize in [true, false] {
+        let e = embedded(|c| c.ranking.personalize = personalize, alias()).await;
+        let before = |url| doc_record(&e, url).access_count;
+        let (car, watch) = (before(CAR.0), before(WATCH.0));
+        let found = e.engine.search(PARAPHRASE, Mode::Local, 10).await.unwrap();
+        assert!(urls(&found).iter().any(|u| u == CAR.0));
+        // `ranking.personalize = false` refreshes recency but counts no access.
+        let bump = i64::from(personalize);
+        assert_eq!(
+            doc_record(&e, CAR.0).access_count,
+            car + bump,
+            "{personalize}"
+        );
+        assert_eq!(
+            doc_record(&e, WATCH.0).access_count,
+            watch + bump,
+            "{personalize}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn status_reports_vectors() {
+    let e = hybrid(|_| {}, Vec::new()).await;
+    let status = e.engine.status().await.unwrap().vectors.unwrap();
+    assert_eq!(
+        (
+            status.model.as_str(),
+            status.docs,
+            status.bytes,
+            status.backlog
+        ),
+        (MODEL, 0, 0, 6)
+    );
+    assert_eq!(status.state, "idle");
+    assert_eq!(e.engine.embed_backlog_tick(64).await.unwrap(), 6);
+    let status = e.engine.status().await.unwrap().vectors.unwrap();
+    assert_eq!((status.docs, status.backlog), (6, 0));
+    assert!(status.bytes > 0);
+    assert_eq!(status.state, "running");
+
+    let missing = env(None, false, PowerState::default()).await;
+    let status = missing.engine.status().await.unwrap().vectors.unwrap();
+    assert!(
+        status.state.starts_with("unavailable: "),
+        "{}",
+        status.state
+    );
+}
