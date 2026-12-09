@@ -97,6 +97,8 @@ jobs:
         run: |
           cargo check -p furrowly-api --no-default-features --tests
           cargo check -p furrowly-krunner
+      # acceptance_phase7 starts fake_rerank_worker from target/debug and fails under CI without it.
+      - run: cargo build -p furrowly-testkit --bins
       - run: cargo test --workspace
 
   macos-app:

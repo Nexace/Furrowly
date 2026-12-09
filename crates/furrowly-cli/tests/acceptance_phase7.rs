@@ -12,13 +12,13 @@
 //! alone leaves parsing in process, where Office files are refused).
 //!
 //! `hybrid_search_with_fake_embed_worker` needs the fake embedding worker, which it builds with
-//! `cargo build` the first time (a few minutes on a cold target directory); it skips when that
-//! is not possible, except under `CI`.
+//! `cargo build` the first time (a few minutes on a cold target directory; CI builds it before
+//! the tests); it prints a skip message when that is not possible, and fails under `CI`.
 #![cfg(unix)]
 
 use std::fs::File;
 use std::future::Future;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -63,9 +63,14 @@ fn free_port() -> u16 {
 /// `rest` after them. Returns the API port.
 fn write_config(dir: &TempDir, api: &str, rest: &str) -> u16 {
     let port = free_port();
+    write_config_on(dir, port, api, rest);
+    port
+}
+
+/// [`write_config`] on a port the caller chose.
+fn write_config_on(dir: &TempDir, port: u16, api: &str, rest: &str) {
     let text = format!("[api]\nport = {port}\n{api}\n[crawl]\nper_host_delay_ms = 0\n{rest}\n");
     std::fs::write(dir.path().join("furrowly.toml"), text).unwrap();
-    port
 }
 
 /// `[[providers]]` for a fake SearXNG.
@@ -101,9 +106,48 @@ fn command(dir: &TempDir) -> Command {
     command
 }
 
+/// The longest a CLI call may take; a hung child must fail the test, not stall it.
+const CLI_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// `command.output()` that kills the child and panics after [`CLI_TIMEOUT`].
+fn output(command: &mut Command) -> Output {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let read = |mut pipe: Box<dyn Read + Send>| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            pipe.read_to_end(&mut bytes).ok();
+            bytes
+        })
+    };
+    let stdout = read(Box::new(child.stdout.take().unwrap()));
+    let stderr = read(Box::new(child.stderr.take().unwrap()));
+    let end = Instant::now() + CLI_TIMEOUT;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= end {
+            child.kill().ok();
+            child.wait().ok();
+            panic!("{command:?} did not finish within {CLI_TIMEOUT:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    Output {
+        status,
+        stdout: stdout.join().unwrap_or_default(),
+        stderr: stderr.join().unwrap_or_default(),
+    }
+}
+
 /// Runs the CLI to the end; panics with its output unless it succeeds.
 fn run(dir: &TempDir, args: &[&str]) -> String {
-    let out = command(dir).args(args).output().unwrap();
+    let out = output(command(dir).args(args));
     assert!(out.status.success(), "{args:?}: {out:?}");
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
@@ -660,6 +704,14 @@ async fn tavily_answer_is_cited_and_clean() {
     );
     let core = start(dir, port, &[]).await;
 
+    // Without `include_answer` nothing goes to the LLM and no answer comes back.
+    let (status, v) = core
+        .post("/search", json!({"query": "octopus hearts"}))
+        .await;
+    assert_eq!(status, 200, "{v}\n{}", core.stderr());
+    assert!(v["answer"].is_null(), "{v}");
+    assert!(llm.received_requests().await.unwrap().is_empty());
+
     let (status, v) = core
         .post(
             "/search",
@@ -669,11 +721,28 @@ async fn tavily_answer_is_cited_and_clean() {
     assert_eq!(status, 200, "{v}\n{}", core.stderr());
     let answer = v["answer"].as_str().unwrap();
     assert!(answer.contains("three hearts [1]"), "{answer}");
-    assert!(!answer.contains("evil"), "{answer}");
+    // Link-free: neither the host, nor any URL scheme, image syntax or inline link survives.
+    for forbidden in ["evil", "http", "![", "]("] {
+        assert!(!answer.contains(forbidden), "{forbidden:?} in {answer}");
+    }
     assert!(
         !answer.contains("S9") && !answer.contains("[2]"),
         "{answer}"
     );
+    assert_eq!(v["results"][0]["url"], "https://octopus.example/facts");
+
+    // No `[llm]` configured: `include_answer` is ignored and there is no answer.
+    let dir = TempDir::new().unwrap();
+    let port = write_config(&dir, "", &searxng(&live));
+    let plain = start(dir, port, &[]).await;
+    let (status, v) = plain
+        .post(
+            "/search",
+            json!({"query": "octopus hearts", "include_answer": true}),
+        )
+        .await;
+    assert_eq!(status, 200, "{v}\n{}", plain.stderr());
+    assert!(v["answer"].is_null(), "{v}");
     assert_eq!(v["results"][0]["url"], "https://octopus.example/facts");
 }
 
@@ -813,8 +882,16 @@ async fn team_listener_end_to_end() {
     let dir = TempDir::new().unwrap();
     let (cert, key) = team_files(&dir);
     let team_port = free_port();
-    let port = write_config(
+    let port = loop {
+        let port = free_port();
+        if port != team_port {
+            break port;
+        }
+    };
+    assert_ne!(port, team_port);
+    write_config_on(
         &dir,
+        port,
         "",
         &format!(
             "{}\n[team]\nbind = \"127.0.0.1:{team_port}\"\ntls_cert = \"{}\"\ntls_key = \"{}\"\n\
@@ -894,20 +971,27 @@ async fn team_listener_end_to_end() {
         .unwrap();
     assert_eq!(admin.status().as_u16(), 404);
 
-    // The audit log, read by the CLI, shows the refusal against the key and the tool.
-    let refusal = until("the audit row", Duration::from_secs(10), || async {
-        let out = command(&core.dir)
-            .args(["team", "audit", "--json"])
-            .output()
-            .unwrap();
+    // The audit log, read by the CLI, shows both refusals against the key: the 403 with its tool
+    // and the 404 of the unmounted admin route (which is logged as unmatched).
+    let key_id = key_text.split('_').nth(1).unwrap();
+    let (refusal, not_found) = until("the audit rows", Duration::from_secs(10), || async {
+        let out = output(command(&core.dir).args(["team", "audit", "--json"]));
         assert!(out.status.success(), "{out:?}");
         let rows: Vec<Value> = serde_json::from_str(&text(&out)).unwrap();
-        rows.into_iter()
-            .find(|r| r["status"] == 403 && r["tool"] == "index_url")
+        let forbidden = rows
+            .iter()
+            .find(|r| r["status"] == 403 && r["tool"] == "index_url");
+        let missing = rows.iter().find(|r| r["status"] == 404);
+        forbidden.zip(missing).map(|(a, b)| (a.clone(), b.clone()))
     })
     .await;
-    assert_eq!(refusal["key_id"], key_text.split('_').nth(1).unwrap());
+    assert_eq!(refusal["key_id"], key_id);
     assert_eq!(refusal["peer"], "127.0.0.1");
+    assert_eq!(not_found["key_id"], key_id, "{not_found}");
+    assert!(
+        !not_found["route"].as_str().unwrap().contains("admin"),
+        "{not_found}"
+    );
 }
 
 // --- hybrid search with the fake embedding worker ---------------------------------------
@@ -946,11 +1030,11 @@ fn fake_worker() -> Result<&'static Path, &'static str> {
 
 /// The URLs of `furrowly search <query> --mode local --json`, with `env` added.
 fn local_search(dir: &TempDir, query: &str, env: &[(&str, &Path)]) -> (Vec<String>, Value) {
-    let out = command(dir)
-        .envs(env.iter().copied())
-        .args(["search", query, "--mode", "local", "--json"])
-        .output()
-        .unwrap();
+    let out = output(
+        command(dir)
+            .envs(env.iter().copied())
+            .args(["search", query, "--mode", "local", "--json"]),
+    );
     assert!(out.status.success(), "{out:?}");
     let v: Value = serde_json::from_str(&text(&out)).unwrap();
     let urls = v["results"]
@@ -970,12 +1054,13 @@ fn local_search(dir: &TempDir, query: &str, env: &[(&str, &Path)]) -> (Vec<Strin
 async fn hybrid_search_with_fake_embed_worker() {
     let worker = match fake_worker() {
         Ok(worker) => worker,
-        // A broken build must not pass unnoticed in CI; a release test build skips.
-        Err(why) if cfg!(debug_assertions) && std::env::var_os("CI").is_some() => {
-            panic!("{why}")
+        // CI builds the worker first (`cargo build -p furrowly-testkit --bins`): a missing one
+        // there is a broken setup, never a skip.
+        Err(why) if std::env::var_os("CI").is_some() => {
+            panic!("hybrid_search_with_fake_embed_worker cannot run under CI: {why}")
         }
         Err(why) => {
-            eprintln!("skipped: {why}");
+            println!("SKIPPED hybrid_search_with_fake_embed_worker: {why}");
             return;
         }
     };

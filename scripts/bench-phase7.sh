@@ -15,6 +15,10 @@
 #     (`engine_semantic_latency` on target/eval/nq-10k, the owed end-to-end re-measurement);
 #   - TLS handshake and first search on the team listener (curl, if present).
 #
+# Build order: `furrowly` is built alone (`-p furrowly-cli`), then `furrowly-rerank` in its own
+# invocation, then the examples, each in a separate cargo run, so the `furrowly` size is
+# comparable with the earlier baselines (features unify across the packages of one build).
+#
 # Safety: everything this script creates lives under target/bench/phase7 (plus cargo's own build
 # output); it deletes only paths below that directory; every server it starts listens on
 # 127.0.0.1 and is killed on exit; it makes no network request beyond loopback. Servers run with
@@ -39,8 +43,10 @@ case "$(uname -s)" in
 esac
 
 # --- baselines and targets -----------------------------------------------------------------
-P5_BYTES=16086576        # `furrowly`, end of Phase 5 (coordinator ledger)
-P6_BYTES=14744736        # `furrowly`, end of Phase 6 (docs/benchmarks/phase-6.md)
+# The two size baselines come from different commits, so the "Phase 5" and "Phase 6" labels are
+# loose: neither is a build of a tagged phase end.
+P5_BYTES=16086576        # `furrowly`; docs/benchmarks/phase-5.md:85
+P6_BYTES=14744736        # `furrowly`; docs/benchmarks/phase-6.md:18
 TARGET_BYTES=15000000    # 15 MB
 IDLE_MAX_MB=70           # spec search RAM 30-70 MB (the Phase 6 idle target)
 WORKER_MAX_MIB=512       # `resources.worker_memory_mb`
@@ -61,8 +67,7 @@ fixtures="$root/crates/furrowly-http/tests/fixtures"
 serve_pid=""
 cleanup() {
   if [ -n "$serve_pid" ]; then
-    kill "$serve_pid" 2>/dev/null || true
-    wait "$serve_pid" 2>/dev/null || true
+    stop_pid "$serve_pid"
   fi
 }
 trap cleanup EXIT
@@ -106,10 +111,11 @@ command -v curl >/dev/null 2>&1 && have_curl=1
 
 # --- 0. build ------------------------------------------------------------------------------
 log "building release binaries and examples"
-cargo build --release -p furrowly-cli -p furrowly-rerank
-cargo build --release -p furrowly-cli \
-  --example make_office_fixtures --example office_bench --example monitor_bench
-cargo build --release -p furrowly-core --example engine_semantic_latency
+# One package per invocation: Cargo unifies features across the packages of one build, so
+# `-p furrowly-cli -p furrowly-rerank` together could change what goes into `furrowly` and make
+# its size incomparable with the earlier baselines. `furrowly` is built alone and first.
+cargo build --release -p furrowly-cli
+cargo build --release -p furrowly-rerank
 mkdir -p "$bench"
 
 # --- 1. binary sizes -----------------------------------------------------------------------
@@ -117,6 +123,13 @@ size_bytes=$(wc -c <"$bin" | tr -d ' ')
 rerank_bytes=$(wc -c <"$rerank" | tr -d ' ')
 size_verdict=$(le "$size_bytes" "$TARGET_BYTES")
 size_delta=$(awk -v b="$size_bytes" -v p5="$P5_BYTES" -v p6="$P6_BYTES" 'BEGIN { printf "%+d B (%+.1f%%) vs Phase 6, %+d B (%+.1f%%) vs Phase 5", b - p6, (b - p6) * 100 / p6, b - p5, (b - p5) * 100 / p5 }')
+
+# The examples (their dev-dependencies change feature unification) build only now, after the
+# two release binaries are final and measured.
+log "building the benchmark examples"
+cargo build --release -p furrowly-cli \
+  --example make_office_fixtures --example office_bench --example monitor_bench
+cargo build --release -p furrowly-core --example engine_semantic_latency
 
 # --- 2. idle RSS of `furrowly serve` -------------------------------------------------------
 # fw <dir> <args>: the CLI in an isolated, scrubbed environment.
@@ -174,9 +187,22 @@ start_core() {
   exit 1
 }
 
+# SIGTERM, up to 5 s for a clean exit, then SIGKILL; never a hang.
+stop_pid() {
+  local pid=$1 i
+  kill "$pid" 2>/dev/null || return 0
+  for i in $(seq 1 50); do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -9 "$pid" 2>/dev/null || true
+  fi
+  wait "$pid" 2>/dev/null || true
+}
+
 stop_core() {
-  kill "$serve_pid" 2>/dev/null || true
-  wait "$serve_pid" 2>/dev/null || true
+  stop_pid "$serve_pid"
   serve_pid=""
 }
 
@@ -275,21 +301,24 @@ else
   timer=""
 fi
 cpu_seconds() {
-  local f="$bench/time.out"
-  rm -f "$f"
+  local f="$bench/time.out" rc=0
+  rm -f "$f" "$bench/time.stdout"
   case "$timer" in
-    l)
-      /usr/bin/time -l -o "$f" "$@" >"$bench/time.stdout" 2>"$bench/time.stderr"
-      awk '/ real / { print $3 + $5; exit }' "$f"
-      ;;
-    v)
-      /usr/bin/time -v -o "$f" "$@" >"$bench/time.stdout" 2>"$bench/time.stderr"
-      awk '/User time/ { u = $NF } /System time/ { s = $NF } END { print u + s }' "$f"
-      ;;
-    *)
-      "$@" >"$bench/time.stdout" 2>"$bench/time.stderr"
-      echo "n/a"
-      ;;
+    l) /usr/bin/time -l -o "$f" "$@" >"$bench/time.stdout" 2>"$bench/time.stderr" || rc=$? ;;
+    v) /usr/bin/time -v -o "$f" "$@" >"$bench/time.stdout" 2>"$bench/time.stderr" || rc=$? ;;
+    *) "$@" >"$bench/time.stdout" 2>"$bench/time.stderr" || rc=$? ;;
+  esac
+  # A failed run has no valid timing: never turn its partial output into a number.
+  if [ "$rc" != 0 ]; then
+    log "WARNING: $* exited with status $rc: $(head -c 200 "$bench/time.stderr")"
+    rm -f "$bench/time.stdout"
+    echo "n/a"
+    return
+  fi
+  case "$timer" in
+    l) awk '/ real / { print $3 + $5; found = 1; exit } END { if (!found) print "n/a" }' "$f" ;;
+    v) awk '/User time/ { u = $NF; n++ } /System time/ { s = $NF; n++ } END { if (n == 2) print u + s; else print "n/a" }' "$f" ;;
+    *) echo "n/a" ;;
   esac
 }
 
@@ -299,17 +328,21 @@ fresh "$bench/monitor-1"
 fresh "$bench/monitor-101"
 cpu_one=$(cpu_seconds "$mon_example" "$bench/monitor-1" 1)
 cpu_many=$(cpu_seconds "$mon_example" "$bench/monitor-101" 101)
-wall_mean=$(sed -n 's/.*wall_ms_mean=//p' "$bench/time.stdout")
+wall_mean=$(sed -n 's/.*wall_ms_mean=//p' "$bench/time.stdout" 2>/dev/null || true)
 # The two runs differ by 100 checks; everything else (start-up, the first baseline) cancels.
 check_cpu_ms=$(awk -v a="$cpu_one" -v b="$cpu_many" 'BEGIN {
-  if (a !~ /^[0-9.]+$/ || b !~ /^[0-9.]+$/) { print "n/a"; exit }
+  if (a !~ /^[0-9.]+$/ || b !~ /^[0-9.]+$/ || b < a) { print "n/a"; exit }
   printf "%.2f", (b - a) * 10 }')
 
 # --- 4. Office files in the isolated worker ------------------------------------------------
 log "Office parse (generating fixtures)"
 fresh "$bench/office"
 "$rel/examples/make_office_fixtures" "$bench/office" >&2
-office_out=$("$rel/examples/office_bench" "$bin" "$bench/office/report-200p.docx" "$bench/office/data-5mb.xlsx" || true)
+office_rc=0
+office_out=$("$rel/examples/office_bench" "$bin" "$bench/office/report-200p.docx" "$bench/office/data-5mb.xlsx") || office_rc=$?
+if [ "$office_rc" != 0 ]; then
+  log "WARNING: office_bench exited with status $office_rc; the rows below hold only what it printed"
+fi
 echo "$office_out" >&2
 # office_field <file name> <key>: a key=value from office_bench's line for that file.
 office_field() {
@@ -347,7 +380,11 @@ if [ -z "${EMBED_MODEL_DIR:-}" ]; then
   esac
   export EMBED_MODEL_DIR="${FURROWLY_DATA_DIR:-$data_default}/models/minilm-l6-embed-int8"
 fi
-latency_out=$("$rel/examples/engine_semantic_latency" "$eval_dir/nq-10k" "$bench/latency" "$rerank" || true)
+latency_rc=0
+latency_out=$("$rel/examples/engine_semantic_latency" "$eval_dir/nq-10k" "$bench/latency" "$rerank") || latency_rc=$?
+if [ "$latency_rc" != 0 ]; then
+  log "WARNING: engine_semantic_latency exited with status $latency_rc; the rows below hold only what it printed"
+fi
 echo "$latency_out" >&2
 # lat <key>: a value from the example's `key value` lines, n/a when absent.
 lat() {
@@ -389,10 +426,10 @@ row "Parse time, 5 MB .xlsx (${xlsx_bytes:-?} bytes, ${xlsx_notes:-0} notice), c
 row "Worker peak RSS, 5 MB .xlsx (sampled)" "under 512 MiB (worker limit)" "${xlsx_rss:-n/a} MiB" "$(le "${xlsx_rss:-n/a}" "$WORKER_MAX_MIB")"
 row "Embedding throughput, nq-10k (from eval.sh semantic)" "n/a" "$embed_rate passages/s" "n/a"
 row "Embedding backlog, worker peak RSS, nq-10k (from eval.sh semantic)" "under 500 MB" "$embed_rss MB" "$(le "$embed_rss" "$EMBED_RSS_MAX_MB")"
-row "Engine local search p50, semantic off (${lat_docs:-?} docs, ${lat_queries:-?} queries)" "n/a" "$off_p50 ms" "n/a"
-row "Engine local search p95, semantic off" "under 50 ms (Phase 1 local query)" "$off_p95 ms" "$(le "$off_p95" "$LOCAL_P95_MAX_MS")"
+row "Engine local search p50, semantic off, larger of 2 runs (${lat_docs:-?} docs, ${lat_queries:-?} queries)" "n/a" "$off_p50 ms" "n/a"
+row "Engine local search p95, semantic off, larger of 2 runs" "under 50 ms (Phase 1 local query target, set at 1,000 pages)" "$off_p95 ms" "$(le "$off_p95" "$LOCAL_P95_MAX_MS")"
 row "Engine local search p50, semantic on" "n/a" "$on_p50 ms" "n/a"
-row "Engine local search p95, semantic on (${on_notices:-n/a} queries with a notice)" "under 50 ms (Phase 1 local query)" "$on_p95 ms" "$(le "$on_p95" "$LOCAL_P95_MAX_MS")"
+row "Engine local search p95, semantic on (${on_notices:-n/a} queries with a notice)" "n/a (gate: added p95 <= 150 ms)" "$on_p95 ms" "n/a"
 row "Added p95 latency of semantic search, end to end" "at most 150 ms (semantic gate)" "$added_p95 ms" "$(le "$added_p95" "$ADDED_P95_MAX_MS")"
 row "Team listener, TLS handshake (incl. TCP connect), first / median of 10" "n/a" "$tls_first ms / $tls_median ms" "n/a"
 row "Team listener, first search after the handshake, first / median of 10" "n/a" "$req_first ms / $req_median ms" "n/a"

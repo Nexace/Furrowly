@@ -12,10 +12,12 @@
 //! keyword numbers are printed.
 //!
 //! Method: `Engine::search_filtered(query, Local, 10)`, the first five queries run once and
-//! discarded as warm-up, then every query timed once. Semantic runs after the backlog has been
-//! embedded through the real worker (`embed_backlog_tick` until empty); queries answered with a
-//! notice (the worker failed or timed out) are counted, because their latency is keyword-only.
-//! Prints `key value` lines, or `skipped <why>` when the dataset is missing.
+//! discarded as warm-up, then every query timed once. Three passes: keyword only, semantic (after
+//! the backlog has been embedded through the real worker, `embed_backlog_tick` until empty), and
+//! keyword only again. The reported keyword-only p50 and p95 are the larger of the two runs (the
+//! page cache differs between them; the output says so). Queries answered with a notice (the
+//! worker failed or timed out) are counted in the semantic pass, because their latency is
+//! keyword-only. Prints `key value` lines, or `skipped <why>` when the dataset is missing.
 
 use std::error::Error;
 use std::path::{Path, PathBuf};
@@ -173,9 +175,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     println!("ingest_seconds {:.1}", started.elapsed().as_secs_f64());
 
     let engine = open(&work, false, None).await?;
-    let (p50, p95, _) = measure(&engine, &queries).await?;
-    println!("semantic_off_p50_ms {p50:.2}");
-    println!("semantic_off_p95_ms {p95:.2}");
+    let first = measure(&engine, &queries).await?;
     drop(engine);
 
     // The model must sit where the engine looks for it: <work>/models/<name>.
@@ -185,6 +185,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         worker.filter(|w| w.is_file()),
     ) else {
         println!("semantic_skipped no EMBED_MODEL_DIR or no furrowly-rerank worker");
+        report_off(first, None);
         return Ok(());
     };
     let model_dir = work.join("models").join(MODEL);
@@ -198,6 +199,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let engine = open(&work, true, Some(&worker)).await?;
     if !engine.semantic_active() {
         println!("semantic_skipped semantic search is not active (model or worker unusable)");
+        report_off(first, None);
         return Ok(());
     }
     let started = Instant::now();
@@ -215,5 +217,34 @@ async fn main() -> Result<(), Box<dyn Error>> {
     println!("semantic_on_p50_ms {p50:.2}");
     println!("semantic_on_p95_ms {p95:.2}");
     println!("semantic_on_notice_queries {notices}");
+    drop(engine);
+
+    // Keyword search again, on the grown database (the vectors stay but are not used).
+    let engine = open(&work, false, None).await?;
+    let last = measure(&engine, &queries).await?;
+    report_off(first, Some(last));
     Ok(())
+}
+
+/// The keyword-only numbers. Run once before and once after the semantic run, the larger p95
+/// (and larger p50) is reported, because the first run and the second differ by the page cache
+/// the embedding pass left behind, and the semantic overhead is the difference to this number.
+fn report_off(first: (f64, f64, usize), last: Option<(f64, f64, usize)>) {
+    println!("semantic_off_first_p50_ms {:.2}", first.0);
+    println!("semantic_off_first_p95_ms {:.2}", first.1);
+    let (mut p50, mut p95) = (first.0, first.1);
+    if let Some(last) = last {
+        println!("semantic_off_last_p50_ms {:.2}", last.0);
+        println!("semantic_off_last_p95_ms {:.2}", last.1);
+        (p50, p95) = (p50.max(last.0), p95.max(last.1));
+    }
+    println!("semantic_off_p50_ms {p50:.2}");
+    println!("semantic_off_p95_ms {p95:.2}");
+    if last.is_some() {
+        println!(
+            "semantic_off_note max of the keyword-only runs before and after the semantic run (page-cache bias)"
+        );
+    } else {
+        println!("semantic_off_note one keyword-only run, no semantic run to compare with");
+    }
 }
