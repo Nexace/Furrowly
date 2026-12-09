@@ -11,13 +11,16 @@ use furrowly_eval::dataset::{
     NQ_ZIP_SHA256, NQ_ZIP_URL, build_nq_subset, check_manifest, load_dataset, sha256_file,
     write_dataset,
 };
-use furrowly_eval::gate::{GATE_DATASETS, GateInputs, GateVerdict, gate};
+use furrowly_eval::gate::{
+    GATE_DATASETS, GateInputs, GateVerdict, SemanticGateInputs, gate, incomplete_run, semantic_gate,
+};
 use furrowly_eval::live::{self, LiveSystem, read_queries};
 use furrowly_eval::livescore;
 use furrowly_eval::metrics::{
     Bootstrap, Qrels, mrr_at, ndcg_at, paired_bootstrap, per_query, recall_at,
 };
-use furrowly_eval::report::{fmt_score, mean_score, render_report};
+use furrowly_eval::report::{fmt_score, mean_score, render_report, render_semantic};
+use furrowly_eval::semantic::{self, EmbedSpec, ScanStats};
 use furrowly_eval::systems::{self, SystemKind, SystemResult};
 use furrowly_eval::{EvalError, read_trec_run};
 
@@ -111,9 +114,54 @@ enum Cmd {
         /// Rerank candidate pool size (furrowly-rerank only).
         #[arg(long, default_value_t = 10)]
         candidates: usize,
-        /// Reranker max sequence length 8..=512 (furrowly-rerank only).
-        #[arg(long, default_value_t = 128, value_parser = parse_max_seq_len)]
+        /// Model max sequence length 8..=512: reranker default 128; semantic systems default
+        /// 256 and must match the length the passages were embedded with.
+        #[arg(long, value_parser = parse_max_seq_len)]
+        max_seq_len: Option<usize>,
+    },
+    /// Embed the passages of a `furrowly-bm25` index with the embed worker (`furrowly-rerank
+    /// --task embed` next to this binary) and record time, throughput, RSS and vector bytes.
+    Embed {
+        #[arg(long)]
+        dataset: PathBuf,
+        /// The `furrowly-bm25` index directory; vectors are stored in it.
+        #[arg(long)]
+        index_dir: PathBuf,
+        /// Embed model directory (`minilm-l6-embed-int8`).
+        #[arg(long)]
+        model_dir: PathBuf,
+        #[arg(long, default_value_t = SEMANTIC_MAX_SEQ_LEN, value_parser = parse_max_seq_len)]
         max_seq_len: usize,
+    },
+    /// Time brute-force top-50 scans over seeded synthetic vectors; prints `{p50_ms, p95_ms, ..}`.
+    VectorScan {
+        /// Vectors in total (documents x passages per document).
+        #[arg(long, default_value_t = 300_000)]
+        n: usize,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        #[arg(long, default_value_t = 1)]
+        passages_per_doc: usize,
+        /// Timed queries, after 5 discarded warm-up queries.
+        #[arg(long, default_value_t = 100)]
+        queries: usize,
+        /// Also write the JSON here.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Scratch directory for the temporary database; cleared at start and removed after.
+        #[arg(long, default_value = "target/eval/scan/tmp")]
+        tmp_dir: PathBuf,
+    },
+    /// Exit 0 when every semantic gate condition holds, 1 on FAIL, 2 on error.
+    SemanticGate {
+        #[arg(long)]
+        results_dir: PathBuf,
+        /// Dataset directories; defaults to the results directory's parent.
+        #[arg(long)]
+        datasets_dir: Option<PathBuf>,
+        /// `vector-scan --n 300000` JSON output.
+        #[arg(long)]
+        scan: Option<PathBuf>,
     },
     /// Export result feedback as a qrels set (`queries.jsonl` and `qrels.tsv`).
     ExportFeedback {
@@ -153,6 +201,9 @@ enum Cmd {
         /// Dataset directories; defaults to the results directory's parent.
         #[arg(long)]
         datasets_dir: Option<PathBuf>,
+        /// `vector-scan --n 300000` JSON output, for the semantic gate section.
+        #[arg(long)]
+        scan: Option<PathBuf>,
     },
 }
 
@@ -330,17 +381,19 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             candidates,
             max_seq_len,
         } => {
-            let spec = model_dir
-                .map(|dir| rerank_spec(dir, max_seq_len))
-                .transpose()?;
-            let result = systems::run_with(
-                system,
-                &load_dataset(&dataset)?,
-                &index_dir,
-                spec,
-                candidates,
-            )
-            .await?;
+            let ds = load_dataset(&dataset)?;
+            let result = if system.is_semantic() {
+                let model_dir = model_dir.ok_or_else(|| {
+                    EvalError::Parse(format!("{} needs --model-dir", system.name()))
+                })?;
+                let spec = embed_spec(model_dir, max_seq_len.unwrap_or(SEMANTIC_MAX_SEQ_LEN))?;
+                systems::run_vec(system, &ds, &index_dir, spec).await?
+            } else {
+                let spec = model_dir
+                    .map(|dir| rerank_spec(dir, max_seq_len.unwrap_or(RERANK_MAX_SEQ_LEN)))
+                    .transpose()?;
+                systems::run_with(system, &ds, &index_dir, spec, candidates).await?
+            };
             fs::write(&out, serde_json::to_string_pretty(&result)?)?;
             println!(
                 "{}: {} queries, p50 {:.2} ms, p95 {:.2} ms -> {}",
@@ -350,6 +403,59 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 result.p95_ms,
                 out.display()
             );
+        }
+        Cmd::Embed {
+            dataset,
+            index_dir,
+            model_dir,
+            max_seq_len,
+        } => {
+            let spec = embed_spec(model_dir, max_seq_len)?;
+            let stats = semantic::embed_index(&load_dataset(&dataset)?, &index_dir, &spec).await?;
+            println!("{}", serde_json::to_string(&stats)?);
+        }
+        Cmd::VectorScan {
+            n,
+            seed,
+            passages_per_doc,
+            queries,
+            out,
+            tmp_dir: dir,
+        } => {
+            if dir.exists() {
+                fs::remove_dir_all(&dir)?;
+            }
+            fs::create_dir_all(&dir)?;
+            let stats =
+                semantic::vector_scan(&dir.join("scan.db"), n, passages_per_doc, seed, queries);
+            let _ = fs::remove_dir_all(&dir);
+            let json = serde_json::to_string(&stats?)?;
+            println!("{json}");
+            if let Some(out) = out {
+                fs::write(out, &json)?;
+            }
+        }
+        Cmd::SemanticGate {
+            results_dir,
+            datasets_dir,
+            scan,
+        } => {
+            let datasets_dir = datasets_dir.unwrap_or_else(|| default_datasets_dir(&results_dir));
+            let qrels = gate_qrels(&datasets_dir)?;
+            let verdict = semantic_verdict(&results_dir, &qrels, scan.as_deref())?;
+            println!(
+                "semantic gate: {}",
+                if verdict.pass { "PASS" } else { "FAIL" }
+            );
+            for detail in &verdict.details {
+                println!("  {detail}");
+            }
+            for reason in &verdict.reasons {
+                println!("- {reason}");
+            }
+            if !verdict.pass {
+                return Ok(ExitCode::FAILURE);
+            }
         }
         Cmd::ExportFeedback { db, out_dir } => {
             let (queries, pairs) = live::export_feedback(&db, &out_dir)?;
@@ -402,6 +508,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
         Cmd::Report {
             results_dir,
             datasets_dir,
+            scan,
         } => {
             let datasets_dir = datasets_dir.unwrap_or_else(|| default_datasets_dir(&results_dir));
             let results = read_results(&results_dir)?;
@@ -421,6 +528,10 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             }
             let verdict = gate_verdict(&results_dir, &qrels)?;
             print!("{}", render_report(&results, &qrels, &verdict));
+            if results.iter().any(|r| r.embed.is_some()) {
+                let semantic = semantic_verdict(&results_dir, &qrels, scan.as_deref())?;
+                print!("{}", render_semantic(&results, &semantic));
+            }
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -545,18 +656,102 @@ fn gate_verdict(
     Ok(gate(&inputs))
 }
 
+/// Semantic gate inputs: `furrowly-hybrid-vec` against `furrowly-bm25` per gate dataset, the
+/// worker peak over both datasets' hybrid runs (embedding pass included), nq-10k vector and BM25
+/// bytes from its embedding run, and the scan p95 from `scan` (at least 300,000 vectors).
+fn semantic_verdict(
+    results_dir: &Path,
+    qrels: &BTreeMap<String, Qrels>,
+    scan: Option<&Path>,
+) -> Result<GateVerdict, EvalError> {
+    let mut inputs = SemanticGateInputs {
+        ndcg: BTreeMap::new(),
+        p95_added_ms_10k: None,
+        scan_p95_ms_300k: None,
+        worker_peak_rss: None,
+        vector_bytes_10k: 0,
+        bm25_bytes_10k: 0,
+    };
+    let mut peaks: Vec<Option<u64>> = Vec::new();
+    let mut incomplete = Vec::new();
+    for dataset in GATE_DATASETS {
+        let hybrid = results_dir.join(format!("{dataset}.furrowly-hybrid-vec.json"));
+        let hybrid = if hybrid.exists() {
+            Some(read_result_named(&hybrid)?)
+        } else {
+            None
+        };
+        peaks.push(hybrid.as_ref().and_then(|r| r.peak_rss_bytes));
+        let Some(hybrid) = hybrid else {
+            continue;
+        };
+        if dataset == "nq-10k"
+            && let Some(embed) = &hybrid.embed
+        {
+            inputs.vector_bytes_10k = embed.vector_bytes;
+            inputs.bm25_bytes_10k = embed.bm25_bytes;
+        }
+        let bm25 = results_dir.join(format!("{dataset}.furrowly-bm25.json"));
+        let (Some(qrels), true) = (qrels.get(dataset), bm25.exists()) else {
+            continue;
+        };
+        let bm25 = read_result_named(&bm25)?;
+        incomplete.extend(incomplete_run(dataset, qrels, &bm25.runs, &hybrid.runs));
+        inputs
+            .ndcg
+            .insert(dataset.to_string(), compare(qrels, &bm25, &hybrid));
+        if dataset == "nq-10k" {
+            inputs.p95_added_ms_10k = Some(hybrid.p95_ms - bm25.p95_ms);
+        }
+    }
+    inputs.worker_peak_rss = peaks
+        .into_iter()
+        .collect::<Option<Vec<u64>>>()
+        .and_then(|v| v.into_iter().max());
+    if let Some(path) = scan {
+        let stats: ScanStats = serde_json::from_str(&fs::read_to_string(path)?)
+            .map_err(|err| EvalError::Parse(format!("{}: {err}", path.display())))?;
+        if stats.n >= 300_000 {
+            inputs.scan_p95_ms_300k = Some(stats.p95_ms);
+        }
+    }
+    let mut verdict = semantic_gate(&inputs);
+    if !incomplete.is_empty() {
+        verdict.pass = false;
+        verdict.reasons.extend(incomplete);
+    }
+    Ok(verdict)
+}
+
 fn default_datasets_dir(results_dir: &Path) -> PathBuf {
     results_dir
         .parent()
         .map_or_else(|| results_dir.to_path_buf(), Path::to_path_buf)
 }
 
-fn rerank_spec(model_dir: PathBuf, max_seq_len: usize) -> Result<RerankerSpec, EvalError> {
-    let exe = std::env::current_exe()?
+const RERANK_MAX_SEQ_LEN: usize = 128;
+const SEMANTIC_MAX_SEQ_LEN: usize = 256;
+
+/// The `furrowly-rerank` worker next to this binary (it also serves `--task embed`).
+fn worker_exe() -> Result<PathBuf, EvalError> {
+    Ok(std::env::current_exe()?
         .with_file_name("furrowly-rerank")
-        .with_extension(std::env::consts::EXE_EXTENSION);
+        .with_extension(std::env::consts::EXE_EXTENSION))
+}
+
+fn embed_spec(model_dir: PathBuf, max_seq_len: usize) -> Result<EmbedSpec, EvalError> {
+    Ok(EmbedSpec {
+        exe: worker_exe()?,
+        model_dir,
+        max_seq_len,
+        // A cold first call loads the model.
+        timeout: Duration::from_secs(30),
+    })
+}
+
+fn rerank_spec(model_dir: PathBuf, max_seq_len: usize) -> Result<RerankerSpec, EvalError> {
     Ok(RerankerSpec {
-        exe,
+        exe: worker_exe()?,
         model_dir,
         idle_unload: Duration::from_secs(600),
         // A cold first call loads the model.

@@ -80,6 +80,11 @@ pub struct WebhookTarget {
     pub metadata: Value,
     #[serde(default)]
     pub events: Vec<WebhookEvent>,
+    /// The target belongs to a key's job or monitor, so the local allow-list does not apply.
+    /// Never stored or read from a request: whoever loads or builds a target sets it from the
+    /// owner of the job or monitor.
+    #[serde(skip)]
+    pub remote: bool,
 }
 
 /// Messages are safe to show API callers: they never contain the URL or a header value.
@@ -119,6 +124,7 @@ fn validate_with(t: &WebhookTarget, allow: &[Url]) -> Result<(), WebhookError> {
         return bad("credentials in url");
     }
     let intranet = url.host_str().is_some_and(is_intranet_host);
+    let allow = if t.remote { &[] } else { allow };
     if !is_allow_listed(url, allow) && (intranet || !is_allowed_target(url)) {
         return bad("private or reserved address");
     }
@@ -252,7 +258,7 @@ impl WebhookSender {
         }
         let mut headers = build_headers(&t.headers).map_err(refused)?;
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        let client = if is_allow_listed(&t.url, &self.allow) {
+        let client = if !t.remote && is_allow_listed(&t.url, &self.allow) {
             &self.local
         } else {
             &self.guarded
@@ -485,6 +491,7 @@ mod tests {
             headers: BTreeMap::new(),
             metadata: json!({ "run": 7 }),
             events: Vec::new(),
+            remote: false,
         }
     }
 
@@ -660,6 +667,33 @@ mod tests {
         send_page(&s, &target(&server.uri())).await.unwrap();
         assert!(start.elapsed() >= Duration::from_millis(150));
         assert_eq!(requests(&server).await, 2);
+    }
+
+    /// A target of a key's job or monitor is refused at delivery like any private address,
+    /// even when its origin is on the operator's allow-list (which a stored row could name).
+    #[tokio::test]
+    async fn remote_target_ignores_the_allow_list() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let s = sender(&[&server.uri()]);
+        let mut t = target(&server.uri());
+        t.remote = true;
+        let err = send_page(&s, &t).await.unwrap_err();
+        assert_eq!(
+            err,
+            WebhookError::BadUrl("private or reserved address".into())
+        );
+        assert_eq!(requests(&server).await, 0);
+        assert_eq!(
+            t.validate(&[server.uri()]),
+            Err(WebhookError::BadUrl("private or reserved address".into()))
+        );
+        t.remote = false;
+        send_page(&s, &t).await.unwrap();
+        assert_eq!(requests(&server).await, 1);
     }
 
     #[tokio::test]

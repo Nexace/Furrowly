@@ -89,8 +89,10 @@ impl ServerHandler for Server {
                 None,
             )),
             Err(
-                error
-                @ (ToolError::InvalidArgs(_) | ToolError::Failed(_) | ToolError::Forbidden(_)),
+                error @ (ToolError::InvalidArgs(_)
+                | ToolError::Failed(_)
+                | ToolError::Forbidden(_)
+                | ToolError::RateLimited(_)),
             ) => Ok(CallToolResult::error(vec![ContentBlock::text(
                 error.to_string(),
             )])),

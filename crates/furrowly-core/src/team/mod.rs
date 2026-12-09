@@ -11,11 +11,20 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::TeamConfig;
 use crate::engine::{Engine, EngineError};
+use crate::monitor::store::Owner;
 use crate::scrape::ScrapeOptions;
 use crate::store::{ParseEnumError, str_enum};
 
 pub use audit::{AUDIT_LIMIT, AuditEntry};
 pub use keys::{ApiKeyInfo, NewKey};
+
+/// Queued or running jobs one key may hold at once.
+pub const KEY_MAX_ACTIVE_JOBS: u32 = 5;
+/// Queued or running jobs all keys may hold together, so remote callers cannot take every
+/// slot of the data dir's `MAX_ACTIVE_JOBS` (20) from the local user.
+pub const REMOTE_MAX_ACTIVE_JOBS: u32 = 15;
+/// Monitors one key may hold at once.
+pub const KEY_MAX_MONITORS: u32 = 50;
 
 str_enum! {
     /// What a team key may do. Ordered: `Admin` implies `Index` implies `Search`.
@@ -54,6 +63,18 @@ impl Caller {
     /// Sees and changes every owner's jobs, datasets and monitors.
     pub fn sees_all(&self) -> bool {
         self.key_id.is_none() || self.scope == Scope::Admin
+    }
+
+    /// The key whose jobs, datasets and monitors are all this caller may touch; `None` when it
+    /// may touch every owner's. The one place that decides ownership: every job, dataset and
+    /// monitor entry point goes through this or `monitor_owner`.
+    pub fn only_owner(&self) -> Option<&str> {
+        self.owner().filter(|_| !self.sees_all())
+    }
+
+    /// The monitor scope of this caller.
+    pub fn monitor_owner(&self) -> Owner<'_> {
+        self.only_owner().map_or(Owner::All, Owner::Key)
     }
 
     /// May add pages to the shared index.
@@ -147,4 +168,30 @@ pub fn tool_decision(tool: &str) -> Option<Option<Scope>> {
         | "browser_navigate" | "browser_screenshot" | "browser_read" | "browser_close" => None,
         _not_a_tool => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(id: &str, scope: Scope) -> Caller {
+        Caller {
+            key_id: Some(id.to_owned()),
+            scope,
+            remote: true,
+        }
+    }
+
+    #[test]
+    fn who_sees_which_owner() {
+        let (a, admin) = (key("a", Scope::Index), key("b", Scope::Admin));
+        assert_eq!(a.only_owner(), Some("a"));
+        assert_eq!(
+            (admin.only_owner(), Caller::local().only_owner()),
+            (None, None)
+        );
+        assert_eq!(a.monitor_owner(), Owner::Key("a"));
+        assert_eq!(admin.monitor_owner(), Owner::All);
+        assert_eq!(Caller::local().monitor_owner(), Owner::All);
+    }
 }

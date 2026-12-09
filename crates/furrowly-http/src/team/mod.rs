@@ -13,6 +13,7 @@ mod tls;
 pub use ratelimit::KeyLimiter;
 pub use tls::load_tls;
 
+use std::convert::Infallible;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, PoisonError};
@@ -22,7 +23,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::{
     ConnectInfo, FromRequest, FromRequestParts, MatchedPath, Path, Request, State,
 };
-use axum::http::header::RETRY_AFTER;
+use axum::http::header::{HOST, RETRY_AFTER};
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, Method, StatusCode};
 use axum::middleware::{Next, from_fn_with_state};
@@ -61,6 +62,8 @@ pub struct TeamCtx {
     audit_gate: auth::AuditGate,
     /// Requests running at once, taken only once a key is verified.
     in_flight: Arc<Semaphore>,
+    /// The listener speaks TLS (links to jobs say `https`).
+    https: bool,
 }
 
 impl TeamCtx {
@@ -73,7 +76,34 @@ impl TeamCtx {
             limiter: KeyLimiter::default(),
             audit_gate: auth::AuditGate::default(),
             in_flight: Arc::new(Semaphore::new(crate::MAX_IN_FLIGHT)),
+            https: false,
         }
+    }
+
+    /// Marks the listener as serving TLS.
+    pub fn with_tls(mut self, tls: bool) -> TeamCtx {
+        self.https = tls;
+        self
+    }
+}
+
+/// The origin clients reach the team listener by, from the Host header the guard validated:
+/// the base of the job links it hands out (never the loopback port of the local listener).
+#[derive(Clone)]
+struct PublicBase(String);
+
+/// Where links to this request's jobs point: the team listener's public origin, or the
+/// loopback API for the local user.
+pub(crate) struct Base(pub String);
+
+impl FromRequestParts<ApiState> for Base {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, st: &ApiState) -> Result<Self, Infallible> {
+        Ok(Base(match parts.extensions.get::<PublicBase>() {
+            Some(PublicBase(base)) => base.clone(),
+            None => format!("http://127.0.0.1:{}", st.port),
+        }))
     }
 }
 
@@ -422,6 +452,11 @@ async fn team_guard(State(g): State<Guard>, mut req: Request, next: Next) -> Res
         // Job routes: ownership of jobs by key is checked by the handlers (Task 38) from the
         // `Caller` inserted here.
         _ => {
+            if let Some(host) = req.headers().get(HOST).and_then(|h| h.to_str().ok()) {
+                let scheme = if g.team.https { "https" } else { "http" };
+                let base = PublicBase(format!("{scheme}://{host}"));
+                req.extensions_mut().insert(base);
+            }
             req.extensions_mut().insert(caller);
             crate::admitted(&g.st, next, req).await
         }
@@ -464,7 +499,7 @@ pub async fn serve_team_on(
         .local_addr()
         .map_err(|e| HttpError::Io(e.kind().to_string()))?;
     let tls = tls::acceptor(cfg.tls_cert.as_deref(), cfg.tls_key.as_deref(), local.ip())?;
-    let team = Arc::new(TeamCtx::new(&cfg.public_hosts, local));
+    let team = Arc::new(TeamCtx::new(&cfg.public_hosts, local).with_tls(tls.is_some()));
     let app = team_router(state.clone(), Arc::clone(&team));
     // Held for the listener's life, so `furrowly serve` does not idle-exit while it runs.
     let _resident = state.hook.clone().map(Busy::start);

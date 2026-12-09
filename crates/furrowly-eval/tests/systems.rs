@@ -185,3 +185,107 @@ async fn rerank_without_spec_is_an_error() {
     );
     assert!(ingest(SystemKind::FurrowlyRerank, &ds, dir.path()).is_err());
 }
+
+fn embed_spec() -> furrowly_eval::semantic::EmbedSpec {
+    furrowly_eval::semantic::EmbedSpec {
+        exe: FAKE.clone(),
+        model_dir: PathBuf::from("ignored"),
+        max_seq_len: 256,
+        timeout: Duration::from_secs(10),
+    }
+}
+
+#[tokio::test]
+async fn hybrid_vec_runs_on_tiny_dataset() {
+    let mut ds = dataset(&["topic3", "shared subject", "winner", "nothing matches zzz"]);
+    ds.corpus.truncate(20);
+    let dir = TempDir::new().unwrap();
+    ingest(SystemKind::FurrowlyBm25, &ds, dir.path()).unwrap();
+
+    // Semantic systems need the embedding pass first.
+    assert!(
+        furrowly_eval::run_vec(SystemKind::FurrowlyHybridVec, &ds, dir.path(), embed_spec())
+            .await
+            .is_err()
+    );
+    assert!(ingest(SystemKind::FurrowlyHybridVec, &ds, dir.path()).is_err());
+
+    let stats = furrowly_eval::semantic::embed_index(&ds, dir.path(), &embed_spec())
+        .await
+        .unwrap();
+    assert_eq!(stats.docs, 20);
+    assert!(stats.passages >= 20 && stats.passages_per_sec > 0.0);
+    assert_eq!(stats.vector_blob_bytes, (stats.passages * 388) as u64);
+    assert!(stats.bm25_bytes > 0 && stats.vector_bytes > 0);
+    // A second pass over an index that already holds vectors is refused (sizes would be wrong).
+    assert!(
+        furrowly_eval::semantic::embed_index(&ds, dir.path(), &embed_spec())
+            .await
+            .is_err()
+    );
+
+    for kind in [SystemKind::FurrowlyVec, SystemKind::FurrowlyHybridVec] {
+        let r = furrowly_eval::run_vec(kind, &ds, dir.path(), embed_spec())
+            .await
+            .unwrap();
+        assert_eq!(r.system, kind.name());
+        assert_eq!(r.runs.len(), ds.queries.len(), "a run for every query");
+        assert_eq!(r.latency_ms.len(), ds.queries.len());
+        for ids in r.runs.values() {
+            let unique: std::collections::BTreeSet<_> = ids.iter().collect();
+            assert!(!ids.is_empty() && ids.len() <= 10 && unique.len() == ids.len());
+        }
+        assert!(r.cold_ms.is_some() && r.worker.is_some());
+        assert_eq!(r.embed.as_ref(), Some(&stats));
+    }
+    // BM25's exact title match survives the fusion.
+    let hybrid =
+        furrowly_eval::run_vec(SystemKind::FurrowlyHybridVec, &ds, dir.path(), embed_spec())
+            .await
+            .unwrap();
+    assert_eq!(hybrid.runs["q0"][0], "d3");
+
+    // Query and passage settings must match: max_seq_len, model directory and model.onnx.
+    let mut other = embed_spec();
+    other.max_seq_len = 128;
+    assert!(
+        furrowly_eval::run_vec(SystemKind::FurrowlyVec, &ds, dir.path(), other)
+            .await
+            .is_err()
+    );
+    let models = TempDir::new().unwrap();
+    for (name, bytes) in [("a", b"model a"), ("b", b"model b")] {
+        std::fs::create_dir(models.path().join(name)).unwrap();
+        std::fs::write(models.path().join(name).join("model.onnx"), bytes).unwrap();
+    }
+    let with_model = |name: &str| {
+        let mut spec = embed_spec();
+        spec.model_dir = models.path().join(name);
+        spec
+    };
+    let fresh = TempDir::new().unwrap();
+    ingest(SystemKind::FurrowlyBm25, &ds, fresh.path()).unwrap();
+    let stats = furrowly_eval::semantic::embed_index(&ds, fresh.path(), &with_model("a"))
+        .await
+        .unwrap();
+    assert_eq!(stats.model_sha256.as_ref().map(String::len), Some(64));
+    assert!(
+        furrowly_eval::run_vec(SystemKind::FurrowlyVec, &ds, fresh.path(), with_model("a"))
+            .await
+            .is_ok()
+    );
+    std::fs::write(models.path().join("b").join("model.onnx"), b"model a").unwrap();
+    assert!(
+        furrowly_eval::run_vec(SystemKind::FurrowlyVec, &ds, fresh.path(), with_model("b"))
+            .await
+            .is_err(),
+        "another directory with the same bytes is still another model directory"
+    );
+    std::fs::write(models.path().join("a").join("model.onnx"), b"changed").unwrap();
+    assert!(
+        furrowly_eval::run_vec(SystemKind::FurrowlyVec, &ds, fresh.path(), with_model("a"))
+            .await
+            .is_err(),
+        "same directory, different model.onnx"
+    );
+}

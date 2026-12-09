@@ -130,6 +130,9 @@ pub enum EngineError {
     /// A request argument the caller must fix (an empty research query).
     #[error("invalid input: {0}")]
     InvalidInput(String),
+    /// A per-key quota is used up (the message is safe to show a remote caller).
+    #[error("{0}")]
+    LimitReached(String),
 }
 
 impl EngineError {
@@ -171,6 +174,7 @@ impl EngineError {
                 | SemanticError::WorkerMissing(_)
                 | SemanticError::Timeout,
             )
+            | EngineError::LimitReached(_)
             | EngineError::HistoryDisabled => self.to_string(),
             EngineError::Semantic(SemanticError::Off(_)) => {
                 "semantic search turned off for this process after repeated worker failures"

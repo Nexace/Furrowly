@@ -14,6 +14,7 @@ use furrowly_core::dataset::{DEFAULT_MAX_SECONDS, DatasetSpec, DatasetView};
 use furrowly_core::engine::Engine;
 use furrowly_core::jobs::{JobKind, JobStatus, JobsError};
 use furrowly_core::scrape::RenderMode;
+use furrowly_core::team::Caller;
 use serde_json::{Map, Value, json};
 
 use crate::manage::{clean, parse_since};
@@ -177,7 +178,11 @@ pub async fn run(
         DatasetAction::Export(args) => export(engine, args).await,
         DatasetAction::Cancel { id } => {
             view(engine, &id).await?;
-            if !engine.cancel_job(&id).await.map_err(jobs_error)? {
+            if !engine
+                .cancel_job(&id, &Caller::local())
+                .await
+                .map_err(jobs_error)?
+            {
                 bail!("the dataset already finished");
             }
             println!("Cancelled dataset {id}");
@@ -188,12 +193,12 @@ pub async fn run(
 
 /// The dataset `id`; any other job is not found.
 async fn view(engine: &Engine, id: &str) -> Result<DatasetView> {
-    let job = engine.job(id).await.map_err(jobs_error)?;
+    let job = engine.job(id, &Caller::local()).await.map_err(jobs_error)?;
     if job.is_none_or(|j| j.kind != JobKind::Dataset) {
         return Err(jobs_error(JobsError::NotFound));
     }
     engine
-        .dataset(id)
+        .dataset(id, &Caller::local())
         .await
         .map_err(jobs_error)?
         .ok_or_else(|| jobs_error(JobsError::NotFound))
@@ -218,7 +223,10 @@ async fn start(
     let wait = args.wait;
     let spec = spec(args)?;
     let max_seconds = spec.max_seconds.unwrap_or(DEFAULT_MAX_SECONDS);
-    let id = engine.start_dataset(spec, None).await.map_err(jobs_error)?;
+    let id = engine
+        .start_dataset(spec, &Caller::local())
+        .await
+        .map_err(jobs_error)?;
     println!("Started dataset {id}");
     #[cfg(debug_assertions)]
     {

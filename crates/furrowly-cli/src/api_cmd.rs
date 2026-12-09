@@ -16,6 +16,7 @@ use furrowly_core::jobs::runner::{JobRunner, RunnerActivity};
 use furrowly_core::monitor::MonitorError;
 use furrowly_core::monitor::runner::MonitorRunner;
 use furrowly_core::secrets::secrets_path;
+use furrowly_core::team::Caller;
 use furrowly_core::urlnorm::canonicalize;
 use furrowly_http::token::{load_or_create_token, rotate_token};
 use furrowly_http::{ApiState, HttpError};
@@ -228,7 +229,7 @@ pub async fn jobs(engine: &Engine, action: JobsAction) -> Result<()> {
 }
 
 async fn list(engine: &Engine, json: bool) -> Result<()> {
-    let rows = engine.jobs(JOBS_LIMIT).await?;
+    let rows = engine.jobs(JOBS_LIMIT, &Caller::local()).await?;
     if json {
         let values: Vec<Value> = rows.iter().map(job_json).collect();
         println!("{}", serde_json::to_string_pretty(&values)?);
@@ -253,7 +254,7 @@ async fn list(engine: &Engine, json: bool) -> Result<()> {
 }
 
 async fn status(engine: &Engine, id: &str, json: bool) -> Result<()> {
-    let Some(row) = engine.job(id).await? else {
+    let Some(row) = engine.job(id, &Caller::local()).await? else {
         bail!("not found: no such job");
     };
     if json {
@@ -281,7 +282,7 @@ async fn status(engine: &Engine, id: &str, json: bool) -> Result<()> {
 }
 
 async fn cancel(engine: &Engine, id: &str) -> Result<()> {
-    if !engine.cancel_job(id).await? {
+    if !engine.cancel_job(id, &Caller::local()).await? {
         bail!("not a queued or running job");
     }
     println!("cancelled");
