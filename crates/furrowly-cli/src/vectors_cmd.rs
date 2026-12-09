@@ -8,9 +8,10 @@ use furrowly_core::config::Config;
 use furrowly_core::engine::Engine;
 use furrowly_core::models::{ModelState, model_state, models_dir};
 use furrowly_core::semantic::try_vectors_lock;
+use furrowly_core::store::VectorStatus;
 
 use crate::UsageError;
-use crate::manage::{clean, vectors_line};
+use crate::manage::{clean, plural};
 
 #[derive(Subcommand)]
 pub enum VectorsAction {
@@ -54,6 +55,16 @@ pub async fn run(
     }
 }
 
+/// The stored counts. The worker state is left out: it describes this process only.
+fn counts_line(v: &VectorStatus) -> String {
+    format!(
+        "vectors: {} docs, {:.1} MB, backlog {}",
+        v.docs,
+        v.bytes as f64 / 1_000_000.0,
+        v.backlog
+    )
+}
+
 fn installed(config: &Config) -> bool {
     matches!(
         model_state(&models_dir(config), &config.semantic.model),
@@ -75,7 +86,10 @@ async fn status(engine: &Engine, config: &Config, config_path: &Path) -> Result<
     );
     // Nothing here starts the worker.
     match engine.status().await?.vectors {
-        Some(v) => println!("{}", vectors_line(&v)),
+        Some(v) => {
+            println!("{}", counts_line(&v));
+            println!("(a running core's progress shows in `furrowly status`)");
+        }
         None => println!(
             "Enable with [semantic] enabled = true in {}.",
             clean(&config_path.display().to_string())
@@ -123,7 +137,7 @@ async fn build(
             Ok(0) => break,
             Ok(n) => {
                 done += n;
-                eprintln!("embedded {done} of {total} documents");
+                eprintln!("embedded {done} of {} documents", total.max(done));
             }
             Err(error) => anyhow::bail!(
                 "embedding stopped after {done} documents: {}",
@@ -131,9 +145,9 @@ async fn build(
             ),
         }
     }
-    println!("Embedded {done} documents");
+    println!("Embedded {}", plural(done as u64, "document"));
     if let Some(v) = engine.status().await?.vectors {
-        println!("{}", vectors_line(&v));
+        println!("{}", counts_line(&v));
     }
     Ok(())
 }

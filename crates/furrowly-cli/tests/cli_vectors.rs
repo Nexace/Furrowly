@@ -153,7 +153,7 @@ async fn vectors_build_and_status_with_fake_worker() {
 
     let built = cmd(&dir).args(["vectors", "build"]).assert().success();
     assert!(
-        stdout(&built).contains("Embedded 1 documents"),
+        stdout(&built).contains("Embedded 1 document"),
         "{}",
         stdout(&built)
     );

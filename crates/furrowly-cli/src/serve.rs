@@ -489,6 +489,7 @@ struct SemanticLoop {
 /// until it changes (a missing model would otherwise repeat every minute).
 async fn semantic_loop(s: SemanticLoop) {
     let mut last_error = None;
+    let mut lock_error_logged = false;
     loop {
         tokio::select! {
             () = s.shutdown.cancelled() => return,
@@ -497,10 +498,17 @@ async fn semantic_loop(s: SemanticLoop) {
         // `furrowly vectors build` or clear holds the lock: skip this tick. The lock is held for
         // the tick only.
         let _lock = match try_vectors_lock(&s.data_dir) {
-            Ok(Some(lock)) => lock,
+            Ok(Some(lock)) => {
+                lock_error_logged = false;
+                lock
+            }
             Ok(None) => continue,
             Err(error) => {
-                eprintln!("furrowly serve: vectors lock: {}", error.kind());
+                // Once until it clears: a broken data dir would otherwise repeat every tick.
+                if !lock_error_logged {
+                    eprintln!("furrowly serve: vectors lock: {}", error.kind());
+                    lock_error_logged = true;
+                }
                 continue;
             }
         };
