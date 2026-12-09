@@ -17,6 +17,7 @@ use super::mapping::{Fill, apply_selectors, is_filled, map_structured, read_all}
 use super::{Layer, Provenance};
 use crate::chunk::chunk;
 use crate::engine::{Engine, EngineError, Mode};
+use crate::filters::SearchFilters;
 use crate::local::est_tokens;
 use crate::map::{MapOptions, SitemapMode};
 use crate::scrape::{Formats, RenderMode, ScrapeOptions};
@@ -216,7 +217,15 @@ impl Engine {
                 self.expand_targets(list, req, &mut notices).await
             }
             ExtractTargets::Query(q) => {
-                let found = self.search(q, Mode::Hybrid, QUERY_EXTRACT_URLS).await?;
+                let found = self
+                    .search_with_discovery(
+                        q,
+                        Mode::Hybrid,
+                        QUERY_EXTRACT_URLS,
+                        &SearchFilters::default(),
+                        req.index,
+                    )
+                    .await?;
                 notices.extend(found.notices);
                 found
                     .results
