@@ -463,7 +463,7 @@ fn coverage_line(response: &SearchResponse) -> String {
     )
 }
 
-fn origin_label(result: &SearchResult) -> String {
+pub(crate) fn origin_label(result: &SearchResult) -> String {
     match result.origin {
         Origin::Live { provider } => format!("live · {provider}"),
         Origin::Both { .. } => "both".to_owned(),

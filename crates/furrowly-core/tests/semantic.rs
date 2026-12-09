@@ -406,3 +406,358 @@ fn off_error_message_has_no_worker_text() {
         "semantic search turned off for this process after repeated worker failures"
     );
 }
+
+// --- similar ---
+
+use furrowly_core::engine::NO_PROVIDER_NOTICE;
+use furrowly_core::fetch::FetchLimits;
+use furrowly_core::semantic::similar::{SimilarMethod, SimilarRequest};
+use furrowly_core::worker::Isolation;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const RUST_A: (&str, &str) = (
+    "https://a.example/rust-async",
+    "Rust async runtime guide: tokio executor schedules futures and tasks, await points yield",
+);
+const RUST_B: (&str, &str) = (
+    "https://b.example/rust-futures",
+    "Understanding rust futures: async await state machines, executor polls tasks on a tokio runtime",
+);
+const RUST_C: (&str, &str) = (
+    "https://c.example/rust-executor",
+    "Building a rust async executor from scratch: tasks, futures polling and a tokio style runtime",
+);
+const OTHERS: [(&str, &str); 3] = [
+    (
+        "https://d.example/bread",
+        "Sourdough bread baking: flour water salt starter dough proof oven crust",
+    ),
+    (
+        "https://e.example/tax",
+        "Corporate tax filing deadline: income deductions quarterly returns accountant",
+    ),
+    (
+        "https://f.example/garden",
+        "Garden tomatoes watering schedule: soil compost sunlight seedlings",
+    ),
+];
+
+/// An engine over a store seeded with `docs`; loopback pages fetchable when `allow_private`.
+/// `semantic` turns on the fake embedder (model installed) and embeds the backlog.
+async fn similar_env(
+    dir: &TempDir,
+    docs: &[(&str, &str)],
+    semantic: bool,
+    allow_private: bool,
+) -> Engine {
+    {
+        let mut store = open_store(dir.path());
+        for (url, text) in docs {
+            store.upsert(&doc(url, text)).unwrap();
+        }
+    }
+    let mut config = Config {
+        data_dir: dir.path().to_path_buf(),
+        ..Config::default()
+    };
+    if semantic {
+        install_fake_model(dir.path());
+        config.semantic.enabled = true;
+    }
+    let engine = Engine::open_with_options(
+        config,
+        EngineOptions {
+            limits: FetchLimits {
+                allow_private,
+                timeout: Duration::from_secs(5),
+                ..FetchLimits::default()
+            },
+            isolation: Isolation::InProcess,
+            ..EngineOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    if !semantic {
+        return engine;
+    }
+    let engine = engine.with_semantic_worker(FAKE.clone(), Vec::new());
+    engine.embed_backlog_tick(64).await.unwrap();
+    engine
+}
+
+fn local_only(url: &str) -> SimilarRequest {
+    SimilarRequest {
+        url: url.to_owned(),
+        include_web: false,
+        ..SimilarRequest::default()
+    }
+}
+
+fn found(similar: &furrowly_core::semantic::similar::Similar) -> Vec<String> {
+    similar
+        .results
+        .iter()
+        .map(|r| r.url.as_str().to_owned())
+        .collect()
+}
+
+fn sorted(mut urls: Vec<String>) -> Vec<String> {
+    urls.sort();
+    urls
+}
+
+fn article(text: &str) -> String {
+    format!(
+        "<html><head><title>Rust page</title></head><body><article><h1>Rust page</h1>\
+         <p>{text}</p></article></body></html>"
+    )
+}
+
+async fn page_site(body: &str) -> (MockServer, String) {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/page"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(body.as_bytes().to_vec(), "text/html; charset=utf-8"),
+        )
+        .mount(&server)
+        .await;
+    let url = format!("{}/page", server.uri());
+    (server, url)
+}
+
+/// Requests for the page itself (indexing also reads robots.txt).
+async fn page_requests(site: &MockServer) -> usize {
+    site.received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/page")
+        .count()
+}
+
+fn six_docs() -> Vec<(&'static str, &'static str)> {
+    [RUST_A, RUST_B, RUST_C].into_iter().chain(OTHERS).collect()
+}
+
+#[tokio::test]
+async fn terms_method_without_model() {
+    let dir = TempDir::new().unwrap();
+    let engine = similar_env(&dir, &six_docs(), false, false).await;
+    assert!(!engine.semantic_active());
+
+    let similar = engine
+        .find_similar(&local_only(RUST_A.0), true)
+        .await
+        .unwrap();
+    assert_eq!(similar.method, SimilarMethod::Terms);
+    assert_eq!(
+        sorted(found(&similar)),
+        sorted(vec![RUST_B.0.to_owned(), RUST_C.0.to_owned()])
+    );
+
+    // The web half with no provider configured only adds the notice; local results stay.
+    let web = engine
+        .find_similar(
+            &SimilarRequest {
+                url: RUST_A.0.to_owned(),
+                ..SimilarRequest::default()
+            },
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(sorted(found(&web)), sorted(found(&similar)));
+    assert!(
+        web.notices.iter().any(|n| n == NO_PROVIDER_NOTICE),
+        "{:?}",
+        web.notices
+    );
+    assert_eq!(serde_json::to_value(web.method).unwrap(), "terms");
+}
+
+#[tokio::test]
+async fn vector_method_with_fake_embedder() {
+    let dir = TempDir::new().unwrap();
+    let docs = [
+        ("https://x.example/a", "async rust runtime tasks"),
+        (
+            "https://y.example/b",
+            "async rust futures runtime scheduler",
+        ),
+        ("https://z.example/c", "sourdough bread baking guide"),
+        ("https://w.example/d", "corporate tax filing deadline"),
+    ];
+    let engine = similar_env(&dir, &docs, true, false).await;
+    assert!(engine.semantic_active());
+
+    let similar = engine
+        .find_similar(&local_only("https://x.example/a"), true)
+        .await
+        .unwrap();
+    assert_eq!(similar.method, SimilarMethod::Vector);
+    let urls = found(&similar);
+    assert_eq!(urls[0], "https://y.example/b", "{urls:?}");
+    assert!(!urls.contains(&"https://x.example/a".to_owned()));
+    assert_eq!(serde_json::to_value(similar.method).unwrap(), "vector");
+}
+
+#[tokio::test]
+async fn excludes_self_and_caps_per_host() {
+    let dir = TempDir::new().unwrap();
+    let mut docs = vec![(
+        "https://src.example/s",
+        "rust async tokio executor futures runtime tasks",
+    )];
+    let many: Vec<(String, String)> = (1..=5)
+        .map(|i| {
+            (
+                format!("https://many.example/{i}"),
+                format!("rust async tokio executor futures notes {i}"),
+            )
+        })
+        .collect();
+    docs.extend(many.iter().map(|(u, t)| (u.as_str(), t.as_str())));
+    docs.push(("https://other.example/o", "tokio runtime futures overview"));
+    let engine = similar_env(&dir, &docs, false, false).await;
+
+    let similar = engine
+        .find_similar(&local_only("https://src.example/s"), true)
+        .await
+        .unwrap();
+    let urls = found(&similar);
+    assert!(
+        !urls.contains(&"https://src.example/s".to_owned()),
+        "{urls:?}"
+    );
+    let same_host = urls.iter().filter(|u| u.contains("many.example")).count();
+    assert_eq!(same_host, 3, "{urls:?}");
+    assert!(
+        urls.contains(&"https://other.example/o".to_owned()),
+        "{urls:?}"
+    );
+
+    // The limit is honoured and clamped to at least one.
+    let one = engine
+        .find_similar(
+            &SimilarRequest {
+                limit: 0,
+                ..local_only("https://src.example/s")
+            },
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(one.results.len(), 1);
+}
+
+#[tokio::test]
+async fn unindexed_url_is_fetched_first() {
+    let dir = TempDir::new().unwrap();
+    let engine = similar_env(&dir, &six_docs(), false, true).await;
+    let (site, url) = page_site(&article(
+        "Rust async runtime internals: the tokio executor polls futures and tasks at await points.",
+    ))
+    .await;
+    let page = Url::parse(&url).unwrap();
+    assert!(open_store(dir.path()).doc_by_url(&page).unwrap().is_none());
+
+    let similar = engine.find_similar(&local_only(&url), true).await.unwrap();
+    assert_eq!(similar.method, SimilarMethod::Terms);
+    assert!(
+        found(&similar).contains(&RUST_A.0.to_owned()),
+        "{:?}",
+        found(&similar)
+    );
+    // Fetched once and indexed; the page itself is not among its own results.
+    assert_eq!(page_requests(&site).await, 1);
+    assert!(open_store(dir.path()).doc_by_url(&page).unwrap().is_some());
+    assert!(!found(&similar).contains(&page.as_str().to_owned()));
+    // Now indexed: the next call does not fetch again.
+    engine.find_similar(&local_only(&url), true).await.unwrap();
+    assert_eq!(page_requests(&site).await, 1);
+}
+
+#[tokio::test]
+async fn search_scope_fetches_without_storing() {
+    let dir = TempDir::new().unwrap();
+    let engine = similar_env(&dir, &six_docs(), false, true).await;
+    let (site, url) = page_site(&article(
+        "Rust async runtime internals: the tokio executor polls futures and tasks at await points.",
+    ))
+    .await;
+    let similar = engine.find_similar(&local_only(&url), false).await.unwrap();
+    // The terms come from the fetched text alone, and nothing is stored.
+    assert_eq!(similar.method, SimilarMethod::Terms);
+    assert!(
+        found(&similar).contains(&RUST_A.0.to_owned()),
+        "{:?}",
+        found(&similar)
+    );
+    assert_eq!(site.received_requests().await.unwrap().len(), 1);
+    assert!(
+        open_store(dir.path())
+            .doc_by_url(&Url::parse(&url).unwrap())
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn search_scope_vector_embeds_the_page_on_the_fly() {
+    let dir = TempDir::new().unwrap();
+    let docs = [
+        (
+            "https://y.example/b",
+            "async rust futures runtime scheduler",
+        ),
+        ("https://z.example/c", "sourdough bread baking guide"),
+        ("https://w.example/d", "corporate tax filing deadline"),
+    ];
+    let engine = similar_env(&dir, &docs, true, true).await;
+    let (_site, url) = page_site(&article("async rust runtime scheduler")).await;
+    let similar = engine.find_similar(&local_only(&url), false).await.unwrap();
+    assert_eq!(similar.method, SimilarMethod::Vector);
+    assert_eq!(
+        found(&similar)[0],
+        "https://y.example/b",
+        "{:?}",
+        found(&similar)
+    );
+    assert!(
+        open_store(dir.path())
+            .doc_by_url(&Url::parse(&url).unwrap())
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn private_url_refused() {
+    let dir = TempDir::new().unwrap();
+    // Default limits: loopback and private addresses are never fetched.
+    let engine = similar_env(&dir, &six_docs(), false, false).await;
+    let site = MockServer::start().await;
+    for index in [true, false] {
+        for url in [
+            "http://127.0.0.1/".to_owned(),
+            format!("{}/page", site.uri()),
+        ] {
+            assert!(
+                engine.find_similar(&local_only(&url), index).await.is_err(),
+                "{url} index={index}"
+            );
+        }
+    }
+    assert!(site.received_requests().await.unwrap().is_empty());
+    // Not a URL at all.
+    assert!(
+        engine
+            .find_similar(&local_only("not a url"), true)
+            .await
+            .is_err()
+    );
+}

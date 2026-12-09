@@ -216,6 +216,7 @@ async fn lists_docs_tools_and_no_pack_tools() {
             "dataset_start",
             "extract",
             "fetch_page",
+            "find_similar",
             "index_docs",
             "index_inspect",
             "index_status",

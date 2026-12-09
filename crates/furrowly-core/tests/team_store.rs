@@ -302,12 +302,12 @@ fn scope_matrix() {
 }
 
 /// Tools later Phase 7 tasks add; listed so a misspelt entry fails once they land.
-const FUTURE_TOOLS: &[&str] = &["find_similar"];
+const FUTURE_TOOLS: &[&str] = &[];
 
 #[test]
 fn every_tool_has_a_scope_decision() {
     let specs = tool_specs();
-    assert!(specs.len() >= 34);
+    assert!(specs.len() >= 35);
     for name in specs
         .iter()
         .map(|s| s.name)
@@ -448,6 +448,22 @@ async fn search_scope_research_does_not_index() {
     )
     .await
     .unwrap();
+    assert_eq!(documents(&e.engine).await, 1);
+}
+
+#[tokio::test]
+async fn search_scope_find_similar_does_not_index() {
+    let e = env(None).await;
+    let args = |p: &str| json!({"url": format!("{}/{p}", e.site.uri()), "include_web": false});
+    let out = call_tool_as(&e.engine, "find_similar", args("a"), &remote(Scope::Search))
+        .await
+        .unwrap();
+    assert_eq!(out.structured["method"], "terms");
+    assert_eq!(documents(&e.engine).await, 0, "a search key stored a page");
+    // The control: an index key stores the page it fetches.
+    call_tool_as(&e.engine, "find_similar", args("b"), &remote(Scope::Index))
+        .await
+        .unwrap();
     assert_eq!(documents(&e.engine).await, 1);
 }
 

@@ -12,6 +12,7 @@ mod monitor_cmd;
 mod serve;
 mod service;
 mod signal;
+mod similar_cmd;
 mod web_cmd;
 
 use std::path::PathBuf;
@@ -250,6 +251,17 @@ enum Command {
         /// Print the untrusted-labelled JSON the MCP tool returns.
         #[arg(long)]
         json: bool,
+    },
+    /// Find pages similar to one page, in the local index and on the web.
+    Similar {
+        /// Page to find look-alikes of; fetched and indexed first if it is not indexed.
+        url: String,
+        /// Maximum results (1-50).
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+        /// Search the local index only (no web search).
+        #[arg(long)]
+        local: bool,
     },
     /// Gather and compare web sources for a question within a budget.
     Research {
@@ -623,6 +635,9 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
         Command::Rule { action } => manage::rule(&engine, action).await?,
         Command::Related { url, limit, json } => {
             manage::related(&engine, &url, limit, json).await?
+        }
+        Command::Similar { url, limit, local } => {
+            similar_cmd::similar(&engine, &url, limit, local).await?
         }
         Command::Research {
             query,

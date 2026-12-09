@@ -686,7 +686,7 @@ impl Engine {
 
     /// The embedder when semantic search is allowed and the model is installed. A model installed
     /// after the engine opened is picked up on a later call, checked at most every 30 seconds.
-    fn embedder(&self) -> Result<Arc<Embedder>, SemanticError> {
+    pub(crate) fn embedder(&self) -> Result<Arc<Embedder>, SemanticError> {
         if !self.semantic_allowed() {
             return Err(SemanticError::Disabled);
         }

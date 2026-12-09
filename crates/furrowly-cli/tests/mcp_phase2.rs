@@ -169,6 +169,7 @@ async fn lists_all_tools() {
             "dataset_start",
             "extract",
             "fetch_page",
+            "find_similar",
             "index_docs",
             "index_inspect",
             "index_status",

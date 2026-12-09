@@ -213,10 +213,40 @@ pub fn candidates_matching(
     blocked: &dyn Fn(&str) -> bool,
     count_access: bool,
 ) -> Result<Vec<Candidate>, StoreError> {
+    let rows = ranked_hits(store, &terms(query), None, f)?;
+    take_candidates(store, rows, limit, blocked, count_access)
+}
+
+/// Like [`candidates_matching`] but a document matches when it holds any one of the words of
+/// `query` (no all-words attempt first): the shape a "more like this" query needs, where the
+/// source page itself would otherwise be the only all-words match.
+pub fn candidates_any_term(
+    store: &Store,
+    query: &str,
+    limit: usize,
+    f: &LocalFilter,
+    blocked: &dyn Fn(&str) -> bool,
+    count_access: bool,
+) -> Result<Vec<Candidate>, StoreError> {
+    let terms = terms(query);
+    if terms.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = ranked(store, &terms.join(" OR "), None, f)?;
+    take_candidates(store, rows, limit, blocked, count_access)
+}
+
+fn take_candidates(
+    store: &Store,
+    rows: Vec<Ranked>,
+    limit: usize,
+    blocked: &dyn Fn(&str) -> bool,
+    count_access: bool,
+) -> Result<Vec<Candidate>, StoreError> {
     let mut candidates = Vec::new();
     let mut seen = HashSet::new();
     let mut ids = Vec::new();
-    for row in ranked_hits(store, &terms(query), None, f)? {
+    for row in rows {
         if candidates.len() >= limit {
             break;
         }

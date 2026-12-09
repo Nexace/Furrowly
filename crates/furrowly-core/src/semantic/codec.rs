@@ -64,6 +64,43 @@ pub fn unit_query(query: &[f32]) -> Option<Vec<f32>> {
     (norm > 0.0 && norm.is_finite()).then(|| query.iter().map(|x| x / norm).collect())
 }
 
+/// The L2-normalised mean of `vectors` (each scaled to unit length first): the centroid a "more
+/// like this" query searches with. Unusable vectors (wrong size, non-finite, all zero) are
+/// skipped; `None` when none is left or the mean is the zero vector.
+pub fn mean_unit(vectors: impl IntoIterator<Item = Vec<f32>>) -> Option<Vec<f32>> {
+    let mut sum = vec![0.0_f32; DIMS];
+    let mut count = 0;
+    for v in vectors {
+        let Some(unit) = unit_query(&v) else {
+            continue;
+        };
+        sum.iter_mut().zip(unit).for_each(|(s, x)| *s += x);
+        count += 1;
+    }
+    if count == 0 {
+        return None;
+    }
+    unit_query(&sum)
+}
+
+/// [`mean_unit`] over the passage vectors in a packed blob (each decoded from int8, then scaled
+/// to unit length, as the scan does); `None` for an empty or malformed blob.
+pub fn mean_unit_packed(packed: &[u8]) -> Option<Vec<f32>> {
+    vector_count(packed)?;
+    mean_unit(
+        packed
+            .as_chunks::<BYTES_PER_VECTOR>()
+            .0
+            .iter()
+            .map(|record| {
+                record[4..]
+                    .iter()
+                    .map(|b| f32::from(*b as i8))
+                    .collect::<Vec<_>>()
+            }),
+    )
+}
+
 /// Best cosine and its index over a packed blob, against an already normalized query.
 fn best_of(packed: &[u8], unit: &[f32]) -> Option<(usize, f32)> {
     vector_count(packed)?;
@@ -202,6 +239,24 @@ impl Store {
             ],
         )?;
         Ok(())
+    }
+
+    /// A document's packed vectors for `model`, only while they belong to its current content.
+    pub fn fresh_doc_vectors(
+        &self,
+        doc_id: i64,
+        model: &str,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT v.vecs FROM doc_vectors v JOIN documents d ON d.id = v.doc_id
+                 WHERE v.doc_id = ?1 AND v.model = ?2 AND v.dims = ?3
+                   AND v.content_hash = d.content_hash",
+                params![doc_id, model, DIMS as i64],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     /// Documents with no vectors, vectors from another model or for different content, most
@@ -626,6 +681,26 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(s.vector_stats("m").unwrap(), (1, 0));
+    }
+
+    #[test]
+    fn mean_is_unit_length_and_decodes_packed_blobs() {
+        let mut rng = Lcg(7);
+        let (a, b) = (rng.unit(), rng.unit());
+        let mean = mean_unit([a.clone(), b.clone()]).unwrap();
+        let norm = mean.iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-4, "{norm}");
+        // The packed mean is the same direction (int8 rounding only).
+        let packed = mean_unit_packed(&pack(&[a.clone(), b])).unwrap();
+        let dot: f32 = mean.iter().zip(&packed).map(|(x, y)| x * y).sum();
+        assert!(dot > 0.999, "{dot}");
+        // Opposite vectors cancel; unusable ones are skipped; nothing usable is None.
+        let opposite: Vec<f32> = a.iter().map(|x| -x).collect();
+        assert!(mean_unit([a.clone(), opposite]).is_none());
+        assert_eq!(mean_unit([vec![1.0; 3], a.clone()]).unwrap().len(), DIMS);
+        assert!(mean_unit([vec![0.0; DIMS]]).is_none());
+        assert!(mean_unit_packed(&[]).is_none());
+        assert!(mean_unit_packed(&[0; 5]).is_none());
     }
 
     #[test]

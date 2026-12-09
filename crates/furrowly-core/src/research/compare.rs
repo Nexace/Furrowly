@@ -16,7 +16,7 @@ pub const COMPARE_NOTE: &str =
 const DUPLICATE_DETAIL: &str = "near-identical text; likely the same source republished";
 
 /// English function words dropped before overlap counting.
-const STOPWORDS: &[&str] = &[
+pub(crate) const STOPWORDS: &[&str] = &[
     "a", "about", "after", "again", "against", "all", "also", "an", "and", "any", "are", "as",
     "at", "be", "because", "been", "before", "being", "between", "both", "but", "by", "can",
     "could", "did", "do", "does", "down", "during", "each", "for", "from", "had", "has", "have",
