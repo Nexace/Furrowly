@@ -2,7 +2,8 @@
 //!
 //! `FAKE_RERANK_MODE` picks the behaviour: `keyword` (default) scores each doc by
 //! occurrences of `"winner"`, `sleep` never replies, `crash` exits 3 on the first
-//! request, and `crash_once` does that only while `FAKE_RERANK_MARKER` is absent.
+//! request, `crash_once` does that only while `FAKE_RERANK_MARKER` is absent, and `bad_dims`
+//! answers `Embed` with 3-value vectors.
 //!
 //! `--task embed` answers `Embed` with 384-dimension unit vectors instead of scores: the
 //! mean of one BLAKE3-derived unit vector per lowercased word, normalised, so texts that share
@@ -85,6 +86,14 @@ fn main() {
                 answer(req, embed, &aliases)
             }
             "sleep" => continue,
+            // Embed replies of the wrong dimension.
+            "bad_dims" => match answer(req, embed, &aliases) {
+                RerankResponse::Vectors { vectors, .. } => RerankResponse::Vectors {
+                    dims: 3,
+                    vectors: vectors.iter().map(|_| vec![1.0; 3]).collect(),
+                },
+                other => other,
+            },
             _ => answer(req, embed, &aliases),
         };
         if write_msg(&mut out, &encode(&reply), b"").is_err() || out.flush().is_err() {

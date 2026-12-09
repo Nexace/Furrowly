@@ -19,9 +19,9 @@ use crate::worker::program::ProgramWorker;
 use proto::{MAX_DOC_CHARS, MAX_DOCS, MAX_QUERY_CHARS, RerankRequest, RerankResponse};
 
 /// Worker memory limit.
-const MEMORY_MB: u32 = 600;
+pub(crate) const MEMORY_MB: u32 = 600;
 /// The worker unloads itself after `idle_unload`; the parent kills it this much later.
-const IDLE_GRACE: Duration = Duration::from_secs(5);
+pub(crate) const IDLE_GRACE: Duration = Duration::from_secs(5);
 /// Failures within [`FAILURE_WINDOW`] that disable the reranker.
 const FAILURE_LIMIT: usize = 3;
 const FAILURE_WINDOW: Duration = Duration::from_secs(5 * 60);
@@ -29,13 +29,13 @@ const FAILURE_WINDOW: Duration = Duration::from_secs(5 * 60);
 const MAX_ERROR_CHARS: usize = 1024;
 
 /// Threads the worker scores with: its own default, at most 4.
-fn worker_threads() -> usize {
+pub(crate) fn worker_threads() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
 }
 
 /// Caps the tokenizers (rayon) pool at the worker's thread count; the worker's
 /// environment is otherwise empty, so this must always be passed.
-fn rayon_env() -> (String, String) {
+pub(crate) fn rayon_env() -> (String, String) {
     ("RAYON_NUM_THREADS".into(), worker_threads().to_string())
 }
 
@@ -126,12 +126,7 @@ pub struct WorkerStats {
 }
 
 pub struct Reranker {
-    exe: PathBuf,
-    timeout: Duration,
-    worker: ProgramWorker,
-    /// Times of the last failures. Held across a request, so one runs at a time.
-    failures: tokio::sync::Mutex<VecDeque<Instant>>,
-    disabled: OnceLock<String>,
+    client: WorkerClient,
 }
 
 impl Reranker {
@@ -147,32 +142,21 @@ impl Reranker {
             spec.max_seq_len.to_string(),
         ];
         Reranker {
-            worker: ProgramWorker::new(
-                spec.exe.clone(),
-                args,
-                MEMORY_MB,
-                spec.idle_unload + IDLE_GRACE,
-            )
-            .with_env(vec![rayon_env()]),
-            exe: spec.exe,
-            timeout: spec.timeout,
-            failures: tokio::sync::Mutex::new(VecDeque::new()),
-            disabled: OnceLock::new(),
+            client: WorkerClient::new(spec.exe, args, spec.idle_unload, spec.timeout),
         }
     }
 
     /// The worker's whole environment besides `RAYON_NUM_THREADS` (the parent's is not
     /// inherited).
-    pub fn with_env(mut self, mut env: Vec<(String, String)>) -> Self {
-        env.push(rayon_env());
-        self.worker = self.worker.with_env(env);
+    pub fn with_env(mut self, env: Vec<(String, String)>) -> Self {
+        self.client = self.client.with_env(env);
         self
     }
 
     /// One relevance score per document, in order. The query is cut to
     /// [`MAX_QUERY_CHARS`] and each document to [`MAX_DOC_CHARS`] characters.
     pub async fn rerank(&self, query: &str, docs: &[String]) -> Result<Vec<f32>, RerankError> {
-        self.check_enabled()?;
+        self.client.check_enabled()?;
         if docs.len() > MAX_DOCS {
             return Err(RerankError::InvalidInput(format!(
                 "{} documents, at most {MAX_DOCS}",
@@ -186,12 +170,66 @@ impl Reranker {
             query: cut(query, MAX_QUERY_CHARS),
             docs: docs.iter().map(|d| cut(d, MAX_DOC_CHARS)).collect(),
         };
-        self.request(&request, |reply| scores_for(reply, docs.len()))
+        self.client
+            .request(&request, |reply| {
+                scores_for(reply, docs.len()).ok_or_else(unexpected_reply)
+            })
             .await
     }
 
     /// The worker's process and model numbers (starts it if needed).
     pub async fn stats(&self) -> Result<WorkerStats, RerankError> {
+        self.client.stats().await
+    }
+
+    pub fn state(&self) -> RerankerState {
+        self.client.state()
+    }
+}
+
+fn unexpected_reply() -> String {
+    "unexpected reply".to_owned()
+}
+
+/// The worker process behind [`Reranker`] and the embedder: started on the first request,
+/// killed on a timeout or crash, and disabled for its lifetime after [`FAILURE_LIMIT`] failures
+/// within [`FAILURE_WINDOW`]. The caller builds the arguments (`--task`, `--model-dir`, ...).
+pub(crate) struct WorkerClient {
+    exe: PathBuf,
+    timeout: Duration,
+    worker: ProgramWorker,
+    /// Times of the last failures. Held across a request, so one runs at a time.
+    failures: tokio::sync::Mutex<VecDeque<Instant>>,
+    disabled: OnceLock<String>,
+}
+
+impl WorkerClient {
+    /// Never spawns; the first request does. `RAYON_NUM_THREADS` is always in the environment.
+    pub(crate) fn new(
+        exe: PathBuf,
+        args: Vec<String>,
+        idle_unload: Duration,
+        timeout: Duration,
+    ) -> WorkerClient {
+        WorkerClient {
+            worker: ProgramWorker::new(exe.clone(), args, MEMORY_MB, idle_unload + IDLE_GRACE)
+                .with_env(vec![rayon_env()]),
+            exe,
+            timeout,
+            failures: tokio::sync::Mutex::new(VecDeque::new()),
+            disabled: OnceLock::new(),
+        }
+    }
+
+    /// The worker's whole environment besides `RAYON_NUM_THREADS` (the parent's is not
+    /// inherited).
+    pub(crate) fn with_env(mut self, mut env: Vec<(String, String)>) -> Self {
+        env.push(rayon_env());
+        self.worker = self.worker.with_env(env);
+        self
+    }
+
+    pub(crate) async fn stats(&self) -> Result<WorkerStats, RerankError> {
         self.check_enabled()?;
         self.request(&RerankRequest::Stats, |reply| match reply {
             RerankResponse::Stats {
@@ -199,18 +237,18 @@ impl Reranker {
                 rss_bytes,
                 peak_rss_bytes,
                 model_load_ms,
-            } => Some(WorkerStats {
+            } => Ok(WorkerStats {
                 pid,
                 rss_bytes,
                 peak_rss_bytes,
                 model_load_ms,
             }),
-            _ => None,
+            _ => Err(unexpected_reply()),
         })
         .await
     }
 
-    pub fn state(&self) -> RerankerState {
+    pub(crate) fn state(&self) -> RerankerState {
         if let Some(reason) = self.disabled.get() {
             return RerankerState::Disabled {
                 reason: reason.clone(),
@@ -222,18 +260,19 @@ impl Reranker {
         }
     }
 
-    fn check_enabled(&self) -> Result<(), RerankError> {
+    pub(crate) fn check_enabled(&self) -> Result<(), RerankError> {
         match self.disabled.get() {
             Some(reason) => Err(RerankError::Disabled(reason.clone())),
             None => Ok(()),
         }
     }
 
-    /// Send one request; `accept` picks the expected reply out of the response.
-    async fn request<T>(
+    /// Send one request; `accept` picks the expected reply out of the response, or says why
+    /// the reply is wrong (the worker is then restarted and the failure counted).
+    pub(crate) async fn request<T>(
         &self,
         request: &RerankRequest,
-        accept: impl FnOnce(RerankResponse) -> Option<T>,
+        accept: impl FnOnce(RerankResponse) -> Result<T, String>,
     ) -> Result<T, RerankError> {
         let mut failures = self.failures.lock().await;
         // Re-checked under the lock: a request may have queued behind the disabling one.
@@ -250,10 +289,10 @@ impl Reranker {
                     message.chars().take(MAX_ERROR_CHARS).collect::<String>()
                 ))),
                 Ok(reply) => match accept(reply) {
-                    Some(value) => Ok(value),
-                    None => {
+                    Ok(value) => Ok(value),
+                    Err(why) => {
                         self.worker.shutdown().await;
-                        Err(RerankError::Protocol("unexpected reply".into()))
+                        Err(RerankError::Protocol(why))
                     }
                 },
                 Err(e) => {
@@ -300,7 +339,7 @@ fn record_failure(failures: &mut VecDeque<Instant>, now: Instant) -> bool {
 }
 
 /// The first `max` characters of `s`.
-fn cut(s: &str, max: usize) -> String {
+pub(crate) fn cut(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
 

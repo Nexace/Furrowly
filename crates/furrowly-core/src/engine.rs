@@ -15,7 +15,7 @@ use crate::browser::proxy::EgressPolicy;
 use crate::browser::{BrowserError, BrowserManager};
 use crate::budget::utc_day;
 use crate::chunk::chunk;
-use crate::config::{Config, ConfigError, ProviderConfig};
+use crate::config::{Config, ConfigError, ProviderConfig, SEMANTIC_GATE_PASSED};
 use crate::crawler::{CrawlDeps, CrawlReport, Crawler, RunMode, worker_isolation};
 use crate::docs::{DocsEndpoints, DocsError};
 use crate::evict::EvictPolicy;
@@ -27,7 +27,7 @@ use crate::frontier::{
     ApprovedDomain, Candidate, DomainError, EnqueueResult, FrontierCaps, FrontierStats, QueuedUrl,
     SkipReason,
 };
-use crate::governor::{FixedPower, PowerProbe, PowerState};
+use crate::governor::{FixedPower, PowerProbe, PowerState, should_pause};
 use crate::graph::Related;
 use crate::imports::github::fetch_github_stars;
 use crate::imports::raindrop_api::fetch_raindrop;
@@ -46,6 +46,8 @@ use crate::robots::RobotsCache;
 use crate::schedule::{Clock, SystemClock, priority};
 use crate::scrape::{RenderMode, ScrapeOptions};
 use crate::secrets::{SecretsError, load_secrets, secrets_path};
+use crate::semantic::codec::{MAX_PASSAGES_PER_DOC, pack};
+use crate::semantic::embed::{Embedder, EmbedderSpec, SemanticError};
 use crate::settings::{SettingsError, SettingsPatch, normalize_domain};
 use crate::snapshots::{
     ChangedDoc, PageDiff, SnapshotInfo, changed_since, diff_since, list_snapshots, record_snapshot,
@@ -93,6 +95,8 @@ pub enum EngineError {
     Poisoned,
     #[error("worker error: {0}")]
     Worker(#[from] WorkerError),
+    #[error("semantic search: {0}")]
+    Semantic(#[from] SemanticError),
     #[error("credentials error: {0}")]
     Secrets(#[from] SecretsError),
     #[error("import error: {0}")]
@@ -160,7 +164,15 @@ impl EngineError {
             | EngineError::Shape(_)
             | EngineError::Extract(_)
             | EngineError::InvalidInput(_)
+            | EngineError::Semantic(
+                SemanticError::Disabled
+                | SemanticError::NotInstalled(_)
+                | SemanticError::WorkerMissing(_)
+                | SemanticError::Timeout,
+            )
             | EngineError::HistoryDisabled => self.to_string(),
+            // A worker's stderr can carry local paths.
+            EngineError::Semantic(_) => "the embedding worker failed".to_owned(),
             // Launch and protocol messages can carry local paths and OS text.
             EngineError::Browser(B::Launch(_) | B::Cdp(_)) => {
                 "the browser could not be driven".to_owned()
@@ -401,6 +413,11 @@ pub struct Engine {
     browser: BrowserManager,
     /// Present iff `rerank.enabled` and the model is installed; see [`Engine::reranker`].
     reranker: Mutex<RerankerSlot>,
+    /// The embedding client; see [`Engine::embedder`].
+    embedder: Mutex<EmbedderSlot>,
+    /// Test-only (`with_semantic_worker`): the worker and its environment, which also lets
+    /// semantic search run while [`SEMANTIC_GATE_PASSED`] is false.
+    semantic_worker: Option<(PathBuf, Vec<(String, String)>)>,
     /// Monitor wake-up, per-host pacing and webhook sender; see `monitor::runner`.
     pub(crate) monitor: crate::monitor::runner::MonitorShared,
 }
@@ -408,6 +425,12 @@ pub struct Engine {
 /// The reranker, if built, and when its construction was last tried.
 struct RerankerSlot {
     reranker: Option<Arc<Reranker>>,
+    tried: Instant,
+}
+
+/// The embedder (or why there is none) and when its construction was last tried.
+struct EmbedderSlot {
+    built: Result<Arc<Embedder>, SemanticError>,
     tried: Instant,
 }
 
@@ -436,6 +459,20 @@ fn build_reranker(config: &Config) -> Option<Arc<Reranker>> {
     RerankerSpec::from_config(config)
         .ok()
         .map(|spec| Arc::new(Reranker::new(spec)))
+}
+
+/// Never spawns: the worker starts on the first embed call.
+fn build_embedder(
+    config: &Config,
+    worker: Option<&(PathBuf, Vec<(String, String)>)>,
+) -> Result<Arc<Embedder>, SemanticError> {
+    let mut spec = EmbedderSpec::from_config(config)?;
+    let mut env = Vec::new();
+    if let Some((exe, worker_env)) = worker {
+        spec.exe.clone_from(exe);
+        env.clone_from(worker_env);
+    }
+    Ok(Arc::new(Embedder::new(spec).with_env(env)))
 }
 
 fn build_providers(configs: &[ProviderConfig], client: &reqwest::Client) -> Vec<Provider> {
@@ -513,6 +550,10 @@ impl Engine {
             reranker: build_reranker(&config),
             tried: Instant::now(),
         };
+        let embedder = EmbedderSlot {
+            built: build_embedder(&config, None),
+            tried: Instant::now(),
+        };
         Ok(Engine {
             browser,
             config: Arc::new(config),
@@ -531,6 +572,8 @@ impl Engine {
             specialists: OnceLock::new(),
             docs_endpoints: DocsEndpoints::default(),
             reranker: Mutex::new(reranker),
+            embedder: Mutex::new(embedder),
+            semantic_worker: None,
             monitor: crate::monitor::runner::MonitorShared::default(),
         })
     }
@@ -549,6 +592,20 @@ impl Engine {
             spec.exe = exe;
             slot.reranker = Some(Arc::new(Reranker::new(spec).with_env(env)));
         }
+        self
+    }
+
+    /// Tests only: runs the embedding worker from `exe` with exactly `env`, and lets semantic
+    /// search run while [`SEMANTIC_GATE_PASSED`] is false. Does nothing unless
+    /// `semantic.enabled` is set and the model is installed.
+    #[doc(hidden)]
+    pub fn with_semantic_worker(mut self, exe: PathBuf, env: Vec<(String, String)>) -> Self {
+        self.semantic_worker = Some((exe, env));
+        let built = build_embedder(&self.config, self.semantic_worker.as_ref());
+        self.embedder
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .built = built;
         self
     }
 
@@ -611,6 +668,75 @@ impl Engine {
             slot.reranker = build_reranker(&self.config);
         }
         slot.reranker.clone()
+    }
+
+    /// Semantic search may run: switched on, and the evaluation gate passed (or a test forces it).
+    fn semantic_allowed(&self) -> bool {
+        self.config.semantic.enabled && (SEMANTIC_GATE_PASSED || self.semantic_worker.is_some())
+    }
+
+    /// The embedder when semantic search is allowed and the model is installed. A model installed
+    /// after the engine opened is picked up on a later call, checked at most every 30 seconds.
+    fn embedder(&self) -> Result<Arc<Embedder>, SemanticError> {
+        if !self.semantic_allowed() {
+            return Err(SemanticError::Disabled);
+        }
+        let mut slot = self.embedder.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot.built.is_err() && slot.tried.elapsed() >= RERANK_RETRY {
+            slot.tried = Instant::now();
+            slot.built = build_embedder(&self.config, self.semantic_worker.as_ref());
+        }
+        slot.built.clone()
+    }
+
+    /// Semantic search is switched on, its model is installed and the worker is not turned off.
+    pub fn semantic_active(&self) -> bool {
+        self.embedder()
+            .is_ok_and(|e| !matches!(e.state(), RerankerState::Disabled { .. }))
+    }
+
+    /// Embeds up to `max_docs` documents that have no vectors yet, or stale ones, most recently
+    /// accessed first: their first 64 passages through the worker, then one `doc_vectors` row each
+    /// (a document without passages gets an empty one, so it leaves the backlog). Returns how many
+    /// documents were stored. Does nothing, and never starts the worker, while there is no work or
+    /// the power policy pauses background work. Stops at the first error; documents already stored
+    /// stay, so the next tick resumes.
+    pub async fn embed_backlog_tick(&self, max_docs: usize) -> Result<usize, EngineError> {
+        let embedder = self.embedder()?;
+        if should_pause(&self.power.sample(), self.config.resources.pause_on_battery).is_some() {
+            return Ok(0);
+        }
+        let model = self.config.semantic.model.clone();
+        let backlog = {
+            let model = model.clone();
+            self.with_store(move |s| s.embed_backlog(&model, max_docs))
+                .await?
+        };
+        let mut done = 0;
+        for (doc_id, url, hash) in backlog {
+            let Some(doc) = self
+                .with_store(move |s| crate::local::document_passages(s, &url))
+                .await?
+            else {
+                continue; // deleted since the backlog was read
+            };
+            let passages: Vec<String> = doc
+                .passages
+                .into_iter()
+                .take(MAX_PASSAGES_PER_DOC)
+                .collect();
+            let vectors = if passages.is_empty() {
+                Vec::new()
+            } else {
+                embedder.embed(&passages).await?
+            };
+            let packed = pack(&vectors);
+            let model = model.clone();
+            self.with_store(move |s| s.put_doc_vectors(doc_id, &model, &hash, &packed))
+                .await?;
+            done += 1;
+        }
+        Ok(done)
     }
 
     /// Points docs indexing at other docs.rs, sparse-index and npm registry hosts (tests).
