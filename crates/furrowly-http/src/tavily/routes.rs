@@ -301,7 +301,13 @@ async fn search(
         };
         let found = st
             .engine
-            .search_filtered(&search, Mode::Hybrid, dto.max_results as usize, &filters)
+            .search_with_discovery(
+                &search,
+                Mode::Hybrid,
+                dto.max_results as usize,
+                &filters,
+                index,
+            )
             .await
             .map_err(|e| engine_error(&e))?;
         (found.results, found.notices)

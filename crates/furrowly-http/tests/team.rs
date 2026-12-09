@@ -1,7 +1,7 @@
 //! The opt-in team listener: TLS, team keys, scopes, rate limits and the audit log, over real
 //! sockets (a reqwest client trusting the fixture certificate for `team.test`).
 
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
@@ -71,6 +71,14 @@ async fn site() -> MockServer {
 
 /// An engine reaching `site` (pages), a SearXNG mock pointing at it and an LLM mock.
 async fn state(dir: &TempDir, site: &MockServer) -> (ApiState, MockServer, MockServer) {
+    state_with(dir, site, |_| {}).await
+}
+
+async fn state_with(
+    dir: &TempDir,
+    site: &MockServer,
+    tweak: impl FnOnce(&mut Config),
+) -> (ApiState, MockServer, MockServer) {
     let live = MockServer::start().await;
     let links: Vec<(String, String, String)> = ["/a", "/b", "/c"]
         .iter()
@@ -102,6 +110,7 @@ async fn state(dir: &TempDir, site: &MockServer) -> (ApiState, MockServer, MockS
         ..Config::default()
     };
     config.llm.base_url = Some(Url::parse(&format!("{}/v1", llm.uri())).unwrap());
+    tweak(&mut config);
     let engine = Engine::open_with_options(
         config,
         EngineOptions {
@@ -152,9 +161,13 @@ fn client(addr: SocketAddr) -> reqwest::Client {
 }
 
 async fn team() -> Team {
+    team_with(|_| {}).await
+}
+
+async fn team_with(tweak: impl FnOnce(&mut Config)) -> Team {
     let site = site().await;
     let dir = TempDir::new().unwrap();
-    let (st, live, llm) = state(&dir, &site).await;
+    let (st, live, llm) = state_with(&dir, &site, tweak).await;
     let (cert, key) = fixtures(&dir);
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -663,15 +676,51 @@ async fn rate_limit_429_with_retry_after() {
     let r = t.tool(&slow, "search_local_index", search).await;
     assert_eq!(r.status(), 429);
     assert_eq!(retry_after(&r), 10);
-    // Index bucket: burst 5, 20/min.
+    // Index bucket (job starts and cancels): burst 5, 20/min.
     let index = t.key(Scope::Index).await;
-    let status = "/v2/crawl/00000000-0000-0000-0000-000000000000";
+    let job = t.url("/v2/crawl/00000000-0000-0000-0000-000000000000");
+    let cancel = || t.client.delete(&job).bearer_auth(&index).send();
     for _ in 0..5 {
-        assert_eq!(t.get(&index, status).await.status(), 404);
+        assert_eq!(cancel().await.unwrap().status(), 404);
     }
-    let r = t.get(&index, status).await;
+    let r = cancel().await.unwrap();
     assert_eq!(r.status(), 429);
     assert_eq!(retry_after(&r), 3);
+}
+
+/// Polling a job needs index scope but costs search tokens and writes no audit rows.
+#[tokio::test]
+async fn job_polls_use_the_search_bucket_and_are_not_audited() {
+    let t = team().await;
+    let key = t.key(Scope::Index).await;
+    let started: Value = serde_json::from_str(
+        &t.post(&key, "/v2/crawl", json!({"url": t.page("/a"), "limit": 1}))
+            .await
+            .text()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let id = started["id"].as_str().unwrap().to_owned();
+    assert_eq!(t.audit().await.len(), 1, "the start is audited");
+    for (p, n) in [
+        (format!("/v2/crawl/{id}"), 25),
+        (format!("/v2/crawl/{id}/errors"), 5),
+    ] {
+        for i in 0..n {
+            let r = t.get(&key, &p).await;
+            assert_eq!(r.status(), 200, "{p} poll {i}");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+    let rows = t.audit().await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    // A failed poll is audited.
+    let r = t
+        .get(&key, "/v2/crawl/00000000-0000-0000-0000-000000000000")
+        .await;
+    assert_eq!(r.status(), 404);
+    assert_eq!(t.audit().await.len(), 2);
 }
 
 #[tokio::test]
@@ -682,12 +731,19 @@ async fn auth_bruteforce_429() {
         let wrong = if i % 2 == 0 { WRONG_KEY } else { "garbage" };
         assert_eq!(t.get(wrong, "/api/v1/tools").await.status(), 401, "{i}");
     }
-    let r = t.get(&good, "/api/v1/tools").await;
+    // Blocked: bad and malformed keys get 429 ...
+    let r = t.get(WRONG_KEY, "/api/v1/tools").await;
     assert_eq!(r.status(), 429);
     assert_eq!(retry_after(&r), 300);
-    let again = t.get(&good, "/api/v1/tools").await;
-    assert_eq!(again.status(), 429);
-    assert!((1..=300).contains(&retry_after(&again)));
+    for bad in ["garbage", TOK, WRONG_KEY] {
+        let again = t.get(bad, "/api/v1/tools").await;
+        assert_eq!(again.status(), 429, "{bad}");
+        assert!((1..=300).contains(&retry_after(&again)));
+    }
+    let r = t.client.get(t.url("/api/v1/tools")).send().await.unwrap();
+    assert_eq!(r.status(), 429, "no key at all");
+    // ... but a key that verifies is still served (a reverse proxy is one address).
+    assert_eq!(t.get(&good, "/api/v1/tools").await.status(), 200);
     let rows = t.audit().await;
     assert_eq!(
         rows.iter().map(|r| r.status).collect::<Vec<_>>(),
@@ -931,24 +987,47 @@ async fn stalled_handshake_dropped_within_timeout() {
     );
 }
 
+/// A TCP connection to `to` from `from` (any port).
+async fn connect_from(from: Ipv4Addr, to: SocketAddr) -> std::io::Result<TcpStream> {
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    socket.bind(SocketAddr::from((from, 0)))?;
+    socket.connect(to).await
+}
+
+/// 256 connections from 8 peers (32 each) take every slot; the 257th waits for one.
+/// Needs 127.0.0.2-10 as source addresses (Linux has them; macOS skips).
 #[tokio::test]
 async fn connection_257_is_handled() {
     let t = team().await;
     let key = t.key(Scope::Search).await;
     let mut held = Vec::new();
-    for _ in 0..256 {
-        match TcpStream::connect(t.addr).await {
-            Ok(s) => held.push(s),
-            Err(e) => {
-                eprintln!("skipped: cannot open 256 sockets here ({e})");
-                return;
+    for peer in 2..10u8 {
+        for _ in 0..32 {
+            match connect_from(Ipv4Addr::new(127, 0, 0, peer), t.addr).await {
+                Ok(s) => held.push(s),
+                Err(e) => {
+                    eprintln!("skipped: cannot open 256 sockets from 127.0.0.x here ({e})");
+                    return;
+                }
             }
         }
     }
     // Let the server accept all of them, so every connection slot is taken.
     tokio::time::sleep(Duration::from_millis(500)).await;
     let started = Instant::now();
-    let r = t.get(&key, "/api/v1/tools").await;
+    let other = reqwest::Client::builder()
+        .tls_certs_only([reqwest::Certificate::from_pem(CERT).unwrap()])
+        .resolve("team.test", t.addr)
+        .local_address(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 10)))
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+    let r = other
+        .get(t.url("/api/v1/tools"))
+        .bearer_auth(&key)
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status(), 200);
     let took = started.elapsed();
     assert!(
@@ -996,9 +1075,15 @@ async fn ipv6_peer_in_the_failure_window() {
         let r = c.get(&url).bearer_auth(WRONG_KEY).send().await.unwrap();
         assert_eq!(r.status(), 401);
     }
-    let r = c.get(&url).bearer_auth(&good).send().await.unwrap();
+    let r = c.get(&url).bearer_auth(WRONG_KEY).send().await.unwrap();
     assert_eq!(r.status(), 429);
     assert_eq!(retry_after(&r), 300);
+    let r = c.get(&url).bearer_auth(&good).send().await.unwrap();
+    assert_eq!(
+        r.status(),
+        200,
+        "a verified key is never throttled by the window"
+    );
     let rows = st.engine.audit_since(0, 100).await.unwrap();
     assert!(
         rows.iter().all(|r| r.peer == Ipv6Addr::LOCALHOST),
@@ -1057,6 +1142,105 @@ async fn team_listener_keeps_the_core_busy_while_it_runs() {
     shutdown.cancel();
     server.await.unwrap().unwrap();
     assert_eq!(count.0.load(Ordering::SeqCst), 0);
+}
+
+/// One peer gets at most 32 open connections; the 33rd is closed at once.
+#[tokio::test]
+async fn per_peer_connection_cap() {
+    let t = team().await;
+    let key = t.key(Scope::Search).await;
+    let mut held = Vec::new();
+    for _ in 0..32 {
+        held.push(TcpStream::connect(t.addr).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut extra = TcpStream::connect(t.addr).await.unwrap();
+    let mut buf = [0u8; 1];
+    let closed = tokio::time::timeout(Duration::from_secs(3), extra.read(&mut buf)).await;
+    assert!(
+        matches!(closed, Ok(Ok(0) | Err(_))),
+        "the 33rd connection stayed open: {closed:?}"
+    );
+    drop(held);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(t.get(&key, "/api/v1/tools").await.status(), 200);
+}
+
+/// A TLS connection to the team listener, for requests reqwest cannot make (a body that never
+/// arrives).
+async fn tls_to(addr: SocketAddr) -> tokio_rustls::client::TlsStream<TcpStream> {
+    use rustls_pki_types::pem::PemObject;
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rustls_pki_types::CertificateDer::pem_slice_iter(CERT) {
+        roots.add(cert.unwrap()).unwrap();
+    }
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let name = rustls_pki_types::ServerName::try_from("team.test").unwrap();
+    tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(name, tcp)
+        .await
+        .unwrap()
+}
+
+/// Requests without a key that trickle a Tavily body cannot hold the in-flight cap: a keyed
+/// request is served meanwhile, and the slow ones end in 408 within 2 s.
+#[tokio::test]
+async fn slow_bodies_do_not_block_keyed_requests() {
+    let t = team().await;
+    let key = t.key(Scope::Search).await;
+    let head = format!(
+        "POST /search HTTP/1.1\r\nHost: team.test:{}\r\nContent-Type: application/json\r\n\
+         Content-Length: 1000\r\n\r\n{{",
+        t.addr.port()
+    );
+    let mut slow = Vec::new();
+    for _ in 0..20 {
+        let mut s = tls_to(t.addr).await;
+        s.write_all(head.as_bytes()).await.unwrap();
+        s.flush().await.unwrap();
+        slow.push(s);
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let started = Instant::now();
+    let r = t.get(&key, "/api/v1/tools").await;
+    assert_eq!(r.status(), 200);
+    assert!(started.elapsed() < Duration::from_millis(1500));
+    let mut buf = vec![0u8; 64];
+    let n = tokio::time::timeout(Duration::from_secs(5), slow[0].read(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let line = String::from_utf8_lossy(&buf[..n]).into_owned();
+    assert!(line.starts_with("HTTP/1.1 408"), "{line}");
+    let rows = t.audit().await;
+    assert!(
+        !rows.is_empty() && rows.iter().all(|r| r.status == 408 && r.key_id.is_none()),
+        "slow bodies are refusals: {rows:?}"
+    );
+    // A key still works from the peer they blocked.
+    assert_eq!(t.get(&key, "/api/v1/tools").await.status(), 200);
+}
+
+/// A search key's searches never feed the crawl frontier (`crawl.discover_from_search`).
+#[tokio::test]
+async fn search_key_does_not_feed_the_frontier() {
+    let t = team_with(|c| c.crawl.discover_from_search = true).await;
+    let key = t.key(Scope::Search).await;
+    let r = t.post(&key, "/search", json!({"query": "rust"})).await;
+    assert_eq!(r.status(), 200);
+    let r = t.tool(&key, "web_search", json!({"query": "rust"})).await;
+    assert_eq!(r.status(), 200);
+    assert!(t.st.engine.crawl_queue(50).await.unwrap().is_empty());
+    let index = t.key(Scope::Index).await;
+    let r = t.post(&index, "/search", json!({"query": "rust"})).await;
+    assert_eq!(r.status(), 200);
+    assert!(!t.st.engine.crawl_queue(50).await.unwrap().is_empty());
 }
 
 #[cfg(unix)]

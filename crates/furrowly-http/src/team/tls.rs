@@ -1,9 +1,10 @@
 //! TLS setup and the accept loop of the team listener: rustls (aws-lc-rs, TLS 1.2 and 1.3,
 //! ALPN `http/1.1`, no client certificates) and hyper HTTP/1.1 with every limit explicit.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::Router;
@@ -23,6 +24,7 @@ use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
+use super::auth::peer_key;
 use crate::{DRAIN, HttpError};
 
 /// A TLS handshake that takes longer is dropped (stalled and slowloris clients).
@@ -31,6 +33,9 @@ pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 /// Open connections at once; further ones wait in the kernel backlog.
 pub(crate) const MAX_CONNECTIONS: usize = 256;
+/// Open connections per peer (an IPv4 address or an IPv6 /64); more are closed at once. A
+/// reverse proxy on the same host is one peer: 32 is twice the in-flight request cap.
+pub(crate) const MAX_PER_PEER: usize = 32;
 /// Bounds the request head (hyper answers 431 past it).
 const MAX_HEAD_BYTES: usize = 64 * 1024;
 const MAX_HEADERS: usize = 100;
@@ -107,6 +112,7 @@ pub(crate) async fn serve(
     shutdown: CancellationToken,
 ) -> Result<(), HttpError> {
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let peers = PeerSlots::default();
     let mut conns = JoinSet::new();
     loop {
         while conns.try_join_next().is_some() {}
@@ -127,9 +133,13 @@ pub(crate) async fn serve(
                 continue;
             }
         };
+        let Some(peer_slot) = peers.take(peer.ip()) else {
+            drop(tcp);
+            continue;
+        };
         let (tls, app, stop) = (tls.clone(), app.clone(), shutdown.clone());
         conns.spawn(async move {
-            let _slot = slot;
+            let _slots = (slot, peer_slot);
             match tls {
                 Some(tls) => {
                     let handshake = tokio::time::timeout(HANDSHAKE_TIMEOUT, tls.accept(tcp));
@@ -146,6 +156,44 @@ pub(crate) async fn serve(
     let _ = tokio::time::timeout(DRAIN, async { while conns.join_next().await.is_some() {} }).await;
     // Dropping the set aborts connections still open after the drain.
     Ok(())
+}
+
+/// Open connections per peer key; an entry lives while its peer has a connection.
+#[derive(Clone, Default)]
+struct PeerSlots(Arc<Mutex<HashMap<IpAddr, usize>>>);
+
+/// One open connection of a peer; dropping it frees the slot.
+struct PeerSlot {
+    slots: PeerSlots,
+    key: IpAddr,
+}
+
+impl PeerSlots {
+    fn take(&self, ip: IpAddr) -> Option<PeerSlot> {
+        let key = peer_key(ip);
+        let mut open = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let n = open.entry(key).or_insert(0);
+        if *n >= MAX_PER_PEER {
+            return None;
+        }
+        *n += 1;
+        Some(PeerSlot {
+            slots: self.clone(),
+            key,
+        })
+    }
+}
+
+impl Drop for PeerSlot {
+    fn drop(&mut self) {
+        let mut open = self.slots.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = open.get_mut(&self.key) {
+            *n -= 1;
+            if *n == 0 {
+                open.remove(&self.key);
+            }
+        }
+    }
 }
 
 /// One HTTP/1.1 connection, with the peer address in every request's extensions.
@@ -169,5 +217,26 @@ where
     if stop.run_until_cancelled(conn.as_mut()).await.is_none() {
         conn.as_mut().graceful_shutdown();
         let _ = conn.await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn per_peer_slots() {
+        let slots = PeerSlots::default();
+        let a: IpAddr = "2001:db8::1".parse().unwrap();
+        let same_64: IpAddr = "2001:db8::ffff".parse().unwrap();
+        let held: Vec<_> = (0..MAX_PER_PEER).map(|_| slots.take(a).unwrap()).collect();
+        assert!(slots.take(same_64).is_none(), "one /64 is one peer");
+        assert!(slots.take("10.0.0.1".parse().unwrap()).is_some());
+        drop(held);
+        assert!(
+            slots.0.lock().unwrap().is_empty(),
+            "entries go with their connections"
+        );
+        assert!(slots.take(same_64).is_some());
     }
 }
