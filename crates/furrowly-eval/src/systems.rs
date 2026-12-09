@@ -26,7 +26,9 @@ use tantivy::{Index, TantivyDocument, doc};
 
 use crate::dataset::Dataset;
 use crate::metrics::{EvalError, Runs, percentile};
-use crate::semantic::{EMBED_MODEL, EmbedClient, EmbedSpec, EmbedStats, read_embed_stats};
+use crate::semantic::{
+    EMBED_MODEL, EmbedClient, EmbedSpec, EmbedStats, model_identity, read_embed_stats,
+};
 
 /// Documents kept per query.
 const TOP_K: usize = 10;
@@ -350,11 +352,17 @@ pub async fn run_vec(
         )));
     }
     let embed = read_embed_stats(index_dir)?;
-    if embed.model != EMBED_MODEL || embed.max_seq_len != spec.max_seq_len {
+    let (model_dir, model_sha256) = model_identity(&spec.model_dir)?;
+    if embed.model != EMBED_MODEL
+        || embed.max_seq_len != spec.max_seq_len
+        || embed.model_dir != model_dir
+        || embed.model_sha256 != model_sha256
+    {
         return Err(EvalError::Parse(format!(
-            "queries and passages must use the same model and max_seq_len: passages {} at {}, \
-             queries {EMBED_MODEL} at {}",
-            embed.model, embed.max_seq_len, spec.max_seq_len
+            "queries and passages must use the same model and max_seq_len: passages {} at {} \
+             from {} (model.onnx sha256 {:?}), queries {EMBED_MODEL} at {} from {model_dir} \
+             (model.onnx sha256 {model_sha256:?})",
+            embed.model, embed.max_seq_len, embed.model_dir, embed.model_sha256, spec.max_seq_len
         )));
     }
     let disk_bytes = dir_size(index_dir) + dir_size(&spec.model_dir);

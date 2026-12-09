@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::metrics::Bootstrap;
+use crate::metrics::{Bootstrap, Qrels, Runs};
 
 pub const MIN_NDCG_GAIN: f64 = 0.03;
 pub const MAX_P95_ADDED_MS: f64 = 150.0;
@@ -108,6 +108,26 @@ pub struct SemanticGateInputs {
     pub vector_bytes_10k: u64,
     /// Zero means not measured.
     pub bm25_bytes_10k: u64,
+}
+
+/// A gate reason when the baseline and system runs do not both cover exactly the judged queries.
+pub fn incomplete_run(
+    dataset: &str,
+    qrels: &Qrels,
+    baseline: &Runs,
+    system: &Runs,
+) -> Option<String> {
+    let judged: Vec<&String> = qrels.keys().collect();
+    let covers = |runs: &Runs| runs.keys().collect::<Vec<_>>() == judged;
+    if covers(baseline) && covers(system) {
+        return None;
+    }
+    Some(format!(
+        "{dataset}: incomplete run: {} judged queries, baseline ran {}, system ran {} (qid sets differ)",
+        judged.len(),
+        baseline.len(),
+        system.len()
+    ))
 }
 
 pub fn semantic_gate(i: &SemanticGateInputs) -> GateVerdict {
@@ -252,6 +272,27 @@ mod tests {
         i.scan_p95_ms_300k = Some(MAX_SCAN_P95_MS);
         i.vector_bytes_10k = i.bm25_bytes_10k;
         assert!(semantic_gate(&i).pass);
+    }
+
+    #[test]
+    fn incomplete_run_is_named() {
+        let qrels: Qrels = BTreeMap::from([
+            ("q1".to_string(), BTreeMap::from([("d1".to_string(), 1u8)])),
+            ("q2".to_string(), BTreeMap::from([("d2".to_string(), 1u8)])),
+        ]);
+        let runs =
+            |qids: &[&str]| -> Runs { qids.iter().map(|q| (q.to_string(), Vec::new())).collect() };
+        assert_eq!(
+            incomplete_run("nq-1k", &qrels, &runs(&["q1", "q2"]), &runs(&["q1", "q2"])),
+            None
+        );
+        for (a, b) in [
+            (&["q1"][..], &["q1", "q2"][..]),
+            (&["q1", "q2"], &["q1", "q3"]),
+        ] {
+            let reason = incomplete_run("nq-1k", &qrels, &runs(a), &runs(b)).unwrap();
+            assert!(reason.starts_with("nq-1k: incomplete run"), "{reason}");
+        }
     }
 
     #[test]

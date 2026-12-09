@@ -12,7 +12,7 @@ use furrowly_eval::dataset::{
     write_dataset,
 };
 use furrowly_eval::gate::{
-    GATE_DATASETS, GateInputs, GateVerdict, SemanticGateInputs, gate, semantic_gate,
+    GATE_DATASETS, GateInputs, GateVerdict, SemanticGateInputs, gate, incomplete_run, semantic_gate,
 };
 use furrowly_eval::live::{self, LiveSystem, read_queries};
 use furrowly_eval::livescore;
@@ -148,6 +148,9 @@ enum Cmd {
         /// Also write the JSON here.
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Scratch directory for the temporary database; cleared at start and removed after.
+        #[arg(long, default_value = "target/eval/scan/tmp")]
+        tmp_dir: PathBuf,
     },
     /// Exit 0 when every semantic gate condition holds, 1 on FAIL, 2 on error.
     SemanticGate {
@@ -417,9 +420,11 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             passages_per_doc,
             queries,
             out,
+            tmp_dir: dir,
         } => {
-            let dir = std::env::temp_dir()
-                .join(format!("furrowly-eval-vector-scan-{}", std::process::id()));
+            if dir.exists() {
+                fs::remove_dir_all(&dir)?;
+            }
             fs::create_dir_all(&dir)?;
             let stats =
                 semantic::vector_scan(&dir.join("scan.db"), n, passages_per_doc, seed, queries);
@@ -668,6 +673,7 @@ fn semantic_verdict(
         bm25_bytes_10k: 0,
     };
     let mut peaks: Vec<Option<u64>> = Vec::new();
+    let mut incomplete = Vec::new();
     for dataset in GATE_DATASETS {
         let hybrid = results_dir.join(format!("{dataset}.furrowly-hybrid-vec.json"));
         let hybrid = if hybrid.exists() {
@@ -690,6 +696,7 @@ fn semantic_verdict(
             continue;
         };
         let bm25 = read_result_named(&bm25)?;
+        incomplete.extend(incomplete_run(dataset, qrels, &bm25.runs, &hybrid.runs));
         inputs
             .ndcg
             .insert(dataset.to_string(), compare(qrels, &bm25, &hybrid));
@@ -708,7 +715,12 @@ fn semantic_verdict(
             inputs.scan_p95_ms_300k = Some(stats.p95_ms);
         }
     }
-    Ok(semantic_gate(&inputs))
+    let mut verdict = semantic_gate(&inputs);
+    if !incomplete.is_empty() {
+        verdict.pass = false;
+        verdict.reasons.extend(incomplete);
+    }
+    Ok(verdict)
 }
 
 fn default_datasets_dir(results_dir: &Path) -> PathBuf {

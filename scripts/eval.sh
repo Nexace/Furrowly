@@ -29,12 +29,13 @@
 # comes from the rerank worker itself.
 #
 # `semantic` (Phase 7) builds, rebuilds both datasets and their furrowly-bm25 indexes, runs
-# `embed` (vectors into that index), the furrowly-bm25, furrowly-vec and furrowly-hybrid-vec
-# runs, `vector-scan` in both 300,000-vector shapes, then `semantic-gate`. It writes
+# furrowly-bm25 (before embedding, so its disk bytes exclude vectors), then `embed` (vectors
+# into that index), the furrowly-vec and furrowly-hybrid-vec runs, `vector-scan` in both 300,000-vector shapes, then `semantic-gate`. It writes
 # target/eval/results-semantic/<dataset>.<system>.json, target/eval/scan/*.json,
 # target/eval/embed/<dataset>.json and target/eval/report-semantic.md, and exits with the
 # semantic gate's status. Needs the embed model (EMBED_MODEL_DIR, default the installed
-# minilm-l6-embed-int8); max_seq_len 256 for passages and queries alike.
+# minilm-l6-embed-int8); max_seq_len 256 for passages and queries alike. It needs about 3 GB of
+# free disk (datasets, model, indexes, the 300,000-vector scan database); it warns, not aborts.
 #
 # Rerank settings default to the shipped 10 candidates / 128 tokens (override with
 # RERANK_CANDIDATES and RERANK_MAX_SEQ_LEN). Ends with `furrowly-eval gate`, writes
@@ -330,6 +331,12 @@ section_semantic() {
     esac
   fi
   embed_model_dir=${EMBED_MODEL_DIR:-"$data_dir/models/minilm-l6-embed-int8"}
+  echo "eval.sh semantic: needs about 3 GB free disk; current free space:" >&2
+  if [ -d /System/Volumes/Data ]; then
+    df -h /System/Volumes/Data >&2 || true
+  else
+    df -h . >&2 || true
+  fi
   cargo build --release -p furrowly-cli -p furrowly-rerank -p furrowly-eval
   if [ ! -d "$embed_model_dir" ]; then
     echo "eval.sh semantic: no embed model at $embed_model_dir; install it with 'furrowly models install minilm-l6-embed-int8 --yes', or set EMBED_MODEL_DIR." >&2
@@ -355,21 +362,25 @@ section_semantic() {
     "$eval" build-dataset --size "$size" --out "target/eval/$dataset"
     rm -rf "$index_dir"
     "$eval" ingest --dataset "target/eval/$dataset" --system furrowly-bm25 --index-dir "$index_dir"
+    # Step: furrowly-bm25 baseline, before embedding, so its disk bytes exclude vectors.
+    "$eval" run --dataset "target/eval/$dataset" --system furrowly-bm25 --index-dir "$index_dir" \
+      --out "$sem_results/$dataset.furrowly-bm25.json"
     # Step: embed (records seconds, passages/s, worker peak RSS, vector and BM25 bytes).
     "$eval" embed --dataset "target/eval/$dataset" --index-dir "$index_dir" \
       --model-dir "$embed_model_dir" --max-seq-len 256 | tee "target/eval/embed/$dataset.json"
-    # Steps: furrowly-bm25 (baseline), furrowly-vec, furrowly-hybrid-vec.
-    for system in furrowly-bm25 furrowly-vec furrowly-hybrid-vec; do
-      run_args=(run --dataset "target/eval/$dataset" --system "$system" --index-dir "$index_dir"
-        --out "$sem_results/$dataset.$system.json")
-      [ "$system" = furrowly-bm25 ] || run_args+=(--model-dir "$embed_model_dir" --max-seq-len 256)
-      "$eval" "${run_args[@]}"
+    # Steps: furrowly-vec, furrowly-hybrid-vec.
+    for system in furrowly-vec furrowly-hybrid-vec; do
+      "$eval" run --dataset "target/eval/$dataset" --system "$system" --index-dir "$index_dir" \
+        --out "$sem_results/$dataset.$system.json" --model-dir "$embed_model_dir" --max-seq-len 256
     done
   done
 
   # Step: vector-scan, both shapes of 300,000 vectors; the gate reads the 300000 x 1 one.
-  "$eval" vector-scan --n 300000 --seed 42 --passages-per-doc 1 --out "$scan_dir/300000x1.json"
-  "$eval" vector-scan --n 300000 --seed 42 --passages-per-doc 10 --out "$scan_dir/30000x10.json"
+  # The temporary scan database lives in target/eval/scan/tmp (cleared at start, removed after).
+  "$eval" vector-scan --n 300000 --seed 42 --passages-per-doc 1 --tmp-dir "$scan_dir/tmp" \
+    --out "$scan_dir/300000x1.json"
+  "$eval" vector-scan --n 300000 --seed 42 --passages-per-doc 10 --tmp-dir "$scan_dir/tmp" \
+    --out "$scan_dir/30000x10.json"
 
   # Step: semantic-gate. The report is written even when the gate fails.
   local status=0

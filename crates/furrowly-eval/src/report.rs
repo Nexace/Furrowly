@@ -81,10 +81,13 @@ pub fn render_report(
         );
     }
 
-    out.push_str("\n## Reranker gate\n\n");
-    let _ = writeln!(out, "{}", if verdict.pass { "PASS" } else { "FAIL" });
-    for reason in &verdict.reasons {
-        let _ = writeln!(out, "- {reason}");
+    // The reranker gate only means something when reranker results were run.
+    if results.iter().any(|r| r.system == "furrowly-rerank") {
+        out.push_str("\n## Reranker gate\n\n");
+        let _ = writeln!(out, "{}", if verdict.pass { "PASS" } else { "FAIL" });
+        for reason in &verdict.reasons {
+            let _ = writeln!(out, "- {reason}");
+        }
     }
     out
 }
@@ -94,12 +97,28 @@ pub const SEMANTIC_DESIGN_RULES: &str = "\
 - No parameter (RRF k, candidates, passages per document) is tuned on nq-1k or nq-10k. If tuning \
 is ever wanted, it uses a separate nq-dev-1k built with seed 7 and is reported separately.
 - Queries and passages use the same model and max_seq_len (checked against the index's embed.json).
-- Latency is warm (5 warm-up queries discarded) and measured end to end through the Engine search \
-path, worker included. This harness times the retrieval path (query embedding, vector scan, \
-fusion) after a full warm-up pass; Engine latency is measured once the hybrid integration exists.
-- furrowly-hybrid-vec + rerank is reported for information only; it is not part of the gate.
+- The plan asks for warm latency with 5 warm-up queries discarded, measured end to end through \
+the Engine search path, worker included. What this harness measures instead is a PROXY: p95 \
+added = furrowly-hybrid-vec p95 minus furrowly-bm25 p95, from two separate runs, retrieval path \
+only (query embedding, vector scan, hits_for_docs, BM25 top 50, fusion), after one full warm-up \
+pass over every query (not 5 queries). It excludes Engine overhead: the embed timeout wrapper, \
+queueing behind backlog embedding batches, and the cold model reload after an idle unload. \
+Task 23 must re-measure through the Engine, with the embed backlog both idle and busy.
+- furrowly-hybrid-vec + rerank is not run in this evaluation.
+- Queries are cut to 4,000 characters (MAX_DOC_CHARS) before embedding, as the worker's Embed \
+op cuts every text, then to max_seq_len tokens; not to the reranker's 1,000-character \
+MAX_QUERY_CHARS. Task 23 must cut engine queries the same way.
 - furrowly-hybrid-vec is RRF (k 60) of the BM25 top 50 and the vector top 50, cut to 10, through \
 merge::rrf_fuse_local, the function the engine uses.
+";
+
+/// How the vector-to-index ratio's two numbers are taken (ruling R21).
+pub const SIZE_DEFINITIONS: &str = "\
+- BM25 index bytes: on-disk size of the whole furrowly-bm25 index directory before embedding, \
+taken after a WAL checkpoint with every connection closed.
+- Vector bytes: on-disk growth of that directory caused by embedding (its size after embedding, \
+checkpointed and closed, minus the BM25 index bytes). Blob bytes, the sum of stored vector \
+blobs, are shown in brackets for information. The gate's ratio is vector bytes / BM25 index bytes.
 ";
 
 /// Semantic section: design rules, embedding runs and the semantic gate verdict.
@@ -108,6 +127,7 @@ pub fn render_semantic(results: &[SystemResult], verdict: &GateVerdict) -> Strin
 
     let mut out = String::from("\n## Semantic evaluation design\n\n");
     out.push_str(SEMANTIC_DESIGN_RULES);
+    out.push_str(SIZE_DEFINITIONS);
     out.push('\n');
     for r in results {
         let Some(e) = &r.embed else { continue };
@@ -117,8 +137,8 @@ pub fn render_semantic(results: &[SystemResult], verdict: &GateVerdict) -> Strin
         let _ = writeln!(
             out,
             "{} {} embedding: {} passages of {} docs in {:.1} s ({:.1} passages/s), model {} \
-             max_seq_len {}, vector bytes {}, BM25 index bytes {}, embed worker peak RSS {rss} MB \
-             (10^6 bytes)",
+             max_seq_len {} (model.onnx sha256 {}), vector bytes {} (blobs {}), BM25 index bytes \
+             {}, embed worker peak RSS {rss} MB (10^6 bytes)",
             r.dataset,
             r.system,
             e.passages,
@@ -127,7 +147,9 @@ pub fn render_semantic(results: &[SystemResult], verdict: &GateVerdict) -> Strin
             e.passages_per_sec,
             e.model,
             e.max_seq_len,
+            e.model_sha256.as_deref().unwrap_or("n/a"),
             e.vector_bytes,
+            e.vector_blob_bytes,
             e.bm25_bytes,
         );
     }
@@ -221,11 +243,21 @@ mod tests {
         for rule in [
             "nq-dev-1k built with seed 7",
             "same model and max_seq_len",
-            "5 warm-up queries discarded",
-            "for information only",
+            "is a PROXY",
+            "two separate runs",
+            "one full warm-up pass over every query (not 5 queries)",
+            "excludes Engine overhead",
+            "Task 23 must re-measure through the Engine",
+            "hybrid-vec + rerank is not run in this evaluation",
+            "Task 23 must cut engine queries the same way",
+            "BM25 index bytes: on-disk size of the whole furrowly-bm25 index directory before embedding",
+            "Vector bytes: on-disk growth",
         ] {
             assert!(md.contains(rule), "{rule} missing from:\n{md}");
         }
         assert!(md.contains("FAIL") && md.contains("- 300,000-vector scan"));
+        assert!(!md.contains("information only"));
+        // No reranker results: no reranker gate section.
+        assert!(!render_report(&[], &BTreeMap::new(), &verdict).contains("Reranker gate"));
     }
 }

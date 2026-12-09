@@ -15,7 +15,7 @@ use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 
-use crate::dataset::Dataset;
+use crate::dataset::{Dataset, sha256_file};
 use crate::metrics::{EvalError, percentile};
 use crate::systems::{FURROWLY_DB, dir_size, doc_url};
 
@@ -50,11 +50,46 @@ pub struct EmbedStats {
     /// Wall time of the whole pass, worker start and model load included.
     pub seconds: f64,
     pub passages_per_sec: f64,
-    /// Stored vector blob bytes (`Store::vector_stats`).
+    /// On-disk growth of the index directory caused by embedding: its size after embedding
+    /// (checkpointed and closed) minus `bm25_bytes`. The gate's vector bytes (ruling R21).
     pub vector_bytes: u64,
-    /// Index directory bytes before embedding, less any vectors already stored.
+    /// On-disk size of the whole BM25 index directory before embedding, taken after a WAL
+    /// checkpoint with every connection closed. The gate's denominator (ruling R21).
     pub bm25_bytes: u64,
+    /// Sum of the stored vector blobs (`Store::vector_stats`), for information.
+    pub vector_blob_bytes: u64,
     pub worker_peak_rss_bytes: Option<u64>,
+    /// Canonical model directory (the path as given when it cannot be resolved).
+    pub model_dir: String,
+    /// SHA-256 of `model_dir/model.onnx`; `None` when the file is absent.
+    pub model_sha256: Option<String>,
+}
+
+/// The canonical model directory and its `model.onnx` SHA-256, which queries must share with the
+/// passages they are compared against.
+pub fn model_identity(model_dir: &Path) -> Result<(String, Option<String>), EvalError> {
+    let dir = fs::canonicalize(model_dir).unwrap_or_else(|_| model_dir.to_path_buf());
+    let onnx = dir.join("model.onnx");
+    let sha = if onnx.is_file() {
+        Some(sha256_file(&onnx)?)
+    } else {
+        None
+    };
+    Ok((dir.to_string_lossy().into_owned(), sha))
+}
+
+/// Size of `index_dir` with the database checkpointed and no connection open, so no WAL or SHM
+/// sidecar is counted. Returns the number of stored vectors as well.
+fn settled_size(index_dir: &Path) -> Result<(u64, i64), EvalError> {
+    let sql = |e: rusqlite::Error| EvalError::Engine(e.to_string());
+    let conn = rusqlite::Connection::open(index_dir.join(FURROWLY_DB)).map_err(sql)?;
+    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+        .map_err(sql)?;
+    let vectors: i64 = conn
+        .query_row("SELECT count(*) FROM doc_vectors", [], |row| row.get(0))
+        .map_err(sql)?;
+    conn.close().map_err(|(_, e)| sql(e))?;
+    Ok((dir_size(index_dir), vectors))
 }
 
 /// Talks to the embed worker through [`ProgramWorker`] directly.
@@ -106,7 +141,9 @@ impl EmbedClient {
     }
 
     /// One `DIMS`-float vector per text, in order. Texts are cut to `MAX_DOC_CHARS` characters
-    /// and sent `MAX_DOCS` at a time.
+    /// and sent `MAX_DOCS` at a time. Queries are cut the same way (not to `MAX_QUERY_CHARS`):
+    /// the worker's `Embed` op cuts every text to `MAX_DOC_CHARS`, so this is what the engine's
+    /// query embedding gets too; Task 23 must keep it that way or change both together.
     pub async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, EvalError> {
         let mut out = Vec::with_capacity(texts.len());
         for batch in texts.chunks(MAX_DOCS) {
@@ -158,13 +195,21 @@ pub async fn embed_index(
     spec: &EmbedSpec,
 ) -> Result<EmbedStats, EvalError> {
     let engine = |e: furrowly_core::store::StoreError| EvalError::Engine(e.to_string());
+    let (model_dir, model_sha256) = model_identity(&spec.model_dir)?;
+    // Measured before this process opens a Store, which would create the WAL and SHM files.
+    let (_, existing) = settled_size(index_dir)?;
+    if existing > 0 {
+        return Err(EvalError::Parse(format!(
+            "{} already holds vectors; embed a freshly ingested furrowly-bm25 index",
+            index_dir.display()
+        )));
+    }
     let stats_path = index_dir.join(EMBED_FILE);
     if stats_path.exists() {
         fs::remove_file(&stats_path)?;
     }
+    let (bm25_bytes, _) = settled_size(index_dir)?;
     let mut store = Store::open(&index_dir.join(FURROWLY_DB)).map_err(engine)?;
-    let (_, old_vector_bytes) = store.vector_stats(EMBED_MODEL).map_err(engine)?;
-    let bm25_bytes = dir_size(index_dir).saturating_sub(old_vector_bytes);
 
     let client = EmbedClient::new(spec);
     let start = Instant::now();
@@ -199,7 +244,9 @@ pub async fn embed_index(
     }
     let seconds = start.elapsed().as_secs_f64();
     let worker = client.stats().await?;
-    let (_, vector_bytes) = store.vector_stats(EMBED_MODEL).map_err(engine)?;
+    let (_, vector_blob_bytes) = store.vector_stats(EMBED_MODEL).map_err(engine)?;
+    drop(store);
+    let (after, _) = settled_size(index_dir)?;
     let stats = EmbedStats {
         model: EMBED_MODEL.into(),
         max_seq_len: spec.max_seq_len,
@@ -211,9 +258,12 @@ pub async fn embed_index(
         } else {
             0.0
         },
-        vector_bytes,
+        vector_bytes: after.saturating_sub(bm25_bytes),
         bm25_bytes,
+        vector_blob_bytes,
         worker_peak_rss_bytes: worker.peak_rss_bytes,
+        model_dir,
+        model_sha256,
     };
     fs::write(
         &stats_path,
