@@ -12,6 +12,7 @@ mod monitor_cmd;
 mod serve;
 mod service;
 mod signal;
+mod team_cmd;
 mod web_cmd;
 
 use std::path::PathBuf;
@@ -325,6 +326,11 @@ enum Command {
         #[command(subcommand)]
         action: monitor_cmd::MonitorAction,
     },
+    /// Manage team keys and read the team listener's audit log.
+    Team {
+        #[command(subcommand)]
+        action: team_cmd::TeamAction,
+    },
     /// Build a table of entities from searches and pages.
     Dataset {
         #[command(subcommand)]
@@ -508,6 +514,10 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
             source: ImportSource::Browser { history: true, .. },
         } => imports::check_history_allowed(&config, cli.config.as_deref())?,
         _ => {}
+    }
+    // Opens the engine itself: `team status` must still answer when the store is busy.
+    if let Command::Team { action } = cli.command {
+        return team_cmd::run(&config, action).await;
     }
     let engine = open_engine(config.clone()).await?;
     match cli.command {
@@ -695,7 +705,10 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
         Command::Browser { action } => api_cmd::browser(&engine, action).await?,
         Command::Mcp => mcp::serve(engine).await?,
         Command::Serve { .. } => anyhow::bail!("serve is dispatched before the engine opens"),
-        Command::Secret { .. } | Command::Service { .. } | Command::Models { .. } => {
+        Command::Secret { .. }
+        | Command::Service { .. }
+        | Command::Models { .. }
+        | Command::Team { .. } => {
             anyhow::bail!("dispatched before the engine opens")
         }
         Command::Api {
