@@ -31,11 +31,14 @@ pub fn quantize(v: &[f32]) -> (f32, Vec<i8>) {
     (scale, q)
 }
 
-/// Pack vectors as `scale f32 LE` + `DIMS` i8 each. Embedders return exactly `DIMS` values; a
-/// wrong-length vector is zero-padded or cut rather than corrupting the record stride.
+/// Pack vectors as `scale f32 LE` + `DIMS` i8 each. Embedders return exactly `DIMS` values (a
+/// debug assertion checks it); in release a wrong-length vector is zero-padded or cut rather than
+/// corrupting the record stride. Non-finite values quantize to 0 (an infinite maximum gives an
+/// all-zero vector).
 pub fn pack(vs: &[Vec<f32>]) -> Vec<u8> {
     let mut out = Vec::with_capacity(vs.len() * BYTES_PER_VECTOR);
     for v in vs {
+        debug_assert_eq!(v.len(), DIMS);
         let (scale, mut q) = quantize(v);
         q.resize(DIMS, 0);
         out.extend_from_slice(&scale.to_le_bytes());
@@ -96,6 +99,19 @@ const MAX_SCAN_THREADS: usize = 4;
 /// Below this many doc ids the scan stays on one thread.
 const PARALLEL_MIN_ROWS: i64 = 20_000;
 
+/// Heap capacity hint: `k` may be huge (`usize::MAX`), the heap grows only as entries arrive.
+fn heap_for(k: usize) -> BinaryHeap<Reverse<Scored>> {
+    BinaryHeap::with_capacity(k.min(4096) + 1)
+}
+
+/// Thread count, row threshold and reader file for [`Store::vector_search`]; tests override it.
+struct ScanConfig {
+    threads: usize,
+    min_rows: i64,
+    /// Database file for the reader threads; `None` uses the store's own file.
+    reader_path: Option<std::path::PathBuf>,
+}
+
 /// Keep the best `k` entries in a min-heap.
 fn offer(heap: &mut BinaryHeap<Reverse<Scored>>, k: usize, entry: Scored) {
     if heap.len() < k {
@@ -124,10 +140,11 @@ fn scan_range(
     hi: i64,
 ) -> Result<BinaryHeap<Reverse<Scored>>, StoreError> {
     let mut stmt = conn.prepare(
-        "SELECT doc_id, vecs FROM doc_vectors WHERE model = ?1 AND doc_id BETWEEN ?2 AND ?3",
+        "SELECT doc_id, vecs FROM doc_vectors
+         WHERE model = ?1 AND dims = ?4 AND doc_id BETWEEN ?2 AND ?3",
     )?;
-    let mut rows = stmt.query(params![model, lo, hi])?;
-    let mut heap = BinaryHeap::with_capacity(k + 1);
+    let mut rows = stmt.query(params![model, lo, hi, DIMS as i64])?;
+    let mut heap = heap_for(k);
     while let Some(row) = rows.next()? {
         let doc_id: i64 = row.get(0)?;
         if skip_doc == Some(doc_id) {
@@ -149,6 +166,8 @@ fn scan_range(
 impl Store {
     /// Store (replace) a document's packed vectors. Refuses a blob that is not whole records or
     /// holds more than `MAX_PASSAGES_PER_DOC`; the dimension is fixed at `DIMS` by the record size.
+    /// Bump the `model` name whenever the codec or its scaling changes: scans match on it, so old
+    /// vectors are then re-embedded through [`Store::embed_backlog`].
     pub fn put_doc_vectors(
         &mut self,
         doc_id: i64,
@@ -195,13 +214,15 @@ impl Store {
         let mut stmt = self.conn().prepare(
             "SELECT d.id, d.url, d.content_hash FROM documents d
              LEFT JOIN doc_vectors v ON v.doc_id = d.id
-             WHERE v.doc_id IS NULL OR v.model != ?1 OR v.content_hash != d.content_hash
+             WHERE v.doc_id IS NULL OR v.model != ?1 OR v.dims != ?3
+                OR v.content_hash != d.content_hash
              ORDER BY d.last_accessed DESC, d.id DESC LIMIT ?2",
         )?;
         let rows = stmt
-            .query_map(params![model, limit as i64], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get(2)?))
-            })?
+            .query_map(
+                params![model, i64::try_from(limit).unwrap_or(i64::MAX), DIMS as i64],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get(2)?)),
+            )?
             .collect::<Result<Vec<_>, _>>()?;
         rows.into_iter()
             .map(|(id, url, hash)| Ok((id, Url::parse(&url)?, hash)))
@@ -212,7 +233,11 @@ impl Store {
     /// rows and keeps a size-`k` min-heap, so memory stays O(k) however many vectors are stored.
     /// A large table on a file-backed store is scanned by up to four threads, each with its own
     /// read-only connection over a contiguous range of doc ids; the result is the same as the
-    /// single-thread scan.
+    /// single-thread scan, which is also the fallback if a reader thread cannot open or run.
+    /// Vectors are matched on `model` and `DIMS` only, not on the document's current content hash.
+    ///
+    /// Blocking and CPU-heavy (tens to hundreds of milliseconds at 300,000 vectors): async callers
+    /// must run it under `spawn_blocking`.
     pub fn vector_search(
         &self,
         model: &str,
@@ -222,7 +247,12 @@ impl Store {
     ) -> Result<Vec<(i64, f32)>, StoreError> {
         let threads =
             std::thread::available_parallelism().map_or(1, |n| n.get().min(MAX_SCAN_THREADS));
-        self.vector_search_with(model, query, k, skip_doc, threads, PARALLEL_MIN_ROWS)
+        let config = ScanConfig {
+            threads,
+            min_rows: PARALLEL_MIN_ROWS,
+            reader_path: None,
+        };
+        self.vector_search_with(model, query, k, skip_doc, &config)
     }
 
     fn vector_search_with(
@@ -231,8 +261,7 @@ impl Store {
         query: &[f32],
         k: usize,
         skip_doc: Option<i64>,
-        threads: usize,
-        min_rows: i64,
+        config: &ScanConfig,
     ) -> Result<Vec<(i64, f32)>, StoreError> {
         let Some(unit) = unit_query(query).filter(|_| k > 0) else {
             return Ok(Vec::new());
@@ -250,49 +279,60 @@ impl Store {
         };
         // The id span bounds the row count from above; sparse ids only unbalance the chunks.
         let span = hi.saturating_sub(lo).saturating_add(1);
-        let path = self
-            .conn()
-            .path()
-            .filter(|p| !p.is_empty())
-            .map(std::path::PathBuf::from);
-        let (Some(path), true) = (path, threads > 1 && span >= min_rows) else {
-            let heap = scan_range(self.conn(), model, &unit, k, skip_doc, lo, hi)?;
-            return Ok(sorted(heap));
-        };
-        let chunk = span / threads as i64 + 1;
-        let parts = std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..threads as i64)
-                .map(|i| {
-                    let (a, b) = (
-                        lo.saturating_add(i * chunk),
-                        lo.saturating_add((i + 1) * chunk - 1),
-                    );
-                    let (path, unit) = (&path, &unit);
-                    scope.spawn(move || {
-                        let conn = rusqlite::Connection::open_with_flags(
-                            path,
-                            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-                        )?;
-                        conn.busy_timeout(std::time::Duration::from_secs(5))?;
-                        scan_range(&conn, model, unit, k, skip_doc, a, b.min(hi))
+        let k = k.min(usize::try_from(span).unwrap_or(usize::MAX));
+        let threads = config.threads;
+        let path = config.reader_path.clone().or_else(|| {
+            self.conn()
+                .path()
+                .filter(|p| !p.is_empty())
+                .map(std::path::PathBuf::from)
+        });
+        if let (Some(path), true) = (path, threads > 1 && span >= config.min_rows) {
+            let chunk = span / threads as i64 + 1;
+            let parts = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..threads as i64)
+                    .map(|i| {
+                        let a = lo.saturating_add(i.saturating_mul(chunk));
+                        let b = lo.saturating_add((i + 1).saturating_mul(chunk) - 1);
+                        let (path, unit) = (&path, &unit);
+                        scope.spawn(move || {
+                            let conn = rusqlite::Connection::open_with_flags(
+                                path,
+                                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                            )?;
+                            conn.busy_timeout(std::time::Duration::from_secs(5))?;
+                            scan_range(&conn, model, unit, k, skip_doc, a, b.min(hi))
+                        })
                     })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| {
-                    h.join().unwrap_or_else(|_| {
-                        Err(StoreError::Invalid("vector scan thread panicked".into()))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().unwrap_or_else(|_| {
+                            Err(StoreError::Invalid("vector scan thread panicked".into()))
+                        })
                     })
-                })
-                .collect::<Result<Vec<_>, _>>()
-        })?;
-        let mut merged = BinaryHeap::with_capacity(k + 1);
-        for entry in parts.into_iter().flatten() {
-            offer(&mut merged, k, entry.0);
+                    .collect::<Result<Vec<_>, _>>()
+            });
+            // Any reader failure (open, busy, panic) falls through to the single-thread scan.
+            if let Ok(parts) = parts {
+                let mut merged = heap_for(k);
+                for entry in parts.into_iter().flatten() {
+                    offer(&mut merged, k, entry.0);
+                }
+                return Ok(sorted(merged));
+            }
         }
-        Ok(sorted(merged))
+        Ok(sorted(scan_range(
+            self.conn(),
+            model,
+            &unit,
+            k,
+            skip_doc,
+            lo,
+            hi,
+        )?))
     }
 
     /// `(documents, bytes)` of vectors stored for `model`.
@@ -349,6 +389,14 @@ mod tests {
             passages: chunk(text),
             fetched_at: 1,
             source: DocSource::AgentFetch,
+        }
+    }
+
+    fn cfg(threads: usize) -> ScanConfig {
+        ScanConfig {
+            threads,
+            min_rows: 0,
+            reader_path: None,
         }
     }
 
@@ -479,14 +527,18 @@ mod tests {
         }
         let q = rng.unit();
         for (k, skip) in [(1, None), (10, None), (50, Some(3)), (1000, None)] {
-            let one = s.vector_search_with("m", &q, k, skip, 1, 0).unwrap();
+            let one = s.vector_search_with("m", &q, k, skip, &cfg(1)).unwrap();
             for threads in [2, 4, 7] {
-                let many = s.vector_search_with("m", &q, k, skip, threads, 0).unwrap();
+                let many = s
+                    .vector_search_with("m", &q, k, skip, &cfg(threads))
+                    .unwrap();
                 assert_eq!(one, many, "k {k} threads {threads}");
             }
             assert_eq!(one, s.vector_search("m", &q, k, skip).unwrap());
         }
-        let tied = s.vector_search_with("m", &shared, 9, None, 4, 0).unwrap();
+        let tied = s
+            .vector_search_with("m", &shared, 9, None, &cfg(4))
+            .unwrap();
         let ids: Vec<i64> = tied.iter().map(|t| t.0).collect();
         assert!(
             ids.windows(2).all(|w| w[0] < w[1]),
@@ -498,10 +550,102 @@ mod tests {
         mem.put_doc_vectors(id, "m", "h", &pack(std::slice::from_ref(&shared)))
             .unwrap();
         assert_eq!(
-            mem.vector_search_with("m", &shared, 5, None, 4, 0)
+            mem.vector_search_with("m", &shared, 5, None, &cfg(4))
                 .unwrap()
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn huge_k_does_not_allocate_or_panic() {
+        let mut s = store();
+        let id = s.upsert(&doc("https://a.test/", "alpha")).unwrap();
+        s.put_doc_vectors(id, "m", "h", &pack(&[vec![1.0; DIMS]]))
+            .unwrap();
+        let top = s
+            .vector_search("m", &vec![1.0; DIMS], usize::MAX, None)
+            .unwrap();
+        assert_eq!(top.len(), 1);
+        // The stored hash "h" is not the document's, so it is still in the backlog.
+        assert_eq!(s.embed_backlog("m", usize::MAX).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn failing_reader_threads_fall_back_to_single_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(&dir.path().join("store.db")).unwrap();
+        let mut rng = Lcg(5);
+        for i in 0..50 {
+            let id = s
+                .upsert(&doc(&format!("https://a.test/{i}"), &format!("d {i}")))
+                .unwrap();
+            s.put_doc_vectors(id, "m", "h", &pack(&[rng.unit()]))
+                .unwrap();
+        }
+        let q = rng.unit();
+        let want = s.vector_search_with("m", &q, 10, None, &cfg(1)).unwrap();
+        let broken = ScanConfig {
+            reader_path: Some(dir.path().join("missing").join("nope.db")),
+            ..cfg(4)
+        };
+        assert_eq!(
+            s.vector_search_with("m", &q, 10, None, &broken).unwrap(),
+            want
+        );
+    }
+
+    #[test]
+    fn other_dims_are_ignored_by_scan_and_backlog() {
+        let mut s = store();
+        let id = s.upsert(&doc("https://a.test/", "alpha")).unwrap();
+        let hash = s.embed_backlog("m", 1).unwrap()[0].2.clone();
+        s.put_doc_vectors(id, "m", &hash, &pack(&[vec![1.0; DIMS]]))
+            .unwrap();
+        s.conn()
+            .execute("UPDATE doc_vectors SET dims = 256", [])
+            .unwrap();
+        assert!(
+            s.vector_search("m", &vec![1.0; DIMS], 5, None)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(s.embed_backlog("m", 5).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn empty_blob_doc_leaves_the_backlog() {
+        let mut s = store();
+        let id = s.upsert(&doc("https://a.test/", "alpha")).unwrap();
+        let hash = s.embed_backlog("m", 1).unwrap()[0].2.clone();
+        s.put_doc_vectors(id, "m", &hash, &[]).unwrap();
+        assert!(s.embed_backlog("m", 5).unwrap().is_empty());
+        assert!(
+            s.vector_search("m", &vec![1.0; DIMS], 5, None)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(s.vector_stats("m").unwrap(), (1, 0));
+    }
+
+    #[test]
+    fn non_finite_and_zero_vectors_are_safe() {
+        let (scale, q) = quantize(&[f32::INFINITY, 1.0, -1.0]);
+        assert_eq!((scale, q), (0.0, vec![0, 0, 0]));
+        let (scale, q) = quantize(&[f32::NAN, 1.0, -1.0]);
+        assert!(scale.is_finite());
+        assert_eq!(q[0], 0);
+        let mut bad = vec![0.5; DIMS];
+        bad[3] = f32::NAN;
+        bad[4] = f32::NEG_INFINITY;
+        assert_eq!(pack(&[bad]).len(), BYTES_PER_VECTOR);
+
+        let mut s = store();
+        let id = s.upsert(&doc("https://a.test/", "alpha")).unwrap();
+        let zero = pack(&[vec![0.0; DIMS]]);
+        s.put_doc_vectors(id, "m", "h", &zero).unwrap();
+        assert_eq!(score_packed(&zero, &vec![1.0; DIMS]), Some((0, 0.0)));
+        let top = s.vector_search("m", &vec![1.0; DIMS], 5, None).unwrap();
+        assert_eq!(top, vec![(id, 0.0)]);
     }
 }
