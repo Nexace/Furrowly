@@ -89,6 +89,59 @@ pub fn render_report(
     out
 }
 
+/// Evaluation-design rules for the semantic systems (Phase 7 plan), printed with their results.
+pub const SEMANTIC_DESIGN_RULES: &str = "\
+- No parameter (RRF k, candidates, passages per document) is tuned on nq-1k or nq-10k. If tuning \
+is ever wanted, it uses a separate nq-dev-1k built with seed 7 and is reported separately.
+- Queries and passages use the same model and max_seq_len (checked against the index's embed.json).
+- Latency is warm (5 warm-up queries discarded) and measured end to end through the Engine search \
+path, worker included. This harness times the retrieval path (query embedding, vector scan, \
+fusion) after a full warm-up pass; Engine latency is measured once the hybrid integration exists.
+- furrowly-hybrid-vec + rerank is reported for information only; it is not part of the gate.
+- furrowly-hybrid-vec is RRF (k 60) of the BM25 top 50 and the vector top 50, cut to 10, through \
+merge::rrf_fuse_local, the function the engine uses.
+";
+
+/// Semantic section: design rules, embedding runs and the semantic gate verdict.
+pub fn render_semantic(results: &[SystemResult], verdict: &GateVerdict) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::from("\n## Semantic evaluation design\n\n");
+    out.push_str(SEMANTIC_DESIGN_RULES);
+    out.push('\n');
+    for r in results {
+        let Some(e) = &r.embed else { continue };
+        let rss = e
+            .worker_peak_rss_bytes
+            .map_or_else(|| "n/a".to_string(), |bytes| format!("{:.1}", mb(bytes)));
+        let _ = writeln!(
+            out,
+            "{} {} embedding: {} passages of {} docs in {:.1} s ({:.1} passages/s), model {} \
+             max_seq_len {}, vector bytes {}, BM25 index bytes {}, embed worker peak RSS {rss} MB \
+             (10^6 bytes)",
+            r.dataset,
+            r.system,
+            e.passages,
+            e.docs,
+            e.seconds,
+            e.passages_per_sec,
+            e.model,
+            e.max_seq_len,
+            e.vector_bytes,
+            e.bm25_bytes,
+        );
+    }
+    out.push_str("\n## Semantic gate\n\n");
+    let _ = writeln!(out, "{}", if verdict.pass { "PASS" } else { "FAIL" });
+    for detail in &verdict.details {
+        let _ = writeln!(out, "  {detail}");
+    }
+    for reason in &verdict.reasons {
+        let _ = writeln!(out, "- {reason}");
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,6 +160,7 @@ mod tests {
             peak_rss_bytes: Some(104_857_600),
             rerank_candidates: None,
             rerank_max_seq_len: None,
+            embed: None,
         }
     }
 
@@ -154,5 +208,24 @@ mod tests {
             "{md}"
         );
         assert!(md.contains("PASS"));
+    }
+
+    #[test]
+    fn semantic_section_states_the_design_rules() {
+        let verdict = GateVerdict {
+            pass: false,
+            reasons: vec!["300,000-vector scan p95 not measured".into()],
+            details: Vec::new(),
+        };
+        let md = render_semantic(&[], &verdict);
+        for rule in [
+            "nq-dev-1k built with seed 7",
+            "same model and max_seq_len",
+            "5 warm-up queries discarded",
+            "for information only",
+        ] {
+            assert!(md.contains(rule), "{rule} missing from:\n{md}");
+        }
+        assert!(md.contains("FAIL") && md.contains("- 300,000-vector scan"));
     }
 }

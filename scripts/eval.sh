@@ -11,6 +11,7 @@
 #   scripts/eval.sh install-size        # release binary and model dir bytes
 #   scripts/eval.sh links               # links table cost of `graph rebuild` on the live index
 #   scripts/eval.sh all-extra           # idle, research, install-size, links + summary table
+#   scripts/eval.sh semantic            # Phase 7 semantic systems and the semantic gate
 #   MODEL_DIR=/path/to/minilm-l6-int8 scripts/eval.sh   # override the installed model
 #
 # `research` and `links` write into target/eval/live-data (fetched pages, rebuilt links), so run
@@ -26,6 +27,14 @@
 # The results directory holds nothing but the result files: `gate` and `report` read
 # every .json in it. The timing files are side information only; peak RSS in a result
 # comes from the rerank worker itself.
+#
+# `semantic` (Phase 7) builds, rebuilds both datasets and their furrowly-bm25 indexes, runs
+# `embed` (vectors into that index), the furrowly-bm25, furrowly-vec and furrowly-hybrid-vec
+# runs, `vector-scan` in both 300,000-vector shapes, then `semantic-gate`. It writes
+# target/eval/results-semantic/<dataset>.<system>.json, target/eval/scan/*.json,
+# target/eval/embed/<dataset>.json and target/eval/report-semantic.md, and exits with the
+# semantic gate's status. Needs the embed model (EMBED_MODEL_DIR, default the installed
+# minilm-l6-embed-int8); max_seq_len 256 for passages and queries alike.
 #
 # Rerank settings default to the shipped 10 candidates / 128 tokens (override with
 # RERANK_CANDIDATES and RERANK_MAX_SEQ_LEN). Ends with `furrowly-eval gate`, writes
@@ -53,7 +62,7 @@ install_verdict=skip
 links_verdict=skip
 
 case "$mode" in
-  offline) ;;
+  offline | semantic) ;;
   idle | research | install-size | links | all-extra)
     work=$(mktemp -d)
     trap 'rm -rf "$work"' EXIT
@@ -73,7 +82,7 @@ case "$mode" in
     unset FURROWLY_DATA_DIR
     ;;
   *)
-    echo "eval.sh: unknown mode '$mode'; use offline, idle, research, install-size, links or all-extra." >&2
+    echo "eval.sh: unknown mode '$mode'; use offline, semantic, idle, research, install-size, links or all-extra." >&2
     exit 2
     ;;
 esac
@@ -308,8 +317,78 @@ except sqlite3.Error:
   links_verdict=PASS
 }
 
+# (e) semantic (Phase 7, Task 22): embed, furrowly-vec, furrowly-hybrid-vec, vector-scan and
+# semantic-gate. No parameter is tuned here: RRF k 60, 50 + 50 candidates and 64 passages per
+# document are fixed in code (see the design rules in the report).
+section_semantic() {
+  local data_dir embed_model_dir sem_results=target/eval/results-semantic scan_dir=target/eval/scan
+  data_dir=${FURROWLY_DATA_DIR:-}
+  if [ -z "$data_dir" ]; then
+    case "$(uname -s)" in
+      Darwin) data_dir="$HOME/Library/Application Support/dev.furrowly.furrowly" ;;
+      *) data_dir="${XDG_DATA_HOME:-$HOME/.local/share}/furrowly" ;;
+    esac
+  fi
+  embed_model_dir=${EMBED_MODEL_DIR:-"$data_dir/models/minilm-l6-embed-int8"}
+  cargo build --release -p furrowly-cli -p furrowly-rerank -p furrowly-eval
+  if [ ! -d "$embed_model_dir" ]; then
+    echo "eval.sh semantic: no embed model at $embed_model_dir; install it with 'furrowly models install minilm-l6-embed-int8 --yes', or set EMBED_MODEL_DIR." >&2
+    return 2
+  fi
+  mkdir -p "$sem_results" "$scan_dir" target/eval/embed
+  for f in "$sem_results"/*.json; do
+    [ -e "$f" ] || continue
+    case "$(basename "$f")" in
+      nq-1k.*.json | nq-10k.*.json) ;;
+      *)
+        echo "eval.sh semantic: unexpected file in $sem_results: $f" >&2
+        return 2
+        ;;
+    esac
+  done
+
+  local spec dataset size index_dir system
+  for spec in nq-1k:1000 nq-10k:10000; do
+    dataset=${spec%%:*}
+    size=${spec##*:}
+    index_dir="target/eval/index/$dataset/furrowly-bm25"
+    "$eval" build-dataset --size "$size" --out "target/eval/$dataset"
+    rm -rf "$index_dir"
+    "$eval" ingest --dataset "target/eval/$dataset" --system furrowly-bm25 --index-dir "$index_dir"
+    # Step: embed (records seconds, passages/s, worker peak RSS, vector and BM25 bytes).
+    "$eval" embed --dataset "target/eval/$dataset" --index-dir "$index_dir" \
+      --model-dir "$embed_model_dir" --max-seq-len 256 | tee "target/eval/embed/$dataset.json"
+    # Steps: furrowly-bm25 (baseline), furrowly-vec, furrowly-hybrid-vec.
+    for system in furrowly-bm25 furrowly-vec furrowly-hybrid-vec; do
+      run_args=(run --dataset "target/eval/$dataset" --system "$system" --index-dir "$index_dir"
+        --out "$sem_results/$dataset.$system.json")
+      [ "$system" = furrowly-bm25 ] || run_args+=(--model-dir "$embed_model_dir" --max-seq-len 256)
+      "$eval" "${run_args[@]}"
+    done
+  done
+
+  # Step: vector-scan, both shapes of 300,000 vectors; the gate reads the 300000 x 1 one.
+  "$eval" vector-scan --n 300000 --seed 42 --passages-per-doc 1 --out "$scan_dir/300000x1.json"
+  "$eval" vector-scan --n 300000 --seed 42 --passages-per-doc 10 --out "$scan_dir/30000x10.json"
+
+  # Step: semantic-gate. The report is written even when the gate fails.
+  local status=0
+  "$eval" semantic-gate --results-dir "$sem_results" --scan "$scan_dir/300000x1.json" || status=$?
+  {
+    "$eval" report --results-dir "$sem_results" --scan "$scan_dir/300000x1.json"
+    printf '\nvector-scan 30000 x 10: %s\n' "$(cat "$scan_dir/30000x10.json")"
+  } >target/eval/report-semantic.md
+  echo "eval.sh semantic: wrote target/eval/report-semantic.md; semantic gate exit status $status" >&2
+  return "$status"
+}
+
 case "$mode" in
   offline) ;;  # fall through to the offline eval below
+  semantic)
+    # Called outside `||` so `set -e` still stops on a tooling error (build, ingest, embed, run).
+    section_semantic
+    exit $?
+    ;;
   idle)
     section_idle
     exit $?

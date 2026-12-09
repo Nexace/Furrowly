@@ -185,3 +185,66 @@ async fn rerank_without_spec_is_an_error() {
     );
     assert!(ingest(SystemKind::FurrowlyRerank, &ds, dir.path()).is_err());
 }
+
+fn embed_spec() -> furrowly_eval::semantic::EmbedSpec {
+    furrowly_eval::semantic::EmbedSpec {
+        exe: FAKE.clone(),
+        model_dir: PathBuf::from("ignored"),
+        max_seq_len: 256,
+        timeout: Duration::from_secs(10),
+    }
+}
+
+#[tokio::test]
+async fn hybrid_vec_runs_on_tiny_dataset() {
+    let mut ds = dataset(&["topic3", "shared subject", "winner", "nothing matches zzz"]);
+    ds.corpus.truncate(20);
+    let dir = TempDir::new().unwrap();
+    ingest(SystemKind::FurrowlyBm25, &ds, dir.path()).unwrap();
+
+    // Semantic systems need the embedding pass first.
+    assert!(
+        furrowly_eval::run_vec(SystemKind::FurrowlyHybridVec, &ds, dir.path(), embed_spec())
+            .await
+            .is_err()
+    );
+    assert!(ingest(SystemKind::FurrowlyHybridVec, &ds, dir.path()).is_err());
+
+    let stats = furrowly_eval::semantic::embed_index(&ds, dir.path(), &embed_spec())
+        .await
+        .unwrap();
+    assert_eq!(stats.docs, 20);
+    assert!(stats.passages >= 20 && stats.passages_per_sec > 0.0);
+    assert_eq!(stats.vector_bytes, (stats.passages * 388) as u64);
+    assert!(stats.bm25_bytes > 0);
+
+    for kind in [SystemKind::FurrowlyVec, SystemKind::FurrowlyHybridVec] {
+        let r = furrowly_eval::run_vec(kind, &ds, dir.path(), embed_spec())
+            .await
+            .unwrap();
+        assert_eq!(r.system, kind.name());
+        assert_eq!(r.runs.len(), ds.queries.len(), "a run for every query");
+        assert_eq!(r.latency_ms.len(), ds.queries.len());
+        for ids in r.runs.values() {
+            let unique: std::collections::BTreeSet<_> = ids.iter().collect();
+            assert!(!ids.is_empty() && ids.len() <= 10 && unique.len() == ids.len());
+        }
+        assert!(r.cold_ms.is_some() && r.worker.is_some());
+        assert_eq!(r.embed.as_ref(), Some(&stats));
+    }
+    // BM25's exact title match survives the fusion.
+    let hybrid =
+        furrowly_eval::run_vec(SystemKind::FurrowlyHybridVec, &ds, dir.path(), embed_spec())
+            .await
+            .unwrap();
+    assert_eq!(hybrid.runs["q0"][0], "d3");
+
+    // Query and passage settings must match.
+    let mut other = embed_spec();
+    other.max_seq_len = 128;
+    assert!(
+        furrowly_eval::run_vec(SystemKind::FurrowlyVec, &ds, dir.path(), other)
+            .await
+            .is_err()
+    );
+}

@@ -92,9 +92,202 @@ pub fn gate(i: &GateInputs) -> GateVerdict {
     }
 }
 
+/// Semantic gate: `furrowly-hybrid-vec` over `furrowly-bm25` (Phase 7).
+pub const SEMANTIC_MIN_NDCG_GAIN: f64 = 0.03;
+pub const SEMANTIC_MAX_P95_ADDED_MS: f64 = 150.0;
+/// Brute-force scan of 300,000 synthetic vectors, p95.
+pub const MAX_SCAN_P95_MS: f64 = 100.0;
+/// Vector bytes over BM25 index bytes on nq-10k.
+pub const MAX_VECTOR_INDEX_RATIO: f64 = 1.0;
+
+pub struct SemanticGateInputs {
+    pub ndcg: BTreeMap<String, Bootstrap>,
+    pub p95_added_ms_10k: Option<f64>,
+    pub scan_p95_ms_300k: Option<f64>,
+    pub worker_peak_rss: Option<u64>,
+    pub vector_bytes_10k: u64,
+    /// Zero means not measured.
+    pub bm25_bytes_10k: u64,
+}
+
+pub fn semantic_gate(i: &SemanticGateInputs) -> GateVerdict {
+    let mut reasons = Vec::new();
+    let mut details = Vec::new();
+    for dataset in GATE_DATASETS {
+        match i.ndcg.get(dataset) {
+            None => reasons.push(format!("{dataset}: nDCG@10 comparison missing")),
+            Some(b) => {
+                if !(b.mean_delta.is_finite() && b.mean_delta >= SEMANTIC_MIN_NDCG_GAIN) {
+                    reasons.push(format!(
+                        "{dataset}: nDCG@10 gain {}; need at least {SEMANTIC_MIN_NDCG_GAIN:.3}",
+                        num(b.mean_delta, 3, "")
+                    ));
+                }
+                if !(b.ci_low.is_finite() && b.ci_low > 0.0) {
+                    reasons.push(format!(
+                        "{dataset}: nDCG@10 CI low {}; must clear zero",
+                        num(b.ci_low, 3, "")
+                    ));
+                }
+                details.push(format!(
+                    "{dataset}: nDCG@10 gain {}, CI low {}",
+                    num(b.mean_delta, 3, ""),
+                    num(b.ci_low, 3, "")
+                ));
+            }
+        }
+    }
+    match i.p95_added_ms_10k {
+        None => reasons.push("nq-10k: p95 added latency not measured".to_string()),
+        Some(ms) if !(ms.is_finite() && ms <= SEMANTIC_MAX_P95_ADDED_MS) => reasons.push(format!(
+            "nq-10k: p95 added {}; must be at most {SEMANTIC_MAX_P95_ADDED_MS:.0} ms",
+            num(ms, 1, " ms")
+        )),
+        Some(ms) => details.push(format!("nq-10k: p95 added {}", num(ms, 1, " ms"))),
+    }
+    match i.scan_p95_ms_300k {
+        None => reasons.push("300,000-vector scan p95 not measured".to_string()),
+        Some(ms) if !(ms.is_finite() && ms <= MAX_SCAN_P95_MS) => reasons.push(format!(
+            "300,000-vector scan p95 {}; must be at most {MAX_SCAN_P95_MS:.0} ms",
+            num(ms, 1, " ms")
+        )),
+        Some(ms) => details.push(format!("300,000-vector scan p95 {}", num(ms, 1, " ms"))),
+    }
+    match i.worker_peak_rss {
+        None => reasons.push("worker peak RSS not measured".to_string()),
+        Some(bytes) if !(bytes <= MAX_WORKER_RSS_BYTES) => reasons.push(format!(
+            "worker peak RSS {} MB (10^6 bytes); must be at most {} MB (10^6 bytes)",
+            mb(bytes),
+            mb(MAX_WORKER_RSS_BYTES)
+        )),
+        Some(bytes) => details.push(format!("worker peak RSS {} MB (10^6 bytes)", mb(bytes))),
+    }
+    if i.bm25_bytes_10k == 0 {
+        reasons.push("nq-10k: vector and BM25 index bytes not measured".to_string());
+    } else {
+        let ratio = i.vector_bytes_10k as f64 / i.bm25_bytes_10k as f64;
+        let line = format!(
+            "nq-10k: vector bytes {} = {ratio:.3} x BM25 index bytes {}",
+            i.vector_bytes_10k, i.bm25_bytes_10k
+        );
+        if ratio <= MAX_VECTOR_INDEX_RATIO {
+            details.push(line);
+        } else {
+            reasons.push(format!(
+                "{line}; must be at most {MAX_VECTOR_INDEX_RATIO:.1} x"
+            ));
+        }
+    }
+    GateVerdict {
+        pass: reasons.is_empty(),
+        reasons,
+        details,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn semantic_passing() -> SemanticGateInputs {
+        SemanticGateInputs {
+            ndcg: BTreeMap::from([
+                ("nq-1k".to_string(), boot(0.031, 0.004)),
+                ("nq-10k".to_string(), boot(0.031, 0.004)),
+            ]),
+            p95_added_ms_10k: Some(120.0),
+            scan_p95_ms_300k: Some(80.0),
+            worker_peak_rss: Some(300_000_000),
+            vector_bytes_10k: 60,
+            bm25_bytes_10k: 100,
+        }
+    }
+
+    #[test]
+    fn gate_passes_only_when_all_hold() {
+        let v = semantic_gate(&semantic_passing());
+        assert!(v.pass, "{:?}", v.reasons);
+        assert_eq!(v.details.len(), 6, "{:?}", v.details);
+
+        let mut i = semantic_passing();
+        i.ndcg.get_mut("nq-1k").unwrap().mean_delta = 0.029;
+        let v = semantic_gate(&i);
+        assert!(!v.pass);
+        assert_eq!(v.reasons.len(), 1, "{:?}", v.reasons);
+        assert!(v.reasons[0].contains("nq-1k") && v.reasons[0].contains("nDCG"));
+
+        // Every failing condition at once is listed, one reason each.
+        let i = SemanticGateInputs {
+            ndcg: BTreeMap::from([
+                ("nq-1k".to_string(), boot(0.01, -0.01)),
+                ("nq-10k".to_string(), boot(0.02, 0.0)),
+            ]),
+            p95_added_ms_10k: Some(150.1),
+            scan_p95_ms_300k: Some(100.1),
+            worker_peak_rss: Some(MAX_WORKER_RSS_BYTES + 1),
+            vector_bytes_10k: 101,
+            bm25_bytes_10k: 100,
+        };
+        let v = semantic_gate(&i);
+        assert!(!v.pass);
+        assert_eq!(v.reasons.len(), 8, "{:?}", v.reasons);
+        for needle in [
+            "nq-1k: nDCG@10 gain",
+            "nq-10k: nDCG@10 CI",
+            "p95 added",
+            "scan p95",
+            "RSS",
+            "x BM25",
+        ] {
+            assert!(
+                v.reasons.iter().any(|r| r.contains(needle)),
+                "{needle}: {:?}",
+                v.reasons
+            );
+        }
+
+        // Limits are inclusive.
+        let mut i = semantic_passing();
+        i.p95_added_ms_10k = Some(SEMANTIC_MAX_P95_ADDED_MS);
+        i.scan_p95_ms_300k = Some(MAX_SCAN_P95_MS);
+        i.vector_bytes_10k = i.bm25_bytes_10k;
+        assert!(semantic_gate(&i).pass);
+    }
+
+    #[test]
+    fn missing_measurement_fails() {
+        type Unset = fn(&mut SemanticGateInputs);
+        let cases: [(Unset, &str); 6] = [
+            (
+                |i| {
+                    i.ndcg.remove("nq-10k");
+                },
+                "nq-10k: nDCG@10 comparison missing",
+            ),
+            (
+                |i| i.p95_added_ms_10k = None,
+                "p95 added latency not measured",
+            ),
+            (|i| i.scan_p95_ms_300k = None, "scan p95 not measured"),
+            (|i| i.worker_peak_rss = None, "worker peak RSS not measured"),
+            (|i| i.bm25_bytes_10k = 0, "index bytes not measured"),
+            (
+                |i| i.scan_p95_ms_300k = Some(f64::NAN),
+                "not a finite number",
+            ),
+        ];
+        for (unset, reason) in cases {
+            let mut i = semantic_passing();
+            unset(&mut i);
+            let v = semantic_gate(&i);
+            assert!(!v.pass, "{reason}");
+            assert!(
+                v.reasons.iter().any(|r| r.contains(reason)),
+                "{reason}: {:?}",
+                v.reasons
+            );
+        }
+    }
 
     fn boot(mean_delta: f64, ci_low: f64) -> Bootstrap {
         Bootstrap {
