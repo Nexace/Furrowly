@@ -14,6 +14,7 @@ mod service;
 mod signal;
 mod similar_cmd;
 mod team_cmd;
+mod vectors_cmd;
 mod web_cmd;
 
 use std::path::PathBuf;
@@ -342,6 +343,11 @@ enum Command {
     Team {
         #[command(subcommand)]
         action: team_cmd::TeamAction,
+    },
+    /// Inspect, build and clear the semantic (vector) index.
+    Vectors {
+        #[command(subcommand)]
+        action: vectors_cmd::VectorsAction,
     },
     /// Build a table of entities from searches and pages.
     Dataset {
@@ -716,6 +722,10 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
         Command::Jobs { action } => api_cmd::jobs(&engine, action).await?,
         Command::Monitor { action } => {
             monitor_cmd::run(&engine, &config, cli.config.as_deref(), action).await?;
+        }
+        Command::Vectors { action } => {
+            let path = cli.config.clone().unwrap_or_else(Config::default_path);
+            vectors_cmd::run(&engine, &config, &path, action).await?;
         }
         Command::Dataset { action } => {
             dataset_cmd::run(&engine, &config, cli.config.as_deref(), action).await?;

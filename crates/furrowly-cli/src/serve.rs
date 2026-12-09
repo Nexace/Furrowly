@@ -28,6 +28,7 @@ use furrowly_core::engine::Engine;
 use furrowly_core::governor::ProcessSampler;
 use furrowly_core::jobs::runner::RunnerActivity;
 use furrowly_core::secrets::secrets_path;
+use furrowly_core::semantic::try_vectors_lock;
 use furrowly_http::token::{load_or_create_token, rotate_token};
 use furrowly_http::{ApiState, RequestHook};
 use serde_json::json;
@@ -159,6 +160,7 @@ pub async fn serve(
     let semantic = (config.semantic.enabled && SEMANTIC_GATE_PASSED).then(|| {
         tokio::spawn(semantic_loop(SemanticLoop {
             engine: engine.clone(),
+            data_dir: config.data_dir.clone(),
             every: SEMANTIC_TICK,
             docs_per_tick: config.semantic.backlog_docs_per_tick,
             activity: ctx.activity.clone(),
@@ -474,6 +476,7 @@ async fn crawl_loop(c: CrawlLoop) {
 
 struct SemanticLoop {
     engine: Arc<Engine>,
+    data_dir: PathBuf,
     every: Duration,
     docs_per_tick: usize,
     activity: Arc<Activity>,
@@ -491,6 +494,16 @@ async fn semantic_loop(s: SemanticLoop) {
             () = s.shutdown.cancelled() => return,
             () = sleep(s.every) => {}
         }
+        // `furrowly vectors build` or clear holds the lock: skip this tick. The lock is held for
+        // the tick only.
+        let _lock = match try_vectors_lock(&s.data_dir) {
+            Ok(Some(lock)) => lock,
+            Ok(None) => continue,
+            Err(error) => {
+                eprintln!("furrowly serve: vectors lock: {}", error.kind());
+                continue;
+            }
+        };
         let tick = s.engine.embed_backlog_tick(s.docs_per_tick);
         tokio::select! {
             () = s.shutdown.cancelled() => return,
@@ -703,6 +716,7 @@ mod tests {
         // Semantic search is off in this engine, so every tick is an error.
         let task = tokio::spawn(semantic_loop(SemanticLoop {
             engine: engine_in(dir.path()).await,
+            data_dir: dir.path().to_path_buf(),
             every: Duration::from_millis(20),
             docs_per_tick: 16,
             activity: activity.clone(),

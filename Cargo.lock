@@ -1797,6 +1797,7 @@ dependencies = [
  "assert_cmd",
  "chrono",
  "clap",
+ "escargot",
  "furrowly-api",
  "furrowly-core",
  "furrowly-http",
