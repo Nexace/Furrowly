@@ -580,6 +580,54 @@ async fn terms_method_without_model() {
 }
 
 #[tokio::test]
+async fn similar_is_no_access_signal() {
+    let dir = TempDir::new().unwrap();
+    let engine = similar_env(&dir, &six_docs(), false, false).await;
+    let db = rusqlite::Connection::open(dir.path().join("furrowly.db")).unwrap();
+    db.execute(
+        "UPDATE documents SET last_accessed = 5, access_count = 0",
+        [],
+    )
+    .unwrap();
+    let similar = engine
+        .find_similar(&local_only(RUST_A.0), true)
+        .await
+        .unwrap();
+    assert_eq!(similar.results.len(), 2);
+    let touched: i64 = db
+        .query_row(
+            "SELECT count(*) FROM documents WHERE last_accessed != 5 OR access_count != 0",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(touched, 0);
+}
+
+#[tokio::test]
+async fn vector_method_without_passages_falls_back_to_terms_with_a_notice() {
+    let dir = TempDir::new().unwrap();
+    let engine = similar_env(&dir, &[RUST_B], true, false).await;
+    {
+        let mut store = open_store(dir.path());
+        let mut empty = doc("https://empty.example/", "");
+        empty.passages = Vec::new();
+        store.upsert(&empty).unwrap();
+    }
+    engine.embed_backlog_tick(16).await.unwrap();
+    let similar = engine
+        .find_similar(&local_only("https://empty.example/"), true)
+        .await
+        .unwrap();
+    assert_eq!(similar.method, SimilarMethod::Terms);
+    assert!(
+        similar.notices.iter().any(|n| n.contains("no passages")),
+        "{:?}",
+        similar.notices
+    );
+}
+
+#[tokio::test]
 async fn vector_method_with_fake_embedder() {
     let dir = TempDir::new().unwrap();
     let docs = [

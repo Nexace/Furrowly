@@ -7,6 +7,7 @@ use std::time::Duration;
 use serde::Serialize;
 
 use crate::chunk::chunk;
+use crate::cjk::is_cjk;
 use crate::engine::{Engine, EngineError, Mode};
 use crate::filters::SearchFilters;
 use crate::local::{self, LocalFilter, LocalHit};
@@ -108,7 +109,9 @@ impl Engine {
                     method = SimilarMethod::Vector;
                     hits = found;
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    notices.push("page has no passages to embed; used the term method".to_owned())
+                }
                 Err(_) => notices.push("semantic search failed; used the term method".to_owned()),
             }
         }
@@ -117,29 +120,28 @@ impl Engine {
         } else {
             Vec::new()
         };
+        // A word with df 1 in an indexed page occurs only in that page; an unindexed page's
+        // words can match anything already indexed.
+        let min_df = if source.doc_id.is_some() { 2 } else { 1 };
         if method == SimilarMethod::Terms {
             let query = terms
                 .iter()
-                .filter(|(_, df)| *df > 0)
+                .filter(|(_, df)| *df >= min_df)
                 .take(LOCAL_TERMS)
                 .map(|(t, _)| t.as_str())
                 .collect::<Vec<_>>()
                 .join(" ");
             let (filter, prefs) = (filter.clone(), Arc::clone(&prefs));
-            let personalize = self.config.ranking.personalize;
             hits = self
                 .with_store(move |s| {
-                    Ok(local::candidates_any_term(
-                        s,
-                        &query,
-                        depth,
-                        &filter,
-                        &|host| prefs.is_blocked(host),
-                        personalize,
-                    )?
-                    .into_iter()
-                    .map(|c| c.hit)
-                    .collect())
+                    Ok(
+                        local::candidates_any_term(s, &query, depth, &filter, &|host| {
+                            prefs.is_blocked(host)
+                        })?
+                        .into_iter()
+                        .map(|c| c.hit)
+                        .collect(),
+                    )
                 })
                 .await?;
         }
@@ -298,7 +300,7 @@ impl Engine {
 
     /// The page's terms, most distinctive first, with each term's document frequency in the
     /// index: term frequency times `ln((N + 1) / df)`, over words of three or more characters
-    /// that are not stop words.
+    /// (any CJK character) that are not stop words.
     async fn similar_terms(&self, source: &Source) -> Result<Vec<(String, u64)>, EngineError> {
         let (url, text) = (source.url.clone(), source.fetched_text.clone());
         self.with_store(move |s| {
@@ -320,7 +322,9 @@ impl Engine {
 fn ranked_terms(store: &Store, text: &str) -> Result<Vec<(String, u64)>, crate::store::StoreError> {
     let mut tf: HashMap<String, u32> = HashMap::new();
     for token in tokenize(text) {
-        if token.chars().count() >= 3 && !STOPWORDS.contains(&token.as_str()) {
+        if (token.chars().count() >= 3 || token.chars().any(is_cjk))
+            && !STOPWORDS.contains(&token.as_str())
+        {
             *tf.entry(token).or_default() += 1;
         }
     }
@@ -341,4 +345,22 @@ fn ranked_terms(store: &Store, text: &str) -> Result<Vec<(String, u64)>, crate::
     }
     scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     Ok(scored.into_iter().map(|(_, t, df)| (t, df)).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cjk_words_skip_the_length_minimum_and_stop_words_go() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let terms = ranked_terms(&store, "東京 東京 the of an tokyo").unwrap();
+        let words: Vec<&str> = terms.iter().map(|(t, _)| t.as_str()).collect();
+        assert!(words.contains(&"東") && words.contains(&"京"), "{words:?}");
+        assert!(words.contains(&"tokyo"), "{words:?}");
+        assert!(
+            !words.contains(&"the") && !words.contains(&"an"),
+            "{words:?}"
+        );
+    }
 }

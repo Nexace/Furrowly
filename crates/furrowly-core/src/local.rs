@@ -214,38 +214,44 @@ pub fn candidates_matching(
     count_access: bool,
 ) -> Result<Vec<Candidate>, StoreError> {
     let rows = ranked_hits(store, &terms(query), None, f)?;
-    take_candidates(store, rows, limit, blocked, count_access)
+    let candidates = take_candidates(rows, limit, blocked)?;
+    let ids: Vec<i64> = candidates.iter().map(|c| c.doc_id).collect();
+    touch(store, &ids, count_access);
+    Ok(candidates)
 }
 
 /// Like [`candidates_matching`] but a document matches when it holds any one of the words of
 /// `query` (no all-words attempt first): the shape a "more like this" query needs, where the
-/// source page itself would otherwise be the only all-words match.
+/// source page itself would otherwise be the only all-words match. Reads at most `8 * limit`
+/// passage rows and does not refresh `last_accessed`: "more like this" is no access signal.
 pub fn candidates_any_term(
     store: &Store,
     query: &str,
     limit: usize,
     f: &LocalFilter,
     blocked: &dyn Fn(&str) -> bool,
-    count_access: bool,
 ) -> Result<Vec<Candidate>, StoreError> {
     let terms = terms(query);
     if terms.is_empty() {
         return Ok(Vec::new());
     }
-    let rows = ranked(store, &terms.join(" OR "), None, f)?;
-    take_candidates(store, rows, limit, blocked, count_access)
+    let rows = ranked(
+        store,
+        &terms.join(" OR "),
+        None,
+        f,
+        Some(limit.saturating_mul(8)),
+    )?;
+    take_candidates(rows, limit, blocked)
 }
 
 fn take_candidates(
-    store: &Store,
     rows: Vec<Ranked>,
     limit: usize,
     blocked: &dyn Fn(&str) -> bool,
-    count_access: bool,
 ) -> Result<Vec<Candidate>, StoreError> {
     let mut candidates = Vec::new();
     let mut seen = HashSet::new();
-    let mut ids = Vec::new();
     for row in rows {
         if candidates.len() >= limit {
             break;
@@ -254,7 +260,6 @@ fn take_candidates(
         if url.host_str().is_some_and(blocked) || !seen.insert(row.doc_id) {
             continue;
         }
-        ids.push(row.doc_id);
         candidates.push(Candidate {
             doc_id: row.doc_id,
             hit: LocalHit {
@@ -269,7 +274,6 @@ fn take_candidates(
             passage: row.text,
         });
     }
-    touch(store, &ids, count_access);
     Ok(candidates)
 }
 
@@ -592,9 +596,9 @@ fn ranked_hits(
     if terms.is_empty() {
         return Ok(Vec::new());
     }
-    let rows = ranked(store, &terms.join(" "), package_id, filter)?;
+    let rows = ranked(store, &terms.join(" "), package_id, filter, None)?;
     if rows.is_empty() && terms.len() > 1 {
-        return ranked(store, &terms.join(" OR "), package_id, filter);
+        return ranked(store, &terms.join(" OR "), package_id, filter, None);
     }
     Ok(rows)
 }
@@ -604,6 +608,7 @@ fn ranked(
     fts: &str,
     package_id: Option<i64>,
     filter: &LocalFilter,
+    cap: Option<usize>,
 ) -> Result<Vec<Ranked>, StoreError> {
     let (conditions, filter_args) = filter_sql(filter);
     let mut sql = String::from(
@@ -621,6 +626,9 @@ fn ranked(
         sql.push_str(&conditions.join(" AND "));
     }
     sql.push_str(" ORDER BY rank");
+    if let Some(cap) = cap {
+        sql.push_str(&format!(" LIMIT {cap}"));
+    }
     let mut stmt = store.conn().prepare(&sql)?;
     let mut args = vec![
         Value::Text(fts.to_owned()),
