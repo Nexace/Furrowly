@@ -22,7 +22,7 @@ use furrowly_api::{
     Activity, Dispatcher, HttpStatus, ListenError, MAX_RESPONSE_FRAME, ServerContext,
     TokenProvider, connect, listen, read_frame, write_frame,
 };
-use furrowly_core::config::{Config, config_dir};
+use furrowly_core::config::{Config, SEMANTIC_GATE_PASSED, config_dir};
 use furrowly_core::crawler::RunMode;
 use furrowly_core::engine::Engine;
 use furrowly_core::governor::ProcessSampler;
@@ -43,6 +43,8 @@ pub const SERVE_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 const IDLE_ENV: &str = "FURROWLY_SERVE_IDLE_SECS";
 /// How long a stopping core waits for its listener and crawl task to finish.
 const STOP_GRACE: Duration = Duration::from_secs(2);
+/// How often the embedding backlog is worked on.
+const SEMANTIC_TICK: Duration = Duration::from_secs(60);
 /// How long `--detach` waits for the core to answer.
 const DETACH_WAIT: Duration = Duration::from_secs(3);
 
@@ -152,6 +154,18 @@ pub async fn serve(
         shutdown: shutdown.clone(),
     }));
 
+    // The engine refuses to embed while the evaluation gate has not passed; not starting the
+    // loop at all keeps a gate-less build from even trying.
+    let semantic = (config.semantic.enabled && SEMANTIC_GATE_PASSED).then(|| {
+        tokio::spawn(semantic_loop(SemanticLoop {
+            engine: engine.clone(),
+            every: SEMANTIC_TICK,
+            docs_per_tick: config.semantic.backlog_docs_per_tick,
+            activity: ctx.activity.clone(),
+            shutdown: shutdown.clone(),
+        }))
+    });
+
     let listener = listen(
         &config.data_dir,
         Arc::new(Dispatcher::new(ctx.clone())),
@@ -187,6 +201,9 @@ pub async fn serve(
     };
     shutdown.cancel();
     let _ = timeout(STOP_GRACE, crawl).await;
+    if let Some(semantic) = semantic {
+        let _ = timeout(STOP_GRACE, semantic).await;
+    }
     // The supervisor waits up to STOP_GRACE for its own tasks.
     let _ = timeout(STOP_GRACE * 2, http).await;
     engine.browser().shutdown().await;
@@ -455,6 +472,47 @@ async fn crawl_loop(c: CrawlLoop) {
     }
 }
 
+struct SemanticLoop {
+    engine: Arc<Engine>,
+    every: Duration,
+    docs_per_tick: usize,
+    activity: Arc<Activity>,
+    shutdown: CancellationToken,
+}
+
+/// Embeds up to `docs_per_tick` documents without vectors every `every`. The engine skips a tick
+/// while the power policy pauses background work. A tick counts as activity only when it stored
+/// something, so a core with nothing left to embed can still idle out. An error is printed once
+/// until it changes (a missing model would otherwise repeat every minute).
+async fn semantic_loop(s: SemanticLoop) {
+    let mut last_error = None;
+    loop {
+        tokio::select! {
+            () = s.shutdown.cancelled() => return,
+            () = sleep(s.every) => {}
+        }
+        let tick = s.engine.embed_backlog_tick(s.docs_per_tick);
+        tokio::select! {
+            () = s.shutdown.cancelled() => return,
+            done = tick => match done {
+                Ok(embedded) => {
+                    last_error = None;
+                    if embedded > 0 {
+                        s.activity.touch();
+                    }
+                }
+                Err(error) => {
+                    let message = error.public_message();
+                    if last_error.as_ref() != Some(&message) {
+                        eprintln!("furrowly serve: embedding backlog: {message}");
+                    }
+                    last_error = Some(message);
+                }
+            }
+        }
+    }
+}
+
 /// `furrowly serve --detach`: start a core if none answers, and return once it does.
 pub async fn detach(config: &Config, config_arg: Option<&Path>) -> Result<()> {
     let data_dir = &config.data_dir;
@@ -635,6 +693,26 @@ mod tests {
             shutdown: CancellationToken::new(),
         };
         (state, activity)
+    }
+
+    #[tokio::test]
+    async fn semantic_loop_survives_errors_and_stops_on_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let activity = Arc::new(Activity::default());
+        let shutdown = CancellationToken::new();
+        // Semantic search is off in this engine, so every tick is an error.
+        let task = tokio::spawn(semantic_loop(SemanticLoop {
+            engine: engine_in(dir.path()).await,
+            every: Duration::from_millis(20),
+            docs_per_tick: 16,
+            activity: activity.clone(),
+            shutdown: shutdown.clone(),
+        }));
+        sleep(Duration::from_millis(200)).await;
+        assert!(!task.is_finished());
+        assert_eq!(activity.since_last(), None, "a failed tick is not activity");
+        shutdown.cancel();
+        assert!(timeout(Duration::from_secs(2), task).await.is_ok());
     }
 
     async fn wait_until(within: Duration, mut done: impl FnMut() -> bool) -> bool {
