@@ -14,6 +14,7 @@ use crate::scrape::RenderMode;
 use crate::structured::extract::{ExtractRequest, ExtractTargets, PageExtraction};
 use crate::structured::jschema::{ExtractSchema, FieldType};
 use crate::structured::mapping::{MAX_SELECTOR_BYTES, MAX_SELECTORS};
+use crate::team::Caller;
 use crate::urlnorm::canonicalize;
 
 pub mod export;
@@ -198,9 +199,9 @@ impl DatasetSpec {
     }
 }
 
-/// Whether dataset jobs add their fetched pages to the local index: always true for now,
-/// remote (team) owners included, since dataset jobs need the `index` scope (only monitors
-/// never index). Task 38 decides per owner here if that changes.
+/// Whether dataset jobs add their fetched pages to the local index: always, remote (team)
+/// owners included. A dataset job needs the `index` scope, so its key may write to the shared
+/// index; only monitors never index.
 pub(crate) fn dataset_index_default() -> bool {
     true
 }
@@ -265,10 +266,14 @@ pub struct DatasetView {
 }
 
 /// The finished pages of a dataset job in item (`seq`) order.
-pub(crate) async fn dataset_pages(engine: &Engine, id: &str) -> Result<Vec<PageRows>, JobsError> {
+pub(crate) async fn dataset_pages(
+    engine: &Engine,
+    id: &str,
+    caller: &Caller,
+) -> Result<Vec<PageRows>, JobsError> {
     let (mut pages, mut skip) = (Vec::new(), 0u64);
     loop {
-        let page = engine.job_results(id, skip, 100, 10 << 20).await?;
+        let page = engine.job_results(id, skip, 100, 10 << 20, caller).await?;
         skip += page.items.len() as u64;
         pages.extend(
             page.items
@@ -283,9 +288,14 @@ pub(crate) async fn dataset_pages(engine: &Engine, id: &str) -> Result<Vec<PageR
 }
 
 impl Engine {
-    /// A dataset job's table, assembled from its finished pages; `None` for an unknown job.
-    pub async fn dataset(&self, id: &str) -> Result<Option<DatasetView>, JobsError> {
-        let Some(row) = self.job(id).await? else {
+    /// A dataset job's table, assembled from its finished pages; `None` for an unknown job and
+    /// for another owner's.
+    pub async fn dataset(
+        &self,
+        id: &str,
+        caller: &Caller,
+    ) -> Result<Option<DatasetView>, JobsError> {
+        let Some(row) = self.job(id, caller).await? else {
             return Ok(None);
         };
         if row.kind != JobKind::Dataset {
@@ -293,7 +303,7 @@ impl Engine {
         }
         let spec: DatasetSpec = serde_json::from_value(row.request.clone())
             .map_err(|_| JobsError::Invalid("invalid job request".into()))?;
-        let pages = dataset_pages(self, id).await?;
+        let pages = dataset_pages(self, id, caller).await?;
         let max_rows = spec.max_rows.unwrap_or(DEFAULT_MAX_ROWS) as usize;
         let dataset = assemble(&pages, &spec.key, &spec.columns(), max_rows);
         let (stopped, notices) = match row.error {

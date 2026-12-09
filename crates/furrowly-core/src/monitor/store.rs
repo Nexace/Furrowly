@@ -14,6 +14,7 @@ use crate::filters::SearchFilters;
 use crate::jobs::webhook::WebhookTarget;
 use crate::scrape::RenderMode;
 use crate::store::{ParseEnumError, Store, StoreError, str_enum};
+use crate::team::KEY_MAX_MONITORS;
 use crate::urlnorm::{Url, canonicalize};
 
 pub const DEFAULT_INTERVAL_SECS: u64 = 3_600;
@@ -364,6 +365,18 @@ impl Store {
         if count >= i64::from(max) {
             return Err(MonitorError::TooMany(max));
         }
+        if let Some(key) = owner {
+            let own: i64 = tx
+                .query_row(
+                    "SELECT count(*) FROM monitors WHERE owner = ?1",
+                    [key],
+                    |r| r.get(0),
+                )
+                .map_err(StoreError::from)?;
+            if own >= i64::from(KEY_MAX_MONITORS) {
+                return Err(MonitorError::KeyLimit);
+            }
+        }
         tx.execute(
             "INSERT INTO monitors (id, owner, kind, url, selector, query, filters, render,
                interval_secs, min_change_chars, ignore, notify_desktop, webhook, next_check_at, created_at)
@@ -482,6 +495,16 @@ impl Store {
             None => MonitorState::default(),
         };
         Ok(Some((monitor, spec, state)))
+    }
+
+    /// Whether `owner` may see the monitor `id`.
+    pub fn monitor_visible(&self, id: &str, owner: Owner<'_>) -> Result<bool, StoreError> {
+        let (mode, key) = owner.bind();
+        Ok(self.conn().query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM monitors m WHERE m.id = ?3 AND {OWNER_SQL})"),
+            params![mode, key, id],
+            |r| r.get(0),
+        )?)
     }
 
     pub fn remove_monitor(&mut self, id: &str, owner: Owner<'_>) -> Result<bool, StoreError> {

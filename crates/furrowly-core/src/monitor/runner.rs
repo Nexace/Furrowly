@@ -227,6 +227,23 @@ impl Engine {
             .await
     }
 
+    /// `check_monitor` for the monitors `owner` may see: another owner's id fails exactly as an
+    /// unknown one does (before the claim, so "already checking" cannot tell them apart).
+    pub async fn check_monitor_for(
+        &self,
+        id: &str,
+        owner: Owner<'_>,
+    ) -> Result<CheckReport, EngineError> {
+        let (lookup, owner) = (id.to_owned(), OwnedOwner::from(owner));
+        if !self
+            .with_store(move |s| s.monitor_visible(&lookup, owner.as_owner()))
+            .await?
+        {
+            return Err(EngineError::InvalidInput("monitor not found".into()));
+        }
+        self.check_monitor(id).await
+    }
+
     /// Runs one check now, whatever `next_check_at` and a mute say. It still obeys the power
     /// governor, the daily bandwidth allowance and the per-host delay.
     pub async fn check_monitor(&self, id: &str) -> Result<CheckReport, EngineError> {

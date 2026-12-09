@@ -13,6 +13,8 @@ pub enum MonitorError {
     BadIgnore(String),
     #[error("too many monitors (limit {0})")]
     TooMany(u32),
+    #[error("monitor limit for this key reached")]
+    KeyLimit,
     #[error("monitor runner already running")]
     AlreadyRunning,
     #[error("monitor not found")]
