@@ -12,6 +12,7 @@ mod monitor_cmd;
 mod serve;
 mod service;
 mod signal;
+mod team_cmd;
 mod web_cmd;
 
 use std::path::PathBuf;
@@ -324,6 +325,11 @@ enum Command {
     Monitor {
         #[command(subcommand)]
         action: monitor_cmd::MonitorAction,
+    },
+    /// Manage team keys and read the team listener's audit log.
+    Team {
+        #[command(subcommand)]
+        action: team_cmd::TeamAction,
     },
     /// Build a table of entities from searches and pages.
     Dataset {
@@ -692,6 +698,7 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
         Command::Dataset { action } => {
             dataset_cmd::run(&engine, &config, cli.config.as_deref(), action).await?;
         }
+        Command::Team { action } => team_cmd::run(&engine, &config, action).await?,
         Command::Browser { action } => api_cmd::browser(&engine, action).await?,
         Command::Mcp => mcp::serve(engine).await?,
         Command::Serve { .. } => anyhow::bail!("serve is dispatched before the engine opens"),
