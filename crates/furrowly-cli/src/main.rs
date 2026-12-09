@@ -515,6 +515,10 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
         } => imports::check_history_allowed(&config, cli.config.as_deref())?,
         _ => {}
     }
+    // Opens the engine itself: `team status` must still answer when the store is busy.
+    if let Command::Team { action } = cli.command {
+        return team_cmd::run(&config, action).await;
+    }
     let engine = open_engine(config.clone()).await?;
     match cli.command {
         Command::Search {
@@ -698,11 +702,13 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
         Command::Dataset { action } => {
             dataset_cmd::run(&engine, &config, cli.config.as_deref(), action).await?;
         }
-        Command::Team { action } => team_cmd::run(&engine, &config, action).await?,
         Command::Browser { action } => api_cmd::browser(&engine, action).await?,
         Command::Mcp => mcp::serve(engine).await?,
         Command::Serve { .. } => anyhow::bail!("serve is dispatched before the engine opens"),
-        Command::Secret { .. } | Command::Service { .. } | Command::Models { .. } => {
+        Command::Secret { .. }
+        | Command::Service { .. }
+        | Command::Models { .. }
+        | Command::Team { .. } => {
             anyhow::bail!("dispatched before the engine opens")
         }
         Command::Api {

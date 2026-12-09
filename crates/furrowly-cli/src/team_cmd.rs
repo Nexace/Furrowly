@@ -2,11 +2,11 @@
 //! These commands read and write the key store directly; the listener itself runs in the core
 //! (`furrowly serve` or `furrowly api`). A key is printed once by `key add`, and nowhere else.
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use chrono::DateTime;
 use clap::{Subcommand, ValueEnum};
 use furrowly_core::config::Config;
-use furrowly_core::engine::Engine;
+use furrowly_core::engine::{Engine, EngineError};
 use furrowly_core::team::{AUDIT_LIMIT, ApiKeyInfo, AuditEntry, Scope};
 
 use crate::manage::{clean, parse_since};
@@ -75,7 +75,32 @@ impl From<ScopeArg> for Scope {
     }
 }
 
-pub async fn run(engine: &Engine, config: &Config, action: TeamAction) -> Result<()> {
+/// What a busy or unreadable store looks like to the user, instead of "index storage error".
+const STORE_BUSY: &str = "could not open the index store (is another process holding it?)";
+
+/// An engine error as the user should read it: a store failure names its likely cause.
+fn readable(error: EngineError) -> anyhow::Error {
+    match error {
+        EngineError::Store(_) | EngineError::Poisoned => anyhow!(STORE_BUSY),
+        other => other.into(),
+    }
+}
+
+async fn open(config: &Config) -> Result<Engine> {
+    crate::open_engine(config.clone()).await.map_err(|error| {
+        match error.downcast::<EngineError>() {
+            Ok(error) => readable(error),
+            Err(other) => other,
+        }
+    })
+}
+
+pub async fn run(config: &Config, action: TeamAction) -> Result<()> {
+    if let TeamAction::Status = action {
+        return status(config).await;
+    }
+    let engine = open(config).await?;
+    let engine = &engine;
     match action {
         TeamAction::Key {
             action: KeyAction::Add { name, scope, rate },
@@ -86,14 +111,14 @@ pub async fn run(engine: &Engine, config: &Config, action: TeamAction) -> Result
         TeamAction::Key {
             action: KeyAction::Revoke { id },
         } => {
-            if !engine.revoke_api_key(id.clone()).await? {
+            if !engine.revoke_api_key(id.clone()).await.map_err(readable)? {
                 bail!("not found: no such live key");
             }
             println!("Revoked key {}", clean(&id));
             Ok(())
         }
         TeamAction::Audit { since, json } => audit(engine, since, json).await,
-        TeamAction::Status => status(engine, config).await,
+        TeamAction::Status => Ok(()),
     }
 }
 
@@ -107,7 +132,10 @@ async fn add(engine: &Engine, name: String, scope: Scope, rate: Option<u32>) -> 
         ))
         .into());
     }
-    let key = engine.create_api_key(name, scope, rate).await?;
+    let key = engine
+        .create_api_key(name, scope, rate)
+        .await
+        .map_err(readable)?;
     println!("Created key {} (scope {})", key.id, scope.as_str());
     println!("Copy it now; it is not stored and cannot be shown again:");
     println!("{}", key.key);
@@ -123,24 +151,46 @@ fn utc(at: i64) -> String {
 }
 
 async fn list(engine: &Engine) -> Result<()> {
-    let keys = engine.list_api_keys().await?;
+    let keys = engine.list_api_keys().await.map_err(readable)?;
     if keys.is_empty() {
         println!("No keys");
         return Ok(());
     }
-    println!("id        name  scope  rate/min  created (UTC)  last used (UTC)  revoked (UTC)");
+    let mut rows = vec![
+        [
+            "ID",
+            "NAME",
+            "SCOPE",
+            "RATE/MIN",
+            "CREATED (UTC)",
+            "LAST USED (UTC)",
+            "REVOKED (UTC)",
+        ]
+        .map(str::to_owned),
+    ];
     for k in &keys {
-        println!(
-            "{}  {}  {}  {}  {}  {}  {}",
+        rows.push([
             clean(&k.id),
-            clean(&k.name),
-            k.scope.as_str(),
+            // Quoted, so a name with spaces is one column.
+            format!("{:?}", clean(&k.name)),
+            k.scope.as_str().to_owned(),
             k.rate_per_min
                 .map_or("default".to_owned(), |n| n.to_string()),
             utc(k.created_at),
             k.last_used_at.map_or("never".to_owned(), utc),
             k.revoked_at.map_or("-".to_owned(), utc),
-        );
+        ]);
+    }
+    let width: Vec<usize> = (0..7)
+        .map(|c| rows.iter().map(|r| r[c].chars().count()).max().unwrap_or(0))
+        .collect();
+    for row in &rows {
+        let line: Vec<String> = row
+            .iter()
+            .zip(&width)
+            .map(|(cell, w)| format!("{cell:<w$}"))
+            .collect();
+        println!("{}", line.join("  ").trim_end());
     }
     Ok(())
 }
@@ -149,7 +199,8 @@ async fn audit(engine: &Engine, since: Option<String>, json: bool) -> Result<()>
     let secs = parse_since(since.as_deref().unwrap_or(DEFAULT_SINCE))?;
     let rows = engine
         .audit_since(unix_now().saturating_sub(secs), AUDIT_LIMIT)
-        .await?;
+        .await
+        .map_err(readable)?;
     if rows.len() >= AUDIT_LIMIT {
         eprintln!("showing the first {AUDIT_LIMIT} entries; use a shorter --since for the rest");
     }
@@ -180,15 +231,18 @@ fn print_row(e: &AuditEntry) {
     );
 }
 
-async fn status(engine: &Engine, config: &Config) -> Result<()> {
+async fn status(config: &Config) -> Result<()> {
     let team = &config.team;
     match team.bind {
         // The CLI cannot see a running core, so it never claims the listener is up.
         Some(bind) => println!("bind: {bind} (configured)"),
         None => println!("bind: not set (the team listener is off)"),
     }
-    let tls = team.tls_cert.is_some() && team.tls_key.is_some();
-    println!("TLS: {}", if tls { "on" } else { "off" });
+    match (&team.tls_cert, &team.tls_key) {
+        (Some(_), Some(_)) => println!("TLS: on"),
+        (None, None) => println!("TLS: off"),
+        _ => println!("TLS: misconfigured (cert and key must both be set)"),
+    }
     if let Some(cert) = &team.tls_cert {
         println!("cert: {}", clean(&cert.display().to_string()));
     }
@@ -198,8 +252,40 @@ async fn status(engine: &Engine, config: &Config) -> Result<()> {
         let hosts: Vec<String> = team.public_hosts.iter().map(|h| clean(h)).collect();
         println!("public hosts: {}", hosts.join(", "));
     }
-    let keys: Vec<ApiKeyInfo> = engine.list_api_keys().await?;
-    let live = keys.iter().filter(|k| k.revoked_at.is_none()).count();
-    println!("keys: {live} ({} revoked)", keys.len() - live);
+    let keys: Result<Vec<ApiKeyInfo>> = match open(config).await {
+        Ok(engine) => engine.list_api_keys().await.map_err(readable),
+        Err(error) => Err(error),
+    };
+    match keys {
+        Ok(keys) => {
+            let live = keys.iter().filter(|k| k.revoked_at.is_none()).count();
+            println!("keys: {live} ({} revoked)", keys.len() - live);
+        }
+        Err(error) => {
+            println!("keys: unavailable");
+            eprintln!("furrowly: {error}");
+        }
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use furrowly_core::store::StoreError;
+
+    #[test]
+    fn store_failures_name_a_cause() {
+        let error = readable(EngineError::Store(StoreError::Io(std::io::Error::other(
+            "/secret/path",
+        ))));
+        let text = error.to_string();
+        assert!(text.contains("another process"), "{text}");
+        assert!(!text.contains("/secret/path"));
+        let other = readable(EngineError::InvalidInput("bad".into())).to_string();
+        assert!(
+            other.contains("bad") && !other.contains("another process"),
+            "{other}"
+        );
+    }
 }

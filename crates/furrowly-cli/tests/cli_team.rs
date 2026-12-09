@@ -121,7 +121,15 @@ fn key_add_prints_once_and_list_hides_secret() {
 
     let list = cmd(&dir).args(["team", "key", "list"]).assert().success();
     let text = out(&list);
-    assert!(text.contains(id) && text.contains("ci bot"), "{text}");
+    assert!(text.contains(id) && text.contains("\"ci bot\""), "{text}");
+    let columns = |line: &str| line.find("SCOPE").or_else(|| line.find("index"));
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    assert_eq!(
+        columns(lines[0]),
+        columns(lines[1]),
+        "header and row align: {text}"
+    );
     assert!(text.contains("index") && text.contains("30"), "{text}");
     assert!(!text.contains(secret) && !text.contains("fwk_"), "{text}");
     assert!(!err(&list).contains(secret));
@@ -141,7 +149,10 @@ fn revoke_then_verify_fails() {
     assert!(store(&dir).verify_api_key(&key, now()).unwrap().is_none());
 
     let list = out(&cmd(&dir).args(["team", "key", "list"]).assert().success());
-    assert!(list.contains("revoked"), "{list}");
+    assert!(
+        !list.lines().nth(1).unwrap().ends_with(" -"),
+        "revoked column is filled: {list}"
+    );
     // A second revoke and an unknown id both fail without touching anything.
     cmd(&dir)
         .args(["team", "key", "revoke", &id])

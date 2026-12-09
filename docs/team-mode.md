@@ -94,17 +94,20 @@ team.example {
 ```
 
 Caddy gets and renews the certificate itself and passes the original `Host` header through, so
-`public_hosts` must hold the public name.
+`public_hosts` must hold the public name. Clients then use `https://team.example` (port 443, no
+`:47616`); the `:47616` URLs in the client examples below are for a direct TLS listener.
 
 Behind a proxy every client reaches Furrowly from `127.0.0.1`. Two limits are therefore shared
 by the whole team, and the proxy's own limits matter:
 
-- The per-peer failure window (10 failed authentications in 60 seconds from one address, then
-  429 for 300 seconds) only throttles requests that fail authentication. A request with a valid
-  key is always served, even while its address is blocked; one client's bad keys cannot lock the
-  others out. The block does not slow down guessing from many clients, so apply rate limits at
+- The per-peer failure window (10 failures in 60 seconds from one peer, then 429 for 300
+  seconds) only throttles requests that fail authentication. A peer is an IPv4 address or an
+  IPv6 /64. Failures are bad or missing keys, and also requests refused for a cross-origin
+  `Origin` (403). A request with a valid key is always served, even while its peer is blocked;
+  one client's bad keys cannot lock the others out. The block does not slow down guessing from many clients, so apply rate limits at
   the proxy.
-- The cap of 32 simultaneous connections per peer address applies to the proxy's address. The
+- The cap of 32 simultaneous connections per peer (the same IPv4 address or IPv6 /64) applies to
+  the proxy's address. The
   listener as a whole accepts at most 256 connections. Tune the proxy's connection pooling and
   limits to match.
 
@@ -114,6 +117,9 @@ The audit log records the proxy's address as the peer.
 
 Keys go in `Authorization: Bearer <key>`. Tavily clients may also send the key as `api_key` in
 the request body. The local API token is refused on this listener.
+
+The examples use a direct TLS listener on port 47616. Behind a proxy, drop the port
+(`https://team.example`).
 
 **firecrawl-py** (the `api_url` argument sets the server):
 
@@ -158,14 +164,18 @@ carry it have the header `x-furrowly-content: untrusted`.
 | Tavily `POST /search`, `POST /extract` | `search` |
 | Firecrawl `POST /v2/scrape`, `/v2/map`, `/v1/scrape`, `/v1/map` | `search` (pages are not stored); `index` to store |
 | Tools `index_url`, `index_docs`, `monitor_add`, `monitor_remove`, `monitor_check`, `dataset_start`, `dataset_cancel` | `index` |
-| Firecrawl crawl, batch scrape and extract jobs: `POST` to start, `GET` to read, `DELETE` to cancel, under `/v2/crawl`, `/v2/batch/scrape`, `/v2/extract` and `/v1/crawl` | `index` |
+| Firecrawl jobs: `POST /v2/crawl`, `/v2/batch/scrape`, `/v2/extract` to start; `GET /v2/crawl/{id}`, `/v2/batch/scrape/{id}`, `/v2/extract/{id}` to read; `GET .../errors` for crawl and batch scrape; `DELETE` on a crawl or batch scrape to cancel (`/v2/extract/{id}` has no `DELETE`) | `index` |
+| Firecrawl v1 crawl: `POST /v1/crawl`, `GET` and `DELETE /v1/crawl/{id}`, `GET /v1/crawl/{id}/errors` | `index` (job links in v1 responses are rewritten to `/v1`) |
 
 `admin` includes everything `index` allows. It adds visibility, not routes: an `admin` key sees
 every key's jobs, datasets and monitors (see "Ownership").
 
-Everything else is answered 404 on the team listener, as if it did not exist.
+Everything else is answered 404 on the team listener, as if it did not exist, but only after
+authentication: a request without a valid key gets 401 first, whatever the path. Before that,
+a `Host` not in `public_hosts` gets 421 and `OPTIONS` gets 405 (not audited). When the listener is
+already serving 16 requests, a request with a valid key gets 503 (not audited).
 `POST /api/v1/index` is not mounted, so adding a page to the index goes through the `index_url`
-tool. An unknown path needs a key first and is then answered 404.
+tool.
 
 Remote callers cannot use:
 
@@ -199,12 +209,19 @@ team listener can change it.
 
 Jobs, datasets and monitors belong to the key that created them. A `search` or `index` key sees,
 reads, cancels and removes only its own; asking for another key's gets 404. `admin` keys and the
-local user see all. Each remote key is capped at 5 active jobs and 50 monitors.
+local user see all. A remote key's dataset and monitor results are private to it.
 
-Firecrawl responses carry job links: the `url` of a started job and the `next` link of a status
-response point at the loopback port (`http://127.0.0.1:<port>/v2/...`), which a remote client
-cannot reach. This is a known limitation. Remote clients must use the job ids against
-`https://team.example:47616`, not the links in the response.
+Limits on remote keys:
+
+- At most 5 active jobs per key, and 15 together across all remote keys.
+- At most 50 monitors per key.
+- Webhook targets given by a remote key must be public addresses. Private, loopback and
+  operator-allow-listed (`api.webhook_allow_local`) addresses are refused; only the local user
+  can use those.
+
+Job links in Firecrawl responses (the `url` of a started job and the `next` link of a status
+response) use the `Host` of the request on the team listener, so a remote client can follow
+them.
 
 ## The shared index
 
@@ -216,11 +233,11 @@ to every key holder. Ownership separates jobs, datasets and monitors, not pages.
 
 ## The audit log
 
-The listener writes a row for every `index` or `admin` call that changes something and for every
-refused request (401, 403, 404 and 429). A row holds the time, key id, peer address, method, the
-matched route template, the tool name (only for real tools), the host of the request's `url`
-(when it has one) and the status. It never holds request bodies, query text, full URLs or keys.
-Rows older than 90 days are deleted, once a day.
+The listener writes a row for every call that needs `index` or `admin` scope and for every
+refused request: 401, 403, 404 and 429, and requests whose body was rejected. A row holds the
+time, key id, peer address, method, the matched route template, the tool name (only for real
+tools), the host of the request's `url` (when it has one) and the status. It never holds request
+bodies, query text, full URLs or keys. Rows older than 90 days are deleted, once a day.
 
 Refusals from clients without a valid key are written at a limited rate; a summary row
 (status 0, route `N refusals suppressed`) counts the ones skipped, once a minute.
@@ -233,6 +250,16 @@ furrowly team audit --json
 
 Without `--since`, `audit` shows the last day. It shows at most the first 1000 entries of the
 window, oldest first; narrow `--since` for the rest.
+
+### Known limits
+
+Storing a page is not always an audited call. `fetch_page`, `extract`, Firecrawl scrape and
+Tavily `/extract` are `search`-scope routes. When an `index`-scope key calls them and the page is
+stored, no audit row is written. Those calls are rate-limited and the key's last-used time is
+recorded (`team key list`), but the log cannot tell you which pages such a key added. Calls that
+need `index` scope (`index_url`, crawl and batch jobs, and so on) are audited. Also not audited:
+`OPTIONS` (405), 421 for a wrong `Host`, 503 when the listener is full, a successful job poll,
+and refusals the audit budget skipped (see the summary row).
 
 ## Managing keys
 
@@ -247,3 +274,8 @@ listener, so it reports the bind address as "configured". To check, request
 `GET /api/v1/ping` on it.
 
 A revoked key stops working at its next request.
+
+The commands open the index database directly. If a running core holds it, they wait up to 5
+seconds; `key add` and `key revoke` can then fail with "could not open the index store (is another
+process holding it?)" while a core is writing heavily. Run the command again. `team status` still
+prints the configuration and then shows `keys: unavailable`.
