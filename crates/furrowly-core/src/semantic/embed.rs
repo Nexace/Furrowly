@@ -7,16 +7,24 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use super::codec::DIMS;
+use rusqlite::params;
+
+use super::codec::{DIMS, MAX_PASSAGES_PER_DOC};
 use crate::config::Config;
 use crate::models::{ModelState, model_state, models_dir};
 use crate::rerank::proto::{MAX_DOC_CHARS, MAX_DOCS, RerankRequest, RerankResponse};
 use crate::rerank::{RerankError, RerankerState, WorkerClient, cut, worker_exe};
+use crate::store::{Store, StoreError};
 
 /// Texts sent to the worker per request (its limit is [`MAX_DOCS`]).
 const BATCH: usize = 32;
 /// Longest sequence, in tokens, the worker embeds.
 const MAX_SEQ_LEN: usize = 256;
+/// The least a batch of document passages may take: `semantic.timeout_ms` sizes a query
+/// embedding, not 32 passages of 256 tokens on a cold model.
+const DOC_TIMEOUT_FLOOR: Duration = Duration::from_secs(30);
+/// A reply vector whose length is outside this range is not an L2-normalised embedding.
+const NORM_RANGE: std::ops::RangeInclusive<f32> = 0.9..=1.1;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SemanticError {
@@ -114,9 +122,28 @@ impl Embedder {
     }
 
     /// One unit vector of [`DIMS`] floats per text, in order, from batches of 32; each text is
-    /// cut to 4,000 characters. A reply of another size, dimension or with a non-finite value is
-    /// a [`SemanticError::Protocol`] failure. Nothing is spawned for no texts.
+    /// cut to 4,000 characters. Each batch gets `spec.timeout` (`semantic.timeout_ms`): the
+    /// query path. A reply of another size, dimension or length, or with a non-finite value, is a
+    /// [`SemanticError::Protocol`] failure. Nothing is spawned for no texts.
+    ///
+    /// The failures lock is held across the worker call, so a caller that must answer within
+    /// `semantic.timeout_ms` end to end wraps this in its own `tokio::time::timeout` (a query
+    /// queued behind a slow document batch would otherwise wait for it).
     pub async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, SemanticError> {
+        self.embed_within(texts, self.client.timeout()).await
+    }
+
+    /// [`Embedder::embed`] for document passages (the backlog): each batch gets at least 30 s.
+    pub async fn embed_documents(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, SemanticError> {
+        self.embed_within(texts, self.client.timeout().max(DOC_TIMEOUT_FLOOR))
+            .await
+    }
+
+    async fn embed_within(
+        &self,
+        texts: &[String],
+        timeout: Duration,
+    ) -> Result<Vec<Vec<f32>>, SemanticError> {
         let mut out = Vec::with_capacity(texts.len());
         for batch in texts.chunks(BATCH.min(MAX_DOCS)) {
             let request = RerankRequest::Embed {
@@ -124,7 +151,7 @@ impl Embedder {
             };
             let vectors = self
                 .client
-                .request(&request, |reply| vectors_for(reply, batch.len()))
+                .request(&request, timeout, |reply| vectors_for(reply, batch.len()))
                 .await?;
             out.extend(vectors);
         }
@@ -136,7 +163,8 @@ impl Embedder {
     }
 }
 
-/// The vectors in `reply`, if they are `texts` finite vectors of exactly [`DIMS`] values.
+/// The vectors in `reply`, if they are `texts` finite, unit-length vectors of exactly [`DIMS`]
+/// values.
 fn vectors_for(reply: RerankResponse, texts: usize) -> Result<Vec<Vec<f32>>, String> {
     let RerankResponse::Vectors { dims, vectors } = reply else {
         return Err("unexpected reply".into());
@@ -147,13 +175,38 @@ fn vectors_for(reply: RerankResponse, texts: usize) -> Result<Vec<Vec<f32>>, Str
             vectors.len()
         ));
     }
-    if vectors
-        .iter()
-        .any(|v| v.len() != DIMS || v.iter().any(|x| !x.is_finite()))
-    {
-        return Err("vector has the wrong length or a non-finite value".into());
+    let unit = |v: &Vec<f32>| {
+        v.len() == DIMS
+            && v.iter().all(|x| x.is_finite())
+            && NORM_RANGE.contains(&v.iter().map(|x| x * x).sum::<f32>().sqrt())
+    };
+    if !vectors.iter().all(unit) {
+        return Err("vector has the wrong length, a non-finite value or is not unit length".into());
     }
     Ok(vectors)
+}
+
+/// A document's current `content_hash` and its first [`MAX_PASSAGES_PER_DOC`] passages, read in
+/// one statement so the two belong together; `None` when the document is gone.
+pub(crate) fn passages_for_embedding(
+    store: &Store,
+    doc_id: i64,
+) -> Result<Option<(String, Vec<String>)>, StoreError> {
+    let mut stmt = store.conn().prepare(
+        "SELECT d.content_hash, p.text FROM documents d
+         LEFT JOIN passages p ON p.doc_id = d.id
+         WHERE d.id = ?1 ORDER BY p.ordinal LIMIT ?2",
+    )?;
+    let mut rows = stmt.query(params![doc_id, MAX_PASSAGES_PER_DOC as i64])?;
+    let mut found: Option<(String, Vec<String>)> = None;
+    while let Some(row) = rows.next()? {
+        let (hash, text) = (row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?);
+        found
+            .get_or_insert_with(|| (hash, Vec::new()))
+            .1
+            .extend(text);
+    }
+    Ok(found)
 }
 
 #[cfg(test)]
@@ -164,21 +217,74 @@ mod tests {
         RerankResponse::Vectors { dims, vectors }
     }
 
+    fn unit() -> Vec<f32> {
+        vec![1.0 / (DIMS as f32).sqrt(); DIMS]
+    }
+
     #[test]
-    fn vectors_must_be_finite_and_full_size() {
-        let ok = vec![vec![0.5; DIMS]; 2];
+    fn vectors_must_be_finite_unit_and_full_size() {
+        let ok = vec![unit(); 2];
         assert_eq!(vectors_for(reply(DIMS, ok.clone()), 2), Ok(ok));
         // Wrong count, wrong declared dims, wrong actual length, non-finite value, wrong kind.
-        assert!(vectors_for(reply(DIMS, vec![vec![0.5; DIMS]]), 2).is_err());
+        assert!(vectors_for(reply(DIMS, vec![unit()]), 2).is_err());
         assert!(vectors_for(reply(3, vec![vec![0.5; 3]]), 1).is_err());
         assert!(vectors_for(reply(DIMS, vec![vec![0.5; 3]]), 1).is_err());
-        let mut nan = vec![0.5; DIMS];
+        let mut nan = unit();
         nan[7] = f32::NAN;
         assert!(vectors_for(reply(DIMS, vec![nan]), 1).is_err());
-        let mut inf = vec![0.5; DIMS];
+        let mut inf = unit();
         inf[0] = f32::INFINITY;
         assert!(vectors_for(reply(DIMS, vec![inf]), 1).is_err());
         assert!(vectors_for(RerankResponse::Scores { scores: vec![1.0] }, 1).is_err());
+    }
+
+    #[test]
+    fn vectors_outside_the_unit_norm_range_are_refused() {
+        let scaled = |k: f32| unit().iter().map(|x| x * k).collect::<Vec<_>>();
+        for k in [0.95, 1.0, 1.05] {
+            assert!(vectors_for(reply(DIMS, vec![scaled(k)]), 1).is_ok(), "{k}");
+        }
+        for k in [0.0, 0.5, 0.89, 1.11, 2.0, 10.0] {
+            let err = vectors_for(reply(DIMS, vec![scaled(k)]), 1).unwrap_err();
+            assert!(err.contains("unit length"), "{k}: {err}");
+        }
+    }
+
+    #[test]
+    fn embedding_input_reads_hash_and_passages_together() {
+        use crate::store::{DocSource, NewDocument};
+        use crate::urlnorm::Url;
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let doc = |text: &str, passages: Vec<String>| NewDocument {
+            url: Url::parse("https://a.test/").unwrap(),
+            title: "t".into(),
+            markdown: text.into(),
+            text: text.into(),
+            passages,
+            fetched_at: 1,
+            source: DocSource::AgentFetch,
+        };
+        let id = store
+            .upsert(&doc("one", vec!["a".into(), "b".into()]))
+            .unwrap();
+        let (hash1, passages) = passages_for_embedding(&store, id).unwrap().unwrap();
+        assert_eq!(passages, ["a", "b"]);
+        // A changed document: the hash read now is the new one, with the new passages.
+        store.upsert(&doc("two", vec!["c".into()])).unwrap();
+        let (hash2, passages) = passages_for_embedding(&store, id).unwrap().unwrap();
+        assert_ne!(hash1, hash2);
+        assert_eq!(passages, ["c"]);
+        // No passages: the hash is still there, the list is empty.
+        store.upsert(&doc("", Vec::new())).unwrap();
+        let (_, passages) = passages_for_embedding(&store, id).unwrap().unwrap();
+        assert!(passages.is_empty());
+        // At most 64.
+        let many = (0..70).map(|i| i.to_string()).collect();
+        store.upsert(&doc("many", many)).unwrap();
+        let (_, passages) = passages_for_embedding(&store, id).unwrap().unwrap();
+        assert_eq!(passages.len(), MAX_PASSAGES_PER_DOC);
+        assert_eq!(passages[63], "63");
+        assert!(passages_for_embedding(&store, id + 100).unwrap().is_none());
     }
 
     #[test]

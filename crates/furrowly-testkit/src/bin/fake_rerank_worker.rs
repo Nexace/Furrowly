@@ -3,7 +3,8 @@
 //! `FAKE_RERANK_MODE` picks the behaviour: `keyword` (default) scores each doc by
 //! occurrences of `"winner"`, `sleep` never replies, `crash` exits 3 on the first
 //! request, `crash_once` does that only while `FAKE_RERANK_MARKER` is absent, and `bad_dims`
-//! answers `Embed` with 3-value vectors.
+//! answers `Embed` with 3-value vectors. `FAKE_RERANK_DELAY_MS` delays every reply that long,
+//! and `FAKE_EMBED_POISON=<word>` answers an `Embed` holding that word with an error frame.
 //!
 //! `--task embed` answers `Embed` with 384-dimension unit vectors instead of scores: the
 //! mean of one BLAKE3-derived unit vector per lowercased word, normalised, so texts that share
@@ -45,6 +46,11 @@ fn main() {
         }
     }
     let mode = std::env::var("FAKE_RERANK_MODE").unwrap_or_else(|_| "keyword".into());
+    let delay = std::env::var("FAKE_RERANK_DELAY_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+        .map(Duration::from_millis);
+    let poison = std::env::var("FAKE_EMBED_POISON").ok();
     let aliases = parse_aliases(&std::env::var("FURROWLY_FAKE_EMBED_ALIAS").unwrap_or_default());
 
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
@@ -94,12 +100,29 @@ fn main() {
                 },
                 other => other,
             },
-            _ => answer(req, embed, &aliases),
+            _ => poisoned(&req, poison.as_deref()).unwrap_or_else(|| answer(req, embed, &aliases)),
         };
+        if let Some(delay) = delay {
+            std::thread::sleep(delay);
+        }
         if write_msg(&mut out, &encode(&reply), b"").is_err() || out.flush().is_err() {
             return;
         }
     }
+}
+
+/// An error frame for an `Embed` holding the poison word.
+fn poisoned(req: &RerankRequest, word: Option<&str>) -> Option<RerankResponse> {
+    let word = word?;
+    let RerankRequest::Embed { texts } = req else {
+        return None;
+    };
+    texts
+        .iter()
+        .any(|t| t.contains(word))
+        .then(|| RerankResponse::Error {
+            message: format!("cannot embed text with {word}"),
+        })
 }
 
 fn answer(req: RerankRequest, embed: bool, aliases: &[(String, String)]) -> RerankResponse {

@@ -72,6 +72,17 @@ struct Env {
 /// Semantic search on with the fake worker (`mode`: `FAKE_RERANK_MODE`, None for the default);
 /// three documents seeded, the model installed unless `installed` is false.
 async fn env(mode: Option<&str>, installed: bool, power: PowerState) -> Env {
+    env_with(mode, installed, power, None, Vec::new()).await
+}
+
+/// [`env`] with `semantic.timeout_ms` and more worker environment.
+async fn env_with(
+    mode: Option<&str>,
+    installed: bool,
+    power: PowerState,
+    timeout_ms: Option<u64>,
+    extra_env: Vec<(String, String)>,
+) -> Env {
     let dir = TempDir::new().unwrap();
     {
         let mut store = open_store(dir.path());
@@ -87,6 +98,9 @@ async fn env(mode: Option<&str>, installed: bool, power: PowerState) -> Env {
         ..Config::default()
     };
     config.semantic.enabled = true;
+    if let Some(ms) = timeout_ms {
+        config.semantic.timeout_ms = ms;
+    }
     let engine = Engine::open_with_options(
         config,
         EngineOptions {
@@ -96,9 +110,10 @@ async fn env(mode: Option<&str>, installed: bool, power: PowerState) -> Env {
     )
     .await
     .unwrap();
-    let env = mode
+    let mut env: Vec<(String, String)> = mode
         .map(|m| vec![("FAKE_RERANK_MODE".to_owned(), m.to_owned())])
         .unwrap_or_default();
+    env.extend(extra_env);
     Env {
         engine: engine.with_semantic_worker(FAKE.clone(), env),
         dir,
@@ -112,14 +127,18 @@ fn backlog(e: &Env) -> usize {
         .len()
 }
 
-fn embedder(dir: &Path, env: Vec<(String, String)>) -> Embedder {
+fn embedder_within(dir: &Path, timeout: Duration, env: Vec<(String, String)>) -> Embedder {
     Embedder::new(EmbedderSpec {
         exe: FAKE.clone(),
         model_dir: dir.join("models").join(MODEL),
         idle_unload: Duration::from_secs(60),
-        timeout: Duration::from_secs(10),
+        timeout,
     })
     .with_env(env)
+}
+
+fn embedder(dir: &Path, env: Vec<(String, String)>) -> Embedder {
+    embedder_within(dir, Duration::from_secs(10), env)
 }
 
 #[tokio::test]
@@ -273,6 +292,8 @@ async fn worker_returning_wrong_dims_is_a_protocol_error() {
         "{err:?}"
     );
     assert_eq!(backlog(&e), 3, "nothing stored from a bad reply");
+    // Each of the three documents was a failure, so the worker is turned off.
+    assert!(!e.engine.semantic_active());
 }
 
 #[tokio::test]
@@ -305,4 +326,83 @@ async fn alias_env_reaches_the_worker_only_through_with_env() {
     let plain_car = plain.embed(&car).await.unwrap();
     assert_ne!(plain_car, plain.embed(&auto).await.unwrap());
     assert_eq!(plain_car, aliased.embed(&auto).await.unwrap());
+}
+
+#[tokio::test]
+async fn backlog_batches_outlast_the_query_timeout() {
+    let slow = vec![("FAKE_RERANK_DELAY_MS".to_owned(), "300".to_owned())];
+    // semantic.timeout_ms = 100 would time out a 300 ms reply, but the backlog waits longer.
+    let e = env_with(None, true, PowerState::default(), Some(100), slow.clone()).await;
+    assert_eq!(e.engine.embed_backlog_tick(16).await.unwrap(), 3);
+    assert!(e.engine.semantic_active());
+
+    // The query path keeps the configured timeout; the document path has the floor.
+    let embedder = embedder_within(e.dir.path(), Duration::from_millis(100), slow);
+    let text = ["async rust".to_owned()];
+    assert_eq!(
+        embedder.embed(&text).await.unwrap_err(),
+        SemanticError::Timeout
+    );
+    assert_eq!(embedder.embed_documents(&text).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_poison_document_is_skipped_and_the_tick_goes_on() {
+    let e = env_with(
+        None,
+        true,
+        PowerState::default(),
+        None,
+        vec![("FAKE_EMBED_POISON".into(), "poison".into())],
+    )
+    .await;
+    // Stored last, so first in the backlog.
+    open_store(e.dir.path())
+        .upsert(&doc("https://bad.example/p", "a poison page"))
+        .unwrap();
+    assert_eq!(e.engine.embed_backlog_tick(16).await.unwrap(), 3);
+    assert_eq!(backlog(&e), 1, "only the poison document is left");
+    // Skipped from now on: it is not tried (and counted as a failure) again, so semantic
+    // search stays on however many ticks follow.
+    for _ in 0..4 {
+        assert_eq!(e.engine.embed_backlog_tick(16).await.unwrap(), 0);
+    }
+    assert!(e.engine.semantic_active());
+}
+
+#[tokio::test]
+async fn a_crashing_document_ends_the_tick_and_is_skipped_after() {
+    let marker = TempDir::new().unwrap();
+    let marker = marker.path().join("crashed");
+    // The worker crashes on its first request only.
+    let e = env_with(
+        Some("crash_once"),
+        true,
+        PowerState::default(),
+        None,
+        vec![(
+            "FAKE_RERANK_MARKER".into(),
+            marker.to_string_lossy().into_owned(),
+        )],
+    )
+    .await;
+    let err = e.engine.embed_backlog_tick(16).await.unwrap_err();
+    assert!(
+        matches!(err, EngineError::Semantic(SemanticError::Crashed(_))),
+        "{err:?}"
+    );
+    // The crashed document is skipped; the other two go through.
+    assert_eq!(e.engine.embed_backlog_tick(16).await.unwrap(), 2);
+    assert_eq!(e.engine.embed_backlog_tick(16).await.unwrap(), 0);
+    assert_eq!(backlog(&e), 1);
+    assert!(e.engine.semantic_active());
+}
+
+#[test]
+fn off_error_message_has_no_worker_text() {
+    let e = EngineError::Semantic(SemanticError::Off("exit code 3: /Users/me/x".into()));
+    assert_eq!(
+        e.public_message(),
+        "semantic search turned off for this process after repeated worker failures"
+    );
 }

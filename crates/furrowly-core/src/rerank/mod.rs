@@ -171,7 +171,7 @@ impl Reranker {
             docs: docs.iter().map(|d| cut(d, MAX_DOC_CHARS)).collect(),
         };
         self.client
-            .request(&request, |reply| {
+            .request(&request, self.client.timeout(), |reply| {
                 scores_for(reply, docs.len()).ok_or_else(unexpected_reply)
             })
             .await
@@ -231,7 +231,7 @@ impl WorkerClient {
 
     pub(crate) async fn stats(&self) -> Result<WorkerStats, RerankError> {
         self.check_enabled()?;
-        self.request(&RerankRequest::Stats, |reply| match reply {
+        self.request(&RerankRequest::Stats, self.timeout, |reply| match reply {
             RerankResponse::Stats {
                 pid,
                 rss_bytes,
@@ -246,6 +246,11 @@ impl WorkerClient {
             _ => Err(unexpected_reply()),
         })
         .await
+    }
+
+    /// The timeout a request gets unless its caller picks another.
+    pub(crate) fn timeout(&self) -> Duration {
+        self.timeout
     }
 
     pub(crate) fn state(&self) -> RerankerState {
@@ -267,21 +272,20 @@ impl WorkerClient {
         }
     }
 
-    /// Send one request; `accept` picks the expected reply out of the response, or says why
-    /// the reply is wrong (the worker is then restarted and the failure counted).
+    /// Send one request, waiting at most `timeout`; `accept` picks the expected reply out of the
+    /// response, or says why the reply is wrong (the worker is then restarted and the failure
+    /// counted). The failures lock is held across the call, so a request queued behind a slow
+    /// one waits for it too.
     pub(crate) async fn request<T>(
         &self,
         request: &RerankRequest,
+        timeout: Duration,
         accept: impl FnOnce(RerankResponse) -> Result<T, String>,
     ) -> Result<T, RerankError> {
         let mut failures = self.failures.lock().await;
         // Re-checked under the lock: a request may have queued behind the disabling one.
         self.check_enabled()?;
-        let result = match self
-            .worker
-            .call(&proto::encode(request), self.timeout)
-            .await
-        {
+        let result = match self.worker.call(&proto::encode(request), timeout).await {
             Err(e) => Err(self.map_error(e)),
             Ok(reply) => match proto::decode::<RerankResponse>(&reply) {
                 Ok(RerankResponse::Error { message }) => Err(RerankError::Protocol(format!(

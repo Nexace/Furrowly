@@ -1,5 +1,6 @@
 //! The engine: hybrid search, robots-aware fetching, agent-fed indexing and index management.
 
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,8 +47,8 @@ use crate::robots::RobotsCache;
 use crate::schedule::{Clock, SystemClock, priority};
 use crate::scrape::{RenderMode, ScrapeOptions};
 use crate::secrets::{SecretsError, load_secrets, secrets_path};
-use crate::semantic::codec::{MAX_PASSAGES_PER_DOC, pack};
-use crate::semantic::embed::{Embedder, EmbedderSpec, SemanticError};
+use crate::semantic::codec::pack;
+use crate::semantic::embed::{Embedder, EmbedderSpec, SemanticError, passages_for_embedding};
 use crate::settings::{SettingsError, SettingsPatch, normalize_domain};
 use crate::snapshots::{
     ChangedDoc, PageDiff, SnapshotInfo, changed_since, diff_since, list_snapshots, record_snapshot,
@@ -171,6 +172,10 @@ impl EngineError {
                 | SemanticError::Timeout,
             )
             | EngineError::HistoryDisabled => self.to_string(),
+            EngineError::Semantic(SemanticError::Off(_)) => {
+                "semantic search turned off for this process after repeated worker failures"
+                    .to_owned()
+            }
             // A worker's stderr can carry local paths.
             EngineError::Semantic(_) => "the embedding worker failed".to_owned(),
             // Launch and protocol messages can carry local paths and OS text.
@@ -415,6 +420,8 @@ pub struct Engine {
     reranker: Mutex<RerankerSlot>,
     /// The embedding client; see [`Engine::embedder`].
     embedder: Mutex<EmbedderSlot>,
+    /// Documents whose embedding failed in this process; see [`Engine::embed_backlog_tick`].
+    embed_skip: Mutex<HashSet<i64>>,
     /// Test-only (`with_semantic_worker`): the worker and its environment, which also lets
     /// semantic search run while [`SEMANTIC_GATE_PASSED`] is false.
     semantic_worker: Option<(PathBuf, Vec<(String, String)>)>,
@@ -573,6 +580,7 @@ impl Engine {
             docs_endpoints: DocsEndpoints::default(),
             reranker: Mutex::new(reranker),
             embedder: Mutex::new(embedder),
+            embed_skip: Mutex::new(HashSet::new()),
             semantic_worker: None,
             monitor: crate::monitor::runner::MonitorShared::default(),
         })
@@ -595,9 +603,10 @@ impl Engine {
         self
     }
 
-    /// Tests only: runs the embedding worker from `exe` with exactly `env`, and lets semantic
-    /// search run while [`SEMANTIC_GATE_PASSED`] is false. Does nothing unless
-    /// `semantic.enabled` is set and the model is installed.
+    /// Tests only: runs the embedding worker from `exe` with exactly `env`. It bypasses the
+    /// evaluation gate: semantic search runs while [`SEMANTIC_GATE_PASSED`] is false, which
+    /// `Config::validate` refuses for users. There is no feature flag; production code never
+    /// calls this. Does nothing unless `semantic.enabled` is set and the model is installed.
     #[doc(hidden)]
     pub fn with_semantic_worker(mut self, exe: PathBuf, env: Vec<(String, String)>) -> Self {
         self.semantic_worker = Some((exe, env));
@@ -697,38 +706,67 @@ impl Engine {
 
     /// Embeds up to `max_docs` documents that have no vectors yet, or stale ones, most recently
     /// accessed first: their first 64 passages through the worker, then one `doc_vectors` row each
-    /// (a document without passages gets an empty one, so it leaves the backlog). Returns how many
-    /// documents were stored. Does nothing, and never starts the worker, while there is no work or
-    /// the power policy pauses background work. Stops at the first error; documents already stored
-    /// stay, so the next tick resumes.
+    /// (a document without passages gets an empty one, so it leaves the backlog). The content
+    /// hash stored is the one read with the passages, so a document edited meanwhile is simply
+    /// embedded again later. Returns how many documents were stored. Does nothing, and never
+    /// starts the worker, while there is no work or the power policy pauses background work.
+    ///
+    /// A document whose embedding fails with a timeout, a crash or a bad reply is skipped for the
+    /// rest of this process, so one poison document cannot stall the backlog. A bad reply
+    /// (`Protocol`) is about that text alone and the tick goes on with the next document (it
+    /// fails with the last one only if nothing at all was stored); a timeout or crash ends the
+    /// tick with the error. Any other error ends it too. Documents
+    /// already stored stay, so the next tick resumes.
     pub async fn embed_backlog_tick(&self, max_docs: usize) -> Result<usize, EngineError> {
         let embedder = self.embedder()?;
+        if let RerankerState::Disabled { reason } = embedder.state() {
+            return Err(SemanticError::Off(reason).into());
+        }
         if should_pause(&self.power.sample(), self.config.resources.pause_on_battery).is_some() {
             return Ok(0);
         }
         let model = self.config.semantic.model.clone();
+        let skipped = self
+            .embed_skip
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        // Skipped documents keep their place in the backlog, so ask for that many more.
+        let want = max_docs.saturating_add(skipped.len());
         let backlog = {
             let model = model.clone();
-            self.with_store(move |s| s.embed_backlog(&model, max_docs))
+            self.with_store(move |s| s.embed_backlog(&model, want))
                 .await?
         };
         let mut done = 0;
-        for (doc_id, url, hash) in backlog {
-            let Some(doc) = self
-                .with_store(move |s| crate::local::document_passages(s, &url))
+        let mut bad_reply = None;
+        for (doc_id, _, _) in backlog
+            .into_iter()
+            .filter(|(id, _, _)| !skipped.contains(id))
+            .take(max_docs)
+        {
+            let Some((hash, passages)) = self
+                .with_store(move |s| passages_for_embedding(s, doc_id))
                 .await?
             else {
                 continue; // deleted since the backlog was read
             };
-            let passages: Vec<String> = doc
-                .passages
-                .into_iter()
-                .take(MAX_PASSAGES_PER_DOC)
-                .collect();
             let vectors = if passages.is_empty() {
                 Vec::new()
             } else {
-                embedder.embed(&passages).await?
+                match embedder.embed_documents(&passages).await {
+                    Ok(vectors) => vectors,
+                    Err(error @ SemanticError::Protocol(_)) => {
+                        self.skip_embedding(doc_id);
+                        bad_reply = Some(error);
+                        continue;
+                    }
+                    Err(error @ (SemanticError::Timeout | SemanticError::Crashed(_))) => {
+                        self.skip_embedding(doc_id);
+                        return Err(error.into());
+                    }
+                    Err(error) => return Err(error.into()),
+                }
             };
             let packed = pack(&vectors);
             let model = model.clone();
@@ -736,7 +774,18 @@ impl Engine {
                 .await?;
             done += 1;
         }
-        Ok(done)
+        match bad_reply {
+            // Nothing got through: say why rather than report an idle tick.
+            Some(error) if done == 0 => Err(error.into()),
+            _ => Ok(done),
+        }
+    }
+
+    fn skip_embedding(&self, doc_id: i64) {
+        self.embed_skip
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(doc_id);
     }
 
     /// Points docs indexing at other docs.rs, sparse-index and npm registry hosts (tests).
