@@ -335,9 +335,9 @@ impl Default for RerankConfig {
     }
 }
 
-/// Whether the semantic search evaluation gate passed (docs/benchmarks/phase-7.md). Task 22
-/// sets this from the gate verdict; until then `semantic.enabled = true` is refused.
-pub const SEMANTIC_GATE_PASSED: bool = false;
+/// Whether the semantic search evaluation gate passed (docs/benchmarks/phase-7.md). Set from
+/// the gate verdict; while false, `semantic.enabled = true` is refused.
+pub const SEMANTIC_GATE_PASSED: bool = true;
 
 /// Page and search monitors (file-only section).
 #[derive(Debug, Clone, Deserialize)]
@@ -501,6 +501,17 @@ impl Config {
         Ok(config)
     }
 
+    /// The gate is a parameter so tests can exercise the refusal while the constant is true.
+    fn validate_semantic(&self, gate_passed: bool) -> Result<(), ConfigError> {
+        if self.semantic.enabled && !gate_passed {
+            return Err(ConfigError::Invalid(
+                "semantic search did not pass its evaluation gate; see docs/benchmarks/phase-7.md"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.storage_budget_bytes < 50_000_000 {
             return Err(ConfigError::Invalid(format!(
@@ -596,12 +607,7 @@ impl Config {
                 self.semantic.backlog_docs_per_tick
             )));
         }
-        if self.semantic.enabled && !SEMANTIC_GATE_PASSED {
-            return Err(ConfigError::Invalid(
-                "semantic search did not pass its evaluation gate; see docs/benchmarks/phase-7.md"
-                    .into(),
-            ));
-        }
+        self.validate_semantic(SEMANTIC_GATE_PASSED)?;
         if let Some(contact) = &self.specialists.contact
             && (contact.chars().count() > 200 || contact.chars().any(char::is_control))
         {
@@ -1354,16 +1360,21 @@ model = "llama3"
     }
 
     #[test]
-    fn semantic_enable_refused_until_gate_passes() {
+    fn semantic_enable_accepted_now_the_gate_passed() {
+        const { assert!(SEMANTIC_GATE_PASSED) };
         let mut c = Config::default();
         c.semantic.enabled = true;
-        let result = c.validate();
-        if SEMANTIC_GATE_PASSED {
-            assert!(result.is_ok());
-        } else {
-            let err = result.unwrap_err().to_string();
-            assert!(err.contains("docs/benchmarks/phase-7.md"), "{err}");
-        }
+        assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn semantic_enable_refused_while_gate_not_passed() {
+        let mut c = Config::default();
+        assert!(c.validate_semantic(false).is_ok(), "off needs no gate");
+        c.semantic.enabled = true;
+        assert!(c.validate_semantic(true).is_ok());
+        let err = c.validate_semantic(false).unwrap_err().to_string();
+        assert!(err.contains("docs/benchmarks/phase-7.md"), "{err}");
     }
 
     #[test]
