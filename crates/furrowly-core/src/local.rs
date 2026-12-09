@@ -246,8 +246,9 @@ pub fn candidates_matching(
 /// Turn vector-search results `(doc_id, cosine)` into candidates, keeping input order. Applies
 /// the metadata filter and host block list like [`candidates_matching`]; a document that was
 /// deleted or filtered out is dropped. The passage is the one that scores best against `query`
-/// under `model` (the first passage when its vectors are missing) and the snippet is its first
-/// 200 characters. Does not refresh `last_accessed`.
+/// under `model` (the first passage when its vectors are missing or stale) and the snippet is the
+/// shared [`snippet`] of it, as in [`candidates_matching`]. Does not refresh `last_accessed`:
+/// callers touch the documents they actually return.
 pub fn hits_for_docs(
     store: &Store,
     model: &str,
@@ -311,12 +312,20 @@ pub fn hits_for_docs(
                 .map_or(0, |(index, _)| index),
             None => 0,
         };
-        let Some(text) = passage
-            .query_row(rusqlite::params![doc_id, best as i64], |row| {
-                row.get::<_, String>(0)
-            })
-            .optional()?
-        else {
+        let mut nth = |n: usize| {
+            passage
+                .query_row(rusqlite::params![doc_id, n as i64], |row| {
+                    row.get::<_, String>(0)
+                })
+                .optional()
+        };
+        // Stale vectors (the document changed after embedding) can point past its last passage.
+        let text = match nth(best)? {
+            Some(text) => Some(text),
+            None if best > 0 => nth(0)?,
+            None => None,
+        };
+        let Some(text) = text else {
             continue;
         };
         out.push(Candidate {
@@ -324,7 +333,7 @@ pub fn hits_for_docs(
             hit: LocalHit {
                 url,
                 title,
-                snippet: text.chars().take(200).collect(),
+                snippet: snippet(&text),
                 fetched_at,
                 score: f64::from(score),
                 published_at,
@@ -794,7 +803,7 @@ mod tests {
         assert_eq!(all.len(), 3, "missing id and duplicate dropped");
         assert_eq!(all[0].doc_id, ids[0].0);
         assert_eq!(all[0].passage, long);
-        assert_eq!(all[0].hit.snippet.chars().count(), 200);
+        assert_eq!(all[0].hit.snippet.chars().count(), 300);
         assert_eq!(all[0].hit.url.as_str(), urls[0]);
 
         let blocked = run(&LocalFilter::default(), &|host| host == "blocked.test");
@@ -1482,5 +1491,41 @@ mod tests {
             document_passages(&store, &Url::parse("https://example.com/missing").unwrap()).unwrap();
 
         assert!(doc.is_none());
+    }
+
+    #[test]
+    fn hits_for_docs_survives_stale_vectors() {
+        use crate::semantic::codec::{DIMS, pack};
+
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let url = "https://stale.example.com/a";
+        let long = "y".repeat(400);
+        add_doc(&mut store, url, "T", &["one", "two", long.as_str()], 1);
+        let id = store
+            .doc_by_url(&Url::parse(url).unwrap())
+            .unwrap()
+            .unwrap()
+            .id;
+        let basis = |i: usize| {
+            let mut v = vec![0.0_f32; DIMS];
+            v[i] = 1.0;
+            v
+        };
+        store
+            .put_doc_vectors(id, "m", "h", &pack(&[basis(0), basis(1), basis(2)]))
+            .unwrap();
+        // The document shrinks to one passage after embedding: the best index (2) is now past it.
+        add_doc(&mut store, url, "T", &["only passage left"], 2);
+        let got = hits_for_docs(
+            &store,
+            "m",
+            &basis(2),
+            &[(id, 0.9)],
+            &LocalFilter::default(),
+            &|_| false,
+        )
+        .unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].passage, "only passage left");
     }
 }
