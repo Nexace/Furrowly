@@ -110,6 +110,8 @@ async fn state_with(
         ..Config::default()
     };
     config.llm.base_url = Some(Url::parse(&format!("{}/v1", llm.uri())).unwrap());
+    // The operator's local webhook origin (the ownership tests check a key cannot use it).
+    config.api.webhook_allow_local = vec![site.uri()];
     tweak(&mut config);
     let engine = Engine::open_with_options(
         config,
@@ -1271,4 +1273,456 @@ fn bad_pem_is_refused_without_echoing_it() {
         .unwrap_err()
         .to_string();
     assert!(!err.contains("c2VjcmV0"), "{err}");
+}
+
+// --- ownership ---
+mod ownership {
+    use super::*;
+    use furrowly_core::team::Caller;
+    use furrowly_core::tools::{call_tool, call_tool_as};
+    use reqwest::Method;
+
+    trait Js {
+        async fn js(self) -> Value;
+    }
+
+    impl Js for reqwest::Response {
+        async fn js(self) -> Value {
+            serde_json::from_slice(&self.bytes().await.unwrap()).unwrap()
+        }
+    }
+
+    /// Valid, never issued.
+    const UNKNOWN: &str = "00000000-0000-4000-8000-000000000000";
+
+    /// What a client sees, minus the headers that differ for every response.
+    #[derive(Debug, PartialEq)]
+    struct Seen {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    async fn seen(r: reqwest::Response) -> Seen {
+        let status = r.status().as_u16();
+        let mut headers: Vec<(String, String)> = r
+            .headers()
+            .iter()
+            .filter(|(k, _)| !matches!(k.as_str(), "date" | "x-request-id"))
+            .map(|(k, v)| (k.as_str().to_owned(), format!("{v:?}")))
+            .collect();
+        headers.sort();
+        Seen {
+            status,
+            headers,
+            body: r.bytes().await.unwrap().to_vec(),
+        }
+    }
+
+    fn caller(key: &str, scope: Scope) -> Caller {
+        Caller {
+            key_id: Some(key[4..12].to_owned()),
+            scope,
+            remote: true,
+        }
+    }
+
+    impl Team {
+        async fn send(&self, key: &str, method: Method, p: &str) -> reqwest::Response {
+            self.client
+                .request(method, self.url(p))
+                .bearer_auth(key)
+                .send()
+                .await
+                .unwrap()
+        }
+
+        /// Starts a job and returns its id.
+        async fn start(&self, key: &str, p: &str, body: Value) -> String {
+            let r = self.post(key, p, body).await;
+            assert_eq!(r.status(), 200, "{p}");
+            let v: Value = r.js().await;
+            v["id"].as_str().unwrap().to_owned()
+        }
+
+        async fn crawl(&self, key: &str) -> String {
+            self.start(
+                key,
+                "/v2/crawl",
+                json!({"url": self.page("/a"), "limit": 1}),
+            )
+            .await
+        }
+
+        /// A request from the local user on the loopback listener.
+        async fn local(
+            &self,
+            method: &str,
+            p: &str,
+            body: Option<Value>,
+        ) -> axum::response::Response {
+            let req = Request::builder()
+                .method(method)
+                .uri(p)
+                .header("host", format!("127.0.0.1:{LOCAL_PORT}"))
+                .header("authorization", format!("Bearer {TOK}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.map(|b| b.to_string()).unwrap_or_default()))
+                .unwrap();
+            router(self.st.clone()).oneshot(req).await.unwrap()
+        }
+
+        /// A fresh key asking for `template` with `id` (another key's job) gets the answer an
+        /// unknown id gets, byte for byte, apart from date and request id.
+        async fn hidden(&self, method: Method, template: &str, id: &str) {
+            let other = self.key(Scope::Index).await;
+            let foreign = seen(
+                self.send(&other, method.clone(), &template.replace("{}", id))
+                    .await,
+            )
+            .await;
+            let unknown = seen(
+                self.send(&other, method, &template.replace("{}", UNKNOWN))
+                    .await,
+            )
+            .await;
+            assert_eq!(foreign.status, 404, "{template}");
+            assert_eq!(foreign, unknown, "{template}");
+        }
+
+        /// The same for a tool: `foreign` and `unknown` are the two argument objects.
+        async fn tool_hidden(&self, name: &str, foreign: Value, unknown: Value) -> Seen {
+            let other = self.key(Scope::Index).await;
+            let f = seen(self.tool(&other, name, foreign).await).await;
+            let u = seen(self.tool(&other, name, unknown).await).await;
+            assert_eq!(f, u, "{name}");
+            f
+        }
+    }
+
+    #[tokio::test]
+    async fn key_a_cannot_see_key_b_job() {
+        let t = team().await;
+        let a = t.key(Scope::Index).await;
+        let schema = json!({"type": "object", "properties": {"title": {"type": "string"}}});
+        let crawl = t.crawl(&a).await;
+        let batch = t
+            .start(&a, "/v2/batch/scrape", json!({"urls": [t.page("/a")]}))
+            .await;
+        let extract = t
+            .start(
+                &a,
+                "/v2/extract",
+                json!({"urls": [t.page("/a")], "schema": schema}),
+            )
+            .await;
+        for (method, template, id) in [
+            (Method::GET, "/v2/crawl/{}", &crawl),
+            (Method::GET, "/v2/crawl/{}/errors", &crawl),
+            (Method::DELETE, "/v2/crawl/{}", &crawl),
+            (Method::GET, "/v1/crawl/{}", &crawl),
+            (Method::GET, "/v1/crawl/{}/errors", &crawl),
+            (Method::DELETE, "/v1/crawl/{}", &crawl),
+            (Method::GET, "/v2/batch/scrape/{}", &batch),
+            (Method::GET, "/v2/batch/scrape/{}/errors", &batch),
+            (Method::DELETE, "/v2/batch/scrape/{}", &batch),
+            (Method::GET, "/v2/extract/{}", &extract),
+        ] {
+            t.hidden(method, template, id).await;
+        }
+        // The refused cancels changed nothing, and the owner still sees the job.
+        let r = t.get(&a, &format!("/v2/crawl/{crawl}")).await;
+        assert_eq!(r.status(), 200);
+        let v: Value = r.js().await;
+        assert_eq!(v["status"], "scraping");
+    }
+
+    #[tokio::test]
+    async fn admin_key_sees_all_jobs() {
+        let t = team().await;
+        let a = t.key(Scope::Index).await;
+        let admin = t.key(Scope::Admin).await;
+        let id = t.crawl(&a).await;
+        let r = t.get(&admin, &format!("/v2/crawl/{id}")).await;
+        assert_eq!(r.status(), 200);
+        let v: Value = r.js().await;
+        assert_eq!(v["status"], "scraping");
+        let r = t
+            .send(&admin, Method::DELETE, &format!("/v2/crawl/{id}"))
+            .await;
+        assert_eq!(r.status(), 200, "an admin key may cancel any job");
+        let v: Value = t.get(&a, &format!("/v2/crawl/{id}")).await.js().await;
+        assert_eq!(v["status"], "cancelled");
+    }
+
+    #[tokio::test]
+    async fn local_caller_sees_all() {
+        let t = team().await;
+        let a = t.key(Scope::Index).await;
+        let id = t.crawl(&a).await;
+        let app = router(t.st.clone());
+        let send = |method: &str| {
+            Request::builder()
+                .method(method)
+                .uri(format!("/v2/crawl/{id}"))
+                .header("host", format!("127.0.0.1:{LOCAL_PORT}"))
+                .header("authorization", format!("Bearer {TOK}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let r = app.clone().oneshot(send("GET")).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let r = app.oneshot(send("DELETE")).await.unwrap();
+        assert_eq!(
+            r.status(),
+            StatusCode::OK,
+            "the local user may cancel any job"
+        );
+    }
+
+    #[tokio::test]
+    async fn per_key_active_job_cap() {
+        let t = team().await;
+        let a = t.key(Scope::Index).await;
+        let b = t.key(Scope::Index).await;
+        for _ in 0..5 {
+            t.crawl(&a).await;
+        }
+        // The index bucket refills one call every 3 s: wait for the sixth.
+        tokio::time::sleep(Duration::from_millis(3300)).await;
+        let r = t
+            .post(&a, "/v2/crawl", json!({"url": t.page("/a"), "limit": 1}))
+            .await;
+        assert_eq!(r.status(), 429);
+        let v: Value = r.js().await;
+        assert_eq!(v["error"], "job limit for this key reached", "{v}");
+        // The cap is per key: another key still starts jobs.
+        t.crawl(&b).await;
+    }
+
+    #[tokio::test]
+    async fn monitors_per_key_cap() {
+        let t = team().await;
+        let (a, b) = (t.key(Scope::Index).await, t.key(Scope::Index).await);
+        let owner = caller(&a, Scope::Index);
+        let add = |i: usize, who: &Caller| {
+            let engine = Arc::clone(&t.st.engine);
+            let who = who.clone();
+            async move {
+                call_tool_as(
+                    &engine,
+                    "monitor_add",
+                    json!({"url": format!("https://example.com/p{i}")}),
+                    &who,
+                )
+                .await
+            }
+        };
+        for i in 0..50 {
+            add(i, &owner).await.unwrap();
+        }
+        let r = t
+            .tool(
+                &a,
+                "monitor_add",
+                json!({"url": "https://example.com/over"}),
+            )
+            .await;
+        assert_eq!(r.status(), 429);
+        let body = r.text().await.unwrap();
+        assert!(
+            body.contains("monitor limit for this key reached") && !body.contains("invalid input"),
+            "{body}"
+        );
+        // Per key: another key and the local user still add monitors.
+        let r = t
+            .tool(&b, "monitor_add", json!({"url": "https://example.com/b"}))
+            .await;
+        assert_eq!(r.status(), 200);
+        add(99, &Caller::local()).await.unwrap();
+        // Removing one frees a slot.
+        let list = call_tool_as(&t.st.engine, "monitor_list", json!({}), &owner)
+            .await
+            .unwrap();
+        let first = list.structured["monitors"][0]["id"].clone();
+        call_tool_as(&t.st.engine, "monitor_remove", json!({"id": first}), &owner)
+            .await
+            .unwrap();
+        add(100, &owner).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dataset_tools_hide_other_keys_datasets() {
+        let t = team().await;
+        let a = t.key(Scope::Index).await;
+        let admin = t.key(Scope::Admin).await;
+        let r = t
+            .tool(
+                &a,
+                "dataset_start",
+                json!({
+                    "description": "pages",
+                    "seed_urls": [t.page("/a")],
+                    "schema": {"type": "object", "properties": {"title": {"type": "string"}}},
+                    "key": "title",
+                }),
+            )
+            .await;
+        assert_eq!(r.status(), 200);
+        let v: Value = r.js().await;
+        let id = v["structured"]["id"].as_str().unwrap().to_owned();
+        let get = |id: &str| json!({"id": id});
+        for name in ["dataset_get", "dataset_cancel"] {
+            let hidden = t.tool_hidden(name, get(&id), get(UNKNOWN)).await;
+            assert_eq!(hidden.status, 502, "{name}");
+            assert!(String::from_utf8_lossy(&hidden.body).contains("dataset not found"));
+        }
+        // The owner and an admin key read it; the refused cancel did not cancel it.
+        for key in [&a, &admin] {
+            let r = t.tool(key, "dataset_get", get(&id)).await;
+            assert_eq!(r.status(), 200);
+            let v: Value = r.js().await;
+            assert_eq!(v["structured"]["status"], "queued");
+        }
+        let r = t.tool(&admin, "dataset_cancel", get(&id)).await;
+        assert_eq!(r.status(), 200);
+        // The same through the call a local caller makes.
+        let local = call_tool(&t.st.engine, "dataset_get", get(&id))
+            .await
+            .unwrap();
+        assert_eq!(local.structured["status"], "cancelled");
+    }
+
+    #[tokio::test]
+    async fn monitor_tools_hide_other_keys_monitors() {
+        let t = team().await;
+        let a = t.key(Scope::Index).await;
+        let admin = t.key(Scope::Admin).await;
+        let r = t
+            .tool(&a, "monitor_add", json!({"url": "https://example.com/p"}))
+            .await;
+        assert_eq!(r.status(), 200);
+        let v: Value = r.js().await;
+        let id = v["structured"]["monitor"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let arg = |id: &str| json!({"id": id});
+        let removed = t
+            .tool_hidden("monitor_remove", arg(&id), arg(UNKNOWN))
+            .await;
+        assert_eq!(removed.status, 200);
+        let checked = t.tool_hidden("monitor_check", arg(&id), arg(UNKNOWN)).await;
+        assert_eq!(checked.status, 502);
+        assert!(String::from_utf8_lossy(&checked.body).contains("monitor not found"));
+        // The log's text carries the time; its data is what must match.
+        let other = t.key(Scope::Search).await;
+        let events = |id: &str| {
+            let (t, other) = (&t, other.clone());
+            let id = id.to_owned();
+            async move {
+                let r = t.tool(&other, "monitor_log", json!({"id": id})).await;
+                let v: Value = r.js().await;
+                v["structured"].clone()
+            }
+        };
+        assert_eq!(events(&id).await, events(UNKNOWN).await);
+        let list = |key: String| {
+            let t = &t;
+            async move {
+                let v: Value = t.tool(&key, "monitor_list", json!({})).await.js().await;
+                v["structured"]["monitors"].as_array().unwrap().len()
+            }
+        };
+        assert_eq!(list(other).await, 0);
+        // The refused remove and check changed nothing; the owner and an admin see it.
+        assert_eq!(list(a).await, 1);
+        assert_eq!(list(admin).await, 1);
+    }
+    #[tokio::test]
+    async fn remote_webhooks_cannot_use_the_local_allow_list() {
+        let t = team().await;
+        let key = t.key(Scope::Index).await;
+        let hook = format!("{}/hook", t.site.uri());
+        let crawl = |hook: &str| json!({"url": t.page("/a"), "limit": 1, "webhook": {"url": hook}});
+        // An ordinary private address and the allow-listed origin are refused alike: the
+        // answer gives no hint that an allow-list exists.
+        let private = seen(
+            t.post(&key, "/v2/crawl", crawl("http://10.0.0.1/hook"))
+                .await,
+        )
+        .await;
+        let listed = seen(t.post(&key, "/v2/crawl", crawl(&hook)).await).await;
+        assert_eq!(private.status, 400);
+        assert!(String::from_utf8_lossy(&private.body).contains("private or reserved address"));
+        assert_eq!(private, listed);
+        // The local user may use it.
+        let r = t.local("POST", "/v2/crawl", Some(crawl(&hook))).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        // The same for a monitor, and again for the local user.
+        let monitor =
+            |hook: &str| json!({"url": "https://example.com/p", "webhook": {"url": hook}});
+        let other = t.key(Scope::Index).await;
+        let private = seen(
+            t.tool(&other, "monitor_add", monitor("http://10.0.0.1/hook"))
+                .await,
+        )
+        .await;
+        let listed = seen(t.tool(&other, "monitor_add", monitor(&hook)).await).await;
+        assert!(String::from_utf8_lossy(&private.body).contains("private or reserved address"));
+        assert_eq!(private, listed);
+        call_tool(&t.st.engine, "monitor_add", monitor(&hook))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn remote_jobs_hold_fifteen_of_the_twenty_slots() {
+        let t = team().await;
+        // Three keys at their own cap of five fill the remote share.
+        for _ in 0..3 {
+            let key = t.key(Scope::Index).await;
+            for _ in 0..5 {
+                t.crawl(&key).await;
+            }
+        }
+        let late = t.key(Scope::Index).await;
+        let r = t
+            .post(&late, "/v2/crawl", json!({"url": t.page("/a"), "limit": 1}))
+            .await;
+        assert_eq!(r.status(), 429);
+        let v: Value = r.js().await;
+        assert_eq!(v["error"], "job limit for remote callers reached", "{v}");
+        // The local user still starts jobs: five slots are theirs.
+        for _ in 0..5 {
+            let body = json!({"url": t.page("/a"), "limit": 1});
+            let r = t.local("POST", "/v2/crawl", Some(body)).await;
+            assert_eq!(r.status(), StatusCode::OK);
+        }
+    }
+
+    #[tokio::test]
+    async fn job_links_name_the_listener_the_client_used() {
+        let t = team().await;
+        let key = t.key(Scope::Index).await;
+        let body = json!({"url": t.page("/a"), "limit": 1});
+        let v = t.post(&key, "/v2/crawl", body.clone()).await.js().await;
+        let id = v["id"].as_str().unwrap();
+        // The team listener's TLS origin, not the loopback API's port.
+        assert_eq!(v["url"], format!("{}/v2/crawl/{id}", t.base));
+        let v = t.post(&key, "/v1/crawl", body.clone()).await.js().await;
+        let id = v["id"].as_str().unwrap();
+        assert_eq!(v["url"], format!("{}/v1/crawl/{id}", t.base));
+        let batch = json!({"urls": [t.page("/a")]});
+        let v = t.post(&key, "/v2/batch/scrape", batch).await.js().await;
+        let id = v["id"].as_str().unwrap();
+        assert_eq!(v["url"], format!("{}/v2/batch/scrape/{id}", t.base));
+        // The loopback listener is unchanged.
+        let r = t.local("POST", "/v2/crawl", Some(body)).await;
+        let bytes = to_bytes(r.into_body(), usize::MAX).await.unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        let id = v["id"].as_str().unwrap();
+        let local = format!("http://127.0.0.1:{LOCAL_PORT}/v2/crawl/{id}");
+        assert_eq!(v["url"], local);
+    }
 }

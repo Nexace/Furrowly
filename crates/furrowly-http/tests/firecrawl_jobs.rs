@@ -13,6 +13,7 @@ use furrowly_core::config::Config;
 use furrowly_core::engine::{Engine, EngineOptions};
 use furrowly_core::fetch::FetchLimits;
 use furrowly_core::jobs::runner::JobRunner;
+use furrowly_core::team::Caller;
 use furrowly_http::{ApiState, router};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -618,7 +619,13 @@ async fn webhook_private_url_rejected_400() {
             }
         }
     }
-    assert!(e.engine.jobs(10).await.unwrap().is_empty());
+    assert!(
+        e.engine
+            .jobs(10, &Caller::local())
+            .await
+            .unwrap()
+            .is_empty()
+    );
     // A public target is accepted and creating the job wakes the runner.
     let (s, v) = post(
         &e,

@@ -144,6 +144,7 @@ impl MonitorShared {
 fn monitor_err(e: MonitorError) -> EngineError {
     match e {
         MonitorError::Store(e) => EngineError::Store(e),
+        MonitorError::KeyLimit => EngineError::LimitReached(MonitorError::KeyLimit.to_string()),
         other => EngineError::InvalidInput(other.to_string()),
     }
 }
@@ -186,7 +187,10 @@ impl Engine {
         spec: MonitorSpec,
         owner: Option<&str>,
     ) -> Result<Monitor, EngineError> {
-        if let Some(target) = &spec.webhook {
+        let mut spec = spec;
+        if let Some(target) = &mut spec.webhook {
+            // A key's webhook never uses the operator's local allow-list.
+            target.remote = owner.is_some();
             target
                 .validate(&self.config.api.webhook_allow_local)
                 .map_err(|e| EngineError::InvalidInput(format!("webhook: {e}")))?;
@@ -225,6 +229,23 @@ impl Engine {
         let (id, owner) = (id.map(str::to_owned), OwnedOwner::from(owner));
         self.with_store(move |s| s.events(id.as_deref(), owner.as_owner(), since, limit))
             .await
+    }
+
+    /// `check_monitor` for the monitors `owner` may see: another owner's id fails exactly as an
+    /// unknown one does (before the claim, so "already checking" cannot tell them apart).
+    pub async fn check_monitor_for(
+        &self,
+        id: &str,
+        owner: Owner<'_>,
+    ) -> Result<CheckReport, EngineError> {
+        let (lookup, owner) = (id.to_owned(), OwnedOwner::from(owner));
+        if !self
+            .with_store(move |s| s.monitor_visible(&lookup, owner.as_owner()))
+            .await?
+        {
+            return Err(EngineError::InvalidInput("monitor not found".into()));
+        }
+        self.check_monitor(id).await
     }
 
     /// Runs one check now, whatever `next_check_at` and a mute say. It still obeys the power
@@ -605,6 +626,8 @@ impl Engine {
         if let Some(target) = &spec.webhook
             && let Some(sender) = self.monitor.sender(self)
         {
+            let mut target = target.clone();
+            target.remote = monitor.owner.is_some();
             let payload = json!({
                 "id": event_id,
                 "monitor_id": monitor.id,
@@ -618,7 +641,7 @@ impl Engine {
                 "query": monitor.query.as_deref().map(sanitize),
             });
             let send = sender.send(
-                target,
+                &target,
                 "monitor",
                 &monitor.id,
                 WebhookEvent::Change,

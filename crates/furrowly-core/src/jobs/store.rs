@@ -323,19 +323,33 @@ impl Store {
 
     /// Returns one job, or `None` when it is unknown.
     pub fn job(&self, id: &str) -> Result<Option<JobRow>, StoreError> {
-        let sql = format!("SELECT {JOB_FIELDS} FROM jobs j WHERE j.id = ?1");
-        query_raw(self.conn(), &sql, [id])?
+        self.job_for(id, None)
+    }
+
+    /// Returns one job, or `None` when it is unknown or not `only_owner`'s (`None` = anyone's).
+    /// The owner is part of the lookup, so another key's id costs what an unknown id does.
+    pub fn job_for(
+        &self,
+        id: &str,
+        only_owner: Option<&str>,
+    ) -> Result<Option<JobRow>, StoreError> {
+        let sql = format!(
+            "SELECT {JOB_FIELDS} FROM jobs j WHERE j.id = ?1 AND (?2 IS NULL OR j.owner = ?2)"
+        );
+        query_raw(self.conn(), &sql, params![id, only_owner])?
             .pop()
             .map(RawJob::decode)
             .transpose()
     }
 
-    /// Returns jobs newest first, skipping rows that no longer decode.
-    pub fn jobs(&self, limit: usize) -> Result<Vec<JobRow>, StoreError> {
+    /// Returns jobs newest first, skipping rows that no longer decode. `owner` limits them to
+    /// one key's; `None` lists every job.
+    pub fn jobs(&self, limit: usize, owner: Option<&str>) -> Result<Vec<JobRow>, StoreError> {
         let sql = format!(
-            "SELECT {JOB_FIELDS} FROM jobs j ORDER BY j.created_at DESC, j.rowid DESC LIMIT ?1"
+            "SELECT {JOB_FIELDS} FROM jobs j WHERE (?2 IS NULL OR j.owner = ?2)
+             ORDER BY j.created_at DESC, j.rowid DESC LIMIT ?1"
         );
-        Ok(read_jobs_lossy(self.conn(), &sql, [to_limit(limit)])?.0)
+        Ok(read_jobs_lossy(self.conn(), &sql, params![to_limit(limit), owner])?.0)
     }
 
     /// Returns done items in `seq` order, capped by count and serialized result bytes. A single
@@ -534,10 +548,21 @@ impl Store {
         crate::store::job_bytes(self.conn())
     }
 
-    /// Number of queued and running jobs.
-    pub fn active_job_count(&self) -> Result<u32, StoreError> {
+    /// Number of queued and running jobs; `owner` counts one key's only.
+    pub fn active_job_count(&self, owner: Option<&str>) -> Result<u32, StoreError> {
         let count: i64 = self.conn().query_row(
-            "SELECT COUNT(*) FROM jobs WHERE status IN ('queued', 'running')",
+            "SELECT COUNT(*) FROM jobs WHERE status IN ('queued', 'running')
+               AND (?1 IS NULL OR owner = ?1)",
+            [owner],
+            |row| row.get(0),
+        )?;
+        Ok(u32::try_from(count).unwrap_or(u32::MAX))
+    }
+
+    /// Number of queued and running jobs that belong to a key (any key).
+    pub fn active_remote_job_count(&self) -> Result<u32, StoreError> {
+        let count: i64 = self.conn().query_row(
+            "SELECT COUNT(*) FROM jobs WHERE status IN ('queued', 'running') AND owner IS NOT NULL",
             [],
             |row| row.get(0),
         )?;
@@ -659,7 +684,7 @@ mod tests {
         let (_dir, mut store) = open();
         let url = Url::parse("https://a.test/").unwrap();
         assert_eq!(store.add_job_items("missing", &[(url, 0)]).unwrap(), 0);
-        assert_eq!(store.active_job_count().unwrap(), 0);
+        assert_eq!(store.active_job_count(None).unwrap(), 0);
     }
 
     #[test]
@@ -884,7 +909,7 @@ mod tests {
             .unwrap();
 
         let listed: Vec<String> = store
-            .jobs(10)
+            .jobs(10, None)
             .unwrap()
             .into_iter()
             .map(|row| row.id)
@@ -904,7 +929,7 @@ mod tests {
             assert_eq!(status, "failed");
             assert_eq!(error.as_deref(), Some("corrupt job"));
         }
-        assert_eq!(store.active_job_count().unwrap(), 1);
+        assert_eq!(store.active_job_count(None).unwrap(), 1);
     }
 
     #[test]

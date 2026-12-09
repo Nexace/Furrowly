@@ -111,6 +111,7 @@ fn spec(args: AddArgs) -> Result<MonitorSpec> {
                 headers: Default::default(),
                 metadata: Value::Null,
                 events: Vec::new(),
+                remote: false,
             })
         })
         .transpose()?;

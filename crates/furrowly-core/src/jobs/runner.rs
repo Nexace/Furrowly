@@ -46,6 +46,7 @@ use crate::scrape::{Formats, ScrapeOptions, ScrapeOutput};
 use crate::store::{Store, StoreError};
 use crate::structured::extract::{ExtractRequest, ExtractTargets, MAX_EXTRACT_URLS};
 use crate::structured::jschema::ExtractSchema;
+use crate::team::Caller;
 use crate::urlnorm::{Url, canonicalize, host_key};
 use crate::urlpolicy::has_credentials;
 
@@ -483,7 +484,7 @@ async fn supervise_inner(ctx: &Arc<Ctx>, row: JobRow) {
                     .engine
                     .with_store(move |s| set_items(s, &again, None, "running", "pending", None))
                     .await;
-                match ctx.engine.job(&id).await {
+                match ctx.engine.job(&id, &Caller::local()).await {
                     Ok(Some(fresh)) if requeued.is_ok() && !is_final(fresh.status) => row = fresh,
                     _ => continue,
                 }
@@ -706,7 +707,7 @@ async fn run_job(ctx: Arc<Ctx>, row: JobRow) -> Result<(), JobsError> {
         && !fresh
     {
         // A restarted dataset counts the rows its finished pages already found.
-        for page in dataset_pages(&ctx.engine, &id).await? {
+        for page in dataset_pages(&ctx.engine, &id, &Caller::local()).await? {
             progress.keys.extend(page_keys(&page.rows, &d.spec.key));
         }
     }
@@ -717,7 +718,7 @@ async fn run_job(ctx: Arc<Ctx>, row: JobRow) -> Result<(), JobsError> {
         if ctx.shutdown.is_cancelled() {
             return Ok(());
         }
-        let current = match ctx.engine.job(&id).await? {
+        let current = match ctx.engine.job(&id, &Caller::local()).await? {
             None => return Ok(()),
             Some(now) if is_final(now.status) => {
                 if now.status == JobStatus::Cancelled {
@@ -803,7 +804,9 @@ fn is_final(status: JobStatus) -> bool {
 
 /// The sink for webhook events, when the job has a valid target.
 fn webhook_queue(ctx: &Ctx, row: &JobRow) -> Option<WebhookQueue> {
-    let target: WebhookTarget = serde_json::from_value(row.webhook.clone()?).ok()?;
+    let mut target: WebhookTarget = serde_json::from_value(row.webhook.clone()?).ok()?;
+    // A key's job never reaches the operator's local allow-list, whatever is stored.
+    target.remote = row.owner.is_some();
     Some(Arc::clone(&ctx.sender).spawn_queue(
         target,
         row.kind.as_str().to_owned(),
@@ -834,7 +837,7 @@ async fn seed(ctx: &Ctx, id: &str, spec: &CrawlSpec, scope: &Scope) -> Result<bo
                 mapped = &mut map => break mapped,
                 () = tokio::time::sleep(JOB_TICK) => {
                     // A cancel while the sitemaps are read must not hold the runner.
-                    match ctx.engine.job(id).await? {
+                    match ctx.engine.job(id, &Caller::local()).await? {
                         Some(row) if !is_final(row.status) => {}
                         _ => return Ok(false),
                     }
@@ -875,7 +878,7 @@ async fn seed_dataset(ctx: &Ctx, id: &str, spec: &DatasetSpec) -> Result<Option<
                 found = &mut search => break found,
                 () = tokio::time::sleep(JOB_TICK) => {
                     // A cancel while the searches run must not hold the runner.
-                    match ctx.engine.job(id).await? {
+                    match ctx.engine.job(id, &Caller::local()).await? {
                         Some(row) if !is_final(row.status) => {}
                         _ => return Ok(None),
                     }
@@ -1052,7 +1055,10 @@ fn page_keys<'a>(rows: &'a [RowCandidate], key: &'a str) -> impl Iterator<Item =
 async fn preload(ctx: &Ctx, id: &str, emitter: &mut Emitter) -> Result<(), JobsError> {
     let mut skip = 0u64;
     loop {
-        let page = ctx.engine.job_results(id, skip, 100, 10 << 20).await?;
+        let page = ctx
+            .engine
+            .job_results(id, skip, 100, 10 << 20, &Caller::local())
+            .await?;
         skip += page.items.len() as u64;
         for item in page.items {
             emitter.resolve(item.seq, item.result);
@@ -1061,7 +1067,7 @@ async fn preload(ctx: &Ctx, id: &str, emitter: &mut Emitter) -> Result<(), JobsE
             break;
         }
     }
-    for item in ctx.engine.job_errors(id).await? {
+    for item in ctx.engine.job_errors(id, &Caller::local()).await? {
         emitter.resolve(item.seq, None);
     }
     Ok(())
@@ -1255,7 +1261,7 @@ async fn replay_final(ctx: &Ctx, row: &JobRow) -> Result<(), JobsError> {
 
 /// Every item is finished: set the final status and send the closing webhook event.
 async fn complete(ctx: &Ctx, row: &JobRow, p: &mut Progress) -> Result<(), JobsError> {
-    let Some(now) = ctx.engine.job(&row.id).await? else {
+    let Some(now) = ctx.engine.job(&row.id, &Caller::local()).await? else {
         return Ok(());
     };
     if is_final(now.status) {

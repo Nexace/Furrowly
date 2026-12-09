@@ -29,7 +29,7 @@ use crate::filters::{Category, SearchFilters};
 use crate::jobs::{JobKind, JobRow, JobsError};
 use crate::local::est_tokens;
 use crate::map::MapOptions;
-use crate::monitor::store::{MonitorSpec, Owner};
+use crate::monitor::store::MonitorSpec;
 use crate::provider::specialist::SourceName;
 use crate::research::{ResearchBudget, ResearchRequest};
 use crate::scrape::{Formats, RenderMode, ScrapeOptions, ScreenshotOpts};
@@ -69,15 +69,18 @@ pub enum ToolError {
     Failed(String),
     /// The caller's key scope does not allow this tool (HTTP 403).
     Forbidden(String),
+    /// A per-key or remote quota is used up (HTTP 429).
+    RateLimited(String),
 }
 
 impl std::fmt::Display for ToolError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::UnknownTool(name) => write!(f, "unknown tool: {name}"),
-            Self::InvalidArgs(message) | Self::Failed(message) | Self::Forbidden(message) => {
-                f.write_str(message)
-            }
+            Self::InvalidArgs(message)
+            | Self::Failed(message)
+            | Self::Forbidden(message)
+            | Self::RateLimited(message) => f.write_str(message),
         }
     }
 }
@@ -1727,14 +1730,6 @@ async fn related_pages(engine: &Engine, args: RelatedPagesArgs) -> Result<ToolOu
     })
 }
 
-/// Whose monitors `caller` may see: all of them for the local user and admin keys, else its own.
-fn monitor_owner(caller: &Caller) -> Owner<'_> {
-    match caller.owner() {
-        Some(key) if !caller.sees_all() => Owner::Key(key),
-        _ => Owner::All,
-    }
-}
-
 /// A monitor as JSON, with the text a caller or a page can influence sanitized.
 fn monitor_json(monitor: &crate::monitor::store::Monitor) -> Value {
     let mut value = serde_json::to_value(monitor).unwrap_or_else(|_| json!({}));
@@ -1767,7 +1762,7 @@ async fn monitor_list(
     caller: &Caller,
 ) -> Result<ToolOutput, ToolError> {
     let monitors = engine
-        .monitors(monitor_owner(caller))
+        .monitors(caller.monitor_owner())
         .await
         .map_err(failed)?;
     let monitors: Vec<Value> = monitors.iter().map(monitor_json).collect();
@@ -1780,7 +1775,7 @@ async fn monitor_remove(
     caller: &Caller,
 ) -> Result<ToolOutput, ToolError> {
     let removed = engine
-        .remove_monitor(&args.id, monitor_owner(caller))
+        .remove_monitor(&args.id, caller.monitor_owner())
         .await
         .map_err(failed)?;
     Ok(output(Vec::new(), json!({"removed": removed})))
@@ -1791,19 +1786,10 @@ async fn monitor_check(
     args: MonitorIdArgs,
     caller: &Caller,
 ) -> Result<ToolOutput, ToolError> {
-    // `check_monitor` takes no owner: a scoped key may only check what it can list.
-    let owner = monitor_owner(caller);
-    if owner != Owner::All
-        && !engine
-            .monitors(owner)
-            .await
-            .map_err(failed)?
-            .iter()
-            .any(|m| m.id == args.id)
-    {
-        return Err(ToolError::Failed("monitor not found".to_owned()));
-    }
-    let report = engine.check_monitor(&args.id).await.map_err(failed)?;
+    let report = engine
+        .check_monitor_for(&args.id, caller.monitor_owner())
+        .await
+        .map_err(failed)?;
     Ok(output(
         Vec::new(),
         json!({
@@ -1824,7 +1810,12 @@ async fn monitor_log(
 ) -> Result<ToolOutput, ToolError> {
     let limit = clamp(args.limit, 50, 500);
     let events = engine
-        .monitor_events(args.id.as_deref(), monitor_owner(caller), args.since, limit)
+        .monitor_events(
+            args.id.as_deref(),
+            caller.monitor_owner(),
+            args.since,
+            limit,
+        )
         .await
         .map_err(failed)?;
     let clean: Vec<Value> = events
@@ -1857,20 +1848,18 @@ fn jobs_failed(error: JobsError) -> ToolError {
     match error {
         JobsError::Invalid(message) => ToolError::InvalidArgs(message),
         JobsError::NotFound => ToolError::Failed("dataset not found".to_owned()),
+        limit @ (JobsError::TooManyForKey | JobsError::TooManyRemote) => {
+            ToolError::RateLimited(limit.to_string())
+        }
         other => ToolError::Failed(other.to_string()),
     }
 }
 
-/// The dataset job `id` if `caller` may see it: any for the local user and admin keys, else
-/// only its own. A job of another kind counts as not found.
+/// The dataset job `id` if `caller` may see it (`Engine::job` decides). A job of another kind
+/// counts as not found.
 async fn dataset_job(engine: &Engine, id: &str, caller: &Caller) -> Result<JobRow, ToolError> {
-    match engine.job(id).await.map_err(jobs_failed)? {
-        Some(row)
-            if row.kind == JobKind::Dataset
-                && (caller.sees_all() || row.owner.as_deref() == caller.owner()) =>
-        {
-            Ok(row)
-        }
+    match engine.job(id, caller).await.map_err(jobs_failed)? {
+        Some(row) if row.kind == JobKind::Dataset => Ok(row),
         _ => Err(jobs_failed(JobsError::NotFound)),
     }
 }
@@ -1881,7 +1870,7 @@ async fn dataset_start(
     caller: &Caller,
 ) -> Result<ToolOutput, ToolError> {
     let id = engine
-        .start_dataset(spec, caller.owner())
+        .start_dataset(spec, caller)
         .await
         .map_err(jobs_failed)?;
     Ok(output(Vec::new(), json!({"id": id})))
@@ -1893,7 +1882,10 @@ async fn dataset_cancel(
     caller: &Caller,
 ) -> Result<ToolOutput, ToolError> {
     dataset_job(engine, &args.id, caller).await?;
-    let cancelled = engine.cancel_job(&args.id).await.map_err(jobs_failed)?;
+    let cancelled = engine
+        .cancel_job(&args.id, caller)
+        .await
+        .map_err(jobs_failed)?;
     Ok(output(Vec::new(), json!({"cancelled": cancelled})))
 }
 
@@ -1934,7 +1926,7 @@ async fn dataset_get(
     }
     dataset_job(engine, &args.id, caller).await?;
     let view = engine
-        .dataset(&args.id)
+        .dataset(&args.id, caller)
         .await
         .map_err(jobs_failed)?
         .ok_or_else(|| jobs_failed(JobsError::NotFound))?;
@@ -2047,6 +2039,7 @@ fn failed(error: EngineError) -> ToolError {
     eprintln!("furrowly: tool error: {error}");
     match error {
         EngineError::InvalidFilter(_) => ToolError::InvalidArgs(error.public_message()),
+        EngineError::LimitReached(_) => ToolError::RateLimited(error.public_message()),
         _ => ToolError::Failed(error.public_message()),
     }
 }
@@ -2414,7 +2407,7 @@ mod tests {
         let id = json!({"id": mine});
         assert_eq!(
             call_tool_as(&engine, "monitor_check", id.clone(), &b).await,
-            Err(ToolError::Failed("monitor not found".into()))
+            Err(ToolError::Failed("invalid input: monitor not found".into()))
         );
         let removed = call_tool_as(&engine, "monitor_remove", id.clone(), &b)
             .await

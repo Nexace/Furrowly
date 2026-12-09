@@ -11,6 +11,7 @@ use furrowly_core::fetch::FetchLimits;
 use furrowly_core::jobs::runner::JobRunner;
 use furrowly_core::jobs::{JobRow, JobStatus, JobsError};
 use furrowly_core::structured::Layer;
+use furrowly_core::team::{Caller, Scope};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::sync::Notify;
@@ -125,7 +126,7 @@ impl Running {
 
 async fn wait_for(engine: &Engine, id: &str, ok: impl Fn(&JobRow) -> bool) -> JobRow {
     for _ in 0..1200 {
-        if let Some(row) = engine.job(id).await.unwrap()
+        if let Some(row) = engine.job(id, &Caller::local()).await.unwrap()
             && ok(&row)
         {
             return row;
@@ -170,11 +171,15 @@ fn spec(extra: Value) -> DatasetSpec {
 }
 
 async fn run(engine: &Arc<Engine>, spec: DatasetSpec) -> (JobRow, DatasetView) {
-    let id = engine.start_dataset(spec, None).await.unwrap();
+    let id = engine.start_dataset(spec, &Caller::local()).await.unwrap();
     let running = Running::start(engine);
     let row = wait_for(engine, &id, finished).await;
     running.shutdown().await;
-    let view = engine.dataset(&id).await.unwrap().unwrap();
+    let view = engine
+        .dataset(&id, &Caller::local())
+        .await
+        .unwrap()
+        .unwrap();
     (row, view)
 }
 
@@ -358,12 +363,15 @@ async fn cancel_during_seeding_frees_the_runner() {
         base_url: searx.uri(),
     }];
     let engine = engine_with(&dir, c).await;
-    let id = engine.start_dataset(spec(json!({})), None).await.unwrap();
+    let id = engine
+        .start_dataset(spec(json!({})), &Caller::local())
+        .await
+        .unwrap();
     let running = Running::start(&engine);
     let activity = running.runner.activity();
     wait_for(&engine, &id, |r| r.status == JobStatus::Running).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(engine.cancel_job(&id).await.unwrap());
+    assert!(engine.cancel_job(&id, &Caller::local()).await.unwrap());
     let started = std::time::Instant::now();
     while activity.busy() {
         assert!(
@@ -372,7 +380,7 @@ async fn cancel_during_seeding_frees_the_runner() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let row = engine.job(&id).await.unwrap().unwrap();
+    let row = engine.job(&id, &Caller::local()).await.unwrap().unwrap();
     assert_eq!(row.status, JobStatus::Cancelled);
     assert_eq!(total(&row), 0);
     running.shutdown().await;
@@ -465,13 +473,13 @@ async fn dataset_resumes_after_restart_without_duplicates() {
     let a = engine_with(&dir, config(&dir, 100)).await;
     let list = format!("{}/list", site.uri());
     let id = a
-        .start_dataset(spec(json!({"seed_urls": [list]})), None)
+        .start_dataset(spec(json!({"seed_urls": [list]})), &Caller::local())
         .await
         .unwrap();
     let first = Running::start(&a);
     wait_for(&a, &id, |r| r.counts.done >= 4 && r.counts.running >= 1).await;
     first.shutdown().await;
-    let mid = a.job(&id).await.unwrap().unwrap();
+    let mid = a.job(&id, &Caller::local()).await.unwrap().unwrap();
     assert!(mid.counts.done < 11, "the first runner stopped early");
     drop(a);
 
@@ -482,7 +490,7 @@ async fn dataset_resumes_after_restart_without_duplicates() {
     assert_eq!(row.status, JobStatus::Completed);
     assert_eq!(total(&row), 11, "no item was queued twice");
     assert_eq!(row.counts.done, 11);
-    let view = b.dataset(&id).await.unwrap().unwrap();
+    let view = b.dataset(&id, &Caller::local()).await.unwrap().unwrap();
     let names: Vec<&Value> = view
         .dataset
         .rows
@@ -508,19 +516,38 @@ async fn start_dataset_refuses_bad_specs_and_the_active_cap() {
     let dir = TempDir::new().unwrap();
     let engine = engine_with(&dir, config(&dir, 0)).await;
     let err = engine
-        .start_dataset(spec(json!({"max_fetches": 50_000})), None)
+        .start_dataset(spec(json!({"max_fetches": 50_000})), &Caller::local())
         .await
         .unwrap_err();
     assert_eq!(err.to_string(), "max_fetches must be at most 2000");
-    for _ in 0..20 {
+    let key = Caller {
+        key_id: Some("team-key".to_owned()),
+        scope: Scope::Index,
+        remote: true,
+    };
+    for _ in 0..5 {
+        engine.start_dataset(spec(json!({})), &key).await.unwrap();
+    }
+    // A key's own cap is 5, whatever the data dir's.
+    let err = engine.start_dataset(spec(json!({})), &key).await;
+    assert!(matches!(err, Err(JobsError::TooManyForKey)), "{err:?}");
+    for _ in 0..15 {
         engine
-            .start_dataset(spec(json!({})), Some("team-key"))
+            .start_dataset(spec(json!({})), &Caller::local())
             .await
             .unwrap();
     }
-    let err = engine.start_dataset(spec(json!({})), None).await;
+    let err = engine
+        .start_dataset(spec(json!({})), &Caller::local())
+        .await;
     assert!(matches!(err, Err(JobsError::TooManyActive)), "{err:?}");
-    let jobs = engine.jobs(50).await.unwrap();
-    assert!(jobs.iter().all(|j| j.owner.as_deref() == Some("team-key")));
+    let jobs = engine.jobs(50, &Caller::local()).await.unwrap();
+    let owned = |j: &&JobRow| j.owner.as_deref() == Some("team-key");
+    assert_eq!(jobs.iter().filter(owned).count(), 5);
+    assert_eq!(
+        engine.jobs(50, &key).await.unwrap().len(),
+        5,
+        "a key lists its own"
+    );
     assert_eq!(jobs[0].request["max_fetches"], json!(200));
 }

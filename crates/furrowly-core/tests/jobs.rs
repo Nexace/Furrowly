@@ -17,6 +17,7 @@ use furrowly_core::map::SitemapMode;
 use furrowly_core::schedule::ManualClock;
 use furrowly_core::scrape::{RenderMode, ScrapeOptions};
 use furrowly_core::structured::extract::{ExtractRequest, ExtractTargets};
+use furrowly_core::team::{Caller, Scope};
 use furrowly_core::urlnorm::Url;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -159,7 +160,7 @@ fn finished(row: &JobRow) -> bool {
 
 async fn wait_for(engine: &Engine, id: &str, ok: impl Fn(&JobRow) -> bool) -> JobRow {
     for _ in 0..600 {
-        if let Some(row) = engine.job(id).await.unwrap()
+        if let Some(row) = engine.job(id, &Caller::local()).await.unwrap()
             && ok(&row)
         {
             return row;
@@ -179,7 +180,10 @@ async fn hits(site: &MockServer, p: &str) -> usize {
 }
 
 async fn done_urls(engine: &Engine, id: &str) -> Vec<String> {
-    let page = engine.job_results(id, 0, 1000, 1 << 30).await.unwrap();
+    let page = engine
+        .job_results(id, 0, 1000, 1 << 30, &Caller::local())
+        .await
+        .unwrap();
     let mut urls: Vec<String> = page.items.iter().map(|i| i.url.path().to_owned()).collect();
     urls.sort();
     urls
@@ -203,13 +207,19 @@ async fn batch_scrape_completes_with_results() {
     }
     let (engine, _dir) = engine(0).await;
     let urls = ["/a", "/b", "/c"].map(|p| url(&site, p)).to_vec();
-    let id = engine.start_batch(batch(urls), None).await.unwrap();
+    let id = engine
+        .start_batch(batch(urls), None, &Caller::local())
+        .await
+        .unwrap();
     let running = Running::start(&engine);
     running.notify.notify_one();
     let row = wait_for(&engine, &id, finished).await;
     assert_eq!(row.status, JobStatus::Completed);
     assert_eq!(row.counts.done, 3);
-    let page = engine.job_results(&id, 0, 10, 1 << 20).await.unwrap();
+    let page = engine
+        .job_results(&id, 0, 10, 1 << 20, &Caller::local())
+        .await
+        .unwrap();
     assert_eq!(page.items.len(), 3);
     let doc = page.items[0].result.as_ref().unwrap();
     assert!(doc["markdown"].as_str().unwrap().contains("borrow checker"));
@@ -248,7 +258,10 @@ async fn crawl_follows_include_exclude_and_depth() {
     spec.include = vec!["^/docs/".into()];
     spec.exclude = vec!["^/docs/old".into()];
     spec.max_depth = 2;
-    let id = engine.start_crawl(spec, None).await.unwrap();
+    let id = engine
+        .start_crawl(spec, None, &Caller::local())
+        .await
+        .unwrap();
     let running = Running::start(&engine);
     running.notify.notify_one();
     let row = wait_for(&engine, &id, finished).await;
@@ -277,7 +290,10 @@ async fn crawl_respects_limit_and_robots() {
 
     let mut limited = crawl(url(&site, "/"));
     limited.limit = 3;
-    let id = engine.start_crawl(limited, None).await.unwrap();
+    let id = engine
+        .start_crawl(limited, None, &Caller::local())
+        .await
+        .unwrap();
     running.notify.notify_one();
     let row = wait_for(&engine, &id, finished).await;
     assert_eq!(row.max_items, 3);
@@ -285,11 +301,14 @@ async fn crawl_respects_limit_and_robots() {
     assert_eq!(total, 3, "the limit bounds every item");
 
     let full = crawl(url(&site, "/"));
-    let id = engine.start_crawl(full, None).await.unwrap();
+    let id = engine
+        .start_crawl(full, None, &Caller::local())
+        .await
+        .unwrap();
     running.notify.notify_one();
     let row = wait_for(&engine, &id, finished).await;
     assert_eq!(row.status, JobStatus::Completed);
-    let errors = engine.job_errors(&id).await.unwrap();
+    let errors = engine.job_errors(&id, &Caller::local()).await.unwrap();
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0].status, ItemStatus::Skipped);
     assert_eq!(errors[0].error.as_deref(), Some("robots.txt"));
@@ -334,10 +353,16 @@ async fn crawl_uses_sitemap_urls() {
     let running = Running::start(&engine);
     let mut with_seed = crawl(url(&site, "/"));
     with_seed.sitemap = SitemapMode::Include;
-    let a = engine.start_crawl(with_seed, None).await.unwrap();
+    let a = engine
+        .start_crawl(with_seed, None, &Caller::local())
+        .await
+        .unwrap();
     let mut only = crawl(url(&site, "/"));
     only.sitemap = SitemapMode::Only;
-    let b = engine.start_crawl(only, None).await.unwrap();
+    let b = engine
+        .start_crawl(only, None, &Caller::local())
+        .await
+        .unwrap();
     running.notify.notify_one();
     wait_for(&engine, &a, finished).await;
     wait_for(&engine, &b, finished).await;
@@ -367,12 +392,15 @@ async fn job_resumes_after_restart_without_duplicates() {
     let (site, urls) = slow_site(10).await;
     let dir = TempDir::new().unwrap();
     let a = engine_with(&dir, config(&dir, 200)).await;
-    let id = a.start_batch(batch(urls), None).await.unwrap();
+    let id = a
+        .start_batch(batch(urls), None, &Caller::local())
+        .await
+        .unwrap();
     let first = Running::start(&a);
     first.notify.notify_one();
     wait_for(&a, &id, |r| r.counts.done >= 3 && r.counts.running >= 1).await;
     first.shutdown().await;
-    let mid = a.job(&id).await.unwrap().unwrap();
+    let mid = a.job(&id, &Caller::local()).await.unwrap().unwrap();
     assert!(mid.counts.done < 10, "the first runner stopped early");
     assert!(mid.counts.running >= 1, "an item was leased at shutdown");
     drop(a);
@@ -398,6 +426,7 @@ fn target(hook: &MockServer) -> WebhookTarget {
         headers: Default::default(),
         metadata: json!({"run": 1}),
         events: Vec::new(),
+        remote: false,
     }
 }
 
@@ -471,7 +500,10 @@ async fn webhook_events_not_resent_after_restart() {
     let id = rt
         .spawn(async move {
             let a = engine_with(&dir_a, config_a).await;
-            let id = a.start_batch(batch(urls), Some(tgt)).await.unwrap();
+            let id = a
+                .start_batch(batch(urls), Some(tgt), &Caller::local())
+                .await
+                .unwrap();
             let first = Running::start(&a);
             first.notify.notify_one();
             for _ in 0..500 {
@@ -559,7 +591,10 @@ async fn closing_webhook_event_replayed_after_a_crash() {
     let id = rt
         .spawn(async move {
             let a = engine_with(&dir_a, config_a).await;
-            let id = a.start_batch(batch(vec![a_url]), Some(tgt)).await.unwrap();
+            let id = a
+                .start_batch(batch(vec![a_url]), Some(tgt), &Caller::local())
+                .await
+                .unwrap();
             let first = Running::start(&a);
             first.notify.notify_one();
             wait_for(&a, &id, finished).await;
@@ -593,21 +628,27 @@ async fn closing_webhook_event_replayed_after_a_crash() {
 async fn cancel_stops_new_items() {
     let (site, urls) = slow_site(8).await;
     let (engine, _dir) = engine(300).await;
-    let id = engine.start_batch(batch(urls), None).await.unwrap();
+    let id = engine
+        .start_batch(batch(urls), None, &Caller::local())
+        .await
+        .unwrap();
     let running = Running::start(&engine);
     running.notify.notify_one();
     wait_for(&engine, &id, |r| r.counts.done >= 1).await;
-    assert!(engine.cancel_job(&id).await.unwrap());
+    assert!(engine.cancel_job(&id, &Caller::local()).await.unwrap());
     let at_cancel = site.received_requests().await.unwrap().len();
     tokio::time::sleep(Duration::from_millis(1200)).await;
-    let row = engine.job(&id).await.unwrap().unwrap();
+    let row = engine.job(&id, &Caller::local()).await.unwrap().unwrap();
     assert_eq!(row.status, JobStatus::Cancelled, "never marked done");
     assert!(row.counts.done < 8);
     assert_eq!(row.counts.running, 0);
     assert_eq!(row.counts.pending, 0);
     let after = site.received_requests().await.unwrap().len();
     assert!(after <= at_cancel + 1, "no new items after cancel");
-    assert!(!engine.cancel_job(&id).await.unwrap(), "already finished");
+    assert!(
+        !engine.cancel_job(&id, &Caller::local()).await.unwrap(),
+        "already finished"
+    );
     running.shutdown().await;
 }
 
@@ -635,17 +676,17 @@ async fn too_many_active_jobs_rejected() {
     let (engine, _dir) = engine(0).await;
     for _ in 0..20 {
         engine
-            .start_batch(batch(vec![url(&site, "/a")]), None)
+            .start_batch(batch(vec![url(&site, "/a")]), None, &Caller::local())
             .await
             .unwrap();
     }
     let err = engine
-        .start_batch(batch(vec![url(&site, "/a")]), None)
+        .start_batch(batch(vec![url(&site, "/a")]), None, &Caller::local())
         .await
         .unwrap_err();
     assert!(matches!(err, JobsError::TooManyActive));
     let err = engine
-        .start_crawl(crawl(url(&site, "/a")), None)
+        .start_crawl(crawl(url(&site, "/a")), None, &Caller::local())
         .await
         .unwrap_err();
     assert!(matches!(err, JobsError::TooManyActive));
@@ -659,7 +700,7 @@ async fn over_budget_refuses_jobs() {
     c.storage_budget_bytes = 1;
     let engine = engine_with(&dir, c).await;
     let err = engine
-        .start_batch(batch(vec![url(&site, "/a")]), None)
+        .start_batch(batch(vec![url(&site, "/a")]), None, &Caller::local())
         .await
         .unwrap_err();
     assert!(matches!(err, JobsError::OverBudget));
@@ -693,7 +734,7 @@ async fn stored_job_results_at_the_cap_refuse_new_jobs() {
     let (engine, dir) = small_budget_engine().await;
     fake_finished_job(&dir, "big", 50_000_000);
     let err = engine
-        .start_batch(batch(vec![url(&site, "/a")]), None)
+        .start_batch(batch(vec![url(&site, "/a")]), None, &Caller::local())
         .await
         .unwrap_err();
     assert!(matches!(err, JobsError::OverBudget));
@@ -705,7 +746,7 @@ async fn running_job_stops_adding_results_at_the_total_cap() {
     serve(&site, "/a", page("A", &[])).await;
     let (engine, dir) = small_budget_engine().await;
     let id = engine
-        .start_batch(batch(vec![url(&site, "/a")]), None)
+        .start_batch(batch(vec![url(&site, "/a")]), None, &Caller::local())
         .await
         .unwrap();
     // Just under the cap: no page fits beside what other jobs already hold.
@@ -728,7 +769,7 @@ async fn expire_jobs_drops_finished_jobs_past_retention() {
         .execute("UPDATE jobs SET expires_at = 1 WHERE id = 'old'", [])
         .unwrap();
     assert_eq!(engine.expire_jobs().await.unwrap(), 1);
-    assert!(engine.job("old").await.unwrap().is_none());
+    assert!(engine.job("old", &Caller::local()).await.unwrap().is_none());
 }
 
 #[tokio::test]
@@ -743,7 +784,10 @@ async fn browser_busy_items_are_retried_before_they_fail() {
     let engine = engine_with(&dir, c).await;
     let mut spec = batch(vec![url(&site, "/a")]);
     spec.scrape.render = RenderMode::Always;
-    let id = engine.start_batch(spec, None).await.unwrap();
+    let id = engine
+        .start_batch(spec, None, &Caller::local())
+        .await
+        .unwrap();
     let tries = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&tries);
     let options = RunnerOptions::with_item_hook(Arc::new(move |_| {
@@ -757,7 +801,7 @@ async fn browser_busy_items_are_retried_before_they_fail() {
     assert_eq!(row.counts.failed, 1);
     // Twenty tries, not one: a busy browser is not a permanent failure.
     assert_eq!(tries.load(Ordering::SeqCst), 20);
-    let errors = engine.job_errors(&id).await.unwrap();
+    let errors = engine.job_errors(&id, &Caller::local()).await.unwrap();
     assert_eq!(errors[0].error.as_deref(), Some("browser busy"));
     running.shutdown().await;
 }
@@ -784,10 +828,13 @@ async fn browser_busy_extract_items_are_retried_before_they_fail() {
         use_llm: true,
     };
     let id = engine
-        .start_extract(ExtractJobSpec {
-            request,
-            show_sources: false,
-        })
+        .start_extract(
+            ExtractJobSpec {
+                request,
+                show_sources: false,
+            },
+            &Caller::local(),
+        )
         .await
         .unwrap();
     let tries = Arc::new(AtomicUsize::new(0));
@@ -801,7 +848,7 @@ async fn browser_busy_extract_items_are_retried_before_they_fail() {
     let row = wait_for(&engine, &id, finished).await;
     assert_eq!(row.status, JobStatus::Failed);
     assert_eq!(tries.load(Ordering::SeqCst), 20);
-    let errors = engine.job_errors(&id).await.unwrap();
+    let errors = engine.job_errors(&id, &Caller::local()).await.unwrap();
     assert_eq!(errors[0].error.as_deref(), Some("browser busy"));
     running.shutdown().await;
 }
@@ -828,7 +875,10 @@ async fn per_host_delay_between_items() {
         .await;
     let (engine, _dir) = engine(2000).await;
     let urls = vec![url(&site, "/x"), url(&site, "/y")];
-    let id = engine.start_batch(batch(urls), None).await.unwrap();
+    let id = engine
+        .start_batch(batch(urls), None, &Caller::local())
+        .await
+        .unwrap();
     let running = Running::start(&engine);
     running.notify.notify_one();
     let row = wait_for(&engine, &id, finished).await;
@@ -863,7 +913,7 @@ async fn expired_jobs_deleted() {
             .unwrap(),
     );
     let id = engine
-        .start_batch(batch(vec![url(&site, "/a")]), None)
+        .start_batch(batch(vec![url(&site, "/a")]), None, &Caller::local())
         .await
         .unwrap();
     let running = Running::start(&engine);
@@ -873,7 +923,7 @@ async fn expired_jobs_deleted() {
     clock.advance(25 * 3600);
     running.notify.notify_one();
     for _ in 0..100 {
-        if engine.job(&id).await.unwrap().is_none() {
+        if engine.job(&id, &Caller::local()).await.unwrap().is_none() {
             running.shutdown().await;
             return;
         }
@@ -923,10 +973,13 @@ async fn extract_job_merges_pages() {
         use_llm: true,
     };
     let id = engine
-        .start_extract(ExtractJobSpec {
-            request,
-            show_sources: false,
-        })
+        .start_extract(
+            ExtractJobSpec {
+                request,
+                show_sources: false,
+            },
+            &Caller::local(),
+        )
         .await
         .unwrap();
     let running = Running::start(&engine);
@@ -934,7 +987,11 @@ async fn extract_job_merges_pages() {
     let row = wait_for(&engine, &id, finished).await;
     assert_eq!(row.status, JobStatus::Completed);
     assert_eq!(row.counts.done, 2);
-    let merged = engine.extract_job_result(&id).await.unwrap().unwrap();
+    let merged = engine
+        .extract_job_result(&id, &Caller::local())
+        .await
+        .unwrap()
+        .unwrap();
     assert!(merged.valid, "{:?}", merged.errors);
     assert_eq!(merged.data["name"], "Acme Widget", "first page wins");
     assert_eq!(merged.data["description"], "A fine widget");
@@ -949,7 +1006,12 @@ async fn invalid_specs_rejected_at_creation() {
     let seed = url(&site, "/");
     let bad = |spec: CrawlSpec| {
         let engine = Arc::clone(&engine);
-        async move { engine.start_crawl(spec, None).await.unwrap_err() }
+        async move {
+            engine
+                .start_crawl(spec, None, &Caller::local())
+                .await
+                .unwrap_err()
+        }
     };
 
     let mut s = crawl(seed.clone());
@@ -977,17 +1039,23 @@ async fn invalid_specs_rejected_at_creation() {
     assert!(matches!(bad(s).await, JobsError::Invalid(_)));
 
     let many: Vec<Url> = (0..1001).map(|i| url(&site, &format!("/p{i}"))).collect();
-    let err = engine.start_batch(batch(many), None).await.unwrap_err();
+    let err = engine
+        .start_batch(batch(many), None, &Caller::local())
+        .await
+        .unwrap_err();
     assert!(matches!(err, JobsError::Invalid(_)));
     let mut profiled = batch(vec![seed.clone()]);
     profiled.scrape = ScrapeOptions {
         profile: Some("work".into()),
         ..ScrapeOptions::default()
     };
-    let err = engine.start_batch(profiled, None).await.unwrap_err();
+    let err = engine
+        .start_batch(profiled, None, &Caller::local())
+        .await
+        .unwrap_err();
     assert!(matches!(err, JobsError::Invalid(_)));
     assert_eq!(
-        engine.jobs(10).await.unwrap().len(),
+        engine.jobs(10, &Caller::local()).await.unwrap().len(),
         0,
         "nothing was stored"
     );
@@ -1008,16 +1076,19 @@ async fn panic_in_item_doesnt_kill_runner() {
     }));
     let running = Running::start_with(&engine, options);
     let urls = ["/ok1", "/boom", "/ok2"].map(|p| url(&site, p)).to_vec();
-    let id = engine.start_batch(batch(urls), None).await.unwrap();
+    let id = engine
+        .start_batch(batch(urls), None, &Caller::local())
+        .await
+        .unwrap();
     running.notify.notify_one();
     let row = wait_for(&engine, &id, finished).await;
     assert_eq!(row.status, JobStatus::Completed);
     assert_eq!((row.counts.done, row.counts.failed), (2, 1));
-    let errors = engine.job_errors(&id).await.unwrap();
+    let errors = engine.job_errors(&id, &Caller::local()).await.unwrap();
     assert_eq!(errors[0].error.as_deref(), Some("internal error"));
 
     let id = engine
-        .start_batch(batch(vec![url(&site, "/after")]), None)
+        .start_batch(batch(vec![url(&site, "/after")]), None, &Caller::local())
         .await
         .unwrap();
     running.notify.notify_one();
@@ -1033,15 +1104,15 @@ async fn corrupt_row_isolated() {
     serve(&site, "/a", page("A", &[])).await;
     let (engine, dir) = engine(0).await;
     let wrong_shape = engine
-        .start_batch(batch(vec![url(&site, "/a")]), None)
+        .start_batch(batch(vec![url(&site, "/a")]), None, &Caller::local())
         .await
         .unwrap();
     let bad_json = engine
-        .start_batch(batch(vec![url(&site, "/a")]), None)
+        .start_batch(batch(vec![url(&site, "/a")]), None, &Caller::local())
         .await
         .unwrap();
     let good = engine
-        .start_batch(batch(vec![url(&site, "/a")]), None)
+        .start_batch(batch(vec![url(&site, "/a")]), None, &Caller::local())
         .await
         .unwrap();
     let db = dir.path().join("furrowly.db");
@@ -1093,7 +1164,10 @@ async fn crawl_delay_longer_than_item_timeout_still_fetches_every_item() {
         RunnerOptions::default().item_timeout(Duration::from_millis(400)),
     );
     let urls = ["/a", "/b", "/c"].map(|p| url(&site, p)).to_vec();
-    let id = engine.start_batch(batch(urls), None).await.unwrap();
+    let id = engine
+        .start_batch(batch(urls), None, &Caller::local())
+        .await
+        .unwrap();
     running.notify.notify_one();
     let row = wait_for(&engine, &id, finished).await;
     assert_eq!(
@@ -1125,7 +1199,7 @@ async fn same_host_starts_stay_spaced_under_slot_contention() {
     let running = Running::start(&engine);
     // The only slot is busy with the other host when the same-host jobs arrive.
     let slow = engine
-        .start_batch(batch(vec![url(&other, "/slow")]), None)
+        .start_batch(batch(vec![url(&other, "/slow")]), None, &Caller::local())
         .await
         .unwrap();
     running.notify.notify_one();
@@ -1138,7 +1212,12 @@ async fn same_host_starts_stay_spaced_under_slot_contention() {
     let mut ids = Vec::new();
     for _ in 0..2 {
         let urls = ["/1", "/2", "/3"].map(|p| url(&site, p)).to_vec();
-        ids.push(engine.start_batch(batch(urls), None).await.unwrap());
+        ids.push(
+            engine
+                .start_batch(batch(urls), None, &Caller::local())
+                .await
+                .unwrap(),
+        );
     }
     running.notify.notify_one();
     for id in ids.iter().chain([&slow]) {
@@ -1165,7 +1244,10 @@ async fn crawl_links_survive_a_crash_between_the_steps() {
     serve(&site, "/b", page("B", &[])).await;
     let dir = TempDir::new().unwrap();
     let a = engine_with(&dir, config(&dir, 0)).await;
-    let id = a.start_crawl(crawl(url(&site, "/")), None).await.unwrap();
+    let id = a
+        .start_crawl(crawl(url(&site, "/")), None, &Caller::local())
+        .await
+        .unwrap();
     let stop = CancellationToken::new();
     let (token, fired) = (stop.clone(), Arc::new(AtomicBool::new(false)));
     let hook: StepHook = Arc::new(move |u: &Url| {
@@ -1201,14 +1283,17 @@ async fn panic_of_a_whole_job_task_fails_that_job_cleanly() {
     });
     let running = Running::start_with(&engine, RunnerOptions::default().step_hook(hook));
     let urls = ["/p1", "/p2", "/p3"].map(|p| url(&site, p)).to_vec();
-    let id = engine.start_batch(batch(urls), None).await.unwrap();
+    let id = engine
+        .start_batch(batch(urls), None, &Caller::local())
+        .await
+        .unwrap();
     running.notify.notify_one();
     let row = wait_for(&engine, &id, finished).await;
     assert_eq!(row.status, JobStatus::Failed);
     assert_eq!(row.error.as_deref(), Some("internal error"));
     assert_eq!((row.counts.running, row.counts.pending), (0, 0));
     let next = engine
-        .start_batch(batch(vec![url(&site, "/fine")]), None)
+        .start_batch(batch(vec![url(&site, "/fine")]), None, &Caller::local())
         .await
         .unwrap();
     running.notify.notify_one();
@@ -1234,14 +1319,17 @@ async fn cancel_during_seeding_frees_the_runner() {
     let running = Running::start(&engine);
     let mut spec = crawl(url(&site, "/"));
     spec.sitemap = SitemapMode::Include;
-    let seeding = engine.start_crawl(spec, None).await.unwrap();
+    let seeding = engine
+        .start_crawl(spec, None, &Caller::local())
+        .await
+        .unwrap();
     running.notify.notify_one();
     wait_for(&engine, &seeding, |r| r.status == JobStatus::Running).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(engine.cancel_job(&seeding).await.unwrap());
+    assert!(engine.cancel_job(&seeding, &Caller::local()).await.unwrap());
     let started = Instant::now();
     let next = engine
-        .start_batch(batch(vec![url(&site, "/b")]), None)
+        .start_batch(batch(vec![url(&site, "/b")]), None, &Caller::local())
         .await
         .unwrap();
     running.notify.notify_one();
@@ -1278,7 +1366,10 @@ async fn sitemap_urls_respect_a_zero_depth_limit() {
     let mut spec = crawl(url(&site, "/"));
     spec.sitemap = SitemapMode::Include;
     spec.max_depth = 0;
-    let id = engine.start_crawl(spec, None).await.unwrap();
+    let id = engine
+        .start_crawl(spec, None, &Caller::local())
+        .await
+        .unwrap();
     running.notify.notify_one();
     wait_for(&engine, &id, finished).await;
     assert_eq!(done_urls(&engine, &id).await, ["/"]);
@@ -1300,10 +1391,13 @@ async fn creation_errors_keep_their_public_text() {
         use_llm: true,
     };
     let err = engine
-        .start_extract(ExtractJobSpec {
-            request,
-            show_sources: false,
-        })
+        .start_extract(
+            ExtractJobSpec {
+                request,
+                show_sources: false,
+            },
+            &Caller::local(),
+        )
         .await
         .unwrap_err();
     assert!(
@@ -1329,7 +1423,7 @@ async fn runner_activity_is_busy_while_a_job_runs() {
     let activity = running.runner.activity();
     assert!(!activity.busy(), "nothing queued");
     let id = engine
-        .start_batch(batch(vec![url(&site, "/slow")]), None)
+        .start_batch(batch(vec![url(&site, "/slow")]), None, &Caller::local())
         .await
         .unwrap();
     running.notify.notify_one();
@@ -1351,4 +1445,45 @@ async fn runner_activity_is_busy_while_a_job_runs() {
     }
     assert!(!activity.busy(), "idle again once the job is done");
     running.shutdown().await;
+}
+
+#[tokio::test]
+async fn job_readers_and_cancel_follow_the_owner() {
+    let (_site, urls) = slow_site(2).await;
+    let (engine, _dir) = engine(0).await;
+    let key = |id: &str, scope| Caller {
+        key_id: Some(id.to_owned()),
+        scope,
+        remote: true,
+    };
+    let (a, b) = (key("key-a", Scope::Index), key("key-b", Scope::Index));
+    let id = engine.start_batch(batch(urls), None, &a).await.unwrap();
+    // The runner is not started: the job stays queued.
+    let admin = key("key-b", Scope::Admin);
+    for seen in [&a, &admin, &Caller::local()] {
+        assert!(engine.job(&id, seen).await.unwrap().is_some());
+        assert!(engine.job_errors(&id, seen).await.is_ok());
+    }
+    // Another key gets what an unknown id gets, from every reader and from cancel.
+    assert!(engine.job(&id, &b).await.unwrap().is_none());
+    assert!(engine.job("nope", &b).await.unwrap().is_none());
+    assert!(matches!(
+        engine.job_results(&id, 0, 10, 1 << 20, &b).await,
+        Err(JobsError::NotFound)
+    ));
+    assert!(matches!(
+        engine.job_errors(&id, &b).await,
+        Err(JobsError::NotFound)
+    ));
+    assert!(!engine.cancel_job(&id, &b).await.unwrap());
+    assert!(engine.jobs(10, &b).await.unwrap().is_empty());
+    assert_eq!(engine.jobs(10, &a).await.unwrap().len(), 1);
+    assert_eq!(engine.jobs(10, &Caller::local()).await.unwrap().len(), 1);
+    let row = engine.job(&id, &a).await.unwrap().unwrap();
+    assert_eq!(
+        row.status,
+        JobStatus::Queued,
+        "the refused cancel changed nothing"
+    );
+    assert!(engine.cancel_job(&id, &a).await.unwrap());
 }
