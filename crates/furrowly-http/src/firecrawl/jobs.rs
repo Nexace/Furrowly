@@ -30,7 +30,7 @@ use super::dto::{
 };
 use super::v2::{Fail, bad, check_url, decode, join, json_object, to_scrape_options, untrusted};
 use crate::ApiState;
-use crate::team::{Who, with_target};
+use crate::team::{Base, Who, with_target};
 use furrowly_core::scrape::ScrapeOptions;
 
 /// One status page: at most this many items and bytes (Global Constraints).
@@ -101,6 +101,10 @@ fn jobs_fail(e: JobsError) -> Fail {
             StatusCode::TOO_MANY_REQUESTS,
             "job limit for this key reached".into(),
         ),
+        JobsError::TooManyRemote => Fail(
+            StatusCode::TOO_MANY_REQUESTS,
+            "job limit for remote callers reached".into(),
+        ),
         JobsError::OverBudget => Fail(
             StatusCode::INSUFFICIENT_STORAGE,
             "the index or the stored job results are over their storage budget; jobs are refused"
@@ -152,8 +156,8 @@ fn iso(secs: i64) -> Option<String> {
     DateTime::from_timestamp(secs, 0).map(|d| d.to_rfc3339_opts(SecondsFormat::Secs, true))
 }
 
-fn link(st: &ApiState, path: &str, id: &str) -> String {
-    format!("http://127.0.0.1:{}/v2/{path}/{id}", st.port)
+fn link(base: &str, path: &str, id: &str) -> String {
+    format!("{base}/v2/{path}/{id}")
 }
 
 /// The job `id` of `kind` that `caller` may see. Every status, cancel and errors route (v1
@@ -249,11 +253,13 @@ fn webhook(dto: Option<&WebhookDto>) -> Result<Option<WebhookTarget>, Fail> {
         headers: dto.headers.clone().unwrap_or_default(),
         metadata: dto.metadata.clone().unwrap_or(Value::Null),
         events,
+        remote: false,
     }))
 }
 
 fn started(
     st: &ApiState,
+    base: &str,
     id: String,
     path: Option<&str>,
     invalid: Option<Vec<String>>,
@@ -261,7 +267,7 @@ fn started(
     st.jobs_notify.notify_one();
     serde_json::to_value(JobStartedDto {
         success: true,
-        url: path.map(|p| link(st, p, &id)),
+        url: path.map(|p| link(base, p, &id)),
         id,
         invalid_urls: invalid,
     })
@@ -271,11 +277,12 @@ fn started(
 async fn start_crawl(
     State(st): State<ApiState>,
     Who(caller): Who,
+    Base(base): Base,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, Fail> {
     let req: CrawlRequestDto = decode(json_object(body)?)?;
     let url = req.url.clone();
-    let resp = match crawl_json(&st, req, &caller).await {
+    let resp = match crawl_json(&st, req, &caller, &base).await {
         Ok(started) => Json(started).into_response(),
         Err(fail) => fail.into_response(),
     };
@@ -287,6 +294,7 @@ pub(crate) async fn crawl_json(
     st: &ApiState,
     req: CrawlRequestDto,
     caller: &Caller,
+    base: &str,
 ) -> Result<Value, Fail> {
     reject(&crawl_ignored_and_rejected(&req).1)?;
     let mut spec = CrawlSpec::new(parse_url(&req.url)?);
@@ -323,12 +331,13 @@ pub(crate) async fn crawl_json(
         .start_crawl(spec, hook, caller)
         .await
         .map_err(jobs_fail)?;
-    started(st, id, Some("crawl"), None)
+    started(st, base, id, Some("crawl"), None)
 }
 
 async fn start_batch(
     State(st): State<ApiState>,
     Who(caller): Who,
+    Base(base): Base,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, Fail> {
     let req: BatchScrapeRequestDto = decode(json_object(body)?)?;
@@ -346,12 +355,20 @@ async fn start_batch(
         .start_batch(spec, hook, &caller)
         .await
         .map_err(jobs_fail)?;
-    Ok(Json(started(&st, id, Some("batch/scrape"), Some(invalid))?).into_response())
+    Ok(Json(started(
+        &st,
+        &base,
+        id,
+        Some("batch/scrape"),
+        Some(invalid),
+    )?)
+    .into_response())
 }
 
 async fn start_extract(
     State(st): State<ApiState>,
     Who(caller): Who,
+    Base(base): Base,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, Fail> {
     let req: ExtractRequestDto = decode(json_object(body)?)?;
@@ -378,7 +395,7 @@ async fn start_extract(
         .start_extract(spec, &caller)
         .await
         .map_err(jobs_fail)?;
-    Ok(Json(started(&st, id, None, Some(invalid))?).into_response())
+    Ok(Json(started(&st, &base, id, None, Some(invalid))?).into_response())
 }
 
 // ---- crawl and batch status ----
@@ -399,6 +416,7 @@ pub(crate) async fn status_json(
     which: Which,
     query: Option<&str>,
     caller: &Caller,
+    base: &str,
 ) -> Result<Value, Fail> {
     let row = load(st, id, which.kind(), caller).await?;
     let skip = skip_param(query)?;
@@ -431,7 +449,7 @@ pub(crate) async fn status_json(
         o.insert("data".into(), Value::Array(data));
         let next = page
             .next_skip
-            .map(|n| format!("{}?skip={n}", link(st, which.path(), &row.id)));
+            .map(|n| format!("{}?skip={n}", link(base, which.path(), &row.id)));
         o.insert("next".into(), next.map_or(Value::Null, Value::String));
     }
     Ok(v)
@@ -440,20 +458,22 @@ pub(crate) async fn status_json(
 async fn crawl_status(
     State(st): State<ApiState>,
     Who(caller): Who,
+    Base(base): Base,
     Path(id): Path<String>,
     RawQuery(q): RawQuery,
 ) -> Result<Response, Fail> {
-    let v = status_json(&st, &id, Which::Crawl, q.as_deref(), &caller).await?;
+    let v = status_json(&st, &id, Which::Crawl, q.as_deref(), &caller, &base).await?;
     Ok(untrusted(Json(v)))
 }
 
 async fn batch_status(
     State(st): State<ApiState>,
     Who(caller): Who,
+    Base(base): Base,
     Path(id): Path<String>,
     RawQuery(q): RawQuery,
 ) -> Result<Response, Fail> {
-    let v = status_json(&st, &id, Which::Batch, q.as_deref(), &caller).await?;
+    let v = status_json(&st, &id, Which::Batch, q.as_deref(), &caller, &base).await?;
     Ok(untrusted(Json(v)))
 }
 

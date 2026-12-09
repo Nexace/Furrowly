@@ -125,6 +125,9 @@ pub enum EngineError {
     /// A request argument the caller must fix (an empty research query).
     #[error("invalid input: {0}")]
     InvalidInput(String),
+    /// A per-key quota is used up (the message is safe to show a remote caller).
+    #[error("{0}")]
+    LimitReached(String),
 }
 
 impl EngineError {
@@ -160,6 +163,7 @@ impl EngineError {
             | EngineError::Shape(_)
             | EngineError::Extract(_)
             | EngineError::InvalidInput(_)
+            | EngineError::LimitReached(_)
             | EngineError::HistoryDisabled => self.to_string(),
             // Launch and protocol messages can carry local paths and OS text.
             EngineError::Browser(B::Launch(_) | B::Cdp(_)) => {

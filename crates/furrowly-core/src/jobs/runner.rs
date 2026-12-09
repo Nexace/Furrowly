@@ -804,7 +804,9 @@ fn is_final(status: JobStatus) -> bool {
 
 /// The sink for webhook events, when the job has a valid target.
 fn webhook_queue(ctx: &Ctx, row: &JobRow) -> Option<WebhookQueue> {
-    let target: WebhookTarget = serde_json::from_value(row.webhook.clone()?).ok()?;
+    let mut target: WebhookTarget = serde_json::from_value(row.webhook.clone()?).ok()?;
+    // A key's job never reaches the operator's local allow-list, whatever is stored.
+    target.remote = row.owner.is_some();
     Some(Arc::clone(&ctx.sender).spawn_queue(
         target,
         row.kind.as_str().to_owned(),

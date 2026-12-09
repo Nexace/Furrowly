@@ -22,7 +22,7 @@ use crate::structured::extract::{
 };
 use crate::structured::jschema::ExtractSchema;
 use crate::structured::mapping::{Fill, apply_selectors};
-use crate::team::{Caller, KEY_MAX_ACTIVE_JOBS};
+use crate::team::{Caller, KEY_MAX_ACTIVE_JOBS, REMOTE_MAX_ACTIVE_JOBS};
 use crate::urlnorm::{Url, canonicalize};
 use crate::urlpolicy::{has_credentials, is_crawlable};
 
@@ -51,6 +51,8 @@ pub enum JobsError {
     TooManyActive,
     #[error("job limit for this key reached")]
     TooManyForKey,
+    #[error("job limit for remote callers reached")]
+    TooManyRemote,
     #[error("the index or the stored job results are over their storage budget; jobs are refused")]
     OverBudget,
     #[error("{0}")]
@@ -309,8 +311,7 @@ fn owner_of(caller: &Caller) -> Option<String> {
 
 /// The job `id` when `caller` may see it (the only ownership check on jobs).
 fn visible_job(s: &Store, id: &str, caller: &Caller) -> Result<Option<JobRow>, StoreError> {
-    Ok(s.job(id)?
-        .filter(|row| caller.may_see(row.owner.as_deref())))
+    s.job_for(id, caller.only_owner())
 }
 
 impl Engine {
@@ -318,10 +319,17 @@ impl Engine {
         i64::from(self.config.api.job_retention_hours) * 3600
     }
 
-    fn check_webhook(&self, hook: Option<WebhookTarget>) -> Result<Option<Value>, JobsError> {
-        let Some(hook) = hook else {
+    /// A key's webhook may not use the operator's local allow-list: it is validated as if the
+    /// list were empty, so a private address fails like any other (and again at delivery).
+    fn check_webhook(
+        &self,
+        hook: Option<WebhookTarget>,
+        caller: &Caller,
+    ) -> Result<Option<Value>, JobsError> {
+        let Some(mut hook) = hook else {
             return Ok(None);
         };
+        hook.remote = caller.owner().is_some();
         hook.validate(&self.config.api.webhook_allow_local)
             .map_err(|e| JobsError::Invalid(e.to_string()))?;
         serde_json::to_value(&hook)
@@ -361,6 +369,9 @@ impl Engine {
             {
                 return Ok(Err(JobsError::TooManyForKey));
             }
+            if job.owner.is_some() && store.active_remote_job_count()? >= REMOTE_MAX_ACTIVE_JOBS {
+                return Ok(Err(JobsError::TooManyRemote));
+            }
             if store.active_job_count(None)? >= MAX_ACTIVE_JOBS {
                 return Ok(Err(JobsError::TooManyActive));
             }
@@ -385,7 +396,7 @@ impl Engine {
         caller: &Caller,
     ) -> Result<String, JobsError> {
         Scope::compile(&spec)?;
-        let webhook = self.check_webhook(webhook)?;
+        let webhook = self.check_webhook(webhook, caller)?;
         let job = NewJob {
             kind: JobKind::Crawl,
             request: Self::request_value(&spec)?,
@@ -403,7 +414,7 @@ impl Engine {
         caller: &Caller,
     ) -> Result<String, JobsError> {
         spec.validate()?;
-        let webhook = self.check_webhook(webhook)?;
+        let webhook = self.check_webhook(webhook, caller)?;
         let items: Vec<(Url, u8)> = spec.urls.iter().map(|u| (u.clone(), 0)).collect();
         let job = NewJob {
             kind: JobKind::BatchScrape,

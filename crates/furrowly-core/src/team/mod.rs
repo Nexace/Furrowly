@@ -20,6 +20,9 @@ pub use keys::{ApiKeyInfo, NewKey};
 
 /// Queued or running jobs one key may hold at once.
 pub const KEY_MAX_ACTIVE_JOBS: u32 = 5;
+/// Queued or running jobs all keys may hold together, so remote callers cannot take every
+/// slot of the data dir's `MAX_ACTIVE_JOBS` (20) from the local user.
+pub const REMOTE_MAX_ACTIVE_JOBS: u32 = 15;
 /// Monitors one key may hold at once.
 pub const KEY_MAX_MONITORS: u32 = 50;
 
@@ -64,14 +67,9 @@ impl Caller {
 
     /// The key whose jobs, datasets and monitors are all this caller may touch; `None` when it
     /// may touch every owner's. The one place that decides ownership: every job, dataset and
-    /// monitor entry point goes through this, `may_see` or `monitor_owner`.
+    /// monitor entry point goes through this or `monitor_owner`.
     pub fn only_owner(&self) -> Option<&str> {
         self.owner().filter(|_| !self.sees_all())
-    }
-
-    /// Whether a row of `owner` (`None` = local) is this caller's to see or change.
-    pub fn may_see(&self, owner: Option<&str>) -> bool {
-        self.only_owner().is_none_or(|key| owner == Some(key))
     }
 
     /// The monitor scope of this caller.
@@ -187,13 +185,10 @@ mod tests {
     #[test]
     fn who_sees_which_owner() {
         let (a, admin) = (key("a", Scope::Index), key("b", Scope::Admin));
-        for owner in [None, Some("a"), Some("b")] {
-            assert!(Caller::local().may_see(owner) && admin.may_see(owner));
-        }
-        assert!(a.may_see(Some("a")));
-        assert!(
-            !a.may_see(Some("b")) && !a.may_see(None),
-            "not another key's, not local's"
+        assert_eq!(a.only_owner(), Some("a"));
+        assert_eq!(
+            (admin.only_owner(), Caller::local().only_owner()),
+            (None, None)
         );
         assert_eq!(a.monitor_owner(), Owner::Key("a"));
         assert_eq!(admin.monitor_owner(), Owner::All);

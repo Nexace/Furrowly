@@ -323,8 +323,20 @@ impl Store {
 
     /// Returns one job, or `None` when it is unknown.
     pub fn job(&self, id: &str) -> Result<Option<JobRow>, StoreError> {
-        let sql = format!("SELECT {JOB_FIELDS} FROM jobs j WHERE j.id = ?1");
-        query_raw(self.conn(), &sql, [id])?
+        self.job_for(id, None)
+    }
+
+    /// Returns one job, or `None` when it is unknown or not `only_owner`'s (`None` = anyone's).
+    /// The owner is part of the lookup, so another key's id costs what an unknown id does.
+    pub fn job_for(
+        &self,
+        id: &str,
+        only_owner: Option<&str>,
+    ) -> Result<Option<JobRow>, StoreError> {
+        let sql = format!(
+            "SELECT {JOB_FIELDS} FROM jobs j WHERE j.id = ?1 AND (?2 IS NULL OR j.owner = ?2)"
+        );
+        query_raw(self.conn(), &sql, params![id, only_owner])?
             .pop()
             .map(RawJob::decode)
             .transpose()
@@ -542,6 +554,16 @@ impl Store {
             "SELECT COUNT(*) FROM jobs WHERE status IN ('queued', 'running')
                AND (?1 IS NULL OR owner = ?1)",
             [owner],
+            |row| row.get(0),
+        )?;
+        Ok(u32::try_from(count).unwrap_or(u32::MAX))
+    }
+
+    /// Number of queued and running jobs that belong to a key (any key).
+    pub fn active_remote_job_count(&self) -> Result<u32, StoreError> {
+        let count: i64 = self.conn().query_row(
+            "SELECT COUNT(*) FROM jobs WHERE status IN ('queued', 'running') AND owner IS NOT NULL",
+            [],
             |row| row.get(0),
         )?;
         Ok(u32::try_from(count).unwrap_or(u32::MAX))

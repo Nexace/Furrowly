@@ -426,6 +426,7 @@ fn target(hook: &MockServer) -> WebhookTarget {
         headers: Default::default(),
         metadata: json!({"run": 1}),
         events: Vec::new(),
+        remote: false,
     }
 }
 

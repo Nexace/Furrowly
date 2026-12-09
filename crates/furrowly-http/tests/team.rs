@@ -110,6 +110,8 @@ async fn state_with(
         ..Config::default()
     };
     config.llm.base_url = Some(Url::parse(&format!("{}/v1", llm.uri())).unwrap());
+    // The operator's local webhook origin (the ownership tests check a key cannot use it).
+    config.api.webhook_allow_local = vec![site.uri()];
     tweak(&mut config);
     let engine = Engine::open_with_options(
         config,
@@ -1352,6 +1354,24 @@ mod ownership {
             .await
         }
 
+        /// A request from the local user on the loopback listener.
+        async fn local(
+            &self,
+            method: &str,
+            p: &str,
+            body: Option<Value>,
+        ) -> axum::response::Response {
+            let req = Request::builder()
+                .method(method)
+                .uri(p)
+                .header("host", format!("127.0.0.1:{LOCAL_PORT}"))
+                .header("authorization", format!("Bearer {TOK}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.map(|b| b.to_string()).unwrap_or_default()))
+                .unwrap();
+            router(self.st.clone()).oneshot(req).await.unwrap()
+        }
+
         /// A fresh key asking for `template` with `id` (another key's job) gets the answer an
         /// unknown id gets, byte for byte, apart from date and request id.
         async fn hidden(&self, method: Method, template: &str, id: &str) {
@@ -1508,10 +1528,10 @@ mod ownership {
                 json!({"url": "https://example.com/over"}),
             )
             .await;
-        assert_eq!(r.status(), 502);
+        assert_eq!(r.status(), 429);
         let body = r.text().await.unwrap();
         assert!(
-            body.contains("monitor limit for this key reached"),
+            body.contains("monitor limit for this key reached") && !body.contains("invalid input"),
             "{body}"
         );
         // Per key: another key and the local user still add monitors.
@@ -1618,5 +1638,91 @@ mod ownership {
         // The refused remove and check changed nothing; the owner and an admin see it.
         assert_eq!(list(a).await, 1);
         assert_eq!(list(admin).await, 1);
+    }
+    #[tokio::test]
+    async fn remote_webhooks_cannot_use_the_local_allow_list() {
+        let t = team().await;
+        let key = t.key(Scope::Index).await;
+        let hook = format!("{}/hook", t.site.uri());
+        let crawl = |hook: &str| json!({"url": t.page("/a"), "limit": 1, "webhook": {"url": hook}});
+        // An ordinary private address and the allow-listed origin are refused alike: the
+        // answer gives no hint that an allow-list exists.
+        let private = seen(
+            t.post(&key, "/v2/crawl", crawl("http://10.0.0.1/hook"))
+                .await,
+        )
+        .await;
+        let listed = seen(t.post(&key, "/v2/crawl", crawl(&hook)).await).await;
+        assert_eq!(private.status, 400);
+        assert!(String::from_utf8_lossy(&private.body).contains("private or reserved address"));
+        assert_eq!(private, listed);
+        // The local user may use it.
+        let r = t.local("POST", "/v2/crawl", Some(crawl(&hook))).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        // The same for a monitor, and again for the local user.
+        let monitor =
+            |hook: &str| json!({"url": "https://example.com/p", "webhook": {"url": hook}});
+        let other = t.key(Scope::Index).await;
+        let private = seen(
+            t.tool(&other, "monitor_add", monitor("http://10.0.0.1/hook"))
+                .await,
+        )
+        .await;
+        let listed = seen(t.tool(&other, "monitor_add", monitor(&hook)).await).await;
+        assert!(String::from_utf8_lossy(&private.body).contains("private or reserved address"));
+        assert_eq!(private, listed);
+        call_tool(&t.st.engine, "monitor_add", monitor(&hook))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn remote_jobs_hold_fifteen_of_the_twenty_slots() {
+        let t = team().await;
+        // Three keys at their own cap of five fill the remote share.
+        for _ in 0..3 {
+            let key = t.key(Scope::Index).await;
+            for _ in 0..5 {
+                t.crawl(&key).await;
+            }
+        }
+        let late = t.key(Scope::Index).await;
+        let r = t
+            .post(&late, "/v2/crawl", json!({"url": t.page("/a"), "limit": 1}))
+            .await;
+        assert_eq!(r.status(), 429);
+        let v: Value = r.js().await;
+        assert_eq!(v["error"], "job limit for remote callers reached", "{v}");
+        // The local user still starts jobs: five slots are theirs.
+        for _ in 0..5 {
+            let body = json!({"url": t.page("/a"), "limit": 1});
+            let r = t.local("POST", "/v2/crawl", Some(body)).await;
+            assert_eq!(r.status(), StatusCode::OK);
+        }
+    }
+
+    #[tokio::test]
+    async fn job_links_name_the_listener_the_client_used() {
+        let t = team().await;
+        let key = t.key(Scope::Index).await;
+        let body = json!({"url": t.page("/a"), "limit": 1});
+        let v = t.post(&key, "/v2/crawl", body.clone()).await.js().await;
+        let id = v["id"].as_str().unwrap();
+        // The team listener's TLS origin, not the loopback API's port.
+        assert_eq!(v["url"], format!("{}/v2/crawl/{id}", t.base));
+        let v = t.post(&key, "/v1/crawl", body.clone()).await.js().await;
+        let id = v["id"].as_str().unwrap();
+        assert_eq!(v["url"], format!("{}/v1/crawl/{id}", t.base));
+        let batch = json!({"urls": [t.page("/a")]});
+        let v = t.post(&key, "/v2/batch/scrape", batch).await.js().await;
+        let id = v["id"].as_str().unwrap();
+        assert_eq!(v["url"], format!("{}/v2/batch/scrape/{id}", t.base));
+        // The loopback listener is unchanged.
+        let r = t.local("POST", "/v2/crawl", Some(body)).await;
+        let bytes = to_bytes(r.into_body(), usize::MAX).await.unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        let id = v["id"].as_str().unwrap();
+        let local = format!("http://127.0.0.1:{LOCAL_PORT}/v2/crawl/{id}");
+        assert_eq!(v["url"], local);
     }
 }

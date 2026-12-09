@@ -115,5 +115,8 @@ async fn run(st: &ApiState, name: &str, args: Value, caller: &Caller) -> Respons
         Err(ToolError::Forbidden(message)) => {
             error_response(Family::Native, StatusCode::FORBIDDEN, &message)
         }
+        Err(ToolError::RateLimited(message)) => {
+            error_response(Family::Native, StatusCode::TOO_MANY_REQUESTS, &message)
+        }
     }
 }

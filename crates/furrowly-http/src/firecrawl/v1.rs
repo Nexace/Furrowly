@@ -14,7 +14,7 @@ use super::dto::{CrawlRequestDto, FormatSpec, ScrapeRequestDto, ScrapeResponseDt
 use super::jobs::{self, Which};
 use super::v2::{self, Fail, decode, json_object, untrusted};
 use crate::ApiState;
-use crate::team::{Who, with_target};
+use crate::team::{Base, Who, with_target};
 
 pub fn routes() -> Router<ApiState> {
     Router::new()
@@ -109,6 +109,7 @@ async fn map(
 async fn start_crawl(
     State(st): State<ApiState>,
     Who(caller): Who,
+    Base(base): Base,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, Fail> {
     let mut v = json_object(body)?;
@@ -121,7 +122,7 @@ async fn start_crawl(
     }
     let req: CrawlRequestDto = decode(v)?;
     let url = req.url.clone();
-    let resp = match jobs::crawl_json(&st, req, &caller).await {
+    let resp = match jobs::crawl_json(&st, req, &caller, &base).await {
         Ok(mut started) => {
             v1_links(&mut started);
             untrusted(Json(started))
@@ -134,10 +135,11 @@ async fn start_crawl(
 async fn crawl_status(
     State(st): State<ApiState>,
     Who(caller): Who,
+    Base(base): Base,
     Path(id): Path<String>,
     RawQuery(q): RawQuery,
 ) -> Result<Response, Fail> {
-    let mut v = jobs::status_json(&st, &id, Which::Crawl, q.as_deref(), &caller).await?;
+    let mut v = jobs::status_json(&st, &id, Which::Crawl, q.as_deref(), &caller, &base).await?;
     if let Value::Object(o) = &mut v {
         // v1 has no job timing fields.
         for key in ["createdAt", "completedAt", "duration"] {

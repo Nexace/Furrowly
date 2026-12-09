@@ -144,6 +144,7 @@ impl MonitorShared {
 fn monitor_err(e: MonitorError) -> EngineError {
     match e {
         MonitorError::Store(e) => EngineError::Store(e),
+        MonitorError::KeyLimit => EngineError::LimitReached(MonitorError::KeyLimit.to_string()),
         other => EngineError::InvalidInput(other.to_string()),
     }
 }
@@ -186,7 +187,10 @@ impl Engine {
         spec: MonitorSpec,
         owner: Option<&str>,
     ) -> Result<Monitor, EngineError> {
-        if let Some(target) = &spec.webhook {
+        let mut spec = spec;
+        if let Some(target) = &mut spec.webhook {
+            // A key's webhook never uses the operator's local allow-list.
+            target.remote = owner.is_some();
             target
                 .validate(&self.config.api.webhook_allow_local)
                 .map_err(|e| EngineError::InvalidInput(format!("webhook: {e}")))?;
@@ -622,6 +626,8 @@ impl Engine {
         if let Some(target) = &spec.webhook
             && let Some(sender) = self.monitor.sender(self)
         {
+            let mut target = target.clone();
+            target.remote = monitor.owner.is_some();
             let payload = json!({
                 "id": event_id,
                 "monitor_id": monitor.id,
@@ -635,7 +641,7 @@ impl Engine {
                 "query": monitor.query.as_deref().map(sanitize),
             });
             let send = sender.send(
-                target,
+                &target,
                 "monitor",
                 &monitor.id,
                 WebhookEvent::Change,

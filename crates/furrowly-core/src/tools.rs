@@ -69,15 +69,18 @@ pub enum ToolError {
     Failed(String),
     /// The caller's key scope does not allow this tool (HTTP 403).
     Forbidden(String),
+    /// A per-key or remote quota is used up (HTTP 429).
+    RateLimited(String),
 }
 
 impl std::fmt::Display for ToolError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::UnknownTool(name) => write!(f, "unknown tool: {name}"),
-            Self::InvalidArgs(message) | Self::Failed(message) | Self::Forbidden(message) => {
-                f.write_str(message)
-            }
+            Self::InvalidArgs(message)
+            | Self::Failed(message)
+            | Self::Forbidden(message)
+            | Self::RateLimited(message) => f.write_str(message),
         }
     }
 }
@@ -1845,6 +1848,9 @@ fn jobs_failed(error: JobsError) -> ToolError {
     match error {
         JobsError::Invalid(message) => ToolError::InvalidArgs(message),
         JobsError::NotFound => ToolError::Failed("dataset not found".to_owned()),
+        limit @ (JobsError::TooManyForKey | JobsError::TooManyRemote) => {
+            ToolError::RateLimited(limit.to_string())
+        }
         other => ToolError::Failed(other.to_string()),
     }
 }
@@ -2033,6 +2039,7 @@ fn failed(error: EngineError) -> ToolError {
     eprintln!("furrowly: tool error: {error}");
     match error {
         EngineError::InvalidFilter(_) => ToolError::InvalidArgs(error.public_message()),
+        EngineError::LimitReached(_) => ToolError::RateLimited(error.public_message()),
         _ => ToolError::Failed(error.public_message()),
     }
 }
