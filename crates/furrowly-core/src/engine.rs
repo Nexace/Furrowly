@@ -788,11 +788,39 @@ impl Engine {
     /// tick with the error. Any other error ends it too. Documents
     /// already stored stay, so the next tick resumes.
     pub async fn embed_backlog_tick(&self, max_docs: usize) -> Result<usize, EngineError> {
+        self.embed_backlog_docs(max_docs, true).await
+    }
+
+    /// [`Engine::embed_backlog_tick`] for a build the user asked for: the power policy does not
+    /// pause it (errors still end it). Use it only while holding the vectors lock.
+    pub async fn embed_backlog_manual(&self, max_docs: usize) -> Result<usize, EngineError> {
+        self.embed_backlog_docs(max_docs, false).await
+    }
+
+    /// Deletes the configured model's vectors (other models' stay); returns the document count.
+    /// The caller holds the vectors lock, so no tick is storing vectors meanwhile.
+    pub async fn clear_vectors(&self) -> Result<u64, EngineError> {
+        let model = self.config.semantic.model.clone();
+        let n = self.with_store(move |s| s.clear_vectors(&model)).await?;
+        *self
+            .backlog_count
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        Ok(n)
+    }
+
+    async fn embed_backlog_docs(
+        &self,
+        max_docs: usize,
+        respect_power: bool,
+    ) -> Result<usize, EngineError> {
         let embedder = self.embedder()?;
         if let RerankerState::Disabled { reason } = embedder.state() {
             return Err(SemanticError::Off(reason).into());
         }
-        if should_pause(&self.power.sample(), self.config.resources.pause_on_battery).is_some() {
+        if respect_power
+            && should_pause(&self.power.sample(), self.config.resources.pause_on_battery).is_some()
+        {
             return Ok(0);
         }
         let model = self.config.semantic.model.clone();

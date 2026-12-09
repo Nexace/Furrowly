@@ -459,6 +459,15 @@ impl Store {
             .unwrap_or((0, 0));
         Ok((docs.unsigned_abs(), bytes.unsigned_abs()))
     }
+
+    /// Deletes the vectors stored for `model` (other models' stay); returns how many documents
+    /// had them. Those documents go back into the embedding backlog.
+    pub fn clear_vectors(&self, model: &str) -> Result<u64, StoreError> {
+        let n = self
+            .conn()
+            .execute("DELETE FROM doc_vectors WHERE model = ?1", [model])?;
+        Ok(n as u64)
+    }
 }
 
 #[cfg(test)]

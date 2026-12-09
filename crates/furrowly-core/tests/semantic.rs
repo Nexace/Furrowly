@@ -284,6 +284,30 @@ async fn paused_tick_does_nothing() {
 }
 
 #[tokio::test]
+async fn manual_build_ignores_the_battery_pause_and_clear_keeps_other_models() {
+    let on_battery = PowerState {
+        on_battery: true,
+        ..PowerState::default()
+    };
+    let e = env(None, true, on_battery).await;
+    assert_eq!(e.engine.embed_backlog_tick(16).await.unwrap(), 0);
+    assert_eq!(e.engine.embed_backlog_manual(16).await.unwrap(), 3);
+    // One document's vectors now belong to another model (one row per document): a clear of
+    // the configured model leaves it.
+    {
+        let mut store = open_store(e.dir.path());
+        let id = store.embed_backlog("other", 1).unwrap()[0].0;
+        store
+            .put_doc_vectors(id, "other", "h", &furrowly_core::semantic::codec::pack(&[]))
+            .unwrap();
+    }
+    assert_eq!(e.engine.clear_vectors().await.unwrap(), 2);
+    assert_eq!(backlog(&e), 3);
+    assert_eq!(open_store(e.dir.path()).vector_stats("other").unwrap().0, 1);
+    assert_eq!(e.engine.clear_vectors().await.unwrap(), 0);
+}
+
+#[tokio::test]
 async fn worker_returning_wrong_dims_is_a_protocol_error() {
     let e = env(Some("bad_dims"), true, PowerState::default()).await;
     let err = e.engine.embed_backlog_tick(16).await.unwrap_err();
