@@ -889,7 +889,7 @@ async fn web_search(
         sources,
     };
     let response = engine
-        .search_filtered(&args.query, mode, limit, &filters)
+        .search_with_discovery(&args.query, mode, limit, &filters, index)
         .await
         .map_err(failed)?;
     // Nothing is sent to the LLM unless the caller asked.

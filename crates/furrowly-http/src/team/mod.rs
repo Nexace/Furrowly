@@ -3,9 +3,7 @@
 //! refusal. It mounts the Firecrawl, Tavily and native tool routes; never the HTML pages, the
 //! visit/index form routes, the admin routes or the browser tools.
 //!
-//! Guard order: Host (421) → Origin (403) → OPTIONS (405) → failure window (429) → key
-//! (401) → per-key limits (429) → scope (403, here for compat routes, in `call_tool_as` for
-//! tools).
+//! Guard order: see `team_guard`.
 
 pub mod admin;
 mod auth;
@@ -15,9 +13,8 @@ mod tls;
 pub use ratelimit::KeyLimiter;
 pub use tls::load_tls;
 
-use std::convert::Infallible;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -37,6 +34,7 @@ use furrowly_core::team::{AuditEntry, Caller, Scope, tool_decision, tool_scope};
 use furrowly_core::urlnorm::Url;
 use serde_json::Value;
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 use crate::{ApiState, Busy, Family, HttpError, error_response, family, firecrawl, guard};
@@ -50,14 +48,19 @@ const DAY: Duration = Duration::from_secs(24 * 3600);
 const UNMATCHED: &str = "(unmatched)";
 pub const LOCAL_TOKEN_REFUSED: &str = "use a team key (furrowly team key add)";
 const BAD_KEY: &str = "missing or invalid API key";
-/// Longest the guard waits for a Tavily body (read for its `api_key`).
-const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longest the guard waits for a Tavily body read for its `api_key`, before any key is known.
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(2);
+/// How often refusals the audit budget skipped are summarized in one row.
+const SUMMARY_EVERY: Duration = Duration::from_secs(60);
 
 /// State shared by one team listener's requests.
 pub struct TeamCtx {
     hosts: Vec<String>,
     failures: auth::FailureWindow,
     limiter: KeyLimiter,
+    audit_gate: auth::AuditGate,
+    /// Requests running at once, taken only once a key is verified.
+    in_flight: Arc<Semaphore>,
 }
 
 impl TeamCtx {
@@ -68,22 +71,32 @@ impl TeamCtx {
             hosts: auth::allowed_hosts(public_hosts, local),
             failures: auth::FailureWindow::default(),
             limiter: KeyLimiter::default(),
+            audit_gate: auth::AuditGate::default(),
+            in_flight: Arc::new(Semaphore::new(crate::MAX_IN_FLIGHT)),
         }
     }
 }
 
-/// The request's caller: the team guard's `Caller`, or the local user on loopback.
+/// The request's caller: the team guard's `Caller`, or the local user on loopback. Only the
+/// team listener puts a peer address on requests, so a request with one but no `Caller`
+/// (a guard path that forgot it) is refused, never served as the local user.
 pub struct Who(pub Caller);
 
 impl<S: Send + Sync> FromRequestParts<S> for Who {
-    type Rejection = Infallible;
+    type Rejection = Response;
 
-    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Infallible> {
-        Ok(Who(parts
-            .extensions
-            .get::<Caller>()
-            .cloned()
-            .unwrap_or_else(Caller::local)))
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Response> {
+        match parts.extensions.get::<Caller>() {
+            Some(caller) => Ok(Who(caller.clone())),
+            None if parts.extensions.get::<ConnectInfo<SocketAddr>>().is_some() => {
+                Err(error_response(
+                    family(parts.uri.path()),
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "no caller",
+                ))
+            }
+            None => Ok(Who(Caller::local())),
+        }
     }
 }
 
@@ -118,7 +131,8 @@ pub fn team_router(state: ApiState, team: Arc<TeamCtx>) -> Router {
         },
         team_guard,
     );
-    crate::assemble(state, routes, |r| {
+    // The in-flight cap is the guard's, after authentication; `outer` only bounds the total.
+    crate::assemble(state, routes, tls::MAX_CONNECTIONS, |r| {
         r.method_not_allowed_fallback(crate::not_found)
             .layer(guarded)
     })
@@ -192,16 +206,64 @@ impl Guard {
         }
     }
 
+    /// An audit row for a request without a verified key, within the global budget.
+    async fn audit_unauthenticated(&self, entry: AuditEntry, status: StatusCode) {
+        if self.team.audit_gate.admit(Instant::now()) {
+            self.audit(entry, status).await;
+        }
+    }
+
     /// A refusal before a key was accepted: counted in the peer's failure window and audited
     /// while the window allows (a blocked peer's refusals are not written).
     async fn refused(&self, entry: AuditEntry, resp: Response) -> Response {
         if self.team.failures.fail(entry.peer, Instant::now()) {
-            self.audit(entry, resp.status()).await;
+            self.audit_unauthenticated(entry, resp.status()).await;
         }
         resp
     }
+
+    /// A request whose key failed: 429 while the peer is blocked (one audit row per block),
+    /// else 401, counted in the peer's failure window.
+    async fn auth_failed(&self, entry: AuditEntry, fam: Family, msg: &str) -> Response {
+        if let Some((left, first)) = self.team.failures.blocked(entry.peer, Instant::now()) {
+            let secs = left.as_secs() + u64::from(left.subsec_nanos() > 0);
+            let resp = too_many(fam, secs, "too many failed sign-ins; try again later");
+            if first {
+                self.audit_unauthenticated(entry, resp.status()).await;
+            }
+            return resp;
+        }
+        self.refused(entry, error_response(fam, StatusCode::UNAUTHORIZED, msg))
+            .await
+    }
 }
 
+/// Reads `req`'s body within the outer body limit (as the loopback guard does) and puts it
+/// back for the handler. The error is the status and text to answer with.
+async fn read_body(req: &mut Request) -> Result<Bytes, (StatusCode, String)> {
+    let (parts, body) = std::mem::take(req).into_parts();
+    match Bytes::from_request(Request::from_parts(parts.clone(), body), &()).await {
+        Ok(bytes) => {
+            *req = Request::from_parts(parts, Body::from(bytes.clone()));
+            Ok(bytes)
+        }
+        Err(rej) => Err((rej.status(), rej.body_text())),
+    }
+}
+
+/// The team guard. Host (421) → Origin (403) → OPTIONS (405) → key (401, or 429 while the
+/// peer is blocked) → per-key limits (429) → in-flight cap (503) → scope (403, here for the
+/// compat routes, in `call_tool_as` for tools).
+///
+/// The failure window only ever throttles requests that fail authentication: a key that
+/// verifies is served even from a blocked address (its own buckets still apply). Behind a
+/// reverse proxy on the same host every request arrives from the proxy's address, so one
+/// client's bad keys must not lock the whole team out. Keys are therefore still checked
+/// while a peer is blocked; only the failures are answered 429.
+///
+/// The in-flight cap is taken after authentication, and a body is read before a key is
+/// known only for a Tavily request without an `Authorization` header (its `api_key`), for
+/// at most [`BODY_READ_TIMEOUT`]: requests without a key cannot hold the cap.
 async fn team_guard(State(g): State<Guard>, mut req: Request, next: Next) -> Response {
     let fam = family(req.uri().path());
     let Some(&ConnectInfo(peer)) = req.extensions().get::<ConnectInfo<SocketAddr>>() else {
@@ -237,14 +299,6 @@ async fn team_guard(State(g): State<Guard>, mut req: Request, next: Next) -> Res
     if method == Method::GET && template.as_deref() == Some("/api/v1/ping") {
         return next.run(req).await;
     }
-    if let Some((left, first)) = g.team.failures.blocked(entry.peer, Instant::now()) {
-        let secs = left.as_secs() + u64::from(left.subsec_nanos() > 0);
-        let resp = too_many(fam, secs, "too many failed sign-ins; try again later");
-        if first {
-            g.audit(entry, resp.status()).await;
-        }
-        return resp;
-    }
     let need = route_need(template.as_deref());
     let tool = match need {
         Some(Need::Tool) => req
@@ -257,39 +311,35 @@ async fn team_guard(State(g): State<Guard>, mut req: Request, next: Next) -> Res
     // Only real tool names are recorded: the path segment is the caller's text.
     entry.tool = tool.clone().filter(|name| tool_decision(name).is_some());
 
-    // The key: `Authorization: Bearer`, or the Tavily body's `api_key` (older tavily-python).
-    // Never the query string.
-    let mut presented = guard::bearer(req.headers()).map(<[u8]>::to_vec);
-    let mut advanced = false;
-    if fam == Family::Tavily && method == Method::POST {
-        let (parts, body) = req.into_parts();
-        // Within the outer body limit, like the loopback guard's read, and quick: a body
-        // trickled in before any key is checked must not hold an in-flight slot for long.
-        let read = Bytes::from_request(Request::from_parts(parts.clone(), body), &());
-        let bytes = match tokio::time::timeout(BODY_READ_TIMEOUT, read).await {
-            Ok(Ok(bytes)) => bytes,
-            Ok(Err(rej)) => return error_response(fam, rej.status(), &rej.body_text()),
-            Err(_) => {
-                return error_response(fam, StatusCode::REQUEST_TIMEOUT, "request body too slow");
+    // The key: `Authorization: Bearer`, else (Tavily only, as older tavily-python sends it)
+    // the body's `api_key`. Never the query string.
+    let tavily_post = fam == Family::Tavily && method == Method::POST;
+    let mut body = None;
+    let presented = match guard::bearer(req.headers()).map(<[u8]>::to_vec) {
+        Some(key) => Some(key),
+        None if tavily_post => {
+            match tokio::time::timeout(BODY_READ_TIMEOUT, read_body(&mut req)).await {
+                Ok(Ok(bytes)) => {
+                    let key = serde_json::from_slice::<Value>(&bytes)
+                        .ok()
+                        .and_then(|v| v.get("api_key")?.as_str().map(|k| k.as_bytes().to_vec()));
+                    body = Some(bytes);
+                    key
+                }
+                Ok(Err((status, msg))) => {
+                    return g.refused(entry, error_response(fam, status, &msg)).await;
+                }
+                Err(_) => {
+                    let msg = "request body too slow";
+                    let resp = error_response(fam, StatusCode::REQUEST_TIMEOUT, msg);
+                    return g.refused(entry, resp).await;
+                }
             }
-        };
-        if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
-            if presented.is_none() {
-                presented = v
-                    .get("api_key")
-                    .and_then(Value::as_str)
-                    .map(|k| k.as_bytes().to_vec());
-            }
-            advanced = template.as_deref() == Some("/search")
-                && v.get("include_answer")
-                    .and_then(Value::as_str)
-                    .is_some_and(|d| d.eq_ignore_ascii_case("advanced"));
         }
-        req = Request::from_parts(parts, Body::from(bytes));
-    }
-    let unauthorized = |msg| error_response(fam, StatusCode::UNAUTHORIZED, msg);
+        None => None,
+    };
     let Some(presented) = presented else {
-        return g.refused(entry, unauthorized(BAD_KEY)).await;
+        return g.auth_failed(entry, fam, BAD_KEY).await;
     };
     let local =
         g.st.token
@@ -297,7 +347,7 @@ async fn team_guard(State(g): State<Guard>, mut req: Request, next: Next) -> Res
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
     if guard::token_eq(&presented, local.as_bytes()) {
-        return g.refused(entry, unauthorized(LOCAL_TOKEN_REFUSED)).await;
+        return g.auth_failed(entry, fam, LOCAL_TOKEN_REFUSED).await;
     }
     let verified = match String::from_utf8(presented) {
         Ok(key) => g.st.engine.verify_api_key(key).await,
@@ -305,26 +355,45 @@ async fn team_guard(State(g): State<Guard>, mut req: Request, next: Next) -> Res
     };
     let info = match verified {
         Ok(Some(info)) => info,
-        Ok(None) => return g.refused(entry, unauthorized(BAD_KEY)).await,
+        Ok(None) => return g.auth_failed(entry, fam, BAD_KEY).await,
         Err(_) => {
             return error_response(fam, StatusCode::INTERNAL_SERVER_ERROR, "internal error");
         }
     };
     entry.key_id = Some(info.id.clone());
 
+    // An advanced answer fetches pages and calls the LLM: it costs the index bucket.
+    if tavily_post && template.as_deref() == Some("/search") && body.is_none() {
+        match read_body(&mut req).await {
+            Ok(bytes) => body = Some(bytes),
+            Err((status, msg)) => return error_response(fam, status, &msg),
+        }
+    }
+    let advanced = template.as_deref() == Some("/search")
+        && body
+            .as_deref()
+            .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+            .is_some_and(|v| {
+                v.get("include_answer")
+                    .and_then(Value::as_str)
+                    .is_some_and(|d| d.eq_ignore_ascii_case("advanced"))
+            });
     let needed = match need {
         Some(Need::Scope(s)) => Some(s),
         Some(Need::Tool) => tool.as_deref().and_then(tool_scope),
         None => None,
     };
-    let index_call = needed.is_some_and(|s| s >= Scope::Index);
-    // An advanced answer fetches pages and calls the LLM: it costs the index bucket.
-    let charge_index = index_call || advanced;
-    let slot = match g
-        .team
-        .limiter
-        .admit(&info.id, info.rate_per_min, charge_index, Instant::now())
-    {
+    let index_route = needed.is_some_and(|s| s >= Scope::Index);
+    // Polling a job (status, errors) needs index scope but costs a search token, and only
+    // its failures are audited: a poll loop must not use up the index bucket or the log.
+    let poll = index_route && (method == Method::GET || method == Method::HEAD);
+    let index_write = index_route && !poll;
+    let slot = match g.team.limiter.admit(
+        &info.id,
+        info.rate_per_min,
+        index_write || advanced,
+        Instant::now(),
+    ) {
         Admit::Go(slot) => slot,
         Admit::Limited { retry_after, audit } => {
             let resp = too_many(fam, retry_after, "rate limit exceeded; slow down");
@@ -333,6 +402,10 @@ async fn team_guard(State(g): State<Guard>, mut req: Request, next: Next) -> Res
             }
             return resp;
         }
+    };
+    let Ok(flight) = Arc::clone(&g.team.in_flight).try_acquire_owned() else {
+        let msg = "too many requests in flight";
+        return error_response(fam, StatusCode::SERVICE_UNAVAILABLE, msg);
     };
     let caller = Caller {
         key_id: Some(info.id),
@@ -353,11 +426,12 @@ async fn team_guard(State(g): State<Guard>, mut req: Request, next: Next) -> Res
             crate::admitted(&g.st, next, req).await
         }
     };
-    drop(slot);
-    let refused = matches!(resp.status().as_u16(), 401 | 403 | 404 | 429);
-    if index_call || refused {
+    drop((slot, flight));
+    let status = resp.status();
+    let refused = matches!(status.as_u16(), 401 | 403 | 404 | 429);
+    if index_write || refused || (poll && !status.is_success()) {
         entry.target_host = resp.extensions().get::<TargetHost>().map(|t| t.0.clone());
-        g.audit(entry, resp.status()).await;
+        g.audit(entry, status).await;
     }
     resp
 }
@@ -391,13 +465,47 @@ pub async fn serve_team_on(
         .map_err(|e| HttpError::Io(e.kind().to_string()))?;
     let tls = tls::acceptor(cfg.tls_cert.as_deref(), cfg.tls_key.as_deref(), local.ip())?;
     let team = Arc::new(TeamCtx::new(&cfg.public_hosts, local));
-    let app = team_router(state.clone(), team);
+    let app = team_router(state.clone(), Arc::clone(&team));
     // Held for the listener's life, so `furrowly serve` does not idle-exit while it runs.
     let _resident = state.hook.clone().map(Busy::start);
     let prune = tokio::spawn(prune_daily(Arc::clone(&state.engine), shutdown.clone()));
+    let summary = tokio::spawn(summarize_suppressed(
+        Arc::clone(&state.engine),
+        team,
+        shutdown.clone(),
+    ));
     let result = tls::serve(listener, tls, app, shutdown).await;
     prune.abort();
+    summary.abort();
     result
+}
+
+/// Once a minute, one audit row counting the unauthenticated refusals the audit budget
+/// skipped (status 0 marks a summary row).
+async fn summarize_suppressed(engine: Arc<Engine>, team: Arc<TeamCtx>, stop: CancellationToken) {
+    while stop
+        .run_until_cancelled(tokio::time::sleep(SUMMARY_EVERY))
+        .await
+        .is_some()
+    {
+        let n = team.audit_gate.take_suppressed();
+        if n == 0 {
+            continue;
+        }
+        let row = AuditEntry {
+            at: 0,
+            key_id: None,
+            peer: Ipv4Addr::UNSPECIFIED.into(),
+            method: "-".to_owned(),
+            route: format!("{n} refusals suppressed"),
+            tool: None,
+            target_host: None,
+            status: 0,
+        };
+        if engine.audit(row).await.is_err() {
+            eprintln!("furrowly: could not write a team audit entry");
+        }
+    }
 }
 
 async fn prune_daily(engine: Arc<Engine>, stop: CancellationToken) {
@@ -418,6 +526,47 @@ async fn prune_daily(engine: Arc<Engine>, stop: CancellationToken) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn who(req: axum::http::Request<()>) -> Result<Caller, StatusCode> {
+        let (mut parts, ()) = req.into_parts();
+        Who::from_request_parts(&mut parts, &())
+            .await
+            .map(|Who(c)| c)
+            .map_err(|r| r.status())
+    }
+
+    #[tokio::test]
+    async fn who_never_fails_open() {
+        let plain = axum::http::Request::builder().uri("/x").body(()).unwrap();
+        assert_eq!(
+            who(plain).await,
+            Ok(Caller::local()),
+            "loopback: the local user"
+        );
+        let peer = ConnectInfo(SocketAddr::from(([10, 0, 0, 1], 9)));
+        let remote = axum::http::Request::builder()
+            .uri("/api/v1/tools")
+            .extension(peer)
+            .body(())
+            .unwrap();
+        assert_eq!(
+            who(remote).await,
+            Err(StatusCode::INTERNAL_SERVER_ERROR),
+            "no caller"
+        );
+        let caller = Caller {
+            key_id: Some("abcdefgh".into()),
+            scope: Scope::Search,
+            remote: true,
+        };
+        let keyed = axum::http::Request::builder()
+            .uri("/x")
+            .extension(peer)
+            .extension(caller.clone())
+            .body(())
+            .unwrap();
+        assert_eq!(who(keyed).await, Ok(caller));
+    }
 
     #[test]
     fn route_table() {

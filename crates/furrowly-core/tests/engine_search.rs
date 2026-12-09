@@ -316,6 +316,40 @@ async fn discover_from_search_enqueues_top3_when_enabled() {
     assert_eq!(queued(&env).await.len(), before);
 }
 
+/// A `search`-scope team key may not steer the crawler: its searches enqueue nothing.
+#[tokio::test]
+async fn remote_search_key_does_not_discover() {
+    use furrowly_core::team::{Caller, Scope};
+    use furrowly_core::tools::{call_tool, call_tool_as};
+    let live = live().await;
+    let env = Env::new(&live.uri(), |c| c.crawl.discover_from_search = true).await;
+    let remote = Caller {
+        key_id: Some("abcdefgh".to_owned()),
+        scope: Scope::Search,
+        remote: true,
+    };
+    let args = serde_json::json!({"query": "rust"});
+    call_tool_as(&env.engine, "web_search", args.clone(), &remote)
+        .await
+        .unwrap();
+    let research = serde_json::json!({"query": "rust", "max_seconds": 5});
+    let _ = call_tool_as(&env.engine, "research", research, &remote).await;
+    env.engine
+        .search_with_discovery("rust", Mode::Live, 10, &Default::default(), false)
+        .await
+        .unwrap();
+    assert!(queued(&env).await.is_empty());
+    let index_key = Caller {
+        scope: Scope::Index,
+        ..remote
+    };
+    call_tool_as(&env.engine, "web_search", args.clone(), &index_key)
+        .await
+        .unwrap();
+    assert_eq!(queued(&env).await.len(), 3, "an index key still discovers");
+    call_tool(&env.engine, "web_search", args).await.unwrap();
+}
+
 #[tokio::test]
 async fn discover_off_by_default() {
     let live = live().await;

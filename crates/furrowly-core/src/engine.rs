@@ -674,6 +674,21 @@ impl Engine {
         limit: usize,
         f: &SearchFilters,
     ) -> Result<SearchResponse, EngineError> {
+        self.search_with_discovery(query, mode, limit, f, true)
+            .await
+    }
+
+    /// [`Engine::search_filtered`]; `discover: false` keeps the results out of the crawl
+    /// frontier even with `crawl.discover_from_search` (callers that may not grow the index,
+    /// such as a `search`-scope team key).
+    pub async fn search_with_discovery(
+        &self,
+        query: &str,
+        mode: Mode,
+        limit: usize,
+        f: &SearchFilters,
+        discover: bool,
+    ) -> Result<SearchResponse, EngineError> {
         let f = f.clone().normalized()?;
         let now = self.clock.now();
         let local_filter = LocalFilter::from_filters(&f, now);
@@ -799,7 +814,8 @@ impl Engine {
             }
             None => (Vec::new(), None),
         };
-        if self.config.crawl.discover_from_search
+        if discover
+            && self.config.crawl.discover_from_search
             && !matches!(mode, Mode::Local | Mode::Offline)
             && let Err(err) = self.discover(&web, &prefs, now).await
         {

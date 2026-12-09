@@ -32,7 +32,7 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 const BODY_LIMIT: usize = 1_048_576;
-const MAX_IN_FLIGHT: usize = 16;
+pub(crate) const MAX_IN_FLIGHT: usize = 16;
 /// Longer than the largest research `max_seconds`, so the route never cuts off a call the tool
 /// still allows (research finishes within about `max_seconds` plus a short grace).
 const TIMEOUT: Duration = Duration::from_secs(ResearchBudget::MAX_SECONDS + 30);
@@ -160,18 +160,19 @@ pub fn router(state: ApiState) -> Router {
 /// Routes must be mounted here, never merged onto a finished `router()`: that skips the guard.
 pub fn router_with(state: ApiState, routes: Router<ApiState>) -> Router {
     let guarded = from_fn_with_state(state.clone(), guard);
-    assemble(state, routes, |r| r.layer(guarded))
+    assemble(state, routes, MAX_IN_FLIGHT, |r| r.layer(guarded))
 }
 
 /// What every listener shares around its guard: `ping`, the not-found fallback, the body
-/// limit and `outer` (in-flight cap, timeout, security headers). `guard` adds the listener's
-/// own guard layer to the routed app.
+/// limit and `outer` (at most `in_flight` requests, timeout, security headers). `guard` adds
+/// the listener's own guard layer to the routed app.
 pub(crate) fn assemble(
     state: ApiState,
     routes: Router<ApiState>,
+    in_flight: usize,
     guard: impl FnOnce(Router<ApiState>) -> Router<ApiState>,
 ) -> Router {
-    let in_flight = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
+    let in_flight = Arc::new(Semaphore::new(in_flight));
     guard(
         Router::new()
             .route("/api/v1/ping", get(ping))

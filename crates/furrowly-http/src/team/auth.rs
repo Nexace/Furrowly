@@ -131,7 +131,11 @@ impl FailureWindow {
     /// refusal (the only one audited).
     pub(crate) fn blocked(&self, ip: IpAddr, now: Instant) -> Option<(Duration, bool)> {
         let mut peers = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
-        let peer = peers.get_mut(&peer_key(ip))?;
+        let Some(peer) = peers.get_mut(&peer_key(ip)) else {
+            // A new peer while every tracked peer is blocked waits too: blocks are never
+            // evicted, so a flood of addresses cannot lift one.
+            return full_of_blocked(&mut peers, now).then_some((BLOCK, false));
+        };
         peer.expire(now);
         let until = peer.blocked_until?;
         let first = !peer.block_audited;
@@ -144,8 +148,8 @@ impl FailureWindow {
     pub(crate) fn fail(&self, ip: IpAddr, now: Instant) -> bool {
         let key = peer_key(ip);
         let mut peers = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
-        if !peers.contains_key(&key) && peers.len() >= MAX_PEERS {
-            make_room(&mut peers, now);
+        if !peers.contains_key(&key) && peers.len() >= MAX_PEERS && !make_room(&mut peers, now) {
+            return false;
         }
         let peer = peers.entry(key).or_default();
         peer.expire(now);
@@ -168,21 +172,88 @@ impl FailureWindow {
     }
 }
 
-/// Forgets expired peers, then (if still full) the stalest one, unblocked peers first.
-fn make_room(peers: &mut HashMap<IpAddr, Peer>, now: Instant) {
+fn forget_expired(peers: &mut HashMap<IpAddr, Peer>, now: Instant) {
     peers.retain(|_, p| {
         p.expire(now);
         !p.idle()
     });
+}
+
+/// Forgets expired peers, then (if still full) the unblocked peer whose last failure is the
+/// oldest. False when every tracked peer is blocked: no block is ever evicted.
+fn make_room(peers: &mut HashMap<IpAddr, Peer>, now: Instant) -> bool {
+    forget_expired(peers, now);
     if peers.len() < MAX_PEERS {
-        return;
+        return true;
     }
     let victim = peers
         .iter()
-        .min_by_key(|(_, p)| (p.blocked_until.is_some(), p.last()))
+        .filter(|(_, p)| p.blocked_until.is_none())
+        .min_by_key(|(_, p)| p.last())
         .map(|(k, _)| *k);
-    if let Some(k) = victim {
-        peers.remove(&k);
+    victim.is_some_and(|k| peers.remove(&k).is_some())
+}
+
+fn full_of_blocked(peers: &mut HashMap<IpAddr, Peer>, now: Instant) -> bool {
+    if peers.len() < MAX_PEERS {
+        return false;
+    }
+    forget_expired(peers, now);
+    peers.len() >= MAX_PEERS && peers.values().all(|p| p.blocked_until.is_some())
+}
+
+/// Audit rows for requests without a verified key, all peers together: [`AUDIT_PER_SEC`] a
+/// second in bursts of [`AUDIT_BURST`]. Refusals past it are only counted, for a summary row.
+pub(crate) struct AuditGate {
+    state: Mutex<GateState>,
+}
+
+struct GateState {
+    tokens: f64,
+    at: Instant,
+    suppressed: u64,
+}
+
+const AUDIT_PER_SEC: f64 = 5.0;
+const AUDIT_BURST: f64 = 20.0;
+
+impl Default for AuditGate {
+    fn default() -> AuditGate {
+        AuditGate {
+            state: Mutex::new(GateState {
+                tokens: AUDIT_BURST,
+                at: Instant::now(),
+                suppressed: 0,
+            }),
+        }
+    }
+}
+
+impl AuditGate {
+    /// Whether to write one more unauthenticated row now.
+    pub(crate) fn admit(&self, now: Instant) -> bool {
+        let mut g = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let elapsed = now.saturating_duration_since(g.at).as_secs_f64();
+        g.tokens = (g.tokens + elapsed * AUDIT_PER_SEC).min(AUDIT_BURST);
+        g.at = now;
+        if g.tokens >= 1.0 {
+            g.tokens -= 1.0;
+            true
+        } else {
+            g.suppressed += 1;
+            false
+        }
+    }
+
+    /// The refusals not written since the last call.
+    pub(crate) fn take_suppressed(&self) -> u64 {
+        std::mem::take(
+            &mut self
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .suppressed,
+        )
     }
 }
 
@@ -324,5 +395,43 @@ mod tests {
             w.fail(IpAddr::V4(Ipv4Addr::from(i)), now);
         }
         assert!(w.blocked(bad, now).is_some());
+    }
+
+    #[test]
+    fn blocks_survive_a_full_map() {
+        let w = FailureWindow::default();
+        let now = Instant::now();
+        for i in 0..MAX_PEERS as u32 {
+            for _ in 0..MAX_FAILURES {
+                w.fail(IpAddr::V4(Ipv4Addr::from(i)), now);
+            }
+        }
+        let new = IpAddr::V4(Ipv4Addr::new(200, 0, 0, 1));
+        assert_eq!(
+            w.blocked(new, now),
+            Some((BLOCK, false)),
+            "waits, unaudited"
+        );
+        assert!(!w.fail(new, now), "not recorded");
+        assert!(w.blocked(IpAddr::V4(Ipv4Addr::from(7)), now).is_some());
+        // Once the blocks end, new peers are tracked again.
+        let later = now + BLOCK;
+        assert!(w.blocked(new, later).is_none());
+        assert!(w.fail(new, later));
+    }
+
+    #[test]
+    fn audit_gate_bursts_then_counts() {
+        let g = AuditGate::default();
+        let t = Instant::now();
+        for _ in 0..20 {
+            assert!(g.admit(t));
+        }
+        assert!(!g.admit(t));
+        assert!(!g.admit(t));
+        assert_eq!(g.take_suppressed(), 2);
+        assert_eq!(g.take_suppressed(), 0);
+        assert!(g.admit(t + Duration::from_millis(200)), "5 a second");
+        assert!(!g.admit(t + Duration::from_millis(200)));
     }
 }

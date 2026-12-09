@@ -17,6 +17,7 @@ use self::compare::{COMPARE_NOTE, Comparison, compare};
 use self::rank::{BundlePassage, bm25_rank, select_passages};
 use crate::chunk::{self, chunk};
 use crate::engine::{Engine, EngineError, Mode, join_blocking};
+use crate::filters::SearchFilters;
 use crate::links::outbound_links;
 use crate::local::{self, est_tokens};
 use crate::merge::{RRF_K, SearchResult};
@@ -370,13 +371,16 @@ impl Engine {
         let mut notices = Vec::new();
 
         let mut lists = Vec::new();
+        let no_filters = SearchFilters::default();
         for q in &queries {
             if Instant::now() >= deadline {
                 hit(&mut limits, Limit::Time);
                 break;
             }
             used.searches += 1;
-            match timeout_at(deadline, self.search(q, Mode::Hybrid, RESULTS_PER_SEARCH)).await {
+            let search =
+                self.search_with_discovery(q, Mode::Hybrid, RESULTS_PER_SEARCH, &no_filters, index);
+            match timeout_at(deadline, search).await {
                 Ok(Ok(response)) => {
                     for n in &response.notices {
                         notice(&mut notices, n);
