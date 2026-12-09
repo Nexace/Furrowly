@@ -978,7 +978,7 @@ async fn missing_model_gives_one_notice() {
     assert_eq!(
         found.notices,
         [format!(
-            "semantic search unavailable (embedding model not installed: {MODEL}); keyword results only"
+            "semantic search unavailable (embedding model not installed; run: furrowly models install {MODEL}); keyword results only"
         )]
     );
 }
@@ -1148,4 +1148,64 @@ async fn status_reports_vectors() {
         "{}",
         status.state
     );
+}
+
+#[tokio::test]
+async fn blank_query_never_embeds() {
+    // A worker that crashes on any request: an embedding would show as a notice and a failure.
+    let crash = vec![("FAKE_RERANK_MODE".to_owned(), "crash".to_owned())];
+    let e = hybrid(|_| {}, crash).await;
+    for query in ["", "   ", "\t\n "] {
+        // Live has no provider here: it answers from the index and says so, but never embeds.
+        for (mode, notices) in [
+            (Mode::Local, Vec::new()),
+            (Mode::Live, vec![NO_PROVIDER_NOTICE]),
+        ] {
+            let found = e.engine.search(query, mode, 10).await.unwrap();
+            assert_eq!(found.notices, notices, "{query:?} {mode:?}");
+        }
+    }
+    let state = e.engine.status().await.unwrap().vectors.unwrap().state;
+    assert_eq!(state, "idle", "the worker was never started");
+    assert!(e.engine.semantic_active());
+}
+
+#[tokio::test]
+async fn hybrid_touches_only_the_fused_pool() {
+    let e = embedded(|_| {}, alias()).await;
+    let docs = [DOCS[0], DOCS[1], DOCS[2], CAR, WATCH, WINNER];
+    let counts = |e: &Env| -> Vec<i64> {
+        docs.iter()
+            .map(|d| doc_record(e, d.0).access_count)
+            .collect()
+    };
+    let before = counts(&e);
+    // limit 1 makes the pool 2 documents: the BM25 hit and the nearest vector-only hit.
+    let found = e.engine.search(PARAPHRASE, Mode::Local, 1).await.unwrap();
+    assert_eq!(urls(&found), [WATCH.0]);
+    let touched: Vec<&str> = docs
+        .iter()
+        .zip(before.iter().zip(counts(&e)))
+        .filter(|(_, (before, after))| *before != after)
+        .map(|(d, _)| d.0)
+        .collect();
+    assert_eq!(touched, [CAR.0, WATCH.0]);
+}
+
+async fn status_backlog(e: &Env) -> u64 {
+    e.engine.status().await.unwrap().vectors.unwrap().backlog
+}
+
+#[tokio::test]
+async fn status_backlog_count_is_reused_and_refreshed_by_a_tick() {
+    let e = hybrid(|_| {}, Vec::new()).await;
+    assert_eq!(status_backlog(&e).await, 6);
+    open_store(e.dir.path())
+        .upsert(&doc("https://new.example/x", "new page"))
+        .unwrap();
+    // Counting scans every document, so a second status call within 30 s reuses the number.
+    assert_eq!(status_backlog(&e).await, 6);
+    // A tick that lists the whole backlog knows its size without a count: 7 listed, 7 stored.
+    assert_eq!(e.engine.embed_backlog_tick(64).await.unwrap(), 7);
+    assert_eq!(status_backlog(&e).await, 0);
 }

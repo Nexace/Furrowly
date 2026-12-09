@@ -200,6 +200,87 @@ fn scan_range(
     Ok(heap)
 }
 
+/// The top `k` of [`Store::vector_search`] over `conn`; `path` is the database file the reader
+/// threads reopen (`None`: the single-thread scan only).
+fn scan_top(
+    conn: &rusqlite::Connection,
+    path: Option<std::path::PathBuf>,
+    model: &str,
+    query: &[f32],
+    k: usize,
+    skip_doc: Option<i64>,
+    config: &ScanConfig,
+) -> Result<Vec<(i64, f32)>, StoreError> {
+    let Some(unit) = unit_query(query).filter(|_| k > 0) else {
+        return Ok(Vec::new());
+    };
+    let bounds: Option<(i64, i64)> = conn
+        .query_row(
+            "SELECT min(doc_id), max(doc_id) FROM doc_vectors",
+            [],
+            |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?)),
+        )
+        .map(|(lo, hi)| lo.zip(hi))?;
+    let Some((lo, hi)) = bounds else {
+        return Ok(Vec::new());
+    };
+    // The id span bounds the row count from above; sparse ids only unbalance the chunks.
+    let span = hi.saturating_sub(lo).saturating_add(1);
+    let k = k.min(usize::try_from(span).unwrap_or(usize::MAX));
+    let threads = config.threads;
+    let path = config.reader_path.clone().or(path);
+    if let (Some(path), true) = (path, threads > 1 && span >= config.min_rows) {
+        let chunk = span / threads as i64 + 1;
+        let parts = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..threads as i64)
+                .map(|i| {
+                    let a = lo.saturating_add(i.saturating_mul(chunk));
+                    let b = lo.saturating_add((i + 1).saturating_mul(chunk) - 1);
+                    let (path, unit) = (&path, &unit);
+                    scope.spawn(move || {
+                        let conn = open_reader(path)?;
+                        scan_range(&conn, model, unit, k, skip_doc, a, b.min(hi))
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().unwrap_or_else(|_| {
+                        Err(StoreError::Invalid("vector scan thread panicked".into()))
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()
+        });
+        // Any reader failure (open, busy, panic) falls through to the single-thread scan.
+        if let Ok(parts) = parts {
+            let mut merged = heap_for(k);
+            for entry in parts.into_iter().flatten() {
+                offer(&mut merged, k, entry.0);
+            }
+            return Ok(sorted(merged));
+        }
+    }
+    Ok(sorted(scan_range(conn, model, &unit, k, skip_doc, lo, hi)?))
+}
+
+fn default_scan() -> ScanConfig {
+    ScanConfig {
+        threads: std::thread::available_parallelism().map_or(1, |n| n.get().min(MAX_SCAN_THREADS)),
+        min_rows: PARALLEL_MIN_ROWS,
+        reader_path: None,
+    }
+}
+
+fn open_reader(path: &std::path::Path) -> Result<rusqlite::Connection, rusqlite::Error> {
+    let conn = rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    Ok(conn)
+}
+
 impl Store {
     /// Store (replace) a document's packed vectors. Refuses a blob that is not whole records or
     /// holds more than `MAX_PASSAGES_PER_DOC`; the dimension is fixed at `DIMS` by the record size.
@@ -313,14 +394,7 @@ impl Store {
         k: usize,
         skip_doc: Option<i64>,
     ) -> Result<Vec<(i64, f32)>, StoreError> {
-        let threads =
-            std::thread::available_parallelism().map_or(1, |n| n.get().min(MAX_SCAN_THREADS));
-        let config = ScanConfig {
-            threads,
-            min_rows: PARALLEL_MIN_ROWS,
-            reader_path: None,
-        };
-        self.vector_search_with(model, query, k, skip_doc, &config)
+        self.vector_search_with(model, query, k, skip_doc, &default_scan())
     }
 
     fn vector_search_with(
@@ -331,76 +405,45 @@ impl Store {
         skip_doc: Option<i64>,
         config: &ScanConfig,
     ) -> Result<Vec<(i64, f32)>, StoreError> {
-        let Some(unit) = unit_query(query).filter(|_| k > 0) else {
-            return Ok(Vec::new());
-        };
-        let bounds: Option<(i64, i64)> = self
-            .conn()
-            .query_row(
-                "SELECT min(doc_id), max(doc_id) FROM doc_vectors",
-                [],
-                |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?)),
-            )
-            .map(|(lo, hi)| lo.zip(hi))?;
-        let Some((lo, hi)) = bounds else {
-            return Ok(Vec::new());
-        };
-        // The id span bounds the row count from above; sparse ids only unbalance the chunks.
-        let span = hi.saturating_sub(lo).saturating_add(1);
-        let k = k.min(usize::try_from(span).unwrap_or(usize::MAX));
-        let threads = config.threads;
-        let path = config.reader_path.clone().or_else(|| {
-            self.conn()
-                .path()
-                .filter(|p| !p.is_empty())
-                .map(std::path::PathBuf::from)
-        });
-        if let (Some(path), true) = (path, threads > 1 && span >= config.min_rows) {
-            let chunk = span / threads as i64 + 1;
-            let parts = std::thread::scope(|scope| {
-                let handles: Vec<_> = (0..threads as i64)
-                    .map(|i| {
-                        let a = lo.saturating_add(i.saturating_mul(chunk));
-                        let b = lo.saturating_add((i + 1).saturating_mul(chunk) - 1);
-                        let (path, unit) = (&path, &unit);
-                        scope.spawn(move || {
-                            let conn = rusqlite::Connection::open_with_flags(
-                                path,
-                                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-                            )?;
-                            conn.busy_timeout(std::time::Duration::from_secs(5))?;
-                            scan_range(&conn, model, unit, k, skip_doc, a, b.min(hi))
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| {
-                        h.join().unwrap_or_else(|_| {
-                            Err(StoreError::Invalid("vector scan thread panicked".into()))
-                        })
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-            });
-            // Any reader failure (open, busy, panic) falls through to the single-thread scan.
-            if let Ok(parts) = parts {
-                let mut merged = heap_for(k);
-                for entry in parts.into_iter().flatten() {
-                    offer(&mut merged, k, entry.0);
-                }
-                return Ok(sorted(merged));
-            }
-        }
-        Ok(sorted(scan_range(
+        scan_top(
             self.conn(),
+            self.db_path(),
             model,
-            &unit,
+            query,
             k,
             skip_doc,
-            lo,
-            hi,
-        )?))
+            config,
+        )
+    }
+
+    /// The database file, `None` for an in-memory store.
+    pub fn db_path(&self) -> Option<std::path::PathBuf> {
+        self.conn()
+            .path()
+            .filter(|p| !p.is_empty())
+            .map(std::path::PathBuf::from)
+    }
+
+    /// [`Store::vector_search`] over the database file at `path` through its own read-only
+    /// connections, so a caller that shares one [`Store`] behind a lock can scan without holding
+    /// it. Blocking, like [`Store::vector_search`].
+    pub fn vector_search_at(
+        path: &std::path::Path,
+        model: &str,
+        query: &[f32],
+        k: usize,
+        skip_doc: Option<i64>,
+    ) -> Result<Vec<(i64, f32)>, StoreError> {
+        let conn = open_reader(path)?;
+        scan_top(
+            &conn,
+            Some(path.to_path_buf()),
+            model,
+            query,
+            k,
+            skip_doc,
+            &default_scan(),
+        )
     }
 
     /// `(documents, bytes)` of vectors stored for `model`.
@@ -624,6 +667,31 @@ mod tests {
                 .unwrap()
                 .len(),
             1
+        );
+    }
+
+    #[test]
+    fn vector_search_at_scans_the_file_without_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db");
+        let mut s = Store::open(&path).unwrap();
+        assert_eq!(s.db_path().unwrap().file_name(), path.file_name());
+        assert_eq!(store().db_path(), None);
+        let mut rng = Lcg(5);
+        let vs: Vec<Vec<f32>> = (0..30).map(|_| rng.unit()).collect();
+        for (i, v) in vs.iter().enumerate() {
+            let id = s
+                .upsert(&doc(&format!("https://a.test/{i}"), &format!("d {i}")))
+                .unwrap();
+            s.put_doc_vectors(id, "m", "h", &pack(std::slice::from_ref(v)))
+                .unwrap();
+        }
+        for (k, skip) in [(1, None), (5, None), (5, Some(3)), (100, None)] {
+            let at = Store::vector_search_at(&path, "m", &vs[7], k, skip).unwrap();
+            assert_eq!(at, s.vector_search("m", &vs[7], k, skip).unwrap());
+        }
+        assert!(
+            Store::vector_search_at(&dir.path().join("none.db"), "m", &vs[0], 3, None).is_err()
         );
     }
 

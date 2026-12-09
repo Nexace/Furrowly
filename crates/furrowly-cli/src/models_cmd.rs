@@ -47,10 +47,7 @@ cargo build --release -p furrowly-rerank";
 fn enable_hint(model: &str, installed: &Path, config_path: &Path) -> String {
     let (installed, config) = (installed.display(), config_path.display());
     if model == "minilm-l6-embed-int8" {
-        format!(
-            "Installed to {installed}. Enable with [semantic] enabled = true in {config}. \
-Semantic search stays off until you enable it."
-        )
+        format!("Installed to {installed}. Enable with [semantic] enabled = true in {config}.")
     } else {
         format!("Installed to {installed}. Enable with [rerank] enabled = true in {config}.")
     }
@@ -174,7 +171,6 @@ mod tests {
         assert!(rerank.contains("[rerank] enabled = true"), "{rerank}");
         let embed = enable_hint("minilm-l6-embed-int8", dir, cfg);
         assert!(embed.contains("[semantic] enabled = true"), "{embed}");
-        assert!(embed.contains("stays off until you enable it"), "{embed}");
         assert!(!embed.contains("[rerank]"), "{embed}");
     }
 }

@@ -704,6 +704,9 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
                     };
                     println!("reranker: {state}");
                 }
+                if let Some(v) = &status.vectors {
+                    println!("{}", manage::vectors_line(v));
+                }
                 manage::print_crawl_status(&crawl);
             }
         }

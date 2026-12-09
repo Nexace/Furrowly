@@ -426,6 +426,8 @@ pub struct Engine {
     embedder: Mutex<EmbedderSlot>,
     /// Documents whose embedding failed in this process; see [`Engine::embed_backlog_tick`].
     embed_skip: Mutex<HashSet<i64>>,
+    /// The embedding backlog size and when it was taken; see [`Engine::backlog_count`].
+    backlog_count: Mutex<Option<(Instant, u64)>>,
     /// Test-only (`with_semantic_worker`): the worker and its environment, which also lets
     /// semantic search run while [`SEMANTIC_GATE_PASSED`] is false.
     semantic_worker: Option<(PathBuf, Vec<(String, String)>)>,
@@ -448,12 +450,15 @@ struct EmbedderSlot {
 /// How often a missing model is looked for again.
 const RERANK_RETRY: Duration = Duration::from_secs(30);
 
+/// How long `Engine::status` reuses the embedding backlog size (counting scans every document).
+const BACKLOG_COUNT_TTL: Duration = Duration::from_secs(30);
+
 /// Notice when reranking is on but the model is not installed.
 const RERANK_MISSING: &str =
     "Reranker enabled but model not installed; run: furrowly models install minilm-l6-int8";
 
 /// Documents the BM25 side of a hybrid search contributes: the evaluated system's depth
-/// (`FUSION_DEPTH` in furrowly-eval), or the fused cut when that is larger.
+/// (`FUSION_DEPTH` in furrowly-eval), whatever the limit.
 const HYBRID_BM25_DEPTH: usize = 50;
 
 /// The live-mutable part of the settings; everything else in `config` needs a restart.
@@ -589,6 +594,7 @@ impl Engine {
             reranker: Mutex::new(reranker),
             embedder: Mutex::new(embedder),
             embed_skip: Mutex::new(HashSet::new()),
+            backlog_count: Mutex::new(None),
             semantic_worker: None,
             monitor: crate::monitor::runner::MonitorShared::default(),
         })
@@ -706,7 +712,8 @@ impl Engine {
         slot.built.clone()
     }
 
-    /// The query's vector for hybrid search. `None` when semantic search is off. `Some(Err(notice))`
+    /// The query's vector for hybrid search. `None` when semantic search is off or the query is
+    /// blank. `Some(Err(notice))`
     /// when it is on but cannot embed (the caller keeps the keyword results and shows the
     /// notice): no model, no worker, a timeout, a failure or a worker turned off.
     ///
@@ -715,7 +722,8 @@ impl Engine {
     /// `semantic.timeout_ms`. Giving up is not a worker failure and does not count toward
     /// turning semantic search off. The embedder cuts the text to 4,000 characters.
     async fn embed_query(&self, query: &str) -> Option<Result<Vec<f32>, String>> {
-        if !self.semantic_allowed() {
+        // Nothing to match: no model call, and no worker started for an empty query.
+        if !self.semantic_allowed() || query.trim().is_empty() {
             return None;
         }
         let embedded = async {
@@ -728,7 +736,36 @@ impl Engine {
                 .pop()
                 .ok_or_else(|| SemanticError::Protocol("no query vector".into()))
         };
-        Some(embedded.await.map_err(|error| unavailable_notice(&error)))
+        Some(
+            embedded
+                .await
+                .map_err(|error| unavailable_notice(&semantic_reason(&error))),
+        )
+    }
+
+    /// The `k` documents nearest to `vector`. The scan is blocking and uses up to four threads
+    /// over its own read-only connections to the database file, so it runs without the store
+    /// lock and other store work (searches, crawling) is not held up behind it. An in-memory
+    /// store has no file to reopen: the scan then runs under the lock.
+    async fn vector_ids(
+        &self,
+        path: Option<PathBuf>,
+        model: String,
+        vector: Vec<f32>,
+        k: usize,
+    ) -> Result<Vec<(i64, f32)>, EngineError> {
+        match path {
+            Some(path) => {
+                Ok(
+                    join_blocking(move || Store::vector_search_at(&path, &model, &vector, k, None))
+                        .await??,
+                )
+            }
+            None => {
+                self.with_store(move |store| store.vector_search(&model, &vector, k, None))
+                    .await
+            }
+        }
     }
 
     /// Semantic search is switched on, its model is installed and the worker is not turned off.
@@ -771,6 +808,7 @@ impl Engine {
             self.with_store(move |s| s.embed_backlog(&model, want))
                 .await?
         };
+        let listed = backlog.len();
         let mut done = 0;
         let mut bad_reply = None;
         for (doc_id, _, _) in backlog
@@ -807,11 +845,43 @@ impl Engine {
                 .await?;
             done += 1;
         }
+        // A listing shorter than asked for was the whole backlog: its size is known without a
+        // count, minus what this tick stored.
+        if listed < want {
+            self.set_backlog_count(listed.saturating_sub(done) as u64);
+        }
         match bad_reply {
             // Nothing got through: say why rather than report an idle tick.
             Some(error) if done == 0 => Err(error.into()),
             _ => Ok(done),
         }
+    }
+
+    fn set_backlog_count(&self, n: u64) {
+        *self
+            .backlog_count
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((Instant::now(), n));
+    }
+
+    /// Documents still to embed: the last count while it is under [`BACKLOG_COUNT_TTL`] old
+    /// (a backlog tick refreshes it for free), else counted now.
+    async fn backlog_count(&self, model: &str) -> Result<u64, EngineError> {
+        let cached = *self
+            .backlog_count
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some((at, n)) = cached
+            && at.elapsed() < BACKLOG_COUNT_TTL
+        {
+            return Ok(n);
+        }
+        let model = model.to_owned();
+        let n = self
+            .with_store(move |s| s.embed_backlog_count(&model))
+            .await?;
+        self.set_backlog_count(n);
+        Ok(n)
     }
 
     fn skip_embedding(&self, doc_id: i64) {
@@ -937,47 +1007,74 @@ impl Engine {
                 },
             };
             let (q, prefs) = (query.to_owned(), Arc::clone(&prefs));
-            let (model, vector_depth) = (
-                self.config.semantic.model.clone(),
-                self.config.semantic.candidates,
-            );
-            let pool = self
-                .with_store(move |store| {
-                    let blocked = |host: &str| prefs.is_blocked(host);
-                    let Some(vector) = query_vector else {
-                        return local::candidates_matching(
+            let pool = match query_vector {
+                None => {
+                    self.with_store(move |store| {
+                        local::candidates_matching(
                             store,
                             &q,
                             depth,
                             &local_filter,
-                            &blocked,
+                            &|host| prefs.is_blocked(host),
                             personalize,
-                        );
-                    };
+                        )
+                    })
+                    .await?
+                }
+                Some(vector) => {
                     // The BM25 pool and the vector pool are fused as in the evaluated system
-                    // (furrowly-eval `furrowly-hybrid-vec`); `depth` is only the fused cut.
-                    let bm25 = local::candidates_untouched(
-                        store,
-                        &q,
-                        depth.max(HYBRID_BM25_DEPTH),
-                        &local_filter,
-                        &blocked,
-                    )?;
-                    let ids = store.vector_search(&model, &vector, vector_depth, None)?;
-                    let nearest = local::hits_for_docs(
-                        store,
-                        &model,
-                        &vector,
-                        &ids,
-                        &local_filter,
-                        &blocked,
-                    )?;
-                    let fused = rrf_fuse_local(bm25, nearest, depth);
-                    // What `candidates_matching` does for the documents it returns.
-                    local::touch_candidates(store, &fused, personalize);
-                    Ok(fused)
-                })
-                .await?;
+                    // (furrowly-eval `furrowly-hybrid-vec`): BM25 top 50, vector top
+                    // `semantic.candidates`; `depth` is only the fused cut.
+                    // shortcut: for a limit above 25 (or a large `rerank.candidates`) the BM25
+                    // side stays at 50, so the pool is smaller than keyword search alone gives.
+                    // Deeper pools were not evaluated; widen them only with a new gate run.
+                    // The vector scan runs between two short store locks (see `vector_ids`).
+                    let (bm25, path) = {
+                        let (q, prefs, filter) =
+                            (q.clone(), Arc::clone(&prefs), local_filter.clone());
+                        self.with_store(move |store| {
+                            let bm25 = local::candidates_untouched(
+                                store,
+                                &q,
+                                HYBRID_BM25_DEPTH,
+                                &filter,
+                                &|host| prefs.is_blocked(host),
+                            )?;
+                            Ok((bm25, store.db_path()))
+                        })
+                        .await?
+                    };
+                    let model = self.config.semantic.model.clone();
+                    let scan = self
+                        .vector_ids(
+                            path,
+                            model.clone(),
+                            vector.clone(),
+                            self.config.semantic.candidates,
+                        )
+                        .await;
+                    // A failed scan leaves the keyword results, with the notice.
+                    let ids = scan.unwrap_or_else(|_| {
+                        notices.push(unavailable_notice("the vector scan failed"));
+                        Vec::new()
+                    });
+                    self.with_store(move |store| {
+                        let nearest = local::hits_for_docs(
+                            store,
+                            &model,
+                            &vector,
+                            &ids,
+                            &local_filter,
+                            &|host| prefs.is_blocked(host),
+                        )?;
+                        let fused = rrf_fuse_local(bm25, nearest, depth);
+                        // What `candidates_matching` does for the documents it returns.
+                        local::touch_candidates(store, &fused, personalize);
+                        Ok(fused)
+                    })
+                    .await?
+                }
+            };
             let (pool, notice) = self
                 .rerank_head(query, pool, |c| format!("{}\n{}", c.hit.title, c.passage))
                 .await;
@@ -1372,13 +1469,11 @@ impl Engine {
         let mut status = self.with_store(move |store| store.status(budget)).await?;
         if self.config.semantic.enabled {
             let model = self.config.semantic.model.clone();
-            let ((docs, bytes), backlog) = {
+            let (docs, bytes) = {
                 let model = model.clone();
-                self.with_store(move |s| {
-                    Ok((s.vector_stats(&model)?, s.embed_backlog_count(&model)?))
-                })
-                .await?
+                self.with_store(move |s| s.vector_stats(&model)).await?
             };
+            let backlog = self.backlog_count(&model).await?;
             let state = match self.embedder().map(|e| e.state()) {
                 Ok(RerankerState::Idle) => "idle".to_owned(),
                 Ok(RerankerState::Running { .. }) => "running".to_owned(),
@@ -2267,6 +2362,9 @@ impl Engine {
 /// `Crashed` and `Protocol`) can carry local paths.
 fn semantic_reason(error: &SemanticError) -> String {
     match error {
+        SemanticError::NotInstalled(model) => {
+            format!("embedding model not installed; run: furrowly models install {model}")
+        }
         SemanticError::Off(_) => "turned off after repeated worker failures".to_owned(),
         SemanticError::Crashed(_) | SemanticError::Protocol(_) => {
             "the embedding worker failed".to_owned()
@@ -2275,11 +2373,8 @@ fn semantic_reason(error: &SemanticError) -> String {
     }
 }
 
-fn unavailable_notice(error: &SemanticError) -> String {
-    format!(
-        "semantic search unavailable ({}); keyword results only",
-        semantic_reason(error)
-    )
+fn unavailable_notice(reason: &str) -> String {
+    format!("semantic search unavailable ({reason}); keyword results only")
 }
 
 /// Evicts down to `budget` under `policy` plus the topics stored in the user's preferences.
@@ -2662,6 +2757,74 @@ mod tests {
     use super::*;
     use wiremock::matchers::method;
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn vector_scan_does_not_need_the_store_lock() {
+        use crate::semantic::codec::{DIMS, pack};
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            data_dir: dir.path().to_path_buf(),
+            ..Config::default()
+        };
+        let engine = Engine::open_with_options(config, EngineOptions::default())
+            .await
+            .unwrap();
+        let path = engine
+            .with_store(|s| Ok(s.db_path()))
+            .await
+            .unwrap()
+            .expect("a file-backed store");
+        let unit = vec![1.0 / (DIMS as f32).sqrt(); DIMS];
+        let packed = pack(std::slice::from_ref(&unit));
+        engine
+            .with_store(move |s| {
+                let id = s.upsert(&NewDocument {
+                    url: Url::parse("https://a.test/").unwrap(),
+                    title: "a".into(),
+                    markdown: "a".into(),
+                    text: "a".into(),
+                    passages: vec!["a".into()],
+                    fetched_at: 1,
+                    source: DocSource::AgentFetch,
+                })?;
+                s.put_doc_vectors(id, "m", "h", &packed)
+            })
+            .await
+            .unwrap();
+
+        // Another thread holds the store lock for as long as the scan runs.
+        let store = Arc::clone(&engine.store);
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _guard = store.lock().unwrap();
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        held_rx.recv().unwrap();
+        let scan = tokio::time::timeout(
+            Duration::from_secs(10),
+            engine.vector_ids(Some(path), "m".into(), unit.clone(), 5),
+        )
+        .await;
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        assert_eq!(
+            scan.expect("the scan waited for the store lock")
+                .unwrap()
+                .len(),
+            1
+        );
+        // No file to reopen (an in-memory store): the scan runs under the lock instead.
+        assert_eq!(
+            engine
+                .vector_ids(None, "m".into(), unit, 5)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
 
     #[tokio::test]
     async fn specialist_call_past_its_deadline_is_a_timeout() {
