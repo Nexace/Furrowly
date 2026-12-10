@@ -9,6 +9,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const out = join(root, "THIRD_PARTY_LICENSES.md");
 const check = process.argv.includes("--check");
@@ -31,11 +32,49 @@ for (const line of tree.split("\n")) {
   crates.set(`${m[1]} ${m[2]}`, { name: m[1], version: m[2], license: license || "(none declared)" });
 }
 
-const registries = join(homedir(), ".cargo", "registry", "src");
-const roots = existsSync(registries) ? readdirSync(registries).map((d) => join(registries, d)) : [];
+const cargoHome = process.env.CARGO_HOME ?? join(homedir(), ".cargo");
+
+// Licence gate: every dependency must offer at least one allowed licence (an `OR` needs one allowed side).
+const ALLOWED = new Set([
+  "MIT", "MIT-0", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib", "Unicode-3.0", "Unlicense",
+  "CC0-1.0", "CDLA-Permissive-2.0", "BSL-1.0", "MPL-2.0", "zlib-acknowledgement",
+]);
+function allowed(expr) {
+  const tokens = expr.replace(/\//g, " OR ").match(/\(|\)|[^\s()]+/g) ?? [];
+  let i = 0;
+  const orExpr = () => {
+    let ok = andExpr();
+    while (tokens[i] === "OR") { i++; const r = andExpr(); ok = ok || r; }
+    return ok;
+  };
+  const andExpr = () => {
+    let ok = atom();
+    while (tokens[i] === "AND") { i++; const r = atom(); ok = ok && r; }
+    return ok;
+  };
+  const atom = () => {
+    if (tokens[i] === "(") { i++; const ok = orExpr(); i++; return ok; }
+    const id = tokens[i++];
+    if (tokens[i] === "WITH") i += 2;
+    return ALLOWED.has(id);
+  };
+  return tokens.length > 0 && orExpr();
+}
+const refused = [...crates.values()].filter((c) => !allowed(c.license));
+if (refused.length) {
+  console.error("dependencies without an allowed licence:\n" + refused.map((c) => `  ${c.name} ${c.version}: ${c.license}`).join("\n"));
+  process.exit(3);
+}
+
+const registries = join(cargoHome, "registry", "src");
+if (!existsSync(registries)) {
+  console.error(`no cargo registry at ${registries}: run \`cargo fetch --locked\` first`);
+  process.exit(2);
+}
+const roots = readdirSync(registries).map((d) => join(registries, d));
 const textOf = new Map(); // hash -> { text, crates: [] }
 const withoutText = [];
-for (const c of [...crates.values()].sort((a, b) => (a.name + a.version).localeCompare(b.name + b.version))) {
+for (const c of [...crates.values()].sort((a, b) => cmp(a.name + " " + a.version, b.name + " " + b.version))) {
   const dir = roots.map((r) => join(r, `${c.name}-${c.version}`)).find(existsSync);
   const files = dir
     ? readdirSync(dir)
@@ -51,6 +90,71 @@ for (const c of [...crates.values()].sort((a, b) => (a.name + a.version).localeC
     entry.crates.push(`${c.name} ${c.version}`);
     textOf.set(hash, entry);
   }
+}
+
+// Packages that ship no licence file: rebuild the notice from the SPDX template with the declared authors.
+const MIT_TEXT = (who) => `MIT License
+
+Copyright (c) ${who}
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of
+the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO
+THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.`;
+const BSD3_TEXT = (who) => `BSD 3-Clause License
+
+Copyright (c) ${who}
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification, are permitted provided that the
+following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following
+   disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the
+   following disclaimer in the documentation and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its contributors may be used to endorse or promote
+   products derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES,
+INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
+WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.`;
+const reconstructed = [];
+const noText = [];
+for (const c of withoutText) {
+  const dir = roots.map((r) => join(r, `${c.name}-${c.version}`)).find(existsSync);
+  let who = `the ${c.name} authors`;
+  if (dir && existsSync(join(dir, "Cargo.toml"))) {
+    const m = /^authors\s*=\s*\[([^\]]*)\]/m.exec(readFileSync(join(dir, "Cargo.toml"), "utf8"));
+    const names = m ? [...m[1].matchAll(/"([^"]+)"/g)].map((x) => x[1].replace(/\s*<[^>]*>/, "")) : [];
+    if (names.length) who = names.join(", ");
+  }
+  const expr = c.license;
+  let text = null;
+  if (/\bMIT\b/.test(expr)) text = MIT_TEXT(who);
+  else if (/\bBSD-3-Clause\b/.test(expr)) text = BSD3_TEXT(who);
+  if (text) {
+    const hash = createHash("sha256").update(text).digest("hex");
+    const entry = textOf.get(hash) ?? { text, crates: [] };
+    entry.crates.push(`${c.name} ${c.version}`);
+    textOf.set(hash, entry);
+    reconstructed.push(c);
+  } else noText.push(c);
 }
 
 const byLicense = new Map();
@@ -71,19 +175,25 @@ lines.push(
   "",
   "| Licence expression | Crates |",
   "| --- | --- |",
-  ...[...byLicense.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([l, n]) => `| ${l} | ${n} |`),
+  ...[...byLicense.entries()].sort((a, b) => b[1] - a[1] || cmp(a[0], b[0])).map(([l, n]) => `| ${l} | ${n} |`),
   "",
   "## Crates",
   "",
-  ...[...crates.values()].sort((a, b) => (a.name + a.version).localeCompare(b.name + b.version)).map((c) => `- ${c.name} ${c.version}: ${c.license}`),
+  ...[...crates.values()].sort((a, b) => cmp(a.name + " " + a.version, b.name + " " + b.version)).map((c) => `- ${c.name} ${c.version}: ${c.license}`),
   "",
 );
 if (withoutText.length) {
   lines.push("## Crates whose package carries no licence file", "");
-  lines.push(...withoutText.map((c) => `- ${c.name} ${c.version}: ${c.license}`), "");
+  lines.push(
+    "For MIT and BSD-3-Clause crates the notice below is rebuilt from the SPDX template with the authors declared in",
+    "the package's `Cargo.toml`. Apache-2.0 crates are covered by the standard text in `LICENSE-APACHE`; MPL-2.0",
+    "crates by https://www.mozilla.org/MPL/2.0/, with their source on https://crates.io.",
+    "",
+  );
+  lines.push(...withoutText.map((c) => `- ${c.name} ${c.version}: ${c.license}${reconstructed.includes(c) ? " (notice reconstructed)" : ""}`), "");
 }
 lines.push("## Licence texts", "", "Each distinct text appears once, followed by the crates that ship it.", "");
-for (const { text, crates: used } of [...textOf.values()].sort((a, b) => b.crates.length - a.crates.length || a.text.localeCompare(b.text))) {
+for (const { text, crates: used } of [...textOf.values()].sort((a, b) => b.crates.length - a.crates.length || cmp(a.text, b.text))) {
   lines.push("```text", text, "```", "", `Used by: ${used.join(", ")}`, "");
 }
 const body = lines.join("\n");
@@ -97,5 +207,5 @@ if (check) {
   console.log("THIRD_PARTY_LICENSES.md is up to date");
 } else {
   writeFileSync(out, body);
-  console.log(`wrote ${out} (${crates.size} crates, ${textOf.size} distinct texts, ${withoutText.length} without a licence file)`);
+  console.log(`wrote ${out} (${crates.size} crates, ${textOf.size} distinct texts, ${withoutText.length} without a licence file, ${noText.length} of those without a text)`);
 }
