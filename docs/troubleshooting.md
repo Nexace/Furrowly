@@ -145,6 +145,10 @@ The crawl only fetches pages you queued, domains you approved with `furrowly ind
 
 The apps talk to a local process started with `furrowly serve`. If an app says it cannot connect, run `furrowly serve --detach` in a terminal; it returns once the core answers. If it prints that a path is over 100 bytes, set `FURROWLY_SOCKET` to a shorter absolute path. The core stops by itself when it has been idle.
 
+## The browser pages ask me to sign in
+
+The pages at `http://127.0.0.1:47615/` show your searches and saved pages, so each browser signs in once. Paste the token that `furrowly api token` prints (on macOS, the browser token in Furrowly › Settings). After `furrowly api token --rotate` or a rotate in Settings, sign in again. Links from other sites to these pages show the sign-in page, because the cookie is not sent across sites; open the page from the address bar instead. If address-bar suggestions from Furrowly stop appearing, your browser does not send the cookie with suggestion requests; searching still works.
+
 ## Still stuck
 
 Run the command that fails with `--help`, and check the matching section of [configuration.md](configuration.md). If you report a bug, leave out API keys and the contents of `credentials.toml` and `furrowly.toml`.

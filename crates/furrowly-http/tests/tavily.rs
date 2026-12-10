@@ -65,6 +65,65 @@ async fn env() -> Env {
     env_with(None).await
 }
 
+/// Bidi overrides and isolates, zero-width, Unicode tags, C0 controls: everything
+/// `research::sanitize` strips.
+const HOSTILE_CHARS: [char; 8] = [
+    '\u{202E}',
+    '\u{2066}',
+    '\u{200B}',
+    '\u{FEFF}',
+    '\u{E0041}',
+    '\u{7}',
+    '\u{1B}',
+    '\u{2028}',
+];
+
+fn hostile_page() -> String {
+    let h: String = HOSTILE_CHARS.iter().collect();
+    format!(
+        "<html><head><title>Ti{h}tle</title></head><body><article><h1>Hostile{h} page</h1>\
+<p>Hostile body{h} explains the rust programming language in enough detail for extraction \
+to keep this paragraph as the main content of the page. Ownership means every value has one \
+owner,{h} and the borrow checker verifies the rules at compile time.</p></article></body></html>"
+    )
+}
+
+/// Panics if any string (or key) in `v` holds a character `research::sanitize` strips.
+fn assert_clean(v: &Value) {
+    match v {
+        Value::String(s) => assert!(
+            !s.chars().any(|c| HOSTILE_CHARS.contains(&c)),
+            "unsanitized text: {s:?}"
+        ),
+        Value::Array(a) => a.iter().for_each(assert_clean),
+        Value::Object(o) => o.iter().for_each(|(k, v)| {
+            assert_clean(&Value::String(k.clone()));
+            assert_clean(v);
+        }),
+        _ => {}
+    }
+}
+
+#[tokio::test]
+async fn page_and_provider_text_is_sanitized() {
+    let e = env().await;
+    let v = ok(&e, "/search", json!({"query": "rust"})).await;
+    let results = v["results"].as_array().unwrap();
+    assert!(results.iter().any(|r| r["title"] == "Elsewhere"), "{v}");
+    assert!(
+        results.iter().any(|r| r["content"] == "Other site snippet"),
+        "{v}"
+    );
+    assert_clean(&v);
+    for format in ["markdown", "text"] {
+        let url = format!("{}/h", e.site.uri());
+        let v = ok(&e, "/extract", json!({"urls": [url], "format": format})).await;
+        let raw = v["results"][0]["raw_content"].as_str().unwrap();
+        assert!(raw.contains("Hostile body"), "{raw}");
+        assert_clean(&v);
+    }
+}
+
 /// The env with `llm.base_url` pointing at `llm`, when given.
 async fn env_with(llm: Option<&MockServer>) -> Env {
     let site = MockServer::start().await;
@@ -72,6 +131,7 @@ async fn env_with(llm: Option<&MockServer>) -> Env {
         ("/a", ALPHA.to_owned()),
         ("/b", BETA.to_owned()),
         ("/zebra", zebra()),
+        ("/h", hostile_page()),
     ] {
         Mock::given(method("GET"))
             .and(path(p))
@@ -97,8 +157,9 @@ async fn env_with(llm: Option<&MockServer>) -> Env {
         ),
         (
             "https://elsewhere.example/x".to_owned(),
-            "Elsewhere".to_owned(),
-            "Other site snippet".to_owned(),
+            // Hostile text from the provider: sanitized on the way out.
+            "Else\u{202E}where\u{E0041}".to_owned(),
+            "Other\u{200B} site\u{2066} snippet\u{7}".to_owned(),
         ),
     ];
     Mock::given(method("GET"))

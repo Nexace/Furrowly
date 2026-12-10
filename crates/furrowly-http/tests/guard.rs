@@ -438,8 +438,13 @@ async fn error_shapes_per_family() {
 #[tokio::test]
 async fn form_posts_are_checked_in_the_guard_without_a_token() {
     let (app, _d) = app().await;
+    let session = format!(
+        "furrowly_session={}",
+        furrowly_http::guard::session_value(TOK)
+    );
     let form = |path: &str| {
         req("POST", path)
+            .header("cookie", &session)
             .header("origin", format!("http://{HOST}"))
             .header("sec-fetch-site", "same-origin")
             .header("content-type", "application/x-www-form-urlencoded")
@@ -449,6 +454,9 @@ async fn form_posts_are_checked_in_the_guard_without_a_token() {
         let resp = send(&app, body(form(path))).await;
         assert_eq!(resp.status(), StatusCode::OK, "{path}");
         assert_security_headers(&resp);
+        let mut no_session = body(form(path));
+        no_session.headers_mut().remove("cookie");
+        assert_eq!(status(&app, no_session).await, StatusCode::UNAUTHORIZED);
         assert_eq!(
             status(
                 &app,

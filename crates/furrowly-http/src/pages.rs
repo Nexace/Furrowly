@@ -8,7 +8,9 @@
 //! A `GET /search` or `GET /read` acts only when `UserInitiated` is true (typed, bookmarked or
 //! reached from these pages); from another site it shows a confirmation and does nothing.
 //! `POST /read` and `POST /feedback` are form posts that the guard lets through on a
-//! same-origin proof alone (`guard::is_form_route`), so they carry no token.
+//! same-origin proof and the page session (`guard::is_form_route`), so they carry no token.
+//! Every page but the public ones needs the session cookie that `POST /login` sets from the
+//! API token; without it the guard shows the sign-in page (`sign_in`).
 //!
 //! Errors shown to the user are `EngineError::public_message` or fixed text.
 
@@ -28,8 +30,10 @@ use furrowly_core::schedule::{Clock, SystemClock};
 use furrowly_core::urlnorm::Url;
 use serde_json::json;
 
-use crate::labels;
-use crate::{ApiState, Family, SMALL_BODY_LIMIT, SameOrigin, UserInitiated, error_response};
+use crate::{
+    ApiState, Family, SMALL_BODY_LIMIT, SameOrigin, UserInitiated, current_token, error_response,
+};
+use crate::{guard, labels};
 
 const MAX_QUERY_CHARS: usize = 512;
 const MAX_URL_CHARS: usize = 2048;
@@ -52,6 +56,7 @@ pub fn routes() -> Router<ApiState> {
         .route("/search", get(search))
         .route("/read", get(read_page).post(read_fetch))
         .route("/feedback", post(feedback))
+        .route("/login", post(login))
         .route("/opensearch.xml", get(opensearch))
         .route("/suggest", get(suggest))
         .route("/static/style.css", get(style))
@@ -157,6 +162,12 @@ struct ReadPage {
     fetched: String,
     /// Output of `markdown_to_safe_html`: the one value the templates do not escape.
     body: String,
+}
+
+#[derive(Template)]
+#[template(path = "signin.html")]
+struct SignInPage {
+    error: Option<&'static str>,
 }
 
 #[derive(Template)]
@@ -519,6 +530,34 @@ async fn read_fetch(
         }
         // The page body stays the not-cached one; the status says it failed, as for GET /read.
         Err(e) => html(status_of(&e), &not_cached(url, Some(e.public_message()))),
+    }
+}
+
+/// The sign-in page the guard shows a page request without a session.
+pub(crate) fn sign_in(status: StatusCode, error: Option<&'static str>) -> Response {
+    html(status, &SignInPage { error })
+}
+
+/// Signs this browser in: the API token from the sign-in form sets the session cookie, then
+/// back to the home page. A form post, so the token never sits in a URL or the history.
+async fn login(
+    State(st): State<ApiState>,
+    _: SameOrigin,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let params = match form(body) {
+        Ok(p) => p,
+        Err((status, msg)) => return plain(status, msg),
+    };
+    let token = current_token(&st);
+    let given = params.get("token").unwrap_or_default().trim();
+    if !guard::token_eq(given.as_bytes(), token.as_bytes()) {
+        let error = "That is not the current API token. Copy it again and paste it here.";
+        return sign_in(StatusCode::UNAUTHORIZED, Some(error));
+    }
+    match HeaderValue::from_str(&guard::session_cookie(&token)) {
+        Ok(cookie) => ([(header::SET_COOKIE, cookie)], Redirect::to("/")).into_response(),
+        Err(_) => plain(StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
     }
 }
 

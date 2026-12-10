@@ -16,6 +16,7 @@ use furrowly_core::browser::{BrowserError, PageAction, Target, WaitFor};
 use furrowly_core::engine::{Engine, EngineError};
 use furrowly_core::fetch::FetchError;
 use furrowly_core::map::{MAP_MAX_LIMIT, MapOptions, SitemapMode};
+use furrowly_core::research::sanitize;
 use furrowly_core::scrape::{Formats, RenderMode, ScrapeOptions, ScrapeOutput, ScreenshotOpts};
 use furrowly_core::structured::extract::{ExtractRequest, ExtractTargets};
 use furrowly_core::structured::jschema::ExtractSchema;
@@ -120,6 +121,17 @@ pub(crate) fn untrusted(r: impl IntoResponse) -> Response {
     r
 }
 
+/// [`sanitize`] on every string in `v` (stored job documents, LLM extraction output): page
+/// text must not carry control, bidi or invisible characters to an agent.
+pub(crate) fn sanitize_json(v: &mut Value) {
+    match v {
+        Value::String(s) => *s = sanitize(s),
+        Value::Array(a) => a.iter_mut().for_each(sanitize_json),
+        Value::Object(o) => o.values_mut().for_each(sanitize_json),
+        _ => {}
+    }
+}
+
 pub(crate) fn join(names: &[String]) -> String {
     names.join(", ")
 }
@@ -218,26 +230,31 @@ pub(crate) fn to_document(
     // The same mapping as a job's documents.
     let (screenshot, actions) =
         out.screenshot_and_actions(has(|f| matches!(f, FormatSpec::Screenshot { .. })));
-    let non_empty = |s: &str| (!s.is_empty()).then(|| s.to_owned());
+    // Every page-derived string is sanitized; the JSON values too.
+    let non_empty = |s: &str| (!s.is_empty()).then(|| sanitize(s));
+    let clean = |mut v: Value| {
+        sanitize_json(&mut v);
+        v
+    };
     DocumentDto {
         markdown: (formats.is_empty() || has(|f| matches!(f, FormatSpec::Markdown)))
-            .then(|| out.markdown.clone()),
+            .then(|| sanitize(&out.markdown)),
         html: has(|f| matches!(f, FormatSpec::Html))
-            .then(|| out.html.clone())
+            .then(|| out.html.as_deref().map(sanitize))
             .flatten(),
         raw_html: has(|f| matches!(f, FormatSpec::RawHtml))
-            .then(|| out.raw_html.clone())
+            .then(|| out.raw_html.as_deref().map(sanitize))
             .flatten(),
         links: has(|f| matches!(f, FormatSpec::Links))
             .then(|| out.links.iter().map(ToString::to_string).collect()),
         screenshot,
-        json,
-        actions,
+        json: json.map(clean),
+        actions: actions.map(clean),
         warning,
         metadata: MetadataDto {
             title: non_empty(&out.title),
-            description: out.description.clone(),
-            language: out.language.clone(),
+            description: out.description.as_deref().map(sanitize),
+            language: out.language.as_deref().map(sanitize),
             source_url: Some(out.url.to_string()),
             url: Some(out.final_url.to_string()),
             status_code: Some(out.status),
@@ -383,8 +400,8 @@ pub(crate) async fn map_links(st: &ApiState, v: Value) -> Result<Vec<MapLinkDto>
         .into_iter()
         .map(|l| MapLinkDto {
             url: l.url.to_string(),
-            title: l.title,
-            description: l.description,
+            title: l.title.as_deref().map(sanitize),
+            description: l.description.as_deref().map(sanitize),
         })
         .collect())
 }

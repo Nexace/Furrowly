@@ -285,11 +285,21 @@ async fn outer(State(in_flight): State<Arc<Semaphore>>, req: Request, next: Next
     resp
 }
 
+/// The current API token (it can be rotated while the server runs).
+pub(crate) fn current_token(st: &ApiState) -> String {
+    st.token
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
 /// Host (421) → Origin / Sec-Fetch-Site (403) → OPTIONS (405) → token (401).
-/// Page routes (`guard::is_page_route`) stop after Host and Origin: no token, and
-/// `Sec-Fetch-Site` is the handler's call through `UserInitiated`. The two form posts
-/// (`guard::is_form_route`) stop after `guard::form_post_check`: no token either, but the
-/// same-origin proof is required here, never left to a handler.
+/// Page routes (`guard::is_page_route`) stop after Host, Origin and the page session (the
+/// cookie `POST /login` sets, or the bearer; `guard::PUBLIC_PAGES` need none), and
+/// `Sec-Fetch-Site` is the handler's call through `UserInitiated`. The form posts
+/// (`guard::is_form_route`) need `guard::form_post_check`, required here, never left to a
+/// handler, then the page session too, except `POST /login`. A page request without a
+/// session gets the sign-in page with 401.
 async fn guard(State(st): State<ApiState>, req: Request, next: Next) -> Response {
     let path = req.uri().path().to_owned();
     let page = guard::is_page_route(req.method(), &path);
@@ -299,10 +309,13 @@ async fn guard(State(st): State<ApiState>, req: Request, next: Next) -> Response
         return error_response(fam, StatusCode::MISDIRECTED_REQUEST, "Host not allowed");
     }
     if form {
-        return match guard::form_post_check(req.headers(), req.uri(), st.port) {
-            Ok(()) => admitted(&st, next, req).await,
-            Err((status, msg)) => error_response(fam, status, msg),
-        };
+        if let Err((status, msg)) = guard::form_post_check(req.headers(), req.uri(), st.port) {
+            return error_response(fam, status, msg);
+        }
+        if path != "/login" && !guard::page_session_ok(req.headers(), &current_token(&st)) {
+            return pages::sign_in(StatusCode::UNAUTHORIZED, None);
+        }
+        return admitted(&st, next, req).await;
     }
     if page {
         if !guard::page_origin_ok(req.headers(), st.port) {
@@ -319,6 +332,11 @@ async fn guard(State(st): State<ApiState>, req: Request, next: Next) -> Response
             .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
         if declared.is_some_and(|n| n > SMALL_BODY_LIMIT as u64) {
             return error_response(fam, StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+        }
+        if !guard::PUBLIC_PAGES.contains(&path.as_str())
+            && !guard::page_session_ok(req.headers(), &current_token(&st))
+        {
+            return pages::sign_in(StatusCode::UNAUTHORIZED, None);
         }
         // A cross-site navigation only gets the handler's confirmation page: not use.
         if guard::user_initiated(req.headers()) {
@@ -339,11 +357,7 @@ async fn guard(State(st): State<ApiState>, req: Request, next: Next) -> Response
     if req.method() == Method::GET && path == "/api/v1/ping" {
         return next.run(req).await;
     }
-    let token = st
-        .token
-        .read()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone();
+    let token = current_token(&st);
     if guard::bearer(req.headers()).is_some_and(|b| guard::token_eq(b, token.as_bytes())) {
         return admitted(&st, next, req).await;
     }

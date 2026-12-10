@@ -66,7 +66,7 @@ There are two folders. Each can be moved with an environment variable.
 - `core.sock`: the local socket the apps use (on Linux it is `$XDG_RUNTIME_DIR/furrowly/core.sock` when that is set; `FURROWLY_SOCKET` overrides it). Only your user can open it. On Windows a named pipe is used instead.
 - `crawl.lock`, `monitors.lock`, `vectors.lock`: lock files.
 
-The HTTP API listens on `127.0.0.1` only (port 47615 by default) and needs the local API token, which `furrowly api token` prints.
+The HTTP API listens on `127.0.0.1` only (port 47615 by default) and needs the local API token, which `furrowly api token` prints. The browser pages at `http://127.0.0.1:47615/` (search, reader, suggestions) need it too: the first visit shows a sign-in page where you paste the token once, and the browser then keeps a sign-in cookie for 400 days (`HttpOnly`, `SameSite=Strict`). The cookie holds a value derived from the token, not the token, and stops working when you rotate the token. Only the stylesheet and the OpenSearch description are open without it. Cookies are not separated by port, so other web servers on `127.0.0.1` that you open in the same browser also receive it; anyone who gets the cookie can use the pages (search, read saved pages, see your search history) until you rotate the token, but not the rest of the API.
 
 **Size.** The index is limited by `storage_budget_bytes` (500 MB by default, at least 50 MB). When it is over, Furrowly deletes the least useful pages first. Pinned pages are never deleted.
 

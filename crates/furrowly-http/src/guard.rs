@@ -1,7 +1,7 @@
 //! Request guard (Global Constraints order): Host → Origin / Sec-Fetch-Site → token.
 //! Pure checks here; the middleware wiring lives in `lib.rs`.
 
-use axum::http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HOST, ORIGIN};
+use axum::http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HOST, ORIGIN};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use subtle::ConstantTimeEq;
 
@@ -57,27 +57,82 @@ pub fn origin_ok(headers: &HeaderMap, port: u16) -> bool {
     extension || !cross
 }
 
-/// Page routes: a foreign `Origin` is refused, a missing one is fine, and `Sec-Fetch-Site` is
-/// left to the handler (`UserInitiated`), since a link from another site is a navigation.
+/// Page routes: an `Origin` other than this server is refused (an extension's too: no page
+/// needs one, and extension ids are not stable enough to pin), a missing one is fine, and
+/// `Sec-Fetch-Site` is left to the handler (`UserInitiated`), since a link from another site
+/// is a navigation.
 pub fn page_origin_ok(headers: &HeaderMap, port: u16) -> bool {
-    origin_kind(headers, port).is_some()
+    origin_kind(headers, port) == Some(false)
 }
 
 /// The pages a browser address bar opens: exactly these paths, GET only. They skip the bearer
-/// check (a typed URL cannot carry one); every other method and path keeps it.
+/// check (a typed URL cannot carry one) and need the page session ([`page_session_ok`])
+/// instead, except [`PUBLIC_PAGES`]. Every other method and path keeps the bearer.
+pub const PAGE_ROUTES: &[&str] = &[
+    "/",
+    "/search",
+    "/read",
+    "/suggest",
+    "/opensearch.xml",
+    "/static/style.css",
+];
+
+/// The page routes open without a session: they hold no user data (the stylesheet the sign-in
+/// page needs, and the OpenSearch description, which names only the port).
+pub const PUBLIC_PAGES: &[&str] = &["/opensearch.xml", "/static/style.css"];
+
+/// The form posts Furrowly's own pages make: `POST /read`, `POST /feedback` and the sign-in
+/// `POST /login`. A browser form cannot carry a bearer, so these skip it and are held to
+/// [`form_post_check`] instead, and all but `/login` to the page session too. Every other POST
+/// (`/search`, `/extract`, the API) keeps the token.
+pub const FORM_ROUTES: &[&str] = &["/read", "/feedback", "/login"];
+
 pub fn is_page_route(method: &Method, path: &str) -> bool {
-    method == Method::GET
-        && matches!(
-            path,
-            "/" | "/search" | "/read" | "/suggest" | "/opensearch.xml" | "/static/style.css"
-        )
+    method == Method::GET && PAGE_ROUTES.contains(&path)
 }
 
-/// The two form posts Furrowly's own pages make: exactly `POST /read` and `POST /feedback`.
-/// A browser form cannot carry a bearer, so these skip it and are held to [`form_post_check`]
-/// instead. Every other POST (`/search`, `/extract`, the API) keeps the token.
 pub fn is_form_route(method: &Method, path: &str) -> bool {
-    method == Method::POST && matches!(path, "/read" | "/feedback")
+    method == Method::POST && FORM_ROUTES.contains(&path)
+}
+
+/// The page session cookie's name.
+pub const SESSION_COOKIE: &str = "furrowly_session";
+
+/// The page session cookie's value for `token`: a key derived from it, so a cookie that leaks
+/// (every port on the host gets it) is not the API token, and rotating the token ends it.
+pub fn session_value(token: &str) -> String {
+    blake3::Hasher::new_derive_key("furrowly 2026-12 page session cookie v1")
+        .update(token.as_bytes())
+        .finalize()
+        .to_hex()
+        .to_string()
+}
+
+/// The `Set-Cookie` value that signs a browser in: host-only (no `Domain`), every path, hidden
+/// from scripts, never sent with a cross-site request, kept 400 days (the browsers' cap).
+pub fn session_cookie(token: &str) -> String {
+    format!(
+        "{SESSION_COOKIE}={}; HttpOnly; SameSite=Strict; Path=/; Max-Age=34560000",
+        session_value(token)
+    )
+}
+
+/// True when any `furrowly_session` cookie is [`session_value`] of `token` (any of them, so one
+/// set by a server on another local port cannot shadow the real one), or the bearer is
+/// `token`. Only headers count, never the query. An empty token never matches.
+pub fn page_session_ok(headers: &HeaderMap, token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    let want = session_value(token);
+    let cookie = headers
+        .get_all(COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|c| c.trim().strip_prefix(SESSION_COOKIE)?.strip_prefix('='))
+        .any(|v| token_eq(v.as_bytes(), want.as_bytes()));
+    cookie || bearer(headers).is_some_and(|b| token_eq(b, token.as_bytes()))
 }
 
 /// The guard's check for a form route, after the Host check: a single `Origin` equal to
@@ -257,6 +312,10 @@ mod tests {
         assert!(page_origin_ok(&h(&[("sec-fetch-site", "cross-site")]), 9));
         assert!(page_origin_ok(&h(&[("origin", "http://127.0.0.1:9")]), 9));
         assert!(!page_origin_ok(
+            &h(&[("origin", "chrome-extension://ab")]),
+            9
+        ));
+        assert!(!page_origin_ok(
             &h(&[("origin", "https://evil.example")]),
             9
         ));
@@ -265,7 +324,7 @@ mod tests {
 
     #[test]
     fn form_route_rules() {
-        for p in ["/read", "/feedback"] {
+        for p in ["/read", "/feedback", "/login"] {
             assert!(is_form_route(&Method::POST, p), "{p}");
             for m in [Method::GET, Method::HEAD, Method::PUT, Method::OPTIONS] {
                 assert!(!is_form_route(&m, p), "{m} {p}");

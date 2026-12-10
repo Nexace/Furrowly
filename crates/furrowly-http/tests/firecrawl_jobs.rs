@@ -330,6 +330,36 @@ async fn crawl_ignore_robots_rejected() {
 }
 
 #[tokio::test]
+async fn job_documents_are_sanitized() {
+    let e = env(true).await;
+    let h = "\u{202E}\u{2066}\u{200B}\u{FEFF}\u{E0041}\u{7}\u{1B}\u{2028}";
+    Mock::given(method("GET"))
+        .and(path("/h"))
+        .respond_with(html(page(&format!("Hos{h}tile"), &[])))
+        .mount(&e.site)
+        .await;
+    let (s, v) = post(&e, "/v2/batch/scrape", json!({"urls": [e.url("/h")]})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let id = v["id"].as_str().unwrap();
+    let done = wait_status(&e, &format!("/v2/batch/scrape/{id}"), "completed").await;
+    assert!(
+        done["data"][0]["metadata"]["title"]
+            .as_str()
+            .unwrap()
+            .starts_with("Hos")
+    );
+    fn clean(v: &Value, h: &str) {
+        match v {
+            Value::String(s) => assert!(!s.chars().any(|c| h.contains(c)), "{s:?}"),
+            Value::Array(a) => a.iter().for_each(|v| clean(v, h)),
+            Value::Object(o) => o.values().for_each(|v| clean(v, h)),
+            _ => {}
+        }
+    }
+    clean(&done, h);
+}
+
+#[tokio::test]
 async fn batch_invalid_urls_reported() {
     let e = env(true).await;
     Mock::given(method("GET"))
