@@ -485,7 +485,8 @@ impl Store {
             }
             let remote: i64 = tx
                 .query_row(
-                    "SELECT count(*) FROM monitors WHERE owner IS NOT NULL",
+                    "SELECT count(*) FROM monitors WHERE owner IS NOT NULL
+                       AND owner NOT IN (SELECT id FROM api_keys WHERE revoked_at IS NOT NULL)",
                     [],
                     |r| r.get(0),
                 )

@@ -860,6 +860,10 @@ pub async fn call_tool_as(
                 return Err(ToolError::InvalidArgs(REMOTE_BROWSER_REFUSED.to_owned()));
             }
             no_browser(caller, &mut args.render);
+            if caller.remote {
+                // The wait only means something with a browser, which a remote caller never gets.
+                args.wait_for = None;
+            }
             fetch_page(engine, args, index).await
         }
         "find_similar" => find_similar(engine, parse(args)?, index).await,

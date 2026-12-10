@@ -1095,7 +1095,6 @@ impl Engine {
         let personalize = self.config.ranking.personalize;
         let prefs = Arc::new(self.prefs().await?);
         let chain = self.live_chain();
-        let primary = chain.primary();
         let live_mode = !matches!(mode, Mode::Local | Mode::Offline);
         let (specialists, disabled) = if live_mode {
             self.select_specialists(&f)
@@ -1254,8 +1253,9 @@ impl Engine {
         let mut degraded = false;
         let (web, provider) = match live {
             Some((chain, asked)) => {
-                degraded = !chain.errors.is_empty()
-                    || chain.provider.is_some_and(|name| Some(name) != primary);
+                // A fallback that answers after the primary returned an empty list is normal
+                // for a rare query; only a provider error makes the search untrustworthy.
+                degraded = !chain.errors.is_empty();
                 notices.extend(chain.errors.iter().map(|(name, err)| {
                     format!("{}: {}", display_name(name), err.public_message())
                 }));

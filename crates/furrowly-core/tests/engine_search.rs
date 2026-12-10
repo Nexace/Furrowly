@@ -491,6 +491,26 @@ async fn degraded_follows_provider_health() {
         .unwrap();
     assert!(found.degraded && !found.results.is_empty());
 
+    // The primary answers with nothing and the fallback has results: normal, not degraded.
+    let empty = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"results": []})))
+        .mount(&empty)
+        .await;
+    let rare = Env::new(&empty.uri(), |c| {
+        c.providers.push(ProviderConfig::Searxng {
+            base_url: good.uri(),
+        })
+    })
+    .await;
+    let found = rare
+        .engine
+        .search_untracked("rust", Mode::Hybrid, 10, &no_filters)
+        .await
+        .unwrap();
+    assert!(!found.degraded && !found.results.is_empty());
+
     // No provider configured on purpose is not a failure.
     let none = Env::new(&good.uri(), |c| c.providers.clear()).await;
     let found = none
