@@ -6,7 +6,7 @@
 
 **Goal:** Ship Furrowly as a product: a user-friendly, very pretty desktop UI (blue and orange-red premium palette, Liquid Glass), a designed app icon, every known production issue fixed, and a final cleanup with a sensitive-information scan.
 
-**Architecture:** One brand system drives everything. Design tokens (colour, type, spacing, glass, motion) live in a single JSON file in `design/`, and a small generator emits Swift, CSS and TypeScript from it, so the macOS SwiftUI app and the Tauri app (Windows and Linux) look the same. The engine and API are not redesigned; the UI talks to the core through the existing local API. Three decision gates keep the user in charge of taste and policy: palette and icon direction, distribution and signing, and licence.
+**Architecture:** One brand system drives everything. Design tokens (colour, type, spacing, glass, motion) live in a single JSON file in `design/`, and a small generator emits Swift, CSS and TypeScript from it, so the macOS SwiftUI app and the Tauri app (Windows and Linux) look the same. The engine and API are not redesigned; the UI talks to the core through the existing local API. After UI Tasks 1–15, the engine, API and release pipeline are hardened against the mandatory [Production hardening and launch acceptance plan](phase-8-production-hardening.md), H1–H9; no unnecessary feature expansion. Three decision gates keep the user in charge of taste and policy: palette and icon direction, distribution and signing, and licence.
 
 **Tech Stack:** SwiftUI (macOS 26 Liquid Glass APIs `glassEffect` and `GlassEffectContainer`, with `Material` fallbacks down to macOS 14), Tauri 2 with a web front end (CSS `backdrop-filter` glass, no Electron), SVG masters for the icon, Icon Composer for the macOS 26 layered icon, `cargo-deny`/`cargo-about` for licences, `gitleaks` for the secret scan. No new runtime dependency in `furrowly`.
 
@@ -66,7 +66,9 @@
 | 0 | 1, 2, 3 then **Gate A** |
 | 1 | 4, 5, 6 |
 | 2 | 7, 8, 9, 10, 11 (macOS screens) alongside 12, 13, 14, 15 (Tauri screens) |
-| 3 | 16, 18, 20, 21, 22, 23, 24, 25, 26 then **Gate B** and **Gate C**, then 17, 19 |
+| 3A | **After UI completion:** H1–H5 from [production hardening](phase-8-production-hardening.md), coordinated with 20, 22, 24 and 26; security policy first, schema changes coordinated, API contract frozen after core fixes |
+| 3B | H6–H8 alongside 16, 18, 21, 23, 24, 25, 26, then **Gate B** and **Gate C**, then 17, 19 (all existing tasks remain mandatory) |
+| 3C | H9 competitive evidence, beta preparation, release-gate checklist, full three-OS CI; complete H1–H8 before RC and beta acceptance before stable |
 | 4 | 27, 28, 29, 30 |
 
 ## Workers
@@ -161,6 +163,10 @@ Each task replaces one area of `apps/macos/Furrowly/Views/` using only Task 5 co
 
 Same screens and copy as Tasks 7–10 on the web components, wired to the existing local API over the same IPC the spike measured; each ends with the axe checks and a Playwright pass; Task 12 is shell, tray and onboarding; 13 search and reader; 14 settings; 15 index and dashboard. The memory budget job must pass after Task 15 (PASS ≤ 70 MB; SOFT or HARD fails the task).
 
+### Mandatory post-UI production hardening (H1–H9)
+
+After Tasks 1–15, execute [phase-8-production-hardening.md](phase-8-production-hardening.md). It contains implementation examples, repository starting points, failure-injection tests, benchmarking rules, acceptance thresholds and release blockers for scraping, relevance, security, durability, MCP/HTTP, resources, onboarding, diagnostics and beta testing. H tasks extend the existing Tasks 16–26; do not duplicate code or mark a gate passed without recorded evidence. Follow the existing worker/reviewer policy and Gate B/C decisions. No new core runtime dependency, external data transmission or paid benchmark without the required approval.
+
 ### Task 16: CI green on all three operating systems
 
 **Files:** `.github/workflows/ci.yml`, whatever the failures need.
@@ -226,7 +232,7 @@ Same screens and copy as Tasks 7–10 on the web components, wired to the existi
 
 ### Task 29: Release candidate acceptance
 
-- [ ] **Step 1:** Fill `docs/launch-checklist.md` from a clean install of each artifact on macOS (two OS versions: 26 and 14 or 15), Windows 11 and one Linux distribution: first run, set up search, search, reader, index, upgrade from the previous build, uninstall; attach screenshots; every failure becomes a fix or a documented known issue.
+- [ ] **Step 1:** Fill `docs/launch-checklist.md` from a clean install of each artifact on macOS (two OS versions: 26 and 14 or 15), Windows 11 and one Linux distribution: first run, set up search, search, reader, index, upgrade from the previous build, uninstall; attach screenshots; every failure becomes a fix or a documented known issue. Attach the H1–H9 evidence matrix from the production hardening plan; do not waive data loss, critical/important security issues, broken core search/install or invalid licensing. Record PASS/FAIL/NOT RUN and any permitted user-approved waiver.
 
 ### Task 30: Final review and finish
 
@@ -241,4 +247,4 @@ Same screens and copy as Tasks 7–10 on the web components, wired to the existi
 
 ## Phase 8 Done When
 
-A user on macOS, Windows or Linux can install from a published artifact, see a polished blue and orange-red Liquid Glass UI, set up search in three clicks, search and read, and upgrade without losing data; the icon appears correctly everywhere; CI is green on all three operating systems; licences and notices are in place; the security review has no open Critical or Important findings; the scans in Task 27 are clean; and `docs/benchmarks/phase-8.md` and `docs/launch-checklist.md` state every measured number and every miss plainly.
+A user on macOS, Windows or Linux can install from a published artifact, see a polished blue and orange-red Liquid Glass UI, set up search in three clicks, search and read, and upgrade without losing data; the icon appears correctly everywhere; CI is green on all three operating systems; licences and notices are in place; the security review has no open Critical or Important findings; the scans in Task 27 are clean; and `docs/benchmarks/phase-8.md` and `docs/launch-checklist.md` state every measured number and every miss plainly. All applicable H1–H8 P0 and required P1 gates pass before RC, and H9 comparative evidence and beta acceptance are complete before stable v1.0; only explicitly permitted user-approved waivers may remain.
