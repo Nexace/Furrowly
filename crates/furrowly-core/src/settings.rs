@@ -11,6 +11,7 @@ use crate::config::{
     de_opt_provider_list,
 };
 use crate::models::{ModelState, model_state, models_dir};
+use crate::secrets::{SecretKey, load_secrets, save_secret, secrets_path};
 
 /// Storage budget presets offered by the settings UI.
 pub const BUDGET_OPTIONS: [u64; 4] = [500_000_000, 1_000_000_000, 5_000_000_000, 10_000_000_000];
@@ -33,7 +34,7 @@ pub struct SettingsPatch {
 
 /// A provider update. A client may echo the displayed (redacted) SearXNG URL back unchanged;
 /// `Config::apply` then keeps the stored URL, credentials and query included.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ProviderPatch {
     Searxng {
@@ -49,6 +50,17 @@ pub enum ProviderPatch {
     Marginalia {
         api_key: Option<String>,
     },
+}
+
+impl std::fmt::Debug for ProviderPatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Searxng { .. } => f.write_str("Searxng(<redacted>)"),
+            Self::Brave { .. } => f.write_str("Brave(<redacted>)"),
+            Self::Tavily { .. } => f.write_str("Tavily(<redacted>)"),
+            Self::Marginalia { .. } => f.write_str("Marginalia(<redacted>)"),
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -232,6 +244,61 @@ impl Config {
                 });
             }
         };
+        let credentials = secrets_path(path.parent().unwrap_or(Path::new(".")));
+        if let Some(providers) = table.get("providers").and_then(toml::Value::as_array) {
+            for provider in providers {
+                let key = match provider.get("type").and_then(toml::Value::as_str) {
+                    Some("brave") => SecretKey::Brave,
+                    Some("tavily") => SecretKey::Tavily,
+                    Some("marginalia") => SecretKey::Marginalia,
+                    _ => continue,
+                };
+                if let Some(value) = provider
+                    .get("api_key")
+                    .and_then(toml::Value::as_str)
+                    .filter(|v| !v.trim().is_empty())
+                {
+                    save_secret(&credentials, key, value)?;
+                }
+            }
+        }
+        if let Some(specialists) = table
+            .get_mut("specialists")
+            .and_then(toml::Value::as_table_mut)
+            && let Some(value) = specialists
+                .remove("stackexchange_key")
+                .and_then(|v| v.as_str().map(str::to_owned))
+            && !value.trim().is_empty()
+        {
+            save_secret(&credentials, SecretKey::StackExchange, &value)?;
+        }
+        let effective = load_secrets(&credentials)?;
+        for provider in &self.providers {
+            let (key, value, existing) = match provider {
+                ProviderConfig::Brave { api_key } => (
+                    SecretKey::Brave,
+                    Some(api_key.as_str()),
+                    effective.brave_api_key.as_deref(),
+                ),
+                ProviderConfig::Tavily { api_key } => (
+                    SecretKey::Tavily,
+                    Some(api_key.as_str()),
+                    effective.tavily_api_key.as_deref(),
+                ),
+                ProviderConfig::Marginalia { api_key, .. } => (
+                    SecretKey::Marginalia,
+                    api_key.as_deref(),
+                    effective.marginalia_api_key.as_deref(),
+                ),
+                ProviderConfig::Searxng { .. } => continue,
+            };
+            if let Some(value) = value
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && Some(*v) != existing)
+            {
+                save_secret(&credentials, key, value)?;
+            }
+        }
         // No providers is the default, so the key is left out: an inline `providers = []`
         // would clash with a `[[providers]]` block the user appends later.
         if self.providers.is_empty() {
@@ -303,19 +370,14 @@ fn provider_value(provider: &ProviderConfig) -> toml::Value {
             let _ = table.insert("type".to_owned(), text("searxng"));
             let _ = table.insert("base_url".to_owned(), text(base_url));
         }
-        ProviderConfig::Brave { api_key } => {
+        ProviderConfig::Brave { .. } => {
             let _ = table.insert("type".to_owned(), text("brave"));
-            let _ = table.insert("api_key".to_owned(), text(api_key));
         }
-        ProviderConfig::Tavily { api_key } => {
+        ProviderConfig::Tavily { .. } => {
             let _ = table.insert("type".to_owned(), text("tavily"));
-            let _ = table.insert("api_key".to_owned(), text(api_key));
         }
-        ProviderConfig::Marginalia { api_key, base_url } => {
+        ProviderConfig::Marginalia { base_url, .. } => {
             let _ = table.insert("type".to_owned(), text("marginalia"));
-            if let Some(api_key) = api_key {
-                let _ = table.insert("api_key".to_owned(), text(api_key));
-            }
             if let Some(base_url) = base_url {
                 let _ = table.insert("base_url".to_owned(), text(base_url));
             }
@@ -383,6 +445,56 @@ mod tests {
     use super::*;
     use crate::config::{Config, ProviderConfig};
     use std::path::PathBuf;
+
+    #[test]
+    fn save_does_not_persist_environment_provider_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("furrowly.toml");
+        write_config(&path, "[[providers]]\ntype = \"brave\"\n");
+        let sentinel = "environment-only-brave-key";
+        // SAFETY: This test keeps the environment mutation scoped to load and save.
+        unsafe { std::env::set_var("FURROWLY_BRAVE_API_KEY", sentinel) };
+        let result = Config::load(Some(&path)).and_then(|config| config.save(&path));
+        // SAFETY: Remove the test variable immediately after saving.
+        unsafe { std::env::remove_var("FURROWLY_BRAVE_API_KEY") };
+        result.unwrap();
+        let secrets =
+            crate::secrets::load_secrets_with(&dir.path().join("credentials.toml"), &|_| None)
+                .unwrap();
+        assert!(secrets.brave_api_key.is_none());
+        assert!(!std::fs::read_to_string(&path).unwrap().contains(sentinel));
+    }
+
+    #[test]
+    fn save_moves_provider_and_specialist_keys_before_config_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("furrowly.toml");
+        write_config(
+            &path,
+            "[[providers]]\ntype = \"brave\"\napi_key = \" old \"\n[specialists]\nstackexchange_key = \" stack \"\n",
+        );
+        let config = Config::load(Some(&path)).unwrap();
+        let patch = SettingsPatch {
+            providers: Some(vec![ProviderPatch::Tavily {
+                api_key: Some(" new ".into()),
+            }]),
+            ..SettingsPatch::default()
+        };
+        let next = config.apply(&patch).unwrap();
+        std::fs::create_dir(path.with_extension("toml.tmp")).unwrap();
+        assert!(next.save(&path).is_err());
+        let credentials =
+            crate::secrets::load_secrets_with(&dir.path().join("credentials.toml"), &|_| None)
+                .unwrap();
+        assert_eq!(credentials.brave_api_key.as_deref(), Some("old"));
+        assert_eq!(credentials.tavily_api_key.as_deref(), Some("new"));
+        assert_eq!(credentials.stackexchange_key.as_deref(), Some("stack"));
+        std::fs::remove_dir(path.with_extension("toml.tmp")).unwrap();
+        next.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("api_key") && !text.contains("stackexchange_key"));
+        assert_eq!(Config::load(Some(&path)).unwrap().providers, next.providers);
+    }
 
     fn write_config(path: &std::path::Path, contents: &str) {
         std::fs::write(path, contents).unwrap();

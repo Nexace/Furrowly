@@ -18,7 +18,7 @@ Furrowly runs as your user on your own machine. This page says what it trusts, w
 - **Models** are checked against SHA-256 values compiled into the binary, when downloaded and when loaded.
 - **Page text given to agents** is labelled untrusted and stripped of control, bidi, zero-width and Unicode tag characters (MCP, native API, and the Firecrawl and Tavily compat routes).
 - **No telemetry and no update check.** Every network call is caused by a user action or a setting you turned on.
-- **Secrets:** `credentials.toml` is mode 0600 and refused if others can read it; `furrowly secret` reads stdin only; keys are never logged or passed on a command line. Provider keys live in `furrowly.toml` (see accepted risks).
+- **Secrets:** provider keys live in `credentials.toml`, mode 0600 and refused if others can read it; environment variables override stored credentials. `furrowly secret` reads stdin only. Inline keys remain supported and warn when the config is readable by others.
 
 ## Reviews done
 
@@ -30,7 +30,7 @@ Phase 7 final review (security, untrusted input, data and concurrency, conforman
 - **Windows DevTools port:** on Windows the headless browser still uses a loopback DevTools port. Any local process, including another user's, can connect to it while a headless session runs and drive the browser (cookies of named profiles, `file://` reads). Avoid named browser profiles on shared Windows machines until the pipe transport lands.
 - **Session cookie scope:** browsers send cookies to every port on 127.0.0.1, so another local web server you visit in the same browser receives the Furrowly session cookie and can read the HTML pages (history, cached pages, searches), not the API. Rotating the token ends all sessions. A malicious browser extension with access to all sites can read the pages too.
 - **Search-box suggestions:** some browsers do not send cookies with suggestion requests, so omnibox suggestions may stop working until verified per browser.
-- **Provider keys in `furrowly.toml`:** plain text, 0600 only when the app or API wrote the file; Furrowly warns when a file holding keys is readable by others. Windows relies on the profile folder's ACL. There is no OS credential store yet.
+- **Inline provider keys:** `furrowly.toml` may still contain plaintext keys; Furrowly warns if others can read it. Windows relies on the profile folder's ACL. There is no OS credential store yet.
 - **Workers have no OS sandbox.** A parser bug runs with your rights. The parsers are memory-safe Rust.
 - **Old browsers** without Fetch Metadata headers (Chrome before 76, Firefox before 90, Safari before 16.4) can be made to run a search from a link on another site.
 - **Compat routes** keep Firecrawl and Tavily field names; `rawHtml` loses carriage returns and zero-width joiners (the sanitizer strips them).
