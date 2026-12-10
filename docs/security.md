@@ -27,7 +27,7 @@ Phase 7 final review (security, untrusted input, data and concurrency, conforman
 ## Accepted risks
 
 - **Your own account:** processes running as you can read your data and drive Furrowly. It is not a boundary against your own user.
-- **Windows DevTools port:** on Windows the headless browser still uses a loopback DevTools port. Any local process, including another user's, can connect to it while a headless session runs and drive the browser (cookies of named profiles, `file://` reads). Avoid named browser profiles on shared Windows machines until the pipe transport lands.
+- **Windows DevTools port:** named profiles are refused by default in headless sessions. Setting `browser.allow_devtools_port = true` permits them, but any local program or user can connect to the loopback DevTools port and control the browser, including its cookies and `file://` access. Throwaway sessions and headful login remain available without this opt-in; throwaway headless sessions still expose the port.
 - **Session cookie scope:** browsers send cookies to every port on 127.0.0.1, so another local web server you visit in the same browser receives the Furrowly session cookie and can read the HTML pages (history, cached pages, searches), not the API. Rotating the token ends all sessions. A malicious browser extension with access to all sites can read the pages too.
 - **Search-box suggestions:** some browsers do not send cookies with suggestion requests, so omnibox suggestions may stop working until verified per browser.
 - **Provider keys in `furrowly.toml`:** plain text, 0600 only when the app or API wrote the file; Furrowly warns when a file holding keys is readable by others. Windows relies on the profile folder's ACL. There is no OS credential store yet.

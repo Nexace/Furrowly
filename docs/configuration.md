@@ -2,6 +2,10 @@
 
 `docs/furrowly.sample.toml` is a commented `furrowly.toml` with every Phase 7 section and its defaults. The file lives in the Furrowly config directory (or `FURROWLY_CONFIG_DIR`) and is read once when the core starts: restart `furrowly serve` after a change. Search providers and the reranker are in the [README](../README.md).
 
+## Browser
+
+`browser.allow_devtools_port` defaults to `false`. On Windows only, set it to `true` to allow headless named profiles; any local program or user can then control the browser through its loopback DevTools port.
+
 ## Monitors
 
 A monitor watches one page, or the results of one search, and records an event when it changes. The checks run inside the core (`furrowly serve`), so keep it running.

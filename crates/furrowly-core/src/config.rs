@@ -267,6 +267,8 @@ impl Default for ApiConfig {
 #[serde(default)]
 pub struct BrowserConfig {
     pub enabled: bool,
+    /// Opt in to Windows named profiles despite the locally accessible DevTools port.
+    pub allow_devtools_port: bool,
     pub executable: Option<PathBuf>,
     pub idle_secs: u64,
     pub render_timeout_secs: u64,
@@ -277,6 +279,7 @@ impl Default for BrowserConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            allow_devtools_port: false,
             executable: None,
             idle_secs: 60,
             render_timeout_secs: 30,
@@ -1233,6 +1236,7 @@ base_url = "http://localhost:9"
         assert_eq!(c.api.max_running_jobs, 2);
         assert_eq!(c.api.job_retention_hours, 24);
         assert!(c.browser.enabled);
+        assert!(!c.browser.allow_devtools_port);
         assert!(c.browser.executable.is_none());
         assert_eq!(c.browser.idle_secs, 60);
         assert_eq!(c.browser.render_timeout_secs, 30);
@@ -1252,6 +1256,7 @@ port = 8080
 [browser]
 enabled = false
 executable = "/opt/chrome"
+allow_devtools_port = true
 
 [llm]
 base_url = "http://localhost:11434/v1"
@@ -1262,6 +1267,7 @@ model = "llama3"
         assert_eq!(c.api.port, 8080);
         assert_eq!(c.api.max_running_jobs, 2);
         assert!(!c.browser.enabled);
+        assert!(c.browser.allow_devtools_port);
         assert_eq!(
             c.browser.executable.as_deref(),
             Some(Path::new("/opt/chrome"))

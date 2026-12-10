@@ -65,8 +65,16 @@ pub enum BrowserError {
     /// Only `login` creates a profile; a scrape or session must name one that exists.
     #[error("browser profile does not exist (create it with \"furrowly browser login\")")]
     UnknownProfile,
+    #[error(
+        "named browser profiles are disabled on Windows because DevTools would listen on a local port; set browser.allow_devtools_port = true to allow it (any program on this PC could then control the browser)"
+    )]
+    NamedProfileDevToolsRefused,
     #[error("browser protocol error: {0}")]
     Cdp(String),
+}
+
+fn devtools_port_allowed(is_windows: bool, named_profile: bool, opt_in: bool) -> bool {
+    !(is_windows && named_profile && !opt_in)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,6 +240,13 @@ impl BrowserManager {
         // A caller must not create profile directories: only `login` does.
         if profile.is_some_and(|n| !inner.profiles_root().join(n).is_dir()) {
             return Err(BrowserError::UnknownProfile);
+        }
+        if !devtools_port_allowed(
+            cfg!(windows),
+            profile.is_some(),
+            inner.cfg.allow_devtools_port,
+        ) {
+            return Err(BrowserError::NamedProfileDevToolsRefused);
         }
         inner.found()?;
         if inner.sessions.fetch_add(1, Ordering::SeqCst) >= inner.cfg.max_sessions {
@@ -1171,6 +1186,18 @@ impl Drop for PageHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn devtools_port_policy() {
+        assert!(devtools_port_allowed(false, false, false));
+        assert!(devtools_port_allowed(false, false, true));
+        assert!(devtools_port_allowed(false, true, false));
+        assert!(devtools_port_allowed(false, true, true));
+        assert!(devtools_port_allowed(true, false, false));
+        assert!(devtools_port_allowed(true, false, true));
+        assert!(!devtools_port_allowed(true, true, false));
+        assert!(devtools_port_allowed(true, true, true));
+    }
 
     #[test]
     fn profile_names() {

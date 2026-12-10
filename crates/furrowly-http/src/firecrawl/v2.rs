@@ -72,6 +72,7 @@ pub(crate) fn engine_fail(e: &EngineError) -> Fail {
         | EngineError::Fetch(FetchError::Blocked(_))
         | EngineError::Browser(
             BrowserError::BadProfileName
+            | BrowserError::NamedProfileDevToolsRefused
             | BrowserError::UnknownProfile
             | BrowserError::Blocked(_)
             | BrowserError::Refused(_)
