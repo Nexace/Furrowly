@@ -116,7 +116,9 @@ The audit log records the proxy's address as the peer.
 ## Clients
 
 Keys go in `Authorization: Bearer <key>`. Tavily clients may also send the key as `api_key` in
-the request body. The local API token is refused on this listener.
+the request body; without an `Authorization` header such a body may be at most 16 KiB (more gets
+413 and counts as a failed sign-in). The local API token is refused on this listener with the
+same 401 as any bad key.
 
 The examples use a direct TLS listener on port 47616. Behind a proxy, drop the port
 (`https://team.example`).
@@ -157,12 +159,12 @@ carry it have the header `x-furrowly-content: untrusted`.
 
 | Route or tool | Scope needed |
 | --- | --- |
-| `GET /api/v1/ping` | none |
+| `GET /api/v1/ping` | none (answers `{"status":"ok"}`, without the version) |
 | `GET /api/v1/tools` | `search` (lists only the tools the key's scope allows) |
-| Tools `web_search`, `search_local_index`, `search_passages`, `search_docs`, `map_site`, `find_similar`, `page_changes`, `related_pages`, `research`, `index_status`, `index_inspect`, `monitor_list`, `monitor_log`, `dataset_get` | `search` |
+| Tools `web_search`, `search_local_index`, `search_passages`, `search_docs`, `map_site`, `find_similar`, `page_changes`, `related_pages`, `research`, `index_status`, `index_inspect`, `monitor_list`, `monitor_log`, `dataset_get` | `search` (`search_docs` without `project_dir`, which is refused with 400; `index_inspect` without `last_accessed` and `access_count`) |
 | Tools `fetch_page`, `extract` | `search` (pages are not stored); `index` to store |
 | Tavily `POST /search`, `POST /extract` | `search` |
-| Firecrawl `POST /v2/scrape`, `/v2/map`, `/v1/scrape`, `/v1/map` | `search` (pages are not stored); `index` to store |
+| Firecrawl `POST /v2/scrape`, `/v2/map`, `/v1/scrape`, `/v1/map` | `search` (pages are not stored); `index` to store. A `profile`, `actions` or a screenshot is refused with 400 |
 | Tools `index_url`, `index_docs`, `monitor_add`, `monitor_remove`, `monitor_check`, `dataset_start`, `dataset_cancel` | `index` |
 | Firecrawl jobs: `POST /v2/crawl`, `/v2/batch/scrape`, `/v2/extract` to start; `GET /v2/crawl/{id}`, `/v2/batch/scrape/{id}`, `/v2/extract/{id}` to read; `GET .../errors` for crawl and batch scrape; `DELETE` on a crawl or batch scrape to cancel (`/v2/extract/{id}` has no `DELETE`) | `index` |
 | Firecrawl v1 crawl: `POST /v1/crawl`, `GET` and `DELETE /v1/crawl/{id}`, `GET /v1/crawl/{id}/errors` | `index` (job links in v1 responses are rewritten to `/v1`) |
@@ -181,7 +183,12 @@ Remote callers cannot use:
 
 - admin routes (`/api/v1/admin/...`): keys and the audit log are managed with the `furrowly team`
   commands on the machine itself;
-- the `browser_*` tools;
+- the `browser_*` tools, or the browser in any other way: a `profile`, `actions` or a
+  screenshot in scrape options (Firecrawl scrape, crawl and batch jobs) or `fetch_page` is
+  refused with one 400 (`profile, actions and screenshots are not available on the team
+  listener`), whatever profile it names, and every fetch a remote key causes runs with
+  `render: never`, whatever it asked: a page that needs JavaScript comes back unrendered;
+- `search_docs` with `project_dir` (a path on the machine itself);
 - imports, history, feedback, settings and cache management;
 - the HTML pages (`/`, `/search`, `/read`, `/feedback`, `/suggest`, `/opensearch.xml`,
   `/static/...`) and the form routes such as `POST /api/v1/visit`;
@@ -193,14 +200,18 @@ team listener can change it.
 ## Scopes and cost
 
 - A `search` key never stores pages. Scrape, fetch and extract run with indexing switched off for
-  it, and an Advanced answer (`include_answer: "advanced"` on Tavily `/search`) does not index the
-  pages it fetches. Only `index` and `admin` keys add to the shared index.
+  it, and an Advanced answer (`include_answer: "advanced"` on Tavily `/search` or `web_search`)
+  does not index the pages it fetches. Only `index` and `admin` keys add to the shared index.
 - Rate limits are per key. `search`-scope calls are limited to 60 a minute with bursts of 20; the
   key's `--rate` replaces the 60 (the burst is 20 or the rate, whichever is smaller). `index`-scope
   calls that start or change something are limited to 20 a minute with bursts of 5. A key can
   have 4 requests in flight. A request over a limit gets 429 with `Retry-After`.
-- A Tavily `/search` with an Advanced answer fetches pages and calls the language model, so it
-  uses the index bucket, not the search bucket.
+- Calls that use the language model use the index bucket, not the search bucket: `research`,
+  `extract`, `web_search` and Tavily `/search` with `include_answer: "advanced"`, and Firecrawl
+  scrapes with the `json` format (v1 also `extract`). The cost is charged when the call is
+  admitted, even if it then fails.
+- Searches by a `search` key do not change the shared ranking and eviction signals: they do not
+  refresh `last_accessed`, count an access, or queue results for the crawler.
 - Polling a job (`GET` on a job or its errors) needs `index` scope but costs a search token, and
   only a failed poll is audited, so a polling loop does not use up the index bucket or the log.
 - The whole listener serves at most 16 requests at once; further ones get 503.
@@ -214,7 +225,7 @@ local user see all. A remote key's dataset and monitor results are private to it
 Limits on remote keys:
 
 - At most 5 active jobs per key, and 15 together across all remote keys.
-- At most 50 monitors per key.
+- At most 50 monitors per key, and 150 together across all remote keys (429 past either).
 - Webhook targets given by a remote key must be public addresses. Private, loopback and
   operator-allow-listed (`api.webhook_allow_local`) addresses are refused; only the local user
   can use those.
@@ -237,10 +248,14 @@ The listener writes a row for every call that needs `index` or `admin` scope and
 refused request: 401, 403, 404 and 429, and requests whose body was rejected. A row holds the
 time, key id, peer address, method, the matched route template, the tool name (only for real
 tools), the host of the request's `url` (when it has one) and the status. It never holds request
-bodies, query text, full URLs or keys. Rows older than 90 days are deleted, once a day.
+bodies, query text, full URLs or keys. Rows older than 90 days are deleted, once a day, and the
+log keeps at most the newest 200,000 rows (trimmed daily, and as rows are written once it passes
+250,000).
 
 Refusals from clients without a valid key are written at a limited rate; a summary row
-(status 0, route `N refusals suppressed`) counts the ones skipped, once a minute.
+(status 0, route `N refusals suppressed`) counts the ones skipped, once a minute. A key's 404s
+and 429s are each written at most once every 10 seconds. When the local API token is presented,
+the row's route ends with ` (local API token)`; the client only sees the usual 401.
 
 ```sh
 furrowly team audit                  # the last day
@@ -248,8 +263,8 @@ furrowly team audit --since 7d       # 30m, 24h, 7d
 furrowly team audit --json
 ```
 
-Without `--since`, `audit` shows the last day. It shows at most the first 1000 entries of the
-window, oldest first; narrow `--since` for the rest.
+Without `--since`, `audit` shows the last day. It shows the newest 1000 entries of the window at
+most, oldest first, and says so in its first line; older entries of a busy window are not shown.
 
 ### Known limits
 
@@ -259,7 +274,8 @@ stored, no audit row is written. Those calls are rate-limited and the key's last
 recorded (`team key list`), but the log cannot tell you which pages such a key added. Calls that
 need `index` scope (`index_url`, crawl and batch jobs, and so on) are audited. Also not audited:
 `OPTIONS` (405), 421 for a wrong `Host`, 503 when the listener is full, a successful job poll,
-and refusals the audit budget skipped (see the summary row).
+a key's repeated 404s or 429s within 10 seconds, and refusals the audit budget skipped (see the
+summary row).
 
 ## Managing keys
 
@@ -273,7 +289,9 @@ furrowly team status                 # bind, TLS, certificate path, public hosts
 listener, so it reports the bind address as "configured". To check, request
 `GET /api/v1/ping` on it.
 
-A revoked key stops working at its next request.
+A revoked key stops working at its next request. Revoking also disables the key's monitors and
+cancels its queued and running jobs and datasets in the same step, and neither runner picks up
+work of a revoked key again.
 
 The commands open the index database directly. If a running core holds it, they wait up to 5
 seconds; `key add` and `key revoke` can then fail with "could not open the index store (is another
