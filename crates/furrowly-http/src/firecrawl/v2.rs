@@ -82,7 +82,8 @@ pub(crate) fn engine_fail(e: &EngineError) -> Fail {
         EngineError::Browser(BrowserError::LimitReached("browser sessions" | "sessions")) => {
             StatusCode::SERVICE_UNAVAILABLE
         }
-        EngineError::Fetch(_) => StatusCode::BAD_GATEWAY,
+        // A page that arrived but cannot be used (shell, wall, empty) is the upstream's.
+        EngineError::Fetch(_) | EngineError::Unusable(_) => StatusCode::BAD_GATEWAY,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     Fail(status, e.public_message())
@@ -187,6 +188,7 @@ pub(crate) fn to_scrape_options(d: &ScrapeOptionsDto) -> Result<ScrapeOptions, S
         max_age: (d.max_age > 0).then(|| Duration::from_millis(d.max_age)),
         // maxAge 0 asks for a fresh page.
         refresh: d.max_age == 0,
+        allow_stale: false,
         index: d.store_in_cache,
         profile: d.profile.as_ref().and_then(|p| p.name.clone()),
         actions,

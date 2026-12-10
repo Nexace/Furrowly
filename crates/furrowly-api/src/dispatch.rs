@@ -247,9 +247,14 @@ fn engine_error(error: EngineError) -> RpcError {
         EngineError::Fetch(_) => code::UPSTREAM,
         _ => code::INTERNAL,
     };
-    let mut e = rpc(kind, &error.public_message());
-    // Additive: the scrape status and retry advice of a failed fetch.
-    e.data = Some(furrowly_core::status::status_of_error(&error).json());
+    rpc(kind, &error.public_message())
+}
+
+/// [`engine_error`] for a fetch: also carries the scrape status and retry advice (additive).
+fn fetch_error(error: EngineError) -> RpcError {
+    let data = furrowly_core::status::status_of_error(&error).json();
+    let mut e = engine_error(error);
+    e.data = Some(data);
     e
 }
 
@@ -671,7 +676,7 @@ async fn page_get(engine: &Engine, p: PageParams) -> Result<PageDto, RpcError> {
             engine
                 .fetch_page(&p.url, p.index)
                 .await
-                .map_err(engine_error)?,
+                .map_err(fetch_error)?,
             PageSource::Live,
         ),
     };
@@ -1125,7 +1130,7 @@ mod tests {
         assert_eq!(e.code, code::INVALID_PARAMS);
         assert!(e.message.contains("unsupported URL"));
 
-        let e = engine_error(EngineError::Fetch(FetchError::Http(500)));
+        let e = fetch_error(EngineError::Fetch(FetchError::Http(500)));
         assert_eq!(e.code, code::UPSTREAM);
         // Additive status and retry advice (an HTTP 500 is not retried blindly).
         assert_eq!(

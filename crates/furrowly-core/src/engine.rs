@@ -1480,6 +1480,7 @@ impl Engine {
                 &ScrapeOptions {
                     index,
                     render: RenderMode::Never,
+                    allow_stale: true,
                     ..ScrapeOptions::default()
                 },
             )
@@ -2435,7 +2436,13 @@ impl Engine {
         let mut signals_of_html = HtmlSignals::default();
         let job = match body {
             Body::Html(html) => {
-                signals_of_html = HtmlSignals::of(&html);
+                // Off the async thread: it scans up to 256 KiB.
+                let (html, found) = join_blocking(move || {
+                    let found = HtmlSignals::of(&html);
+                    (html, found)
+                })
+                .await?;
+                signals_of_html = found;
                 Job::ExtractHtml {
                     html,
                     base: base.clone(),

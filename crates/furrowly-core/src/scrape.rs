@@ -82,6 +82,10 @@ pub struct ScrapeOptions {
     pub max_age: Option<Duration>,
     /// Skip the stored copy and any conditional request: always download in full.
     pub refresh: bool,
+    /// Opt-in for interactive callers: when the request fails and a stored copy exists, return
+    /// it marked `stale` with the failure's status. Jobs, monitors and the compat routes leave
+    /// this off: for them a failed refresh is a failure.
+    pub allow_stale: bool,
     pub index: bool,
     pub profile: Option<String>,
     pub actions: Vec<PageAction>,
@@ -97,6 +101,7 @@ impl Default for ScrapeOptions {
             timeout: Duration::from_secs(30),
             max_age: None,
             refresh: false,
+            allow_stale: false,
             index: true,
             profile: None,
             actions: Vec::new(),
@@ -371,7 +376,7 @@ impl Engine {
                         | ScrapeStatus::BudgetExhausted
                 );
                 match stored {
-                    Some(Stored { doc, .. }) if keep => {
+                    Some(Stored { doc, .. }) if keep && opts.allow_stale => {
                         let why = error.public_message();
                         self.output_from_store(&url, doc, false, Some((info, why)))
                             .await
@@ -441,7 +446,8 @@ impl Engine {
         Ok(ScrapeOutput {
             url: url.clone(),
             final_url: url.clone(),
-            status: 200,
+            // A stale copy has no HTTP status of its own to report: 0, never a made-up 200.
+            status: if failed.is_some() { 0 } else { 200 },
             content_type: match doc.content_kind {
                 ContentKind::Html => "text/html",
                 ContentKind::Pdf => "application/pdf",
@@ -699,9 +705,14 @@ impl Engine {
     ) -> Result<Page, EngineError> {
         let html = std::mem::take(&mut r.html);
         let kept = keep_html.then(|| html.clone());
-        let parsed = self
+        let mut parsed = self
             .parse_body(Body::Html(html), Validators::default(), &r.final_url)
             .await?;
+        // The browser ran the page's scripts: what it shows is the page, and the scripts still
+        // in its DOM no longer make it a shell.
+        if parsed.verdict == Verdict::NeedsJs {
+            parsed.verdict = Verdict::Thin;
+        }
         Ok(Page {
             final_url: r.final_url.clone(),
             status: r.status.unwrap_or(200),

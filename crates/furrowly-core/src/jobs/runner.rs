@@ -43,6 +43,7 @@ use crate::map::SitemapMode;
 use crate::robots::MAX_CRAWL_DELAY;
 use crate::schedule::host_delay;
 use crate::scrape::{Formats, ScrapeOptions, ScrapeOutput};
+use crate::status::StatusInfo;
 use crate::store::{Store, StoreError};
 use crate::structured::extract::{ExtractRequest, ExtractTargets, MAX_EXTRACT_URLS};
 use crate::structured::jschema::ExtractSchema;
@@ -63,10 +64,17 @@ const BUSY_BACKOFF: Duration = Duration::from_secs(2);
 /// Tries an item gets while the browser is busy before it fails with [`BUSY_ERROR`].
 const BUSY_ATTEMPTS: u32 = 20;
 const BUSY_ERROR: &str = "browser busy";
-/// Tries an item gets when a transient fetch failure (timeout, 429, 502-504) sends it back.
-const RETRY_ATTEMPTS: u32 = 3;
-/// Longest a retrying item waits, whatever `Retry-After` says (the item is out of its slot).
-const RETRY_WAIT_MAX: Duration = Duration::from_secs(60);
+/// How a transient fetch failure (timeout, 429, 502-504) is retried: up to three more tries,
+/// exponential backoff with jitter, `Retry-After` honored while it fits in the window counted
+/// from the item's first failure. Past the window the item fails with the server's advice.
+fn item_retry() -> crate::retry::RetryPolicy {
+    crate::retry::RetryPolicy {
+        max_attempts: 4,
+        base: Duration::from_secs(2),
+        max_backoff: Duration::from_secs(60),
+        deadline: Duration::from_secs(300),
+    }
+}
 /// Most time a shutdown spends delivering webhook events that are still queued.
 const WEBHOOK_DRAIN: Duration = Duration::from_secs(10);
 /// Time one scrape or extraction may take, counted from when it starts.
@@ -644,6 +652,11 @@ struct Progress {
     cap_hit: bool,
     /// Item `seq` -> times it found the browser busy.
     busy: HashMap<i64, u32>,
+    /// Item `seq` -> (transient failures so far, clock time of the first one in ms).
+    retries: HashMap<i64, (u32, i64)>,
+    /// Item `seq` -> clock time (ms) it may run again. The row stays `running` meanwhile; no
+    /// task, lease, host turn or slot is held.
+    delayed: HashMap<i64, i64>,
     /// Dataset jobs: normalized keys of the rows found so far.
     keys: HashSet<String>,
     /// Dataset jobs: the first reason the job stopped or will stop early (its final `error`).
@@ -701,6 +714,8 @@ async fn run_job(ctx: Arc<Ctx>, row: JobRow) -> Result<(), JobsError> {
         leased: HashMap::new(),
         used: row.result_bytes,
         busy: HashMap::new(),
+        retries: HashMap::new(),
+        delayed: HashMap::new(),
         keys: HashSet::new(),
         stopped: if plan.is_dataset() { stopped } else { None },
         rows_full: false,
@@ -768,6 +783,21 @@ async fn run_job(ctx: Arc<Ctx>, row: JobRow) -> Result<(), JobsError> {
             if progress.rows_full {
                 skip_pending_depth0(&ctx, &id, &mut progress.emitter).await?;
             }
+            // Items whose retry time has come go back to the queue.
+            let now_ms = ctx.engine.clock.now_ms();
+            let due: Vec<i64> = progress
+                .delayed
+                .iter()
+                .filter(|(_, at)| **at <= now_ms)
+                .map(|(seq, _)| *seq)
+                .collect();
+            for seq in due {
+                progress.delayed.remove(&seq);
+                let want = id.clone();
+                ctx.engine
+                    .with_store(move |s| set_items(s, &want, Some(seq), "running", "pending", None))
+                    .await?;
+            }
             let room = concurrency.saturating_sub(inflight.len());
             if room > 0 {
                 let want = id.clone();
@@ -783,7 +813,16 @@ async fn run_job(ctx: Arc<Ctx>, row: JobRow) -> Result<(), JobsError> {
             }
         }
         if inflight.is_empty() {
-            break;
+            let Some(next) = progress.delayed.values().min().copied() else {
+                break;
+            };
+            // Only waiting items are left: sleep on the engine clock until the first is due.
+            let wait = u64::try_from(next.saturating_sub(ctx.engine.clock.now_ms())).unwrap_or(0);
+            tokio::select! {
+                () = ctx.shutdown.cancelled() => return Ok(()),
+                () = ctx.engine.clock.sleep(Duration::from_millis(wait).min(JOB_TICK)) => {}
+            }
+            continue;
         }
         tokio::select! {
             () = ctx.shutdown.cancelled() => return Ok(()),
@@ -1118,6 +1157,11 @@ async fn drop_inflight(
 ) -> Result<(), JobsError> {
     inflight.abort_all();
     while inflight.join_next().await.is_some() {}
+    let waiting: Vec<i64> = progress.delayed.drain().map(|(seq, _)| seq).collect();
+    for seq in waiting {
+        ctx.finish(id, seq, ItemStatus::Skipped, None, Some("cancelled".into()))
+            .await?;
+    }
     for (_, seq) in progress.leased.drain() {
         ctx.finish(id, seq, ItemStatus::Skipped, None, Some("cancelled".into()))
             .await?;
@@ -1166,9 +1210,9 @@ enum Res {
     Requeue,
     /// Every browser session was taken: back to pending after a pause, up to [`BUSY_ATTEMPTS`].
     Busy,
-    /// A transient fetch failure: back to pending after the wait, with the host turn and the
-    /// slot already free, up to [`RETRY_ATTEMPTS`]. Carries the wait and the failure text.
-    Retry(Duration, String),
+    /// A transient fetch failure: the item leaves its lease, host turn and slot at once and
+    /// goes back to the queue at a later time (`Progress::delayed`). Carries the failure.
+    Retry(StatusInfo, String),
 }
 
 /// Records one finished item, enforces the result cap and enqueues crawl links.
@@ -1261,12 +1305,35 @@ async fn apply(
                 .await?;
             p.emitter.resolve(o.seq, None);
         }
-        Res::Retry(_, why) if p.busy_attempts(o.seq) >= RETRY_ATTEMPTS => {
-            ctx.finish(id, o.seq, ItemStatus::Failed, None, Some(why))
-                .await?;
-            p.emitter.resolve(o.seq, None);
+        Res::Retry(info, why) => {
+            let now = ctx.engine.clock.now_ms();
+            let (tries, first) = p.retries.entry(o.seq).or_insert((0, now));
+            *tries += 1;
+            let policy = item_retry();
+            let spent = u64::try_from(now.saturating_sub(*first)).unwrap_or(0);
+            let remaining = policy.deadline.saturating_sub(Duration::from_millis(spent));
+            let wait = policy.delay(
+                *tries,
+                info.retry_after(),
+                remaining,
+                crate::retry::jitter(),
+            );
+            if let Some(wait) = wait {
+                let wait = i64::try_from(wait.as_millis()).unwrap_or(i64::MAX);
+                p.delayed.insert(o.seq, now.saturating_add(wait));
+            } else {
+                // Out of tries or time (a Retry-After longer than the window): the item
+                // fails and keeps the server's advice.
+                let mut message = format!("{}: {why}", info.status.as_str());
+                if let Some(secs) = info.retry_after_secs {
+                    message.push_str(&format!(" (retry after {secs} s)"));
+                }
+                ctx.finish(id, o.seq, ItemStatus::Failed, None, Some(message))
+                    .await?;
+                p.emitter.resolve(o.seq, None);
+            }
         }
-        Res::Requeue | Res::Busy | Res::Retry(..) => {
+        Res::Requeue | Res::Busy => {
             let (id, seq) = (id.to_owned(), o.seq);
             ctx.engine
                 .with_store(move |s| set_items(s, &id, Some(seq), "running", "pending", None))
@@ -1358,16 +1425,11 @@ fn set_items(
 /// One item, start to finish. Never returns an error: failures are the item's result.
 async fn process(ctx: Arc<Ctx>, plan: Arc<Plan>, item: JobItem) -> Outcome {
     let res = run_item(&ctx, &plan, &item).await;
-    let wait = match &res {
-        Res::Busy => Some(ctx.busy_backoff),
-        Res::Retry(wait, _) => Some(*wait),
-        _ => None,
-    };
-    if let Some(wait) = wait {
+    if matches!(res, Res::Busy) {
         // The host turn and slot are free again; only this task waits.
         tokio::select! {
             () = ctx.shutdown.cancelled() => {}
-            () = tokio::time::sleep(wait) => {}
+            () = tokio::time::sleep(ctx.busy_backoff) => {}
         }
     }
     Outcome {
@@ -1424,14 +1486,10 @@ async fn run_item(ctx: &Ctx, plan: &Plan, item: &JobItem) -> Res {
     let engine = &ctx.engine;
     let work = async {
         match plan {
-            Plan::Crawl { spec, .. } => {
-                scrape_item(engine, &item.url, &spec.scrape, ctx.busy_backoff).await
-            }
-            Plan::Batch(spec) => {
-                scrape_item(engine, &item.url, &spec.scrape, ctx.busy_backoff).await
-            }
+            Plan::Crawl { spec, .. } => scrape_item(engine, &item.url, &spec.scrape).await,
+            Plan::Batch(spec) => scrape_item(engine, &item.url, &spec.scrape).await,
             Plan::Extract(req) => extract_item(engine, &item.url, req).await,
-            Plan::Dataset(d) => dataset_item(engine, &item.url, d, ctx.busy_backoff).await,
+            Plan::Dataset(d) => dataset_item(engine, &item.url, d).await,
         }
     };
     tokio::time::timeout(ctx.item_timeout, work)
@@ -1439,26 +1497,18 @@ async fn run_item(ctx: &Ctx, plan: &Plan, item: &JobItem) -> Res {
         .unwrap_or_else(|_| Res::Failed("timed out".into()))
 }
 
-/// One try, no sleeping: a transient failure goes back to the queue with its wait, so the
-/// worker slot and the host turn are not held while the item waits.
-fn failed_or_retry(e: &EngineError, busy_backoff: Duration) -> Res {
+/// One try, no sleeping: a transient failure is handed back as [`Res::Retry`] and the runner
+/// reschedules the item without holding anything.
+fn failed_or_retry(e: &EngineError) -> Res {
     let transient = matches!(e, EngineError::Fetch(f) if crate::retry::is_transient(f));
-    if !transient {
-        return Res::Failed(e.public_message());
+    if transient {
+        Res::Retry(crate::status::status_of_error(e), e.public_message())
+    } else {
+        Res::Failed(e.public_message())
     }
-    let wait = crate::status::status_of_error(e)
-        .retry_after()
-        .unwrap_or(busy_backoff)
-        .min(RETRY_WAIT_MAX);
-    Res::Retry(wait, e.public_message())
 }
 
-async fn scrape_item(
-    engine: &Engine,
-    url: &Url,
-    opts: &ScrapeOptions,
-    busy_backoff: Duration,
-) -> Res {
+async fn scrape_item(engine: &Engine, url: &Url, opts: &ScrapeOptions) -> Res {
     match engine.scrape_once(url.as_str(), opts).await {
         Ok(mut out) => {
             let links = std::mem::take(&mut out.links);
@@ -1470,7 +1520,7 @@ async fn scrape_item(
             }
         }
         Err(e) if e.is_browser_busy() => Res::Busy,
-        Err(e) => failed_or_retry(&e, busy_backoff),
+        Err(e) => failed_or_retry(&e),
     }
 }
 
@@ -1500,7 +1550,7 @@ async fn extract_item(engine: &Engine, url: &Url, req: &ExtractRequest) -> Res {
 
 /// One dataset page: its list rows, or else the page itself as one entity. The result is a
 /// [`PageRows`]; links are returned only for list pages.
-async fn dataset_item(engine: &Engine, url: &Url, d: &DatasetPlan, busy_backoff: Duration) -> Res {
+async fn dataset_item(engine: &Engine, url: &Url, d: &DatasetPlan) -> Res {
     let opts = ScrapeOptions {
         formats: Formats {
             raw_html: true,
@@ -1513,7 +1563,7 @@ async fn dataset_item(engine: &Engine, url: &Url, d: &DatasetPlan, busy_backoff:
     let out = match engine.scrape_once(url.as_str(), &opts).await {
         Ok(out) => out,
         Err(e) if e.is_browser_busy() => return Res::Busy,
-        Err(e) => return failed_or_retry(&e, busy_backoff),
+        Err(e) => return failed_or_retry(&e),
     };
     let base = &out.final_url;
     let html = out.raw_html.as_deref().unwrap_or_default();

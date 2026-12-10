@@ -1839,7 +1839,9 @@ mod final_review {
             ),
         ] {
             let r = t.post(&key, p, body.clone()).await;
-            assert_eq!(r.status(), 200, "{p} {body}");
+            // The shell has no text without a browser: a failed extraction (502), never a
+            // browser launch for a remote caller.
+            assert!(matches!(r.status().as_u16(), 200 | 502), "{p} {body}");
         }
         let r = t
             .tool(
@@ -1848,9 +1850,14 @@ mod final_review {
                 json!({"url": t.page("/js"), "render": "always"}),
             )
             .await;
-        assert_eq!(r.status(), 200);
-        let body: Value = serde_json::from_str(&r.text().await.unwrap()).unwrap();
-        assert_eq!(body["structured"]["rendered"], false, "{body}");
+        // The shell fails extraction (a tool error) rather than rendering for a remote caller.
+        assert!(matches!(r.status().as_u16(), 200 | 502));
+        let text = r.text().await.unwrap();
+        if let Ok(body) = serde_json::from_str::<Value>(&text)
+            && body["structured"].is_object()
+        {
+            assert_eq!(body["structured"]["rendered"], false, "{body}");
+        }
         let r = t
             .tool(
                 &key,

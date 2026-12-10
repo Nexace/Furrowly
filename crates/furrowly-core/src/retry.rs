@@ -83,6 +83,7 @@ pub fn is_transient(error: &FetchError) -> bool {
         FetchError::Blocked(_)
         | FetchError::TooLarge { .. }
         | FetchError::AllowanceExhausted { .. }
+        | FetchError::TooManyRedirects
         | FetchError::UnsupportedType(_) => false,
     }
 }
@@ -95,7 +96,8 @@ fn retry_after_of(error: &FetchError) -> Option<Duration> {
     }
 }
 
-fn jitter() -> f64 {
+/// A random number in `[0, 1)` for backoff jitter (0.5 without OS randomness).
+pub fn jitter() -> f64 {
     let mut b = [0u8; 4];
     if getrandom::fill(&mut b).is_err() {
         return 0.5;
@@ -103,6 +105,9 @@ fn jitter() -> f64 {
     f64::from(u32::from_le_bytes(b)) / (f64::from(u32::MAX) + 1.0)
 }
 
+/// Time limits: `deadline` bounds the waits between tries, not the tries themselves, so a
+/// request can run one fetch timeout past it; a render is outside it.
+///
 /// Runs `op` until it succeeds, fails for good, runs out of attempts or time, or `cancel`
 /// fires. The last failure is returned as it came (so its `Retry-After` survives).
 pub async fn run<T, F, Fut>(

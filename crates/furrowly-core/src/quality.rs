@@ -12,19 +12,30 @@ use crate::store::ContentKind;
 pub const THIN_TEXT_CHARS: usize = 200;
 /// A wall, error page or bot check is short: longer text is a real document that mentions one.
 const WALL_MAX_CHARS: usize = 600;
+/// A scripted page with less text than this is a shell, not a short document.
+const SHELL_MAX_CHARS: usize = 80;
 const HTML_SCAN_BYTES: usize = 256 * 1024;
 
-const INTERSTITIAL: [&str; 10] = [
+/// Phrases a bot check shows in its body. A bare "captcha" is not one: docs mention it.
+const INTERSTITIAL_BODY: [&str; 8] = [
     "checking your browser",
-    "just a moment",
+    "just a moment...",
     "verify you are human",
     "verify that you are human",
     "are you a robot",
     "enable javascript and cookies",
-    "attention required",
     "unusual traffic",
-    "captcha",
-    "request blocked",
+    "completing the captcha",
+];
+
+/// Titles of bot checks. Never enough alone.
+const INTERSTITIAL_TITLE: [&str; 6] = [
+    "just a moment",
+    "attention required",
+    "security check",
+    "access denied",
+    "are you a robot",
+    "verify you are human",
 ];
 
 const NOT_FOUND: [&str; 12] = [
@@ -42,19 +53,20 @@ const NOT_FOUND: [&str; 12] = [
     "找不到页面",
 ];
 
+/// Words of a sign-in prompt. Bare "password" is not one: docs and generators say it.
 const LOGIN: [&str; 12] = [
     "sign in",
     "log in",
     "login",
-    "password",
     "anmelden",
-    "passwort",
     "se connecter",
-    "mot de passe",
     "iniciar sesión",
-    "contraseña",
     "登录",
     "ログイン",
+    "forgot password",
+    "forgot your password",
+    "passwort vergessen",
+    "mot de passe oublié",
 ];
 
 /// What the raw HTML says besides its text. Cheap byte scans over the first 256 KiB.
@@ -65,6 +77,8 @@ pub struct HtmlSignals {
     pub password_input: bool,
     /// A `<noscript>` that asks for JavaScript.
     pub needs_js_prompt: bool,
+    /// A CAPTCHA or challenge widget (reCAPTCHA, hCaptcha, Turnstile, Cloudflare challenge).
+    pub captcha_widget: bool,
 }
 
 impl HtmlSignals {
@@ -75,10 +89,13 @@ impl HtmlSignals {
         let noscript = has("<noscript");
         HtmlSignals {
             html_bytes: html.len(),
-            scripted: has("<script"),
+            scripted: runs_code(&lower),
             password_input: has("type=\"password\"")
                 || has("type='password'")
                 || has("type=password"),
+            captcha_widget: ["g-recaptcha", "h-captcha", "cf-turnstile", "cf-challenge"]
+                .iter()
+                .any(|w| has(w)),
             needs_js_prompt: noscript
                 && [
                     "enable javascript",
@@ -89,6 +106,28 @@ impl HtmlSignals {
                 .any(|p| has(p)),
         }
     }
+}
+
+/// Whether the HTML has a `<script>` that runs code. Data blocks (JSON-LD, JSON, import maps,
+/// templates) do not build a page.
+fn runs_code(lower: &[u8]) -> bool {
+    let mut at = 0;
+    while let Some(i) = lower[at..].windows(7).position(|w| w == b"<script") {
+        let start = at + i;
+        let tag_end = lower[start..]
+            .iter()
+            .position(|&b| b == b'>')
+            .map_or(lower.len(), |n| start + n);
+        let tag = &lower[start..tag_end];
+        let data = [&b"json"[..], b"importmap", b"template", b"speculationrules"]
+            .iter()
+            .any(|t| find(tag, t));
+        if !data {
+            return true;
+        }
+        at = start + 7;
+    }
+    false
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> bool {
@@ -102,13 +141,17 @@ pub enum Unusable {
     SoftNotFound,
     LoginWall,
     Interstitial,
+    /// A script shell: the text only a browser would fill in is missing.
+    JsRequired,
 }
 
 impl Unusable {
     pub fn status(self) -> ScrapeStatus {
         match self {
             Unusable::LoginWall | Unusable::Interstitial => ScrapeStatus::AccessDenied,
-            Unusable::Empty | Unusable::SoftNotFound => ScrapeStatus::ExtractionFailed,
+            Unusable::Empty | Unusable::SoftNotFound | Unusable::JsRequired => {
+                ScrapeStatus::ExtractionFailed
+            }
         }
     }
 
@@ -119,6 +162,7 @@ impl Unusable {
             Unusable::SoftNotFound => "the page looks like a not-found page",
             Unusable::LoginWall => "the page is a login wall",
             Unusable::Interstitial => "the page is a bot check or access interstitial",
+            Unusable::JsRequired => "the page needs JavaScript to show its content",
         }
     }
 }
@@ -135,9 +179,13 @@ pub enum Verdict {
 }
 
 impl Verdict {
+    /// Why the page must not be stored or returned as a success. A script shell counts: once
+    /// the browser step is done (or not allowed), a page that still needs JavaScript is a
+    /// failed extraction.
     pub fn unusable(self) -> Option<Unusable> {
         match self {
             Verdict::Unusable(u) => Some(u),
+            Verdict::NeedsJs => Some(Unusable::JsRequired),
             _ => None,
         }
     }
@@ -165,14 +213,14 @@ pub fn assess(title: &str, text: &str, kind: ContentKind, signals: &HtmlSignals)
         .to_lowercase();
     let title = title.to_lowercase();
     if chars < WALL_MAX_CHARS && kind == ContentKind::Html {
-        if contains_any(&head, &INTERSTITIAL) || contains_any(&title, &INTERSTITIAL) {
+        // A bot check needs body evidence (a phrase or a challenge widget) plus a second
+        // sign: a title, or a body too short to be a document. A title alone never counts.
+        let body_hit = contains_any(&head, &INTERSTITIAL_BODY) || signals.captcha_widget;
+        if body_hit && (contains_any(&title, &INTERSTITIAL_TITLE) || chars < THIN_TEXT_CHARS) {
             return Verdict::Unusable(Unusable::Interstitial);
         }
-        let login_words = LOGIN.iter().filter(|w| head.contains(**w)).count();
-        let login_title = contains_any(&title, &LOGIN);
-        if (signals.password_input && (login_words >= 1 || login_title))
-            || (login_title && login_words >= 2 && chars < 300)
-        {
+        // A login wall is a short page with a password field and a sign-in prompt.
+        if signals.password_input && chars < 400 && contains_any(&head, &LOGIN) {
             return Verdict::Unusable(Unusable::LoginWall);
         }
         // A 404 title ("404", "Page not found") over a short body; a longer page that merely
@@ -186,7 +234,9 @@ pub fn assess(title: &str, text: &str, kind: ContentKind, signals: &HtmlSignals)
         }
     }
     if kind == ContentKind::Html && chars < THIN_TEXT_CHARS {
-        return if signals.scripted || signals.needs_js_prompt {
+        // A short page with a script is a shell only when it has hardly any text (or says it
+        // needs JavaScript); a short legitimate page with an analytics tag is a thin page.
+        return if signals.needs_js_prompt || (signals.scripted && chars < SHELL_MAX_CHARS) {
             Verdict::NeedsJs
         } else {
             Verdict::Thin
@@ -213,6 +263,7 @@ mod tests {
         scripted: false,
         password_input: false,
         needs_js_prompt: false,
+        captcha_widget: false,
     };
 
     fn html(title: &str, text: &str) -> Verdict {
@@ -326,13 +377,9 @@ mod tests {
             Verdict::Unusable(Unusable::LoginWall)
         );
         assert_eq!(
-            html("Sign in", "Log in with your password. Forgot password?"),
-            Verdict::Unusable(Unusable::LoginWall)
-        );
-        assert_eq!(
             assess(
                 "Anmelden",
-                "Bitte anmelden. Passwort",
+                "Bitte anmelden. Passwort vergessen?",
                 ContentKind::Html,
                 &pw
             ),
@@ -346,18 +393,75 @@ mod tests {
     }
 
     #[test]
+    fn login_words_without_a_password_field_are_not_a_wall() {
+        // An API reference page about login, and a title that says "sign in" with no form.
+        assert!(
+            html(
+                "Login API",
+                "POST /login: log in a user with username and password"
+            )
+            .unusable()
+            .is_none()
+        );
+        assert!(
+            html("Sign in", "Log in with your password. Forgot password?")
+                .unusable()
+                .is_none()
+        );
+        // A password generator has a password field but no sign-in prompt.
+        let pw = HtmlSignals {
+            password_input: true,
+            ..NONE
+        };
+        assert!(
+            assess(
+                "Password generator",
+                "Pick a length and copy a strong password.",
+                ContentKind::Html,
+                &pw
+            )
+            .unusable()
+            .is_none()
+        );
+    }
+
+    #[test]
     fn interstitials() {
+        let widget = HtmlSignals {
+            captcha_widget: true,
+            ..NONE
+        };
         for text in [
             "Just a moment... Checking your browser before accessing the site.",
             "Please verify you are human by completing the captcha.",
-            "Attention required! Unusual traffic from your network.",
+            "Unusual traffic from your network. Are you a robot?",
         ] {
             assert_eq!(
                 html("Security check", text),
                 Verdict::Unusable(Unusable::Interstitial)
             );
         }
+        assert_eq!(
+            assess("Oops", "Please prove yourself.", ContentKind::Html, &widget),
+            Verdict::Unusable(Unusable::Interstitial)
+        );
         assert_eq!(html("Guide", &long("A captcha is a test.")), Verdict::Ok);
+    }
+
+    #[test]
+    fn a_title_alone_is_never_a_bot_check() {
+        let body = "Open the admin page, choose Security and set the CAPTCHA threshold. \
+                    The value is checked on every request. Save the page to apply it.";
+        for title in [
+            "CAPTCHA settings",
+            "reCAPTCHA integration",
+            "Just a moment of silence",
+            "Access denied errors",
+        ] {
+            assert!(html(title, body).unusable().is_none(), "{title}");
+        }
+        // A short post that quotes a phrase has no corroborating title or brevity.
+        assert_eq!(html("Poem", &long("Just a moment...")), Verdict::Ok);
     }
 
     #[test]
@@ -370,6 +474,17 @@ mod tests {
         assert_eq!(
             assess("App", "Loading", ContentKind::Html, &scripted),
             Verdict::NeedsJs
+        );
+        // A shell is a failure once no render fixed it.
+        assert_eq!(
+            assess("App", "Loading", ContentKind::Html, &scripted).unusable(),
+            Some(Unusable::JsRequired)
+        );
+        // A short page with an analytics script is a thin page, not a shell.
+        let short = "Release 1.2 is out. It fixes the parser, adds two new flags for the command line tool and updates the docs.";
+        assert_eq!(
+            assess("Notes", short, ContentKind::Html, &scripted),
+            Verdict::Thin
         );
         let prompt = HtmlSignals {
             needs_js_prompt: true,
@@ -403,6 +518,11 @@ mod tests {
              <noscript>Please enable JavaScript</noscript></body></html>",
         );
         assert!(s.scripted && s.password_input && s.needs_js_prompt);
+        // Data blocks are not code.
+        let s = HtmlSignals::of(
+            "<script type=\"application/ld+json\">{}</script><script type=importmap>{}</script>",
+        );
+        assert!(!s.scripted);
         let s = HtmlSignals::of("<p>plain</p>");
         assert!(!s.scripted && !s.password_input && !s.needs_js_prompt);
         assert_eq!(s.html_bytes, 12);

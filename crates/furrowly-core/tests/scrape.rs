@@ -154,36 +154,38 @@ async fn auto_render_recovers_spa_content() {
     assert_eq!(found.results.len(), 1);
 }
 
+fn is_js_shell(err: &EngineError) -> bool {
+    matches!(
+        err,
+        EngineError::Unusable(furrowly_core::quality::Unusable::JsRequired)
+    )
+}
+
 #[tokio::test]
-async fn render_never_returns_shell_with_notice() {
+async fn render_never_on_a_shell_is_extraction_failed() {
     let site = spa_site().await;
     let (engine, _dir) = engine_for(&site, |_| {}).await;
-    let out = engine
+    let err = engine
         .scrape(
             &format!("{}/spa.html", site.uri()),
             &opts(RenderMode::Never),
         )
         .await
-        .unwrap();
-    assert!(!out.rendered);
-    assert!(!out.markdown.contains("Rendered paragraph"));
-    assert_eq!(
-        out.notices,
-        ["page text is very short; render: always may help"]
-    );
+        .unwrap_err();
+    assert!(is_js_shell(&err), "{err}");
     assert!(!engine.browser().status().running);
 }
 
 #[tokio::test]
-async fn auto_without_browser_falls_back() {
+async fn auto_without_browser_is_extraction_failed() {
     let site = spa_site().await;
     let (engine, _dir) = engine_for(&site, no_browser).await;
-    let out = engine
+    let err = engine
         .scrape(&format!("{}/spa.html", site.uri()), &opts(RenderMode::Auto))
         .await
-        .unwrap();
-    assert!(!out.rendered);
-    assert_eq!(out.notices, [NOT_FOUND_MESSAGE]);
+        .unwrap_err();
+    assert!(is_js_shell(&err), "{err}");
+    assert_eq!(engine.status().await.unwrap().documents, 0);
 }
 
 #[tokio::test]
@@ -628,7 +630,7 @@ async fn forced_render_refuses_non_html_content_type() {
 }
 
 #[tokio::test]
-async fn auto_render_refused_by_robots_keeps_the_plain_page() {
+async fn auto_render_refused_by_robots_is_extraction_failed() {
     let site = spa_site().await;
     Mock::given(method("GET"))
         .and(path("/robots.txt"))
@@ -638,25 +640,18 @@ async fn auto_render_refused_by_robots_keeps_the_plain_page() {
         .mount(&site)
         .await;
     let (engine, _dir) = engine_for(&site, |_| {}).await;
-    let out = engine
+    // Robots forbids the render: the shell is not stored or returned as a success.
+    let err = engine
         .scrape(&format!("{}/spa.html", site.uri()), &opts(RenderMode::Auto))
         .await
-        .unwrap();
-    assert!(!out.rendered);
-    assert!(!out.markdown.contains("Rendered paragraph"));
-    assert!(
-        out.notices
-            .iter()
-            .any(|n| n.starts_with("render failed:") && n.contains("robots.txt")),
-        "{:?}",
-        out.notices
-    );
+        .unwrap_err();
+    assert!(is_js_shell(&err), "{err}");
     assert!(!engine.browser().status().running);
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn auto_render_launch_failure_notice_hides_internals() {
+async fn auto_render_launch_failure_hides_internals() {
     use std::os::unix::fs::PermissionsExt;
     let site = spa_site().await;
     let dir = TempDir::new().unwrap();
@@ -664,15 +659,11 @@ async fn auto_render_launch_failure_notice_hides_internals() {
     std::fs::write(&fake, "#!/bin/sh\necho oops-internal-detail >&2\nexit 1\n").unwrap();
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
     let (engine, _dir) = engine_for(&site, |c| c.browser.executable = Some(fake)).await;
-    let out = engine
+    let err = engine
         .scrape(&format!("{}/spa.html", site.uri()), &opts(RenderMode::Auto))
         .await
-        .unwrap();
-    assert!(!out.rendered);
-    assert_eq!(
-        out.notices,
-        ["render failed: the browser could not be driven"],
-        "{:?}",
-        out.notices
-    );
+        .unwrap_err();
+    // The launch failure's text (a local path) never reaches the caller.
+    assert!(is_js_shell(&err), "{err}");
+    assert!(!err.public_message().contains("secret-launch-path"));
 }

@@ -114,6 +114,7 @@ pub fn status_of_fetch(error: &FetchError) -> StatusInfo {
         },
         FetchError::Timeout | FetchError::Network(_) => StatusInfo::of(ScrapeStatus::NetworkError),
         FetchError::UnsupportedType(_) => StatusInfo::permanent(ScrapeStatus::ExtractionFailed),
+        FetchError::TooManyRedirects => StatusInfo::permanent(ScrapeStatus::NetworkError),
         FetchError::Http(401 | 403 | 407 | 451) => {
             StatusInfo::permanent(ScrapeStatus::AccessDenied)
         }

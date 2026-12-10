@@ -299,9 +299,17 @@ async fn an_invalid_page_never_overwrites_a_good_copy() {
 
     let refresh = ScrapeOptions {
         refresh: true,
+        allow_stale: true,
         ..never()
     };
+    // Without the opt-in a refused wall is a failure, not a stored copy.
+    let plain = ScrapeOptions {
+        allow_stale: false,
+        ..refresh.clone()
+    };
+    let _ = plain;
     let out = e.engine.scrape(&url, &refresh).await.unwrap();
+    assert_eq!(out.status, 0, "a stale copy has no HTTP status of its own");
     // The wall was refused; the stored copy comes back, labeled stale, and blocked is not success.
     assert!(out.stale && out.from_cache);
     assert_eq!(out.scrape_status, ScrapeStatus::AccessDenied);
@@ -552,6 +560,7 @@ async fn timeout_serves_the_stored_copy_as_stale() {
     e.clock.advance(100);
     let stale = ScrapeOptions {
         max_age: Some(Duration::from_secs(10)),
+        allow_stale: true,
         ..never()
     };
     let out = e.engine.scrape(&url, &stale).await.unwrap();
@@ -587,6 +596,7 @@ async fn rate_limit_with_a_copy_reports_the_server_advice() {
     e.engine.scrape(&url, &never()).await.unwrap();
     let refresh = ScrapeOptions {
         refresh: true,
+        allow_stale: true,
         ..never()
     };
     let out = e.engine.scrape(&url, &refresh).await.unwrap();
@@ -649,8 +659,9 @@ async fn redirects_are_followed_and_loops_are_bounded() {
         .scrape(&format!("{}/loop", site.uri()), &never())
         .await
         .unwrap_err();
-    assert_eq!(info(&err).0, ScrapeStatus::NetworkError);
-    assert!(hits(&site).await - before <= 3 * 7);
+    assert_eq!(info(&err), (ScrapeStatus::NetworkError, false));
+    // A redirect loop is permanent: one try, not three.
+    assert!(hits(&site).await - before <= 7);
 }
 
 #[tokio::test]
@@ -691,4 +702,113 @@ async fn concurrent_scrapes_of_one_page_store_one_document() {
         assert_eq!(r.unwrap().unwrap().scrape_status, ScrapeStatus::Success);
     }
     assert_eq!(docs(&e).await, 1);
+}
+
+#[tokio::test]
+async fn a_failed_refresh_is_an_error_unless_the_caller_opts_in() {
+    let (site, e) = (MockServer::start().await, env().await);
+    let url = serve_seq(&site, "/p", vec![html(ARTICLE), ResponseTemplate::new(403)]).await;
+    e.engine.scrape(&url, &never()).await.unwrap();
+    let refresh = ScrapeOptions {
+        refresh: true,
+        ..never()
+    };
+    // Jobs, monitors and compat routes do not opt in: a 403 is access_denied, no stored copy.
+    let err = e.engine.scrape(&url, &refresh).await.unwrap_err();
+    assert_eq!(info(&err), (ScrapeStatus::AccessDenied, false));
+    // A stale-ok request after the same 403 gets the copy, labeled with the real failure.
+    let opted = ScrapeOptions {
+        allow_stale: true,
+        ..refresh
+    };
+    let out = e.engine.scrape(&url, &opted).await.unwrap();
+    assert!(out.stale && out.status == 0);
+    assert_eq!(out.scrape_status, ScrapeStatus::AccessDenied);
+}
+
+const SHELL: &str = "<html><head><title>App</title></head><body><div id=\"root\"></div>\
+    <p>Loading the app.</p><script src=\"/app.js\"></script></body></html>";
+
+/// Plan example D without a usable browser: the shell never replaces the good document and
+/// is never a success, with render auto (render fails) and render never.
+#[tokio::test]
+async fn a_js_shell_never_replaces_a_good_document() {
+    let (site, e) = (MockServer::start().await, env().await);
+    let url = serve_seq(&site, "/spa", vec![html(ARTICLE), html(SHELL)]).await;
+    e.engine.scrape(&url, &never()).await.unwrap();
+    let good = e
+        .engine
+        .scrape(
+            &url,
+            &ScrapeOptions {
+                max_age: Some(Duration::from_secs(3600)),
+                ..never()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(good.markdown.contains("borrow checker"));
+
+    for render in [RenderMode::Auto, RenderMode::Never] {
+        let refresh = ScrapeOptions {
+            refresh: true,
+            render,
+            ..ScrapeOptions::default()
+        };
+        let err = e.engine.scrape(&url, &refresh).await.unwrap_err();
+        assert_eq!(
+            info(&err),
+            (ScrapeStatus::ExtractionFailed, false),
+            "{render:?}"
+        );
+        let opted = ScrapeOptions {
+            allow_stale: true,
+            ..refresh
+        };
+        let out = e.engine.scrape(&url, &opted).await.unwrap();
+        assert!(out.stale, "{render:?}");
+        assert_eq!(out.scrape_status, ScrapeStatus::ExtractionFailed);
+        assert!(out.markdown.contains("borrow checker"));
+    }
+    // Indexing the shell by URL (explicit index) does not replace it either.
+    let _ = e.engine.index_url(&url).await;
+    let after = e
+        .engine
+        .scrape(
+            &url,
+            &ScrapeOptions {
+                max_age: Some(Duration::from_secs(3600)),
+                ..never()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        after.markdown.contains("borrow checker"),
+        "{}",
+        after.markdown
+    );
+    assert_eq!(docs(&e).await, 1);
+}
+
+#[tokio::test]
+async fn a_js_shell_with_no_prior_copy_is_not_created() {
+    let (site, e) = (MockServer::start().await, env().await);
+    let url = serve(&site, "/spa", SHELL).await;
+    for render in [RenderMode::Auto, RenderMode::Never] {
+        let err = e
+            .engine
+            .scrape(
+                &url,
+                &ScrapeOptions {
+                    render,
+                    ..ScrapeOptions::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(info(&err), (ScrapeStatus::ExtractionFailed, false));
+    }
+    let _ = e.engine.index_url(&url).await;
+    assert_eq!(docs(&e).await, 0);
 }

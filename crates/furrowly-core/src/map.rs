@@ -413,6 +413,7 @@ fn fetch_failure(err: &FetchError) -> String {
         FetchError::Http(status) => format!("HTTP status {status}"),
         FetchError::Network(_) => "network error".to_owned(),
         FetchError::Timeout => "timed out".to_owned(),
+        FetchError::TooManyRedirects => "too many redirects".to_owned(),
         FetchError::TooLarge { .. } => "too large".to_owned(),
         FetchError::RateLimited { .. } => "rate limited".to_owned(),
         FetchError::UnsupportedType(_) => "unsupported content type".to_owned(),
