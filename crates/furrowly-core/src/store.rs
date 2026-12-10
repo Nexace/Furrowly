@@ -2090,6 +2090,35 @@ mod tests {
     }
 
     #[test]
+    fn delete_doc_takes_links_and_vectors_too() {
+        let (_dir, mut store) = open_store();
+        let id = store.upsert(&doc("https://a.test/", "t", 100)).unwrap();
+        store
+            .conn()
+            .execute(
+                "INSERT INTO links (src_doc_id, dst_url, anchor) VALUES (?1, 'https://b.test/', 'a')",
+                [id],
+            )
+            .unwrap();
+        store
+            .conn()
+            .execute(
+                "INSERT INTO doc_vectors (doc_id, model, content_hash, dims, count, vecs)
+                 VALUES (?1, 'm', 'h', 1, 1, x'00')",
+                [id],
+            )
+            .unwrap();
+        store.delete_doc(id).unwrap();
+        for table in ["links", "doc_vectors"] {
+            let n: i64 = store
+                .conn()
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 0, "{table} outlived its document");
+        }
+    }
+
+    #[test]
     fn clear_domain_removes_only_that_host() {
         let (_dir, mut store) = open_store();
         let mut a = doc("https://a.test/one", "aardvarkterm", 1);
