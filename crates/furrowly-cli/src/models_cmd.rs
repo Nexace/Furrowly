@@ -12,7 +12,7 @@ use furrowly_core::models::{
     ModelError, ModelManifest, ModelState, install_model, manifest, manifests, model_state,
     models_dir, remove_model,
 };
-use furrowly_core::rerank::worker_exe;
+use furrowly_core::rerank::{WORKER_MISSING, worker_present};
 
 use crate::UsageError;
 
@@ -38,11 +38,6 @@ fn mb(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / 1_000_000.0)
 }
 
-/// Release downloads ship the worker (macOS: Apple Silicon only); a cargo-built `furrowly` needs it built too.
-const WORKER_MISSING: &str = "the furrowly-rerank worker is not installed next to furrowly \
-(release downloads include it); on a source build run: \
-cargo build --release -p furrowly-rerank";
-
 /// What to print after an install: how to turn the model on.
 fn enable_hint(model: &str, installed: &Path, config_path: &Path) -> String {
     let (installed, config) = (installed.display(), config_path.display());
@@ -51,10 +46,6 @@ fn enable_hint(model: &str, installed: &Path, config_path: &Path) -> String {
     } else {
         format!("Installed to {installed}. Enable with [rerank] enabled = true in {config}.")
     }
-}
-
-fn worker_present() -> bool {
-    worker_exe().is_some_and(|exe| exe.is_file())
 }
 
 fn find(name: &str) -> Result<&'static ModelManifest> {

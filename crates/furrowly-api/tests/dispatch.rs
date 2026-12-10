@@ -86,6 +86,16 @@ impl Env {
     }
 
     async fn start(tweak: impl FnOnce(&mut Config), caps: Option<Vec<&'static str>>) -> Env {
+        Env::start_full(tweak, caps, false).await
+    }
+
+    /// `worker`: the engine gets a stand-in embedding worker (never started), so switching
+    /// semantic search on is not refused for a missing `furrowly-rerank`.
+    async fn start_full(
+        tweak: impl FnOnce(&mut Config),
+        caps: Option<Vec<&'static str>>,
+        worker: bool,
+    ) -> Env {
         let dir = TempDir::new().unwrap();
         let live = MockServer::start().await;
         let mut config = Config {
@@ -101,12 +111,14 @@ impl Env {
             timeout: Duration::from_secs(10),
             ..FetchLimits::default()
         };
-        let engine = Arc::new(
-            Engine::open_with(config, limits)
-                .await
-                .unwrap()
-                .with_config_path(dir.path().join("furrowly.toml")),
-        );
+        let mut engine = Engine::open_with(config, limits)
+            .await
+            .unwrap()
+            .with_config_path(dir.path().join("furrowly.toml"));
+        if worker {
+            engine = engine.with_semantic_worker(dir.path().join("no-such-worker"), Vec::new());
+        }
+        let engine = Arc::new(engine);
         let status = Arc::new(RwLock::new(HttpStatus {
             listening: true,
             port: 47615,
@@ -985,6 +997,11 @@ async fn tools_call_refuses_tools_outside_the_allowlist() {
         "index_url",
         "research",
         "web_search",
+        "Monitor_List",
+        "MONITOR_LIST",
+        " monitor_list",
+        "monitor_list ",
+        "monitor_list\n",
         "",
         long.as_str(),
     ] {
@@ -1177,6 +1194,13 @@ async fn models_install_refuses_unknown_models_and_a_missing_worker() {
         .await;
     assert_eq!(e.code, code::UNAVAILABLE, "{e:?}");
     assert!(e.message.contains("furrowly-rerank"), "{}", e.message);
+    // An installed model is not downloaded again over files a worker may hold open.
+    fake_install(env._dir.path(), "minilm-l6-int8");
+    let e = env
+        .err(method::MODELS_INSTALL, json!({"name": "minilm-l6-int8"}))
+        .await;
+    assert_eq!(e.code, code::INVALID_PARAMS);
+    assert!(e.message.contains("already installed"), "{}", e.message);
     let models = env.ok(method::MODELS_STATUS, json!({})).await;
     assert!(
         models
@@ -1208,7 +1232,7 @@ async fn extended_settings_show_semantic_reranker_and_team_without_secrets() {
 
 #[tokio::test]
 async fn semantic_switch_needs_the_model_and_never_half_saves() {
-    let mut env = Env::new().await;
+    let mut env = Env::start_full(|_| {}, None, true).await;
     let config_file = env._dir.path().join("furrowly.toml");
     env.ok(method::SETTINGS_UPDATE, json!({"record_history": true}))
         .await;
@@ -1277,4 +1301,28 @@ async fn added_methods_match_their_fixture_shapes() {
         gaps.is_empty(),
         "live responses lack fixture keys: {gaps:?}"
     );
+}
+
+#[tokio::test]
+async fn semantic_switch_needs_the_worker() {
+    let mut env = Env::new().await;
+    fake_install(env._dir.path(), "minilm-l6-embed-int8");
+    env.ok(method::SETTINGS_UPDATE, json!({"record_history": true}))
+        .await;
+    let config_file = env._dir.path().join("furrowly.toml");
+    let before = std::fs::read_to_string(&config_file).unwrap();
+    // Test binaries live in target/*/deps, where no furrowly-rerank worker is built.
+    let e = env
+        .err(
+            method::SETTINGS_UPDATE,
+            json!({"record_history": false, "semantic_enabled": true}),
+        )
+        .await;
+    assert_eq!(e.code, code::UNAVAILABLE, "{e:?}");
+    assert!(e.message.contains("furrowly-rerank"), "{}", e.message);
+    assert_eq!(std::fs::read_to_string(&config_file).unwrap(), before);
+    assert!(!env.engine.semantic_enabled());
+    // Switching off never needs the worker.
+    env.ok(method::SETTINGS_UPDATE, json!({"semantic_enabled": false}))
+        .await;
 }

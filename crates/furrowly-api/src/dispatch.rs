@@ -23,7 +23,7 @@ use furrowly_core::models::{ModelManifest, ModelState, install_model, manifest, 
 use furrowly_core::models::{model_state, models_dir};
 use furrowly_core::provider::ProviderError;
 use furrowly_core::render::markdown_to_safe_html;
-use furrowly_core::rerank::worker_exe;
+use furrowly_core::rerank::{RerankerStatus, WORKER_MISSING, worker_present};
 use furrowly_core::settings::{BUDGET_OPTIONS, SettingsError, SettingsPatch};
 use furrowly_core::store::{ClearScope, DocRecord};
 use furrowly_core::tools::{ToolContent, ToolError, call_tool};
@@ -73,8 +73,6 @@ const MAX_PROVIDER_FIELD: usize = 2048;
 const MAX_MODEL_NAME: usize = 64;
 /// A model download may take minutes; each request still has this ceiling.
 const MODEL_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
-const WORKER_MISSING: &str = "the furrowly-rerank worker is not installed next to furrowly \
-(release downloads include it); on a source build run: cargo build --release -p furrowly-rerank";
 
 /// What the core's HTTP listener is doing, reported by `resources.get`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -239,6 +237,8 @@ fn unavailable() -> RpcError {
 /// message is always the public form.
 fn engine_error(error: EngineError) -> RpcError {
     let kind = match &error {
+        // The same answer `models.install` gives without the worker.
+        EngineError::Settings(SettingsError::WorkerMissing) => code::UNAVAILABLE,
         EngineError::Url(_)
         | EngineError::Refused(_)
         | EngineError::Settings(_)
@@ -715,22 +715,37 @@ async fn settings(inner: &Inner, config: &Config) -> Result<SettingsDto, RpcErro
         .collect();
     let mut dto = SettingsDto::from_config(config, allowlist);
     if extended(inner) {
-        let reranker = engine.status().await.map_err(engine_error)?.reranker;
-        let keys = engine.list_api_keys().await.map_err(engine_error)?;
-        dto.semantic_enabled = Some(config.semantic.enabled);
-        dto.reranker_status = Some(RerankerStatusDto {
-            enabled: reranker.enabled,
-            installed: reranker.installed,
-            running: reranker.running,
-            // The reason can quote worker output.
-            disabled_reason: reranker.disabled_reason.as_deref().map(clean),
-        });
-        dto.team = Some(TeamStatusDto {
-            bound: config.team.bind.is_some(),
-            key_count: keys.iter().filter(|k| k.revoked_at.is_none()).count() as u64,
-        });
+        // Status fields are extras: a failure to read one leaves it out, not the settings.
+        let reranker = engine.status().await.ok().map(|s| s.reranker);
+        let live_keys = engine
+            .list_api_keys()
+            .await
+            .ok()
+            .map(|keys| keys.iter().filter(|k| k.revoked_at.is_none()).count() as u64);
+        extend_settings(&mut dto, config, reranker, live_keys);
     }
     Ok(dto)
+}
+
+/// The `settings_extended` fields; `None` inputs (they could not be read) stay out.
+fn extend_settings(
+    dto: &mut SettingsDto,
+    config: &Config,
+    reranker: Option<RerankerStatus>,
+    live_keys: Option<u64>,
+) {
+    dto.semantic_enabled = Some(config.semantic.enabled);
+    dto.reranker_status = reranker.map(|r| RerankerStatusDto {
+        enabled: r.enabled,
+        installed: r.installed,
+        running: r.running,
+        // The reason can quote worker output.
+        disabled_reason: r.disabled_reason.as_deref().map(clean),
+    });
+    dto.team = live_keys.map(|key_count| TeamStatusDto {
+        bound: config.team.bind.is_some(),
+        key_count,
+    });
 }
 
 /// Runs an allowlisted core tool as the local user, the same call the native HTTP API makes.
@@ -878,10 +893,6 @@ fn model_kind(config: &Config, name: &str) -> ModelKind {
     }
 }
 
-fn worker_present() -> bool {
-    worker_exe().is_some_and(|exe| exe.is_file())
-}
-
 fn models_status(inner: &Inner) -> Vec<ModelDto> {
     let config = inner.ctx.engine.settings();
     let (dir, arch, worker) = (
@@ -922,6 +933,24 @@ fn models_status(inner: &Inner) -> Vec<ModelDto> {
         .collect()
 }
 
+/// Held by the install task: if the task panics or is aborted while the model still shows as
+/// running, the state turns into a failure, so a later install is not refused as busy.
+struct InstallGuard {
+    installs: Arc<Installs>,
+    name: &'static str,
+}
+
+impl Drop for InstallGuard {
+    fn drop(&mut self) {
+        if let Some(Install::Running { .. }) = self.installs.get(self.name) {
+            self.installs.set(
+                self.name,
+                Some(Install::Failed("the install stopped unexpectedly".into())),
+            );
+        }
+    }
+}
+
 /// Starts the `furrowly models install` download in the background and returns at once; the
 /// same pinned sizes and hashes are checked, and the worker must be present.
 fn models_install(inner: &Inner, name: &str) -> Result<(), RpcError> {
@@ -937,6 +966,11 @@ fn models_install(inner: &Inner, name: &str) -> Result<(), RpcError> {
             "this model has no build for this CPU",
         ));
     }
+    let dir = models_dir(&inner.ctx.engine.settings());
+    // Replacing it would delete files a running worker may hold open (Windows refuses).
+    if model_state(&dir, &m.name) != ModelState::NotInstalled {
+        return Err(rpc(code::INVALID_PARAMS, "this model is already installed"));
+    }
     // Checked before any download: without the worker the model is dead weight.
     if !worker_present() {
         return Err(rpc(code::UNAVAILABLE, WORKER_MISSING));
@@ -949,10 +983,14 @@ fn models_install(inner: &Inner, name: &str) -> Result<(), RpcError> {
     .client()
     .clone();
     inner.installs.claim(&m.name, m.download_size(arch))?;
-    let dir = models_dir(&inner.ctx.engine.settings());
+    let guard = InstallGuard {
+        installs: inner.installs.clone(),
+        name: &m.name,
+    };
     let (installs, activity) = (inner.installs.clone(), inner.ctx.activity.clone());
     // Detached: the request returns now and the download outlives it.
     tokio::spawn(async move {
+        let _guard = guard;
         let progress = installs.clone();
         let done = install_model(&dir, m, arch, &client, &mut |done, total| {
             // A download in progress keeps the core from stopping as idle.
@@ -1239,6 +1277,62 @@ mod tests {
         installs.claim("m", 10).unwrap();
         installs.set("m", None);
         assert_eq!(installs.get("m"), None);
+    }
+
+    #[tokio::test]
+    async fn a_panicked_or_aborted_install_does_not_stay_busy() {
+        let installs = Arc::new(Installs::default());
+        installs.claim("m", 10).unwrap();
+        let guard = InstallGuard {
+            installs: installs.clone(),
+            name: "m",
+        };
+        let task = tokio::spawn(async move {
+            let _guard = guard;
+            panic!("install bug");
+        });
+        assert!(task.await.is_err());
+        assert!(matches!(installs.get("m"), Some(Install::Failed(_))));
+
+        installs.claim("m", 10).unwrap();
+        let guard = InstallGuard {
+            installs: installs.clone(),
+            name: "m",
+        };
+        let task = tokio::spawn(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        });
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(matches!(installs.get("m"), Some(Install::Failed(_))));
+        installs.claim("m", 10).unwrap();
+
+        // A finished install's own outcome is kept.
+        installs.set("m", None);
+        drop(InstallGuard {
+            installs: installs.clone(),
+            name: "m",
+        });
+        assert_eq!(installs.get("m"), None);
+    }
+
+    #[test]
+    fn unreadable_status_fields_are_left_out_not_fatal() {
+        let config = Config::default();
+        let mut dto = SettingsDto::from_config(&config, Vec::new());
+        extend_settings(&mut dto, &config, None, None);
+        assert_eq!(dto.semantic_enabled, Some(false));
+        assert_eq!((dto.reranker_status, dto.team), (None, None));
+        let mut dto = SettingsDto::from_config(&config, Vec::new());
+        let reranker = RerankerStatus {
+            disabled_reason: Some("bad\u{7}worker".into()),
+            ..RerankerStatus::default()
+        };
+        extend_settings(&mut dto, &config, Some(reranker), Some(2));
+        let status = dto.reranker_status.unwrap();
+        assert_eq!(status.disabled_reason.as_deref(), Some("bad worker"));
+        assert_eq!(dto.team.unwrap().key_count, 2);
     }
 
     #[test]

@@ -41,11 +41,13 @@ appear in the result. `error_class` is one of `auth`, `network`, `rate_limited`,
 total_bytes}`; a failed install leaves `install_error` until the next one starts.
 `models.install` is an explicit user action: it starts the same verified download as
 `furrowly models install` in the background. It is refused while the `furrowly-rerank`
-worker is missing (`-32004`) and while the same model is already installing (`-32005`).
+worker is missing (`-32004`), for a model that is already installed (`-32602`; remove it
+first) and while the same model is already installing (`-32005`).
 
 With the `settings_extended` capability, `settings.get` and `settings.update` also return
 `semantic_enabled`, `reranker_status` (`enabled`, `installed`, `running`,
 `disabled_reason`) and `team` (`bound`, `key_count`; no addresses, keys or tokens). A
-settings patch may set `semantic_enabled`; switching it on is refused (`-32602`) while the
-embedding model is not installed. A patch with any invalid field changes nothing, in the
+settings patch may set `semantic_enabled`; switching it on is refused while the embedding
+model is not installed (`-32602`) or the worker is missing (`-32004`, as for
+`models.install`). `reranker_status` or `team` is left out when the core cannot read it. A patch with any invalid field changes nothing, in the
 file or in the running core.

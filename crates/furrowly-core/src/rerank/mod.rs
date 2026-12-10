@@ -68,6 +68,16 @@ impl RerankerSpec {
     }
 }
 
+/// Why a model is refused: release downloads ship the worker (macOS: Apple Silicon only); a
+/// cargo-built `furrowly` needs it built too.
+pub const WORKER_MISSING: &str = "the furrowly-rerank worker is not installed next to furrowly \
+(release downloads include it); on a source build run: cargo build --release -p furrowly-rerank";
+
+/// The worker exists where [`worker_exe`] expects it.
+pub fn worker_present() -> bool {
+    worker_exe().is_some_and(|exe| exe.is_file())
+}
+
 /// Where the `furrowly-rerank` worker is expected: beside this executable. Debug builds
 /// honour `FURROWLY_RERANK_BIN` as a development override; release builds ignore it, so an
 /// environment variable can never swap the program that scores search results.

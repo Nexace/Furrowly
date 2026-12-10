@@ -65,6 +65,8 @@ pub enum SettingsError {
     SemanticGate,
     #[error("model {0} is not installed; install it first")]
     ModelNotInstalled(String),
+    #[error("{}", crate::rerank::WORKER_MISSING)]
+    WorkerMissing,
 }
 
 /// Semantic search may be switched on: the gate passed and its model is installed.
@@ -535,16 +537,21 @@ mod tests {
             ..SettingsPatch::default()
         };
         assert!(matches!(
-            cfg.apply(&on),
+            semantic_ready(&cfg, true),
             Err(SettingsError::ModelNotInstalled(_))
         ));
+        assert!(cfg.apply(&on).is_err());
         install_fake_model(&cfg, &cfg.semantic.model);
         assert!(matches!(
             semantic_ready(&cfg, false),
             Err(SettingsError::SemanticGate)
         ));
-        let next = cfg.apply(&on).unwrap();
-        assert!(next.semantic.enabled && !next.record_history);
+        semantic_ready(&cfg, true).unwrap();
+        // `apply` follows the real gate, whichever way it is set.
+        match cfg.apply(&on) {
+            Ok(next) => assert!(next.semantic.enabled && !next.record_history),
+            Err(error) => assert!(matches!(error, SettingsError::SemanticGate)),
+        }
         // Switching off never needs the model.
         let off = SettingsPatch {
             semantic_enabled: Some(false),

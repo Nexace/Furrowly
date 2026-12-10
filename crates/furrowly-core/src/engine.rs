@@ -165,7 +165,8 @@ impl EngineError {
                 | SettingsError::MissingKey(_)
                 | SettingsError::InvalidDomain(_)
                 | SettingsError::SemanticGate
-                | SettingsError::ModelNotInstalled(_),
+                | SettingsError::ModelNotInstalled(_)
+                | SettingsError::WorkerMissing,
             )
             | EngineError::Shape(_)
             | EngineError::Extract(_)
@@ -2250,6 +2251,11 @@ impl Engine {
             EngineError::Unsupported("settings cannot be saved: no config file path is set".into())
         })?;
         let next = self.settings().apply(patch)?;
+        // Checked here, not in `apply`, so a test engine's stand-in worker counts.
+        let worker = self.semantic_worker.is_some() || crate::rerank::worker_present();
+        if patch.semantic_enabled == Some(true) && !worker {
+            return Err(SettingsError::WorkerMissing.into());
+        }
         let to_save = next.clone();
         join_blocking(move || to_save.save(&path)).await??;
         let chain = patch.providers.is_some().then(|| {
