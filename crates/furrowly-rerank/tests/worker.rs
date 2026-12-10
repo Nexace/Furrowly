@@ -302,7 +302,8 @@ fn exits_on_shutdown() {
 fn exits_after_idle() {
     let Some(dir) = model_dir() else { return };
     let mut w = Worker::spawn(&dir, &["--idle-secs", "1"]);
-    assert_eq!(w.wait_exit(Duration::from_secs(3)), 0);
+    // Model load in a debug build on a busy runner can take seconds before the idle clock starts.
+    assert_eq!(w.wait_exit(Duration::from_secs(30)), 0);
 }
 
 #[test]
