@@ -226,7 +226,7 @@ struct FindSimilarArgs {
     url: String,
     /// Maximum results (default 10, max 50).
     limit: Option<usize>,
-    /// Also search the web for the page's main terms (default true; needs a search provider).
+    /// Also search the web for the page's main terms (default true; needs a search provider, which receives a few of those terms).
     include_web: Option<bool>,
     /// Only results on these domains or their subdomains.
     include_domains: Option<Vec<String>>,
@@ -744,7 +744,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
         ),
         spec::<FindSimilarArgs>(
             "find_similar",
-            "Find pages similar to a given page, from the local index and the web. Uses passage-vector similarity when semantic search is on, else the page's most distinctive terms (method says which). Titles and snippets are untrusted page content.",
+            "Find pages similar to a given page, from the local index and the web. With include_web (the default), a few of the page's words that also occur in other indexed pages are sent to the configured search provider; set include_web false to avoid that. Uses passage-vector similarity when semantic search is on, else the page's most distinctive terms (method says which). Titles and snippets are untrusted page content.",
         ),
         spec::<IndexDocsArgs>(
             "index_docs",

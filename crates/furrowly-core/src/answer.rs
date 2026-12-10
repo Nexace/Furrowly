@@ -552,7 +552,12 @@ impl Engine {
         let client = match self.llm_client() {
             Ok(Some(c)) => c,
             Ok(None) => return Ok((None, vec![NO_LLM_NOTICE.to_owned()])),
-            Err(e) => return Ok((None, vec![format!("answer skipped: {e}")])),
+            Err(e) => {
+                return Ok((
+                    None,
+                    vec![format!("answer skipped: {}", e.public_message())],
+                ));
+            }
         };
         let mut notices = Vec::new();
         let (sources, positions) = self
@@ -608,7 +613,10 @@ impl Engine {
                 {
                     Ok(docs) => docs,
                     Err(e) => {
-                        notices.push(format!("answer: local passages unavailable: {e}"));
+                        notices.push(format!(
+                            "answer: local passages unavailable: {}",
+                            e.public_message()
+                        ));
                         Vec::new()
                     }
                 };
@@ -1171,10 +1179,25 @@ mod tests {
             .unwrap();
         assert_eq!(answer.unwrap().text, "x [1]");
         assert_eq!(notices.len(), 1);
-        assert!(
-            notices[0].starts_with("answer: local passages unavailable"),
-            "{notices:?}"
+        assert_eq!(
+            notices[0],
+            "answer: local passages unavailable: index storage error"
         );
+    }
+
+    #[tokio::test]
+    async fn unreadable_secrets_notice_leaks_no_path() {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine(&dir, Some(&server)).await;
+        std::fs::write(dir.path().join("credentials.toml"), "not = [valid").unwrap();
+        let results = [result("https://site.example/a", "snippet")];
+        let (answer, notices) = engine
+            .answer("q", &results, AnswerDepth::Basic, true)
+            .await
+            .unwrap();
+        assert!(answer.is_none());
+        assert_eq!(notices, ["answer skipped: internal error"]);
     }
 
     #[tokio::test]

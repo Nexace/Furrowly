@@ -254,14 +254,15 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Find pages similar to one page, in the local index and on the web.
+    /// Find pages similar to one page, in the local index and on the web. The web search sends
+    /// a few of the page's words to your configured search provider; --local avoids that.
     Similar {
         /// Page to find look-alikes of; fetched and indexed first if it is not indexed.
         url: String,
         /// Maximum results (1-50).
         #[arg(long, default_value_t = 10)]
         limit: usize,
-        /// Search the local index only (no web search).
+        /// Search the local index only: nothing is sent to a search provider.
         #[arg(long)]
         local: bool,
     },
