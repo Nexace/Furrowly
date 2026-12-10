@@ -185,6 +185,8 @@ pub(crate) fn to_scrape_options(d: &ScrapeOptionsDto) -> Result<ScrapeOptions, S
         timeout: Duration::from_millis(d.timeout.clamp(1_000, 120_000)),
         // 0 means "never serve from the index".
         max_age: (d.max_age > 0).then(|| Duration::from_millis(d.max_age)),
+        // maxAge 0 asks for a fresh page.
+        refresh: d.max_age == 0,
         index: d.store_in_cache,
         profile: d.profile.as_ref().and_then(|p| p.name.clone()),
         actions,

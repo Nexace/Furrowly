@@ -41,6 +41,7 @@ use crate::poller::FeedKind;
 use crate::prefs::{Prefs, RuleAction, Topic, apply_ranking_boosted};
 use crate::provider::specialist::{self, SourceName, Specialist, for_category, interleave};
 use crate::provider::{Provider, ProviderChain, ProviderError};
+use crate::quality::{HtmlSignals, Unusable, Verdict, assess};
 use crate::rerank::proto::MAX_DOCS;
 use crate::rerank::{Reranker, RerankerSpec, RerankerState, RerankerStatus};
 use crate::robots::RobotsCache;
@@ -133,6 +134,13 @@ pub enum EngineError {
     /// A per-key quota is used up (the message is safe to show a remote caller).
     #[error("{0}")]
     LimitReached(String),
+    /// The caller cancelled the request.
+    #[error("cancelled")]
+    Cancelled,
+    /// The page arrived but is empty, a soft 404, a login wall or a bot check: never stored or
+    /// returned as a success.
+    #[error("{}", .0.message())]
+    Unusable(crate::quality::Unusable),
 }
 
 impl EngineError {
@@ -178,6 +186,8 @@ impl EngineError {
                 | SemanticError::Timeout,
             )
             | EngineError::LimitReached(_)
+            | EngineError::Cancelled
+            | EngineError::Unusable(_)
             | EngineError::HistoryDisabled => self.to_string(),
             EngineError::Semantic(SemanticError::Off(_)) => {
                 "semantic search turned off for this process after repeated worker failures"
@@ -2412,11 +2422,15 @@ impl Engine {
         validators: crate::fetch::Validators,
         base: &Url,
     ) -> Result<Parsed, EngineError> {
+        let mut signals_of_html = HtmlSignals::default();
         let job = match body {
-            Body::Html(html) => Job::ExtractHtml {
-                html,
-                base: base.clone(),
-            },
+            Body::Html(html) => {
+                signals_of_html = HtmlSignals::of(&html);
+                Job::ExtractHtml {
+                    html,
+                    base: base.clone(),
+                }
+            }
             Body::Pdf(_) if !self.workers.is_isolated() && !self.allow_in_process_pdf => {
                 return Err(EngineError::Unsupported(
                     "PDF needs isolated workers (resources.isolate_workers)".to_owned(),
@@ -2436,7 +2450,14 @@ impl Engine {
                 base: base.clone(),
             },
             Body::Text(text) => {
+                let verdict = assess(
+                    base.as_str(),
+                    &text,
+                    ContentKind::Text,
+                    &HtmlSignals::default(),
+                );
                 return Ok(Parsed {
+                    verdict,
                     extracted: Extracted {
                         title: base.to_string(),
                         markdown: text.clone(),
@@ -2474,7 +2495,9 @@ impl Engine {
                 )
             }
         };
+        let verdict = assess(&extracted.title, &extracted.text, kind, &signals_of_html);
         Ok(Parsed {
+            verdict,
             extracted,
             kind,
             validators,
@@ -2495,6 +2518,14 @@ impl Engine {
         pinned: bool,
     ) -> Result<IndexOutcome, EngineError> {
         let extracted = &parsed.extracted;
+        // A login wall, soft 404, bot check or empty page never becomes (or replaces) a document.
+        match parsed.verdict.unusable() {
+            Some(Unusable::Empty) => {
+                return Ok(IndexOutcome::Skipped("no extractable text".into()));
+            }
+            Some(why) => return Ok(IndexOutcome::Skipped(why.message().into())),
+            None => {}
+        }
         if extracted.text.trim().is_empty() {
             return Ok(IndexOutcome::Skipped("no extractable text".into()));
         }
@@ -2625,6 +2656,8 @@ pub(crate) struct Parsed {
     pub(crate) description: Option<String>,
     /// What the parser cut (Office files); the scrape result passes them on.
     pub(crate) notices: Vec<String>,
+    /// Whether this is a document, a short page, a JS shell or a page that must not be stored.
+    pub(crate) verdict: Verdict,
 }
 
 /// Runs bounded CPU work on a blocking thread; a panic becomes an error, not a crash.

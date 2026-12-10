@@ -1182,7 +1182,12 @@ async fn store(
     mut out: Processed,
     now: i64,
 ) -> Result<Processed, EngineError> {
-    if extracted.text.trim().is_empty() {
+    // An empty page, soft 404, login wall or bot check never replaces a good stored copy.
+    let signals = crate::quality::HtmlSignals::default();
+    if crate::quality::assess(&extracted.title, &extracted.text, kind, &signals)
+        .unusable()
+        .is_some()
+    {
         out.skip();
         return Ok(out);
     }
