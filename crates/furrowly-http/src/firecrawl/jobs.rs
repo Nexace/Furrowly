@@ -28,7 +28,9 @@ use super::dto::{
     JobStartedDto, JobStatusDto, ScrapeOptionsDto, WebhookDto, batch_ignored_and_rejected,
     crawl_ignored_and_rejected, extract_ignored_and_rejected,
 };
-use super::v2::{Fail, bad, check_url, decode, join, json_object, to_scrape_options, untrusted};
+use super::v2::{
+    Fail, bad, check_url, decode, join, json_object, sanitize_json, to_scrape_options, untrusted,
+};
 use crate::ApiState;
 use crate::team::{Base, Who, with_target};
 use furrowly_core::scrape::ScrapeOptions;
@@ -454,6 +456,7 @@ pub(crate) async fn status_json(
             .map(|n| format!("{}?skip={n}", link(base, which.path(), &row.id)));
         o.insert("next".into(), next.map_or(Value::Null, Value::String));
     }
+    sanitize_json(&mut v);
     Ok(v)
 }
 
@@ -632,6 +635,7 @@ async fn extract_status(
             }),
         );
     }
+    sanitize_json(&mut v);
     let body = serde_json::to_vec(&v).map_err(|_| internal())?;
     if body.len() > PAGE_BYTES {
         return Err(Fail(

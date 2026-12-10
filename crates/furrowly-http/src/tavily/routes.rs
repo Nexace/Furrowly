@@ -21,6 +21,7 @@ use furrowly_core::engine::{Engine, EngineError, Mode, public_notice};
 use furrowly_core::extract::strip_markdown;
 use furrowly_core::fetch::FetchError;
 use furrowly_core::filters::FilterError;
+use furrowly_core::research::sanitize;
 use furrowly_core::scrape::{RenderMode, ScrapeOptions, ScrapeOutput};
 use furrowly_core::team::restrict_scrape;
 use furrowly_core::urlnorm::Url;
@@ -338,7 +339,7 @@ async fn search(
         .iter()
         .enumerate()
         .map(|(rank, r)| TavilyResult {
-            title: r.title.clone(),
+            title: sanitize(&r.title),
             url: r.url.to_string(),
             content: passages
                 .get(r.url.as_str())
@@ -351,7 +352,7 @@ async fn search(
                         .join(" [...] ")
                 })
                 .filter(|text| !text.is_empty())
-                .unwrap_or_else(|| r.snippet.clone()),
+                .map_or_else(|| sanitize(&r.snippet), |text| sanitize(&text)),
             // Reciprocals of the 1-based rank: 1.0 for the best result, falling from there.
             score: 1.0 / (rank as f64 + 1.0),
             raw_content: None,
@@ -391,7 +392,7 @@ async fn search(
                 )
             });
         notices.extend(answer_notices);
-        answer = found.map(|a| a.text);
+        answer = found.map(|a| sanitize(&a.text));
         if answer.is_none() {
             ignored.push("include_answer".to_owned());
             ignored.sort();
@@ -439,11 +440,11 @@ async fn fill_raw(
             break;
         };
         if let Ok((index, Ok(page))) = joined {
-            out[index].raw_content = Some(if text {
+            out[index].raw_content = Some(sanitize(&if text {
                 strip_markdown(&page.markdown)
             } else {
                 page.markdown
-            });
+            }));
         }
     }
 }
@@ -495,11 +496,11 @@ async fn extract(
                         notices.push(notice.clone());
                     }
                 }
-                let text = if dto.format == "text" {
+                let text = sanitize(&if dto.format == "text" {
                     strip_markdown(&page.markdown)
                 } else {
                     page.markdown
-                };
+                });
                 results.push(TavilyExtracted {
                     url: urls[index].clone(),
                     raw_content: match query {

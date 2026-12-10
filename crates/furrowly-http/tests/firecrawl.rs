@@ -32,6 +32,49 @@ const PRODUCT: &str = r#"<!doctype html><html><head><title>Acme Widget</title>
 <script type="application/ld+json">{"@context":"https://schema.org","@type":"Product","name":"Acme Widget","offers":{"@type":"Offer","price":"19.99","priceCurrency":"USD"}}</script>
 </head><body><h1>Acme Widget</h1><p>A widget.</p></body></html>"#;
 
+/// Bidi overrides and isolates, zero-width, Unicode tags, C0 controls: everything
+/// `research::sanitize` strips.
+const HOSTILE_CHARS: [char; 8] = [
+    '\u{202E}',
+    '\u{2066}',
+    '\u{200B}',
+    '\u{FEFF}',
+    '\u{E0041}',
+    '\u{7}',
+    '\u{1B}',
+    '\u{2028}',
+];
+
+fn hostile_page() -> String {
+    let h: String = HOSTILE_CHARS.iter().collect();
+    format!(
+        "<html lang=\"en{h}\"><head><title>Ti{h}tle</title>\
+<meta name=\"description\" content=\"De{h}scription\"></head><body><article>\
+<h1>Hostile{h} page</h1><p>Ownership is the central idea of Rust.{h} Every value has a single \
+owner, and the value is dropped when its owner goes out of scope. Borrowing lets other code read \
+the value safely without taking it over, which is checked at compile time.</p><p>The borrow \
+checker verifies these rules, so programs avoid data races and dangling pointers{h} without a \
+garbage collector running in the background of the program.</p>\
+<a href=\"/a\" title=\"Li{h}nk\">Li{h}nk</a></article></body></html>"
+    )
+}
+
+/// Panics if any string (or key) in `v` holds a character `research::sanitize` strips.
+fn assert_clean(v: &Value) {
+    match v {
+        Value::String(s) => assert!(
+            !s.chars().any(|c| HOSTILE_CHARS.contains(&c)),
+            "unsanitized text: {s:?}"
+        ),
+        Value::Array(a) => a.iter().for_each(assert_clean),
+        Value::Object(o) => o.iter().for_each(|(k, v)| {
+            assert_clean(&Value::String(k.clone()));
+            assert_clean(v);
+        }),
+        _ => {}
+    }
+}
+
 struct Env {
     app: Router,
     engine: Arc<Engine>,
@@ -41,7 +84,8 @@ struct Env {
 
 async fn env_with(tweak: impl FnOnce(&mut Config)) -> Env {
     let site = MockServer::start().await;
-    for (p, body) in [("/a", ARTICLE), ("/p", PRODUCT)] {
+    let hostile = hostile_page();
+    for (p, body) in [("/a", ARTICLE), ("/p", PRODUCT), ("/h", hostile.as_str())] {
         Mock::given(method("GET"))
             .and(path(p))
             .respond_with(
@@ -321,6 +365,31 @@ async fn map_returns_link_objects() {
     )
     .await;
     assert_eq!(t["links"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn page_text_is_sanitized() {
+    let e = env().await;
+    let url = format!("{}/h", e.site.uri());
+    let formats = json!(["markdown", "html", "rawHtml", "links"]);
+    for p in ["/v2/scrape", "/v1/scrape"] {
+        let v = ok(&e, p, json!({"url": url, "formats": formats})).await;
+        let d = &v["data"];
+        assert!(
+            d["metadata"]["title"].as_str().unwrap().starts_with("Ti"),
+            "{p}"
+        );
+        assert!(d["metadata"]["description"].is_string(), "{p}");
+        assert!(
+            d["markdown"].as_str().unwrap().contains("central idea"),
+            "{p}"
+        );
+        assert!(d["rawHtml"].as_str().unwrap().contains("<title>Ti"), "{p}");
+        assert_clean(&v);
+    }
+    let v = ok(&e, "/v2/map", json!({"url": url})).await;
+    assert!(!v["links"].as_array().unwrap().is_empty());
+    assert_clean(&v);
 }
 
 #[tokio::test]
