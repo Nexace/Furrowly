@@ -1,0 +1,150 @@
+# Troubleshooting
+
+Each entry gives the message Furrowly prints (exact text, as of this version), what it means and what to do. Messages that begin `notice:` appear before the results of a search; the apps show the same text.
+
+To try any command safely, point Furrowly at scratch folders so it does not touch your real index:
+
+```sh
+export FURROWLY_DATA_DIR=$(mktemp -d)
+export FURROWLY_CONFIG_DIR=$(mktemp -d)
+```
+
+(On Windows PowerShell: `$env:FURROWLY_DATA_DIR = (New-Item -ItemType Directory -Path (Join-Path $env:TEMP ([guid]::NewGuid()))).FullName`, and the same for `FURROWLY_CONFIG_DIR`.)
+
+## I have not set up search
+
+```
+notice: No search provider configured; showing local results. Configure one under [[providers]] in furrowly.toml (searxng, tavily or brave), or use --mode local.
+```
+
+Live and default searches need a search provider, and none is set up out of the box. Add one (the quickest is Tavily's free plan) with [providers.md](providers.md), or search only what you have saved with `furrowly search "words" --mode local`. Nothing is wrong; this is how a fresh install behaves.
+
+## My search finds nothing
+
+```
+No results
+
+0 local matches · index 0 pages · newest n/a
+```
+
+`index 0 pages` means the index is empty: Furrowly only searches pages it has read. Add some:
+
+```sh
+furrowly fetch https://example.com      # read a page and save it
+furrowly index https://example.com/docs # save a page without printing it
+furrowly import file bookmarks.html     # or import bookmarks
+```
+
+Then try again with `--mode local`. If the index has pages but a search still finds nothing, use fewer or different words, or set up a provider to search the web too.
+
+## I am offline
+
+```
+notice: SearXNG: network error
+notice: Offline: showing cached results only.
+```
+
+The provider could not be reached (the name is whichever provider you configured). Furrowly shows what is in the local index and marks the answer offline. Check your connection, or, for SearXNG, that your instance is running at the `base_url` in `furrowly.toml`. `--mode offline` skips the network on purpose and prints no notice.
+
+Fetching a page while offline prints:
+
+```
+furrowly: fetch error: network error
+```
+
+## The provider says my key is wrong
+
+```
+notice: Tavily: provider not configured
+```
+
+(or `Brave:`, or `Marginalia:`.) The provider answered "unauthorized" or "forbidden", so the key is missing, mistyped, expired or for a different service. Furrowly trims spaces and line breaks from a pasted key, so look for a missing character or a key from another provider. Fix `api_key` in `furrowly.toml`, then search again. Other messages you may see from a provider:
+
+| Message | Meaning |
+| --- | --- |
+| `Tavily: rate limited, retry after 60s` (shown as a duration) | You used up the plan's allowance or went too fast. Wait, or use a second provider. |
+| `Tavily: HTTP status 500` | The provider had a problem. Try again later. |
+| `SearXNG: failed to parse results` | Your instance did not return JSON. Add `json` to `search.formats` in its settings (see [providers.md](providers.md)). |
+
+When one provider fails, Furrowly tries the next one in your list.
+
+## A site is blocked or refuses me
+
+| Message | Meaning and what to do |
+| --- | --- |
+| `not indexed: robots.txt` (from `fetch`) or `skipped: robots.txt` (from `index`) | The site's `robots.txt` asks automated tools not to save this page. Furrowly respects it. For `fetch`, the page text is still printed; it is just not stored. |
+| `furrowly: fetch error: HTTP status 403` | The site refused the request. Furrowly does not try to get around this. Try another source. Some sites need a signed-in browser; Furrowly does not sign in for you. |
+| `furrowly: fetch error: HTTP status 404` | The address is wrong or the page is gone. |
+| `furrowly: fetch error: blocked: the host is a private or reserved address` | Furrowly refuses to fetch addresses on your own machine or network (`localhost`, `192.168.x.x`, and so on) so a web page cannot use it to reach them. |
+| `skipped: the URL carries credentials` | The address contains a user name and password. Remove them. |
+| `furrowly: fetch error: unsupported content type` | The address is an image, video or other file Furrowly cannot read. It reads web pages, plain text, PDFs and Word, Excel and PowerPoint files (`.docx`, `.xlsx`, `.pptx`). |
+| `furrowly: fetch error: rate limited` | The site asked for fewer requests. Wait and try again. |
+| `furrowly: fetch error: request timed out` | The site was too slow. Try again. |
+| `furrowly: invalid URL: ...` | The address is not complete. Start it with `https://`. |
+
+## A page is too big
+
+```
+furrowly: fetch error: response body exceeds the size limit
+```
+
+Furrowly reads at most 5 MiB of a web page, 20 MiB of a PDF or Office file and 10 MiB of a feed. Larger files are refused rather than cut. There is no setting to raise the limit. For a long document, look for a printable or per-chapter version of the page. A spreadsheet or presentation that is small enough but has very many rows or slides is cut, with a notice saying so.
+
+## The index is full
+
+`furrowly status` shows how much of the budget you have used:
+
+```
+0 MB used, 500 MB budget
+```
+
+When the index goes over `storage_budget_bytes` (500 MB by default), Furrowly deletes the least useful pages until it fits again. Pinned pages (`furrowly pin <url>`) are never deleted. If you want to keep more, raise `storage_budget_bytes` in `furrowly.toml` (the minimum is 50 MB; a lower value is refused with `invalid configuration: storage_budget_bytes must be at least 50000000, got ...`). If pinned pages alone are over the budget, unpin some or raise the budget. While over budget, background jobs such as datasets are refused with:
+
+```
+the index or the stored job results are over their storage budget; jobs are refused
+```
+
+## A model or its worker is missing
+
+The local reranker and semantic search are optional. Each needs two things: a small helper program, `furrowly-rerank`, which comes next to `furrowly` in release downloads, and a model file that you download yourself.
+
+```
+furrowly: the furrowly-rerank worker is not installed next to furrowly (release downloads include it); on a source build run: cargo build --release -p furrowly-rerank
+```
+
+The helper program is missing. If you installed a release, reinstall it (the helper is in the same folder as `furrowly`; on a Mac it works on Apple Silicon only). If you built from source, run the `cargo build` command in the message. `furrowly models list` shows `furrowly-rerank worker: missing` or present.
+
+```
+notice: semantic search unavailable (embedding model not installed; run: furrowly models install minilm-l6-embed-int8); keyword results only
+Reranker enabled but model not installed; run: furrowly models install minilm-l6-int8
+```
+
+You turned the feature on but have not downloaded the model. Run the command in the message. It asks before downloading (about 24 MB each, from `huggingface.co`) and checks the file. In a script, add `--yes`. Until then, search keeps working with keyword ranking. To switch the feature off, remove `[rerank] enabled = true` or `[semantic] enabled = true` from `furrowly.toml`.
+
+If the helper crashes repeatedly it is turned off until the core restarts and you will see `Reranker unavailable (...); showing keyword ranking.` Results are still correct, just not reordered.
+
+## `furrowly.toml` will not load
+
+```
+furrowly: failed to parse config file /path/furrowly.toml: TOML parse error at line 1, column 13
+```
+
+There is a typing mistake in the file at the line shown, often a missing bracket or quote. Fix it or move the file aside; Furrowly then uses defaults. Furrowly only reads the file when it starts, so restart `furrowly serve` after a fix.
+
+## The background crawl
+
+`furrowly service install` sets up a repeating background crawl; `furrowly service status` says whether it is loaded and `furrowly service uninstall` removes it.
+
+- **macOS:** a launchd agent named `dev.furrowly.crawl`, with its plist in `~/Library/LaunchAgents`. Its output goes to `logs/crawl.log` in the data folder. `furrowly service status` prints `launchd job dev.furrowly.crawl is not loaded (...)` when it is off. The first time you open the app, macOS may refuse it because it is not signed with an Apple Developer ID. See [install.md](install.md) for the right-click Open step.
+- **Linux:** a systemd user timer, `furrowly-crawl.timer`, with units in `~/.config/systemd/user`. If `systemctl --user` fails, you may be in a session without a user systemd (some containers and SSH sessions). Check with `systemctl --user status furrowly-crawl.timer` and `journalctl --user -u furrowly-crawl.service`. To keep it running when you are logged out, use `loginctl enable-linger $USER`. The installer also sets up a socket unit, `furrowly-core.socket`, that starts the core when the apps connect.
+- **Windows:** a Task Scheduler task named `Furrowly\Crawl`, run on the crawl interval (every 30 minutes by default, `crawl.background_interval_mins`) through `conhost.exe --headless` so no console window appears. Open Task Scheduler to see its last result. Windows may show a SmartScreen warning the first time you run an unsigned installer: choose **More info**, then **Run anyway**, after checking the download as described in [install.md](install.md).
+
+The crawl only fetches pages you queued, domains you approved with `furrowly index --domain`, and feeds you followed. It does nothing if you have not added any.
+
+## The app cannot reach the core
+
+The apps talk to a local process started with `furrowly serve`. If an app says it cannot connect, run `furrowly serve --detach` in a terminal; it returns once the core answers. If it prints that a path is over 100 bytes, set `FURROWLY_SOCKET` to a shorter absolute path. The core stops by itself when it has been idle.
+
+## Still stuck
+
+Run the command that fails with `--help`, and check the matching section of [configuration.md](configuration.md). If you report a bug, leave out API keys and the contents of `credentials.toml` and `furrowly.toml`.
