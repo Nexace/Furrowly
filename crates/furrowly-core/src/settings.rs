@@ -222,12 +222,8 @@ impl Config {
     /// the existing file is kept.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
         let mut table = match std::fs::read_to_string(path) {
-            Ok(text) => {
-                toml::from_str::<toml::Table>(&text).map_err(|source| ConfigError::Parse {
-                    path: path.to_path_buf(),
-                    source,
-                })?
-            }
+            Ok(text) => toml::from_str::<toml::Table>(&text)
+                .map_err(|e| crate::config::parse_error(path, &text, &e))?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => toml::Table::new(),
             Err(source) => {
                 return Err(ConfigError::Read {
@@ -334,7 +330,12 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
     {
-        std::fs::create_dir_all(parent).map_err(|source| ConfigError::Write {
+        // New config dirs are 0700 (an existing dir keeps its mode: it may be shared).
+        let mut dir = std::fs::DirBuilder::new();
+        dir.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o700);
+        dir.create(parent).map_err(|source| ConfigError::Write {
             path: path.to_path_buf(),
             source,
         })?;

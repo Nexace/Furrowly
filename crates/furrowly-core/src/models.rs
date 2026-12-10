@@ -92,6 +92,8 @@ pub enum ModelError {
     },
     #[error("{file}: checksum mismatch")]
     ChecksumMismatch { file: String },
+    #[error("model {0} is already being installed")]
+    AlreadyInstalling(String),
     #[error("filesystem error: {0}")]
     Io(String),
 }
@@ -248,6 +250,20 @@ pub async fn install_model(
     }
     let dir = model_dir(models_dir, &m.name)?;
     let partial = models_dir.join(format!("{}.partial", m.name));
+    // An OS advisory lock: a crashed installer frees it, so there is no stale lock file to clean.
+    fs::create_dir_all(models_dir)?;
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(models_dir.join(format!("{}.lock", m.name)))?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => {
+            return Err(ModelError::AlreadyInstalling(m.name.clone()));
+        }
+        Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+    }
     let _ = fs::remove_dir_all(&partial);
     fs::create_dir_all(&partial)?;
     let result = async {
@@ -263,6 +279,7 @@ pub async fn install_model(
     if result.is_err() {
         let _ = fs::remove_dir_all(&partial);
     }
+    drop(lock);
     result
 }
 

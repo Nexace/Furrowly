@@ -20,6 +20,37 @@ use crate::urlnorm::{Url, content_hash, host_key};
 const WEEK_SECS: i64 = 604_800;
 
 /// Reasons a store operation can fail.
+/// Creates `dir` (and parents) with mode 0700 and sets an existing `dir` to 0700. No-op
+/// permission change on Windows.
+pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)?;
+    chmod_private(dir, 0o700)
+}
+
+fn create_private_file(path: &Path) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.append(true).create(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path).map(drop)
+}
+
+/// Sets `mode` on `path` if it exists (Unix only).
+fn chmod_private(path: &Path, mode: u32) -> std::io::Result<()> {
+    #[cfg(unix)]
+    match std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+    Ok(())
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("database error: {0}")]
@@ -336,6 +367,11 @@ pub struct Store {
 
 impl Store {
     pub fn open(path: &Path) -> Result<Store, StoreError> {
+        let on_disk = path != Path::new(":memory:");
+        // Create the file 0600 first: SQLite gives -wal and -shm the main file's mode.
+        if on_disk {
+            create_private_file(path)?;
+        }
         let mut conn = Connection::open(path)?;
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch(
@@ -347,6 +383,13 @@ impl Store {
         )?;
         schema::migrate(&mut conn)?;
         ensure_indexes(&conn)?;
+        if on_disk {
+            for suffix in ["", "-wal", "-shm"] {
+                let mut file = path.as_os_str().to_owned();
+                file.push(suffix);
+                chmod_private(Path::new(&file), 0o600)?;
+            }
+        }
         Ok(Store {
             conn,
             doc_writes: Arc::new(AtomicU64::new(0)),
@@ -1287,6 +1330,43 @@ fn delete_document(conn: &Connection, id: i64) -> Result<(), StoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn mode(p: &Path) -> u32 {
+        std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(p).unwrap().permissions())
+            & 0o777
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_dir_new_existing_and_idempotent() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let fresh = root.path().join("a/b");
+        create_private_dir(&fresh).unwrap();
+        assert_eq!(mode(&fresh), 0o700);
+        let old = root.path().join("old");
+        std::fs::create_dir(&old).unwrap();
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755)).unwrap();
+        create_private_dir(&old).unwrap();
+        create_private_dir(&old).unwrap();
+        assert_eq!(mode(&old), 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn database_files_are_0600_even_when_a_loose_one_exists() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("furrowly.db");
+        let store = Store::open(&db).unwrap();
+        drop(store);
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _store = Store::open(&db).unwrap();
+        for name in ["furrowly.db", "furrowly.db-wal", "furrowly.db-shm"] {
+            assert_eq!(mode(&dir.path().join(name)), 0o600, "{name}");
+        }
+    }
 
     use tempfile::TempDir;
 
