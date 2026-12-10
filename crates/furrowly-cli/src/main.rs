@@ -411,6 +411,23 @@ pub(crate) enum Format {
 }
 
 fn main() -> ExitCode {
+    // Argument parsing and the `run` future are large (one arm per command): a debug build
+    // overflows Windows' 1 MiB main stack, so everything runs on a bigger one.
+    std::thread::Builder::new()
+        .stack_size(32 << 20)
+        .spawn(real_main)
+        .and_then(|handle| {
+            handle
+                .join()
+                .map_err(|_| std::io::Error::other("main thread panicked"))
+        })
+        .unwrap_or_else(|error| {
+            eprintln!("furrowly: {error}");
+            ExitCode::from(1)
+        })
+}
+
+fn real_main() -> ExitCode {
     let cli = Cli::parse();
     // Before any config, database or runtime: the worker only parses stdin.
     if matches!(cli.command, Command::Worker) {
@@ -426,20 +443,7 @@ fn main() -> ExitCode {
     let inherited = matches!(cli.command, Command::Serve { detach: false })
         .then(activation::take)
         .flatten();
-    // The `run` future is large (one arm per command) and `block_on` polls it on the calling
-    // thread: a debug build overflows Windows' 1 MiB main stack, so run it on a bigger one.
-    std::thread::Builder::new()
-        .stack_size(32 << 20)
-        .spawn(move || run_main(cli, inherited))
-        .and_then(|handle| {
-            handle
-                .join()
-                .map_err(|_| std::io::Error::other("main thread panicked"))
-        })
-        .unwrap_or_else(|error| {
-            eprintln!("furrowly: {error}");
-            ExitCode::from(1)
-        })
+    run_main(cli, inherited)
 }
 
 /// A misuse of the command line or a refused request: exit code 2.
