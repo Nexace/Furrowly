@@ -30,7 +30,13 @@ jobs:
           if [[ -n $EVENT_TAG ]]; then v=${EVENT_TAG#v}; else v=$INPUT_VERSION; fi
           echo "VERSION=$v" >> "$GITHUB_ENV"
           base="https://github.com/$REPO/releases/download/v$v"
-          sha() { curl -fsSL "$base/$1.sha256" | awk '{print $1}'; }
+          sums=$(curl -fsSL "$base/SHA256SUMS")
+          # The per-file checksum must also appear in the release-wide SHA256SUMS.
+          sha() {
+            local h; h=$(curl -fsSL "$base/$1.sha256" | awk '{print $1}')
+            grep -qx "$h  $1" <<<"$sums" || { echo "SHA256SUMS has no matching line for $1" >&2; return 1; }
+            echo "$h"
+          }
           msi_sha=$(sha "Furrowly-$v-windows-x64.msi")
           zip_sha=$(sha "Furrowly-$v-windows-x64.zip")
           mkdir -p out/winget

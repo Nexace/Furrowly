@@ -4,8 +4,11 @@
 
 | Trigger | Signing | Notarized | Output |
 | --- | --- | --- | --- |
-| Push of a `v*` tag on `main` history, secrets present | Developer ID | Yes, DMG stapled | Draft GitHub Release |
-| Tag without the secrets, `workflow_dispatch`, pull requests (forks included) | Ad-hoc (`--sign -`) | No | Workflow artifact only |
+| Push of a `v*` tag on `main` history, no Apple secrets (the default) | Ad-hoc (`--sign -`), the unsigned distribution | No | Draft GitHub Release |
+| Push of a `v*` tag on `main` history, all six Apple secrets present (optional) | Developer ID | Yes, DMG stapled | Draft GitHub Release |
+| `workflow_dispatch`, pull requests (forks included) | Ad-hoc | No | Workflow artifact only |
+
+macOS ships unsigned by decision (no paid Apple Developer ID): users do the first-run override in `docs/install.md`. The Developer ID and notarization steps below stay in the workflow and run only when the secrets exist. The DMG carries the licence files and, when ad-hoc, an "Open Furrowly first" note. The release job also uploads a `SHA256SUMS` covering every asset of the draft.
 
 Only tag pushes enter the `release` environment, so pull requests and manual runs never receive the secrets. The job that holds the secrets has a read-only token; a separate job with `contents: write` creates the draft release from the uploaded artifact.
 
@@ -32,7 +35,7 @@ Create a GitHub environment named `release` (Settings > Environments). Add requi
 | `ASC_API_KEY_ID` | That key's Key ID |
 | `ASC_API_ISSUER_ID` | The Issuer ID shown above the key list (UUID) |
 
-If any secret is missing, a tag push still builds, but only as an ad-hoc dry run with no release, and the run shows a warning.
+If any secret is missing, a tag push builds the ad-hoc (unsigned) DMG and attaches it to the draft release, and the run shows a notice.
 
 ## Rotating secrets
 

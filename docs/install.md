@@ -1,0 +1,62 @@
+# Installing Furrowly
+
+Downloads are on the project's GitHub Releases page. Every release has a `SHA256SUMS` file; see [Verify a download](#verify-a-download).
+
+Status: none of these install paths has been tested on a clean machine yet. The release pipeline has not been run on a real tag, and the package-manager channels (Homebrew tap, Scoop bucket, winget, AUR) are defined in `packaging/` but not necessarily published. Treat each section as the intended procedure and report what differs.
+
+## macOS (14 or later)
+
+Furrowly for macOS is **not signed with an Apple Developer ID and is not notarized**. The app and the DMG are ad-hoc signed, so macOS Gatekeeper blocks the first launch. This is a deliberate choice (no paid developer account); the first-run step below is required once.
+
+1. Download `Furrowly-<version>-macos-universal.dmg` and check it (see below).
+2. Open the DMG and drag Furrowly to Applications. The DMG also holds the licence files and a short "Open Furrowly first" note.
+3. First launch, do one of:
+   - In Applications, right-click (or Control-click) Furrowly, choose **Open**, then **Open** again.
+   - Open System Settings > Privacy & Security and click **Open Anyway** next to Furrowly.
+   - In Terminal: `xattr -dr com.apple.quarantine /Applications/Furrowly.app`. This removes the Gatekeeper check for that app, so use it only after you have verified the download.
+
+After that the app opens normally. The universal build runs on Apple Silicon and Intel; the reranker worker (`furrowly-rerank`) is Apple Silicon only, so on an Intel Mac it is present but cannot run and reranking stays off.
+
+**Homebrew.** `packaging/homebrew/furrowly.rb.in` is a cask for the same DMG. Once it is in a tap: `brew install --cask <tap>/furrowly`. Homebrew checks the DMG's sha256, and the cask prints the same first-run note as its caveats. Nothing in the cask disables quarantine.
+
+## Windows
+
+Windows builds are signed only if the release had signing secrets; otherwise SmartScreen may warn ("Windows protected your PC"; choose **More info**, then **Run anyway**, after verifying the download).
+
+- **Installer:** run `Furrowly-<version>-windows-x64.msi` (or the `-setup.exe`).
+- **winget:** `winget install Furrowly.Furrowly`, once the manifest is accepted into the winget community repository.
+- **Scoop:** from the project's bucket, `scoop install furrowly` (manifest: `packaging/scoop`).
+- **Zip:** unzip `Furrowly-<version>-windows-x64.zip` anywhere and run `furrowly.exe`; `furrowly-desktop.exe` is the app, and `furrowly-rerank.exe` sits beside `furrowly.exe`.
+
+## Linux (x86_64)
+
+- **AppImage:** `chmod +x Furrowly-<version>-linux-x86_64.AppImage && ./Furrowly-<version>-linux-x86_64.AppImage` (needs `libfuse2`).
+- **Debian or Ubuntu:** `sudo apt install ./furrowly_<version>_amd64.deb`.
+- **Arch (AUR):** the `furrowly-bin` package, built from `packaging/aur/PKGBUILD.in`.
+- **Tarball:** `furrowly-<version>-linux-x86_64.tar.gz` mirrors `/usr`. Extract it and copy the contents of `usr/` to `/usr/local`, or keep it where it is and put `usr/bin` on your PATH. Licence files are in `usr/share/licenses/furrowly/`.
+
+## Verify a download
+
+`SHA256SUMS` lists every release file, sorted, as `<sha256>  <file>`. Put it next to the downloads and check one file by selecting its line:
+
+```sh
+# macOS
+grep ' Furrowly-<version>-macos-universal.dmg$' SHA256SUMS | shasum -a 256 -c
+# Linux
+grep ' Furrowly-<version>-linux-x86_64.AppImage$' SHA256SUMS | sha256sum -c
+```
+
+```powershell
+# Windows: compare by eye with the matching line in SHA256SUMS
+(Get-FileHash .\Furrowly-<version>-windows-x64.msi -Algorithm SHA256).Hash
+```
+
+Each file also has a single-line `<file>.sha256`. A checksum from the same release page only proves the download was not corrupted; it does not prove who built it.
+
+## Licences
+
+Every artifact carries `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE` and `THIRD_PARTY_LICENSES.md` (macOS: beside the app in the DMG; Windows zip: in the `furrowly` folder; Linux tarball: `usr/share/licenses/furrowly/`; AUR: `/usr/share/licenses/furrowly-bin/`; MSI, NSIS, deb and AppImage: a `licenses/` folder in the app's resources, which needs the bundle change described in [release-notes-for-desktop-bundles.md](release-notes-for-desktop-bundles.md)). The ONNX Runtime licence and third-party notices that `NOTICE` says must accompany the reranker worker are not included yet.
+
+## The reranking model and the worker
+
+Release downloads ship the `furrowly-rerank` worker next to `furrowly`; the model is not bundled. Install it with `furrowly models install minilm-l6-int8` (downloads and checksums the model), then set `[rerank] enabled = true`. Because the worker is already present, the install does not need `--no-worker-check`. `furrowly models list` shows whether the worker is found. On macOS the worker is Apple Silicon only.

@@ -142,6 +142,9 @@ jobs:
           cp "$b"/msi/*.msi "dist/Furrowly-$V-windows-x64.msi"
           cp "$b"/nsis/*-setup.exe "dist/Furrowly-$V-windows-x64-setup.exe"
           cp sign-sidecar/furrowly.exe sign-sidecar/furrowly-rerank.exe stage/furrowly/
+          # Every artifact carries the licences. The MSI and NSIS installers get them from
+          # bundle.resources (docs/release-notes-for-desktop-bundles.md).
+          cp LICENSE-MIT LICENSE-APACHE NOTICE THIRD_PARTY_LICENSES.md stage/furrowly/
           cp "$(dirname "$b")/furrowly-desktop.exe" stage/furrowly/
           # PowerToys Run plugin (Task 30)
           dotnet publish apps/powertoys/Community.PowerToys.Run.Plugin.Furrowly -c Release -o stage/furrowly/PowerToysRunPlugin
@@ -255,6 +258,10 @@ jobs:
           cp "$b"/appimage/*.AppImage "$out/Furrowly-$V-linux-x86_64.AppImage"
           cp "$b"/deb/*.deb "$out/furrowly_${V}_amd64.deb"
           dpkg-deb -c "$out/furrowly_${V}_amd64.deb" > deb.lst
+          # Licence texts come from bundle.resources (docs/release-notes-for-desktop-bundles.md).
+          for l in LICENSE-MIT LICENSE-APACHE NOTICE THIRD_PARTY_LICENSES.md; do
+            grep -q "/licenses/$l\$" deb.lst || { echo "deb is missing licenses/$l" >&2; exit 1; }
+          done
           for p in ./usr/bin/furrowly ./usr/bin/furrowly-rerank ./usr/bin/furrowly-krunner ./usr/share/krunner/dbusplugins/furrowly.desktop; do
             grep -q " $p\$" deb.lst || { echo "deb is missing $p" >&2; exit 1; }
           done
@@ -266,6 +273,7 @@ jobs:
           install -Dm644 packaging/linux/krunner/furrowly.desktop -t "$s/share/krunner/dbusplugins"
           install -Dm644 packaging/linux/krunner/dev.furrowly.KRunner.service -t "$s/share/dbus-1/services"
           install -Dm644 packaging/linux/furrowly-desktop.desktop "$s/share/applications/furrowly.desktop"
+          install -Dm644 LICENSE-MIT LICENSE-APACHE NOTICE THIRD_PARTY_LICENSES.md -t "$s/share/licenses/furrowly"
           for sz in 32x32 128x128; do # TAURI-DEPENDENT: icons live in apps/desktop
             install -Dm644 "apps/desktop/src-tauri/icons/$sz.png" "$s/share/icons/hicolor/$sz/apps/furrowly.png"
           done
@@ -290,6 +298,10 @@ jobs:
       group: draft-release-${{ needs.prepare.outputs.tag }}
       cancel-in-progress: false
     steps:
+      # Only for scripts/release-checksums.sh, taken from the tagged commit.
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -311,3 +323,7 @@ jobs:
               --title "Furrowly $TAG" --generate-notes
           fi
           gh release upload "$TAG" --clobber dist/*
+          # SHA256SUMS covers every asset of the draft (macOS too); the last job to run wins.
+          scripts/release-checksums.sh fetch "$TAG" all
+          scripts/release-checksums.sh sums all
+          gh release upload "$TAG" --clobber all/SHA256SUMS

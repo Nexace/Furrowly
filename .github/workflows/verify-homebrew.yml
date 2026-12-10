@@ -29,7 +29,10 @@ jobs:
           if [[ -n $EVENT_TAG ]]; then v=${EVENT_TAG#v}; else v=$INPUT_VERSION; fi
           echo "VERSION=$v" >> "$GITHUB_ENV"
           dmg="Furrowly-$v-macos-universal.dmg"
-          sha=$(curl -fsSL "https://github.com/$REPO/releases/download/v$v/$dmg.sha256" | awk '{print $1}')
+          base="https://github.com/$REPO/releases/download/v$v"
+          sha=$(curl -fsSL "$base/$dmg.sha256" | awk '{print $1}')
+          # The release-wide SHA256SUMS must agree with the per-file checksum.
+          curl -fsSL "$base/SHA256SUMS" | grep -qx "$sha  $dmg" || { echo "SHA256SUMS has no matching line for $dmg" >&2; exit 1; }
           scripts/render-manifest.sh packaging/homebrew/furrowly.rb.in "$v" "$sha" | sed "s#<owner>#$OWNER#g" > furrowly.rb
 
       - name: Audit and install
@@ -44,8 +47,14 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$(furrowly --version)" == *"$VERSION"* ]] || { echo "version mismatch" >&2; furrowly --version; exit 1; }
-          spctl -a -vv /Applications/Furrowly.app 2>&1 | tee spctl.txt
-          grep -q "Notarized Developer ID" spctl.txt
+          # Releases are unsigned by default (ad-hoc signed, not notarized), so Gatekeeper is expected to
+          # reject the app until the user overrides it. Check that the signature is intact and that
+          # the licence caveat is shown, and print the Gatekeeper verdict for the log only.
+          codesign --verify --strict --verbose=2 /Applications/Furrowly.app
+          codesign --display --verbose=2 /Applications/Furrowly.app 2>&1 | grep -E "Signature|Authority|flags" || true
+          spctl -a -vv /Applications/Furrowly.app 2>&1 || true
+          [[ -x /Applications/Furrowly.app/Contents/MacOS/furrowly-rerank ]]
+          brew info --cask local/furrowly/furrowly | grep -q "Open Anyway"
 
       - name: Uninstall
         run: |
