@@ -430,12 +430,7 @@ async fn call(inner: &Inner, name: &str, params: Value) -> Result<Value, RpcErro
         }
         method::INDEX_STATUS => {
             let s = engine.status().await.map_err(engine_error)?;
-            reply(IndexStatusDto {
-                documents: s.documents,
-                passages: s.passages,
-                db_bytes: s.db_bytes,
-                budget_bytes: s.budget_bytes,
-            })
+            reply(index_status_dto(&s))
         }
         method::INDEX_DOMAINS => {
             let p: DomainsParams = parse(params)?;
@@ -664,6 +659,17 @@ async fn resources(inner: &Inner) -> Result<ResourcesDto, RpcError> {
     Ok(dto)
 }
 
+/// `db_bytes` carries the documents' storage (what the budget governs), not the whole file:
+/// clients show it as "of budget", and job and aux bytes are outside the budget.
+fn index_status_dto(s: &furrowly_core::store::IndexStatus) -> IndexStatusDto {
+    IndexStatusDto {
+        documents: s.documents,
+        passages: s.passages,
+        db_bytes: s.index_bytes(),
+        budget_bytes: s.budget_bytes,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use furrowly_core::fetch::FetchError;
@@ -671,6 +677,27 @@ mod tests {
     use furrowly_core::urlnorm::{Url, UrlError};
 
     use super::*;
+
+    #[test]
+    fn index_status_db_bytes_excludes_job_and_aux_bytes() {
+        let status = furrowly_core::store::IndexStatus {
+            documents: 2,
+            passages: 3,
+            db_bytes: 1_000,
+            job_bytes: 300,
+            aux_bytes: 100,
+            budget_bytes: 5_000,
+            model_bytes: 7,
+            reranker: Default::default(),
+            vectors: None,
+        };
+        let dto = index_status_dto(&status);
+        assert_eq!(
+            (dto.documents, dto.passages, dto.budget_bytes),
+            (2, 3, 5_000)
+        );
+        assert_eq!(dto.db_bytes, 600);
+    }
 
     #[test]
     fn limits_are_clamped_to_one_through_the_cap() {

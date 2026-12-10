@@ -440,7 +440,7 @@ pub struct Engine {
     /// How long an empty backlog is trusted without a document write; see [`BACKLOG_RECHECK`].
     backlog_recheck: Duration,
     /// Test-only (`with_semantic_worker`): the worker and its environment, which also lets
-    /// semantic search run while [`SEMANTIC_GATE_PASSED`] is false.
+    /// semantic search run whatever [`SEMANTIC_GATE_PASSED`] says.
     semantic_worker: Option<(PathBuf, Vec<(String, String)>)>,
     /// Monitor wake-up, per-host pacing and webhook sender; see `monitor::runner`.
     pub(crate) monitor: crate::monitor::runner::MonitorShared,
@@ -635,10 +635,10 @@ impl Engine {
         self
     }
 
-    /// Tests only: runs the embedding worker from `exe` with exactly `env`. It bypasses the
-    /// evaluation gate: semantic search runs while [`SEMANTIC_GATE_PASSED`] is false, which
-    /// `Config::validate` refuses for users. There is no feature flag; production code never
-    /// calls this. Does nothing unless `semantic.enabled` is set and the model is installed.
+    /// Tests only: runs the embedding worker from `exe` with exactly `env`. It also bypasses
+    /// the evaluation gate (see [`SEMANTIC_GATE_PASSED`], now true), so a test can run semantic
+    /// search whatever the flag says. There is no feature flag; production code never calls
+    /// this. Does nothing unless `semantic.enabled` is set and the model is installed.
     #[doc(hidden)]
     pub fn with_semantic_worker(mut self, exe: PathBuf, env: Vec<(String, String)>) -> Self {
         self.semantic_worker = Some((exe, env));

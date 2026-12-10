@@ -2266,6 +2266,94 @@ mod tests {
 
     const PAGES: usize = 60;
 
+    /// `(property names, required names)` of a tool's input schema.
+    fn schema_names(
+        tool: &str,
+    ) -> (
+        std::collections::BTreeSet<String>,
+        std::collections::BTreeSet<String>,
+    ) {
+        let schema = tool_specs()
+            .into_iter()
+            .find(|spec| spec.name == tool)
+            .unwrap()
+            .input_schema;
+        let names = |key: &str| -> std::collections::BTreeSet<String> {
+            match &schema[key] {
+                Value::Object(map) => map.keys().cloned().collect(),
+                Value::Array(items) => items
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect(),
+                _ => Default::default(),
+            }
+        };
+        (names("properties"), names("required"))
+    }
+
+    /// The fields the real spec serializes, and the ones it refuses to deserialize without.
+    fn spec_names<T: serde::de::DeserializeOwned>(
+        full: Value,
+    ) -> (
+        std::collections::BTreeSet<String>,
+        std::collections::BTreeSet<String>,
+    ) {
+        let Value::Object(map) = full else {
+            panic!("spec is not an object")
+        };
+        let required = map
+            .keys()
+            .filter(|key| {
+                let mut without = map.clone();
+                without.remove(*key);
+                serde_json::from_value::<T>(Value::Object(without)).is_err()
+            })
+            .cloned()
+            .collect();
+        (map.keys().cloned().collect(), required)
+    }
+
+    #[test]
+    fn monitor_and_dataset_schemas_match_their_specs() {
+        use crate::dataset::DatasetSpec;
+        use crate::monitor::store::MonitorSpec;
+        let monitor = MonitorSpec {
+            url: None,
+            selector: None,
+            query: None,
+            filters: Default::default(),
+            render: crate::scrape::RenderMode::Never,
+            interval_secs: None,
+            min_change_chars: None,
+            ignore: Vec::new(),
+            notify_desktop: None,
+            webhook: None,
+        };
+        let dataset = DatasetSpec {
+            description: String::new(),
+            queries: Vec::new(),
+            seed_urls: Vec::new(),
+            schema: Value::Null,
+            key: String::new(),
+            filters: Default::default(),
+            max_rows: None,
+            max_fetches: None,
+            max_seconds: None,
+            follow_links: true,
+            use_llm: false,
+            selectors: Default::default(),
+            render: crate::scrape::RenderMode::Never,
+        };
+        assert_eq!(
+            schema_names("monitor_add"),
+            spec_names::<MonitorSpec>(serde_json::to_value(monitor).unwrap())
+        );
+        assert_eq!(
+            schema_names("dataset_start"),
+            spec_names::<DatasetSpec>(serde_json::to_value(dataset).unwrap())
+        );
+    }
+
     #[test]
     fn status_meta_has_vectors_only_when_present() {
         use crate::store::VectorStatus;
