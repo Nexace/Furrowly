@@ -33,7 +33,7 @@ R9. Disk: `df -h /System/Volumes/Data` showed 262 GiB free at start (the user wa
 
 ## Counters
 
-OpenCode runs: 0. Claude subagents: 0.
+OpenCode runs: 0. Claude subagents: 2 (H3-A, H4-A implementers, Sonnet high).
 
 ## Task log
 
