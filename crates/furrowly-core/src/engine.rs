@@ -562,7 +562,7 @@ impl Engine {
         } = opts;
         let allow_private = limits.allow_private;
         let fetcher = Fetcher::new(limits)?;
-        let providers = build_providers(&config.providers, fetcher.client());
+        let providers = build_providers(&config.providers, fetcher.no_redirect_client());
         let live = Live {
             chain: Arc::new(ProviderChain::new(providers)),
             providers: config.providers.clone(),
@@ -1749,7 +1749,13 @@ impl Engine {
     ) -> Result<ImportReport, EngineError> {
         // The token stays in this scope: it is never logged, stored or returned.
         let token = load_secrets(&self.secrets_file)?.github_token;
-        let items = fetch_github_stars(self.fetcher.client(), base, user, token.as_deref()).await?;
+        let items = fetch_github_stars(
+            self.fetcher.no_redirect_client(),
+            base,
+            user,
+            token.as_deref(),
+        )
+        .await?;
         self.import(items).await
     }
 
@@ -1764,7 +1770,7 @@ impl Engine {
         let token = load_secrets(&self.secrets_file)?
             .raindrop_token
             .ok_or_else(|| ImportError::NotConfigured("raindrop token".to_owned()))?;
-        let items = fetch_raindrop(self.fetcher.client(), base, &token).await?;
+        let items = fetch_raindrop(self.fetcher.no_redirect_client(), base, &token).await?;
         self.import(items).await
     }
 
@@ -2278,7 +2284,7 @@ impl Engine {
         let to_save = next.clone();
         join_blocking(move || to_save.save(&path)).await??;
         let chain = patch.providers.is_some().then(|| {
-            let providers = build_providers(&next.providers, self.fetcher.client());
+            let providers = build_providers(&next.providers, self.fetcher.no_redirect_client());
             Arc::new(ProviderChain::new(providers))
         });
         {
@@ -2320,7 +2326,7 @@ impl Engine {
         provider: &ProviderConfig,
         wait: Duration,
     ) -> Result<(), ProviderError> {
-        let provider = Provider::from_config(provider, self.fetcher.client().clone());
+        let provider = Provider::from_config(provider, self.fetcher.no_redirect_client().clone());
         match tokio::time::timeout(wait, provider.search("furrowly", 1)).await {
             Ok(found) => found.map(|_| ()),
             Err(_) => Err(ProviderError::Network("timed out".into())),

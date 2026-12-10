@@ -144,8 +144,9 @@ pub fn specialist_client() -> reqwest::Client {
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        // Only fails when the TLS backend cannot initialise.
-        .unwrap_or_default()
+        // Only fails when the TLS backend cannot initialise (`Client::default()` would panic too,
+        // and would read proxy variables).
+        .expect("TLS backend initialises")
 }
 
 /// The query as every adapter sends it: trimmed, at most [`MAX_QUERY_CHARS`] characters

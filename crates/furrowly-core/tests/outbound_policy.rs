@@ -227,7 +227,8 @@ fn rust_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
 
 /// reqwest reads `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` unless told not to. A proxy
 /// resolves names itself, which bypasses the guarded resolver, so every client built in
-/// shipped code must say `.no_proxy()`. Test modules (after the first `#[cfg(test)]`) are skipped.
+/// shipped code must say `.no_proxy()`, and the constructors that skip the builder (or fall
+/// back to `Client::default()`) are not used. Test modules (`#[cfg(test)]` then `mod`) are skipped.
 #[test]
 fn every_shipped_http_client_ignores_proxy_environment_variables() {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
@@ -238,19 +239,146 @@ fn every_shipped_http_client_ignores_proxy_environment_variables() {
             rust_files(&src, &mut files);
         }
     }
-    let (mut builders, mut missing) = (0, Vec::new());
+    let (mut builders, mut bad) = (0, Vec::new());
     for file in files {
         let text = std::fs::read_to_string(&file).unwrap();
-        let shipped = &text[..text.find("#[cfg(test)]").unwrap_or(text.len())];
+        let shipped = &text[..text.find("#[cfg(test)]\nmod ").unwrap_or(text.len())];
+        // Comments may name the forbidden calls.
+        let shipped: String = shipped
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for pattern in [
+            "Client::new(",
+            "ClientBuilder::new(",
+            "Client::default(",
+            "reqwest::get(",
+        ] {
+            // `EmbedClient::new(` is somebody else's constructor: the name must start here.
+            let hit = shipped.match_indices(pattern).any(|(at, _)| {
+                !shipped[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_')
+                    || shipped[..at].ends_with("reqwest::")
+            });
+            if hit && text.contains("reqwest") {
+                bad.push(format!("{pattern} in {}", file.display()));
+            }
+        }
         for (at, _) in shipped.match_indices("Client::builder()") {
             builders += 1;
             let rest = &shipped[at..];
             let end = rest.find([';', '}']).unwrap_or(rest.len());
-            if !rest[..end].contains(".no_proxy()") {
-                missing.push(format!("{}", file.display()));
+            let chain = &rest[..end];
+            if !chain.contains(".no_proxy()") || chain.contains("unwrap_or_default") {
+                bad.push(format!("builder in {}", file.display()));
             }
         }
     }
     assert!(builders >= 5, "scan found only {builders} builders");
-    assert!(missing.is_empty(), "no .no_proxy() in: {missing:?}");
+    assert!(bad.is_empty(), "proxy-honouring clients: {bad:?}");
+}
+
+/// A answers every request with a 302 to B; B records whatever arrives.
+async fn redirect_pair() -> (MockServer, MockServer) {
+    let b = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw("{}", "application/json"))
+        .mount(&b)
+        .await;
+    let a = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(302).insert_header("location", format!("{}/stolen", b.uri())),
+        )
+        .mount(&a)
+        .await;
+    (a, b)
+}
+
+async fn local_engine(config: Config, dir: &TempDir, secrets: &str) -> Engine {
+    let secrets_file = dir.path().join("credentials.toml");
+    std::fs::write(&secrets_file, secrets).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&secrets_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    Engine::open_with_options(
+        config,
+        EngineOptions {
+            limits: FetchLimits {
+                allow_private: true,
+                timeout: Duration::from_secs(5),
+                ..FetchLimits::default()
+            },
+            isolation: Isolation::InProcess,
+            ..EngineOptions::default()
+        },
+    )
+    .await
+    .unwrap()
+    .with_secrets_file(secrets_file)
+}
+
+async fn assert_not_followed(a: &MockServer, b: &MockServer) {
+    assert_eq!(a.received_requests().await.unwrap().len(), 1);
+    assert!(b.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn marginalia_key_is_never_sent_on_after_a_redirect() {
+    let (a, b) = redirect_pair().await;
+    let dir = TempDir::new().unwrap();
+    let config = Config {
+        data_dir: dir.path().to_path_buf(),
+        providers: vec![ProviderConfig::Marginalia {
+            api_key: Some("sekrit".into()),
+            base_url: Some(a.uri()),
+        }],
+        ..Config::default()
+    };
+    let engine = local_engine(config, &dir, "").await;
+    let _ = engine.search("rust", Mode::Live, 5).await;
+    assert_not_followed(&a, &b).await;
+}
+
+#[tokio::test]
+async fn brave_key_is_never_sent_on_after_a_redirect() {
+    let (a, b) = redirect_pair().await;
+    let fetcher = Fetcher::new(FetchLimits {
+        allow_private: true,
+        ..FetchLimits::default()
+    })
+    .unwrap();
+    let brave = furrowly_core::provider::Brave::new(
+        fetcher.no_redirect_client().clone(),
+        a.uri(),
+        "sekrit".into(),
+    );
+    assert!(brave.search("rust", 5).await.is_err());
+    assert_not_followed(&a, &b).await;
+}
+
+#[tokio::test]
+async fn import_tokens_are_never_sent_on_after_a_redirect() {
+    let dir = TempDir::new().unwrap();
+    let config = Config {
+        data_dir: dir.path().to_path_buf(),
+        providers: Vec::new(),
+        ..Config::default()
+    };
+    let engine = local_engine(
+        config,
+        &dir,
+        "raindrop_token = \"rd\"\ngithub_token = \"gh\"\n",
+    )
+    .await;
+    let (a, b) = redirect_pair().await;
+    let base = Url::parse(&a.uri()).unwrap();
+    assert!(engine.import_github_from(&base, Some("u")).await.is_err());
+    assert_not_followed(&a, &b).await;
+    let (a, b) = redirect_pair().await;
+    let base = Url::parse(&a.uri()).unwrap();
+    assert!(engine.import_raindrop_from(&base).await.is_err());
+    assert_not_followed(&a, &b).await;
 }

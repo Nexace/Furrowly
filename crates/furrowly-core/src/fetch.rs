@@ -290,7 +290,9 @@ impl Fetcher {
         })
     }
 
-    /// The underlying client, for providers calling trusted endpoints.
+    /// The underlying client, for trusted fixed URLs that carry no secret (model downloads follow
+    /// the host's CDN redirects). A request with a key, token or body uses
+    /// [`Fetcher::no_redirect_client`].
     ///
     /// Partly guarded only: hostnames (via `GuardedResolver`) and redirect hops (via the
     /// redirect policy) are checked, but a literal-IP URL on the first request is NOT,
@@ -1138,7 +1140,7 @@ mod tests {
                 *n - 1
             };
             let sets = self.answers.get(name.as_str());
-            let ips = sets.map(|s| s[n.min(s.len() - 1)].clone());
+            let ips = sets.and_then(|s| s.get(n.min(s.len().saturating_sub(1))).cloned());
             let exempt = self.exempt.contains(&name.as_str());
             Box::pin(async move {
                 let ips = ips.ok_or("no such host")?;

@@ -84,9 +84,11 @@ impl Provider {
         }
     }
 
-    /// Builds the configured provider. Brave and Tavily reuse the caller's guarded client;
-    /// SearXNG is user-configured and trusted, so it gets its own unguarded client. Keys are
-    /// trimmed: a pasted key often carries a newline.
+    /// Builds the configured provider. Brave, Tavily and Marginalia carry a key, so the caller
+    /// passes the guarded client that follows no redirects (`Fetcher::no_redirect_client()`);
+    /// a redirect answer is the provider's normal HTTP error. SearXNG is user-configured and
+    /// trusted, so it gets its own unguarded client. Keys are trimmed: a pasted key often
+    /// carries a newline.
     pub fn from_config(cfg: &ProviderConfig, client: reqwest::Client) -> Provider {
         match cfg {
             ProviderConfig::Searxng { base_url } => {
