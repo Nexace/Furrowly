@@ -157,6 +157,11 @@ impl ProviderChain {
         self.providers.is_empty()
     }
 
+    /// The first configured provider, the one a healthy search is answered by.
+    pub fn primary(&self) -> Option<&'static str> {
+        self.providers.first().map(Provider::name)
+    }
+
     /// Tries providers in configured order and stops at the first non-empty success.
     pub async fn search(&self, query: &str, limit: usize) -> ChainResult {
         self.search_with(query, limit, &SearchFilters::default())
