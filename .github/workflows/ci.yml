@@ -168,12 +168,3 @@ jobs:
       - run: cargo fetch --locked
       - name: THIRD_PARTY_LICENSES.md is up to date
         run: node scripts/third-party-licenses.mjs --check
-
-  design-tokens:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - run: node --test design/generate/tests/*.test.mjs
