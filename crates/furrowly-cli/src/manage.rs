@@ -901,6 +901,8 @@ mod tests {
             bytes: 4_382_720,
             backlog: 7,
             state: "idle".into(),
+            ready: 0,
+            failed: 0,
         };
         assert_eq!(
             vectors_line(&v),

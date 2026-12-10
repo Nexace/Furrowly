@@ -512,15 +512,27 @@ fn check_vectors(ctx: &Ctx) -> Check {
     if orphans.status != Status::Ok {
         return orphans;
     }
-    match ctx.count(
+    // A database from before schema 9 has no generation columns; doctor never migrates it.
+    let has_generation = ctx
+        .count(
+            "SELECT count(*) FROM pragma_table_info('doc_vectors') WHERE name = 'chunker_version'",
+        )
+        .unwrap_or(0)
+        > 0;
+    let generation = if has_generation {
+        format!(" OR v.chunker_version != {}", crate::chunk::CHUNKER_VERSION)
+    } else {
+        String::new()
+    };
+    match ctx.count(&format!(
         "SELECT count(*) FROM doc_vectors v JOIN documents d ON d.id = v.doc_id
-         WHERE v.content_hash != d.content_hash",
-    ) {
+         WHERE v.content_hash != d.content_hash{generation}"
+    )) {
         Ok(0) => Check::ok(NAME, "every vector matches its document"),
         Ok(n) => Check::ok(
             NAME,
             format!(
-                "{n} vectors are pending re-embedding (their document changed since); this is not damage"
+                "{n} vectors are pending re-embedding (their document or the model changed since); this is not damage"
             ),
         ),
         Err(error) => Check::from_error(NAME, &error),

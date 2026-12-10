@@ -2379,10 +2379,12 @@ mod tests {
             bytes: 3,
             backlog: 4,
             state: "idle".into(),
+            ready: 1,
+            failed: 0,
         });
         assert_eq!(
             status_meta(&status)["vectors"],
-            json!({"model": "m", "docs": 2, "bytes": 3, "backlog": 4, "state": "idle"})
+            json!({"model": "m", "docs": 2, "bytes": 3, "backlog": 4, "state": "idle", "ready": 1, "failed": 0})
         );
     }
 

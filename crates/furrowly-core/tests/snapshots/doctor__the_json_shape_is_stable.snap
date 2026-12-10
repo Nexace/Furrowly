@@ -10,7 +10,7 @@ expression: "json.replace(env!(\"CARGO_PKG_VERSION\"), \"VERSION\")"
     {
       "name": "schema_version",
       "status": "OK",
-      "reason": "schema version 8",
+      "reason": "schema version 9",
       "next_step": null
     },
     {

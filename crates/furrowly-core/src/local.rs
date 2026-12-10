@@ -62,6 +62,14 @@ impl LocalFilter {
     }
 }
 
+impl LocalFilter {
+    /// This filter for the vector scan, which applies it before ranking.
+    pub fn scan_filter(&self) -> crate::semantic::codec::DocFilter {
+        let (conditions, args) = filter_sql(self);
+        crate::semantic::codec::DocFilter { conditions, args }
+    }
+}
+
 /// A matching passage, largest score first.
 #[derive(Debug, serde::Serialize)]
 pub struct PassageHit {
@@ -320,9 +328,18 @@ pub fn hits_for_docs(
         sql.push_str(condition);
     }
     let mut meta = store.conn().prepare(&sql)?;
-    let mut vecs = store
-        .conn()
-        .prepare("SELECT vecs FROM doc_vectors WHERE doc_id = ?1 AND model = ?2")?;
+    // `fresh`: the vectors belong to the document's current content and this generation.
+    let mut vecs = store.conn().prepare(
+        "SELECT v.vecs, v.content_hash = d.content_hash AND v.model_version = ?3
+                AND v.chunker_version = ?4 AND v.dims = ?5
+         FROM doc_vectors v JOIN documents d ON d.id = v.doc_id
+         WHERE v.doc_id = ?1 AND v.model = ?2",
+    )?;
+    let generation = (
+        crate::semantic::codec::model_version(model),
+        crate::chunk::CHUNKER_VERSION,
+        crate::semantic::codec::DIMS as i64,
+    );
     let mut passage = store.conn().prepare(
         "SELECT text FROM passages WHERE doc_id = ?1 ORDER BY ordinal LIMIT 1 OFFSET ?2",
     )?;
@@ -355,13 +372,22 @@ pub fn hits_for_docs(
             continue;
         }
         let best = match &unit {
-            Some(unit) => vecs
-                .query_row(rusqlite::params![doc_id, model], |row| {
-                    row.get::<_, Vec<u8>>(0)
-                })
-                .optional()?
-                .and_then(|blob| crate::semantic::codec::score_packed(&blob, unit))
-                .map_or(0, |(index, _)| index),
+            Some(unit) => {
+                let stored = vecs
+                    .query_row(
+                        rusqlite::params![doc_id, model, generation.0, generation.1, generation.2],
+                        |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, bool>(1)?)),
+                    )
+                    .optional()?;
+                match stored {
+                    // The match came from vectors of other content: never evidence for it. The
+                    // keyword side still serves the document.
+                    Some((_, false)) => continue,
+                    Some((blob, true)) => crate::semantic::codec::score_packed(&blob, unit)
+                        .map_or(0, |(index, _)| index),
+                    None => 0,
+                }
+            }
             None => 0,
         };
         let mut nth = |n: usize| {
@@ -1591,5 +1617,44 @@ mod tests {
         .unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].passage, "only passage left");
+    }
+
+    #[test]
+    fn hits_for_docs_drops_a_match_made_from_other_content() {
+        use crate::semantic::codec::{DIMS, pack};
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let url = "https://stale.example.com/b";
+        add_doc(&mut store, url, "T", &["api v1 returns xml"], 1);
+        let id = doc_id(&store, url);
+        let mut v = vec![0.0_f32; DIMS];
+        v[0] = 1.0;
+        store
+            .put_doc_vectors(
+                id,
+                "m",
+                &store.test_hash(id),
+                &pack(std::slice::from_ref(&v)),
+            )
+            .unwrap();
+        let ask = |store: &Store| {
+            hits_for_docs(
+                store,
+                "m",
+                &v,
+                &[(id, 0.9)],
+                &LocalFilter::default(),
+                &|_| false,
+            )
+            .unwrap()
+        };
+        assert_eq!(ask(&store).len(), 1);
+        // The vectors describe other content than the stored text (any cause): no evidence.
+        store
+            .conn()
+            .execute("UPDATE doc_vectors SET content_hash = 'older'", [])
+            .unwrap();
+        assert!(ask(&store).is_empty());
+        // The keyword side still serves the document.
+        assert_eq!(found(&store, "xml"), 1);
     }
 }

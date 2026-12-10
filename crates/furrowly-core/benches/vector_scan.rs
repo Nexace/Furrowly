@@ -113,8 +113,9 @@ fn main() {
             .expect("prepare doc");
         let mut vec = tx
             .prepare(
-                "INSERT INTO doc_vectors (doc_id, model, content_hash, dims, count, vecs)
-                 VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+                "INSERT INTO doc_vectors (doc_id, model, content_hash, dims, count, vecs,
+                                          model_version, chunker_version)
+                 VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7)",
             )
             .expect("prepare vec");
         for id in 1..=docs as i64 {
@@ -123,8 +124,16 @@ fn main() {
                 .expect("insert doc");
             let blob = pack(&(0..passages).map(|_| rng.vector()).collect::<Vec<_>>());
             all.extend_from_slice(&blob);
-            vec.execute(params![id, MODEL, hash, DIMS as i64, blob])
-                .expect("insert vectors");
+            vec.execute(params![
+                id,
+                MODEL,
+                hash,
+                DIMS as i64,
+                blob,
+                furrowly_core::semantic::codec::model_version(MODEL),
+                furrowly_core::chunk::CHUNKER_VERSION
+            ])
+            .expect("insert vectors");
         }
     }
     tx.commit().expect("commit");

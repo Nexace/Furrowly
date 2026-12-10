@@ -47,7 +47,7 @@ use crate::robots::RobotsCache;
 use crate::schedule::{Clock, SystemClock, priority};
 use crate::scrape::{RenderMode, ScrapeOptions};
 use crate::secrets::{SecretsError, load_secrets, secrets_path};
-use crate::semantic::codec::pack;
+use crate::semantic::codec::{DocFilter, VectorState, pack};
 use crate::semantic::embed::{Embedder, EmbedderSpec, SemanticError, passages_for_embedding};
 use crate::settings::{SettingsError, SettingsPatch, normalize_domain};
 use crate::snapshots::{
@@ -434,8 +434,9 @@ pub struct Engine {
     embedder: Mutex<EmbedderSlot>,
     /// Documents whose embedding failed in this process; see [`Engine::embed_backlog_tick`].
     embed_skip: Mutex<HashSet<i64>>,
-    /// The embedding backlog size and when it was taken; see [`Engine::backlog_count`].
-    backlog_count: Mutex<Option<(Instant, u64)>>,
+    /// The embedding backlog size, when it was taken and the document writes seen then (a write
+    /// ends the count's life); see [`Engine::backlog_count`].
+    backlog_count: Mutex<Option<(Instant, u64, u64)>>,
     /// The store's document-write counter when a backlog scan last found nothing to embed, and
     /// when; see [`Engine::embed_backlog_tick`].
     backlog_idle: Mutex<Option<(u64, Instant)>>,
@@ -788,22 +789,50 @@ impl Engine {
         model: String,
         vector: Vec<f32>,
         k: usize,
+        only: DocFilter,
     ) -> Result<Vec<(i64, f32)>, EngineError> {
         match path {
-            Some(path) => {
-                Ok(
-                    join_blocking(move || Store::vector_search_at(&path, &model, &vector, k, None))
-                        .await??,
-                )
-            }
+            Some(path) => Ok(join_blocking(move || {
+                Store::vector_search_filtered_at(&path, &model, &vector, k, &only)
+            })
+            .await??),
             None => {
-                self.with_store(move |store| store.vector_search(&model, &vector, k, None))
-                    .await
+                self.with_store(move |store| {
+                    store.vector_search_filtered(&model, &vector, k, &only)
+                })
+                .await
             }
         }
     }
 
     /// Semantic search is switched on, its model is installed and the worker is not turned off.
+    /// How one stored page stands in the semantic index: `Failed` when this process gave up
+    /// embedding it (a poison text); `None` when the page is not stored.
+    pub async fn vector_doc_state(&self, url: &Url) -> Result<Option<DocVectorState>, EngineError> {
+        let model = self.config.semantic.model.clone();
+        let url = url.clone();
+        let found = self
+            .with_store(move |s| {
+                let Some(doc) = s.doc_by_url(&url)? else {
+                    return Ok(None);
+                };
+                Ok(s.vector_state(doc.id, &model)?.map(|st| (doc.id, st)))
+            })
+            .await?;
+        Ok(found.map(|(id, state)| {
+            let failed = self
+                .embed_skip
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(&id);
+            match state {
+                VectorState::Ready => DocVectorState::Ready,
+                _ if failed => DocVectorState::Failed,
+                _ => DocVectorState::Pending,
+            }
+        }))
+    }
+
     pub fn semantic_active(&self) -> bool {
         self.embedder()
             .is_ok_and(|e| !matches!(e.state(), RerankerState::Disabled { .. }))
@@ -948,7 +977,7 @@ impl Engine {
         // A listing shorter than asked for was the whole backlog: its size is known without a
         // count, minus what this tick stored.
         if listed < want {
-            self.set_backlog_count(listed.saturating_sub(done) as u64);
+            self.set_backlog_count(listed.saturating_sub(done) as u64, writes);
         }
         match bad_reply {
             // Nothing got through: say why rather than report an idle tick.
@@ -957,11 +986,12 @@ impl Engine {
         }
     }
 
-    fn set_backlog_count(&self, n: u64) {
+    /// `writes`: [`Engine::doc_writes`] read before `n` was counted.
+    fn set_backlog_count(&self, n: u64, writes: u64) {
         *self
             .backlog_count
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some((Instant::now(), n));
+            .unwrap_or_else(PoisonError::into_inner) = Some((Instant::now(), n, writes));
     }
 
     /// Documents still to embed: the last count while it is under [`BACKLOG_COUNT_TTL`] old
@@ -971,8 +1001,10 @@ impl Engine {
             .backlog_count
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some((at, n)) = cached
+        let writes = self.doc_writes.load(Ordering::Acquire);
+        if let Some((at, n, at_writes)) = cached
             && at.elapsed() < BACKLOG_COUNT_TTL
+            && at_writes == writes
         {
             return Ok(n);
         }
@@ -980,7 +1012,7 @@ impl Engine {
         let n = self
             .with_store(move |s| s.embed_backlog_count(&model))
             .await?;
-        self.set_backlog_count(n);
+        self.set_backlog_count(n, writes);
         Ok(n)
     }
 
@@ -1161,11 +1193,14 @@ impl Engine {
                 Some(vector) => {
                     // The BM25 pool and the vector pool are fused as in the evaluated system
                     // (furrowly-eval `furrowly-hybrid-vec`): BM25 top 50, vector top
-                    // `semantic.candidates`; `depth` is only the fused cut.
-                    // shortcut: for a limit above 25 (or a large `rerank.candidates`) the BM25
-                    // side stays at 50, so the pool is smaller than keyword search alone gives.
-                    // Deeper pools were not evaluated; widen them only with a new gate run.
+                    // `semantic.candidates`. A deeper request (`depth` above those, so a limit
+                    // above 25) widens both pools to `depth`, so the pool never shrinks below
+                    // what keyword search alone gives. The metadata filter is applied inside the
+                    // scan, before ranking, so a selective filter still gets its full top `k`.
                     // The vector scan runs between two short store locks (see `vector_ids`).
+                    let bm25_depth = HYBRID_BM25_DEPTH.max(depth);
+                    let vector_depth = self.config.semantic.candidates.max(depth);
+                    let only = local_filter.scan_filter();
                     let (bm25, path) = {
                         let (q, prefs, filter) =
                             (q.clone(), Arc::clone(&prefs), local_filter.clone());
@@ -1173,7 +1208,7 @@ impl Engine {
                             let bm25 = local::candidates_untouched(
                                 store,
                                 &q,
-                                HYBRID_BM25_DEPTH,
+                                bm25_depth,
                                 &filter,
                                 &|host| prefs.is_blocked(host),
                             )?;
@@ -1183,12 +1218,7 @@ impl Engine {
                     };
                     let model = self.config.semantic.model.clone();
                     let scan = self
-                        .vector_ids(
-                            path,
-                            model.clone(),
-                            vector.clone(),
-                            self.config.semantic.candidates,
-                        )
+                        .vector_ids(path, model.clone(), vector.clone(), vector_depth, only)
                         .await;
                     // A failed scan leaves the keyword results, with the notice.
                     let scan_failed = scan.is_err();
@@ -1221,6 +1251,11 @@ impl Engine {
                         .await?;
                     if lookup_failed && !scan_failed {
                         notices.push(unavailable_notice("the vector lookup failed"));
+                    }
+                    // Never embedded here: a search only reports the documents still waiting.
+                    if let Ok(pending @ 1..) = self.backlog_count(&self.config.semantic.model).await
+                    {
+                        notices.push(pending_notice(pending));
                     }
                     fused
                 }
@@ -1674,6 +1709,12 @@ impl Engine {
                 bytes,
                 backlog,
                 state,
+                ready: status.documents.saturating_sub(backlog),
+                failed: self
+                    .embed_skip
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .len() as u64,
             });
         }
         let rerank = &self.config.rerank;
@@ -2597,6 +2638,31 @@ fn semantic_reason(error: &SemanticError) -> String {
     }
 }
 
+/// One page's place in the semantic index, as [`Engine::vector_doc_state`] reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DocVectorState {
+    /// Vectors made from its current text and this model, chunker and size.
+    Ready,
+    /// Waiting for the backlog: new, changed, or made by another model or chunker.
+    Pending,
+    /// Embedding failed in this process; skipped until restart.
+    Failed,
+}
+
+/// Shown on a hybrid search while documents wait for their vectors (new, changed or from an
+/// older model or chunker): those match on keywords only until the backlog is embedded.
+fn pending_notice(pending: u64) -> String {
+    let noun = if pending == 1 {
+        "document is"
+    } else {
+        "documents are"
+    };
+    format!(
+        "semantic search: {pending} {noun} not embedded yet and match on keywords only (run: furrowly vectors build)"
+    )
+}
+
 fn unavailable_notice(reason: &str) -> String {
     format!("semantic search unavailable ({reason}); keyword results only")
 }
@@ -3028,7 +3094,13 @@ mod tests {
         held_rx.recv().unwrap();
         let scan = tokio::time::timeout(
             Duration::from_secs(10),
-            engine.vector_ids(Some(path), "m".into(), unit.clone(), 5),
+            engine.vector_ids(
+                Some(path),
+                "m".into(),
+                unit.clone(),
+                5,
+                DocFilter::default(),
+            ),
         )
         .await;
         release_tx.send(()).unwrap();
@@ -3042,7 +3114,7 @@ mod tests {
         // No file to reopen (an in-memory store): the scan runs under the lock instead.
         assert_eq!(
             engine
-                .vector_ids(None, "m".into(), unit, 5)
+                .vector_ids(None, "m".into(), unit, 5, DocFilter::default())
                 .await
                 .unwrap()
                 .len(),

@@ -64,7 +64,7 @@ A damaged index file gives a `FAILED` check with guidance, never a crash. Furrow
   "status": "OK",
   "exit_code": 0,
   "checks": [
-    {"name": "schema_version", "status": "OK", "reason": "schema version 8", "next_step": null}
+    {"name": "schema_version", "status": "OK", "reason": "schema version 9", "next_step": null}
   ]
 }
 ```

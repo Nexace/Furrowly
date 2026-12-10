@@ -336,8 +336,9 @@ pub fn vector_scan(
             .map_err(sql)?;
         let mut vecs = tx
             .prepare(
-                "INSERT INTO doc_vectors (doc_id, model, content_hash, dims, count, vecs)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO doc_vectors (doc_id, model, content_hash, dims, count, vecs,
+                                          model_version, chunker_version)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )
             .map_err(sql)?;
         for id in 1..=(n / passages_per_doc) as i64 {
@@ -355,7 +356,9 @@ pub fn vector_scan(
                 hash,
                 DIMS as i64,
                 passages_per_doc as i64,
-                blob
+                blob,
+                furrowly_core::semantic::codec::model_version(EMBED_MODEL),
+                furrowly_core::chunk::CHUNKER_VERSION
             ])
             .map_err(sql)?;
         }
