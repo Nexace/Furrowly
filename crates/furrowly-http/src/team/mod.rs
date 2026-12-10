@@ -268,6 +268,29 @@ impl Guard {
     }
 }
 
+/// Whether a request body asks for the language model: `include_answer: "advanced"`, or a
+/// Firecrawl scrape whose formats include `json` (v1 also `extract`).
+fn costly_body(template: Option<&str>, v: &Value) -> bool {
+    let named = |x: Option<&str>, names: &[&str]| {
+        x.is_some_and(|x| names.iter().any(|n| x.eq_ignore_ascii_case(n)))
+    };
+    match template {
+        Some("/v2/scrape" | "/v1/scrape") => v
+            .get("formats")
+            .and_then(Value::as_array)
+            .is_some_and(|formats| {
+                formats.iter().any(|f| {
+                    let name = f.as_str().or_else(|| f.get("type").and_then(Value::as_str));
+                    named(name, &["json", "extract"])
+                })
+            }),
+        _ => named(
+            v.get("include_answer").and_then(Value::as_str),
+            &["advanced"],
+        ),
+    }
+}
+
 /// Reads `req`'s body within the outer body limit (as the loopback guard does) and puts it
 /// back for the handler. The error is the status and text to answer with.
 async fn read_body(req: &mut Request) -> Result<Bytes, (StatusCode, String)> {
@@ -392,22 +415,26 @@ async fn team_guard(State(g): State<Guard>, mut req: Request, next: Next) -> Res
     };
     entry.key_id = Some(info.id.clone());
 
-    // An advanced answer fetches pages and calls the LLM: it costs the index bucket.
-    if tavily_post && template.as_deref() == Some("/search") && body.is_none() {
+    // Calls that fetch pages and call the language model cost the index bucket: `research`
+    // and `extract`, and (decided from the body, read now that the key is known) an advanced
+    // answer on Tavily `/search` or `web_search` and a Firecrawl scrape with the `json` format.
+    let body_decides = method == Method::POST
+        && (matches!(
+            template.as_deref(),
+            Some("/search" | "/v2/scrape" | "/v1/scrape")
+        ) || tool.as_deref() == Some("web_search"));
+    if body_decides && body.is_none() {
         match read_body(&mut req).await {
             Ok(bytes) => body = Some(bytes),
             Err((status, msg)) => return error_response(fam, status, &msg),
         }
     }
-    let advanced = template.as_deref() == Some("/search")
-        && body
-            .as_deref()
-            .and_then(|b| serde_json::from_slice::<Value>(b).ok())
-            .is_some_and(|v| {
-                v.get("include_answer")
-                    .and_then(Value::as_str)
-                    .is_some_and(|d| d.eq_ignore_ascii_case("advanced"))
-            });
+    let costly = matches!(tool.as_deref(), Some("research" | "extract"))
+        || (body_decides
+            && body
+                .as_deref()
+                .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+                .is_some_and(|v| costly_body(template.as_deref(), &v)));
     let needed = match need {
         Some(Need::Scope(s)) => Some(s),
         Some(Need::Tool) => tool.as_deref().and_then(tool_scope),
@@ -421,7 +448,7 @@ async fn team_guard(State(g): State<Guard>, mut req: Request, next: Next) -> Res
     let slot = match g.team.limiter.admit(
         &info.id,
         info.rate_per_min,
-        index_write || advanced,
+        index_write || costly,
         Instant::now(),
     ) {
         Admit::Go(slot) => slot,

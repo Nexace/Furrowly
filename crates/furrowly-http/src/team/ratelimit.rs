@@ -10,7 +10,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 /// Search-class calls: 60 a minute (or the key's `rate_per_min`), bursts of 20.
 const SEARCH_PER_MIN: u32 = 60;
 const SEARCH_BURST: u32 = 20;
-/// Index-class calls (and advanced answers): 20 a minute, bursts of 5.
+/// Index-class calls (and calls that use the language model): 20 a minute, bursts of 5.
 const INDEX_PER_MIN: u32 = 20;
 const INDEX_BURST: u32 = 5;
 const MAX_IN_FLIGHT_PER_KEY: usize = 4;

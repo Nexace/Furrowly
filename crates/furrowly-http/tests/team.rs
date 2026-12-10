@@ -1872,4 +1872,57 @@ mod final_review {
         let r = t.tool(&key, "search_docs", args).await;
         assert!(!r.text().await.unwrap().contains("project_dir"));
     }
+
+    /// Calls that use the language model cost index tokens (burst 5, then 429 Retry-After 3),
+    /// even when the call itself then fails.
+    #[tokio::test]
+    async fn llm_calls_cost_the_index_bucket() {
+        let t = team().await;
+        let cases = [
+            ("/api/v1/tools/research", json!({})),
+            ("/api/v1/tools/extract", json!({})),
+            (
+                "/api/v1/tools/web_search",
+                json!({"query": "", "include_answer": "advanced"}),
+            ),
+            (
+                "/v2/scrape",
+                json!({"url": "not a url", "formats": [{"type": "json", "prompt": "x"}]}),
+            ),
+            (
+                "/v1/scrape",
+                json!({"url": "not a url", "formats": ["extract"]}),
+            ),
+            (
+                "/search",
+                json!({"query": "rust", "include_answer": "advanced", "max_results": 0}),
+            ),
+        ];
+        for (p, body) in cases {
+            let key = t.key(Scope::Search).await;
+            for i in 0..5 {
+                let r = t.post(&key, p, body.clone()).await;
+                assert_ne!(r.status(), 429, "{p} call {i}");
+            }
+            let r = t.post(&key, p, body).await;
+            assert_eq!(r.status(), 429, "{p}");
+            assert_eq!(retry_after(&r), 3, "{p}");
+        }
+        // Without the model they cost search tokens.
+        let key = t.key(Scope::Search).await;
+        for (p, body) in [
+            (
+                "/api/v1/tools/web_search",
+                json!({"query": "", "include_answer": "basic"}),
+            ),
+            (
+                "/v2/scrape",
+                json!({"url": "not a url", "formats": ["markdown"]}),
+            ),
+        ] {
+            for _ in 0..6 {
+                assert_ne!(t.post(&key, p, body.clone()).await.status(), 429, "{p}");
+            }
+        }
+    }
 }
