@@ -131,6 +131,10 @@ furrowly: failed to parse config file /path/furrowly.toml: TOML parse error at l
 
 There is a typing mistake in the file at the line shown, often a missing bracket or quote. Fix it or move the file aside; Furrowly then uses defaults. Furrowly only reads the file when it starts, so restart `furrowly serve` after a fix.
 
+## The index may be damaged
+
+Run `furrowly doctor` (add `--deep` for the full check). It is read-only and says what is wrong and what to do; exit code 2 means damage. Restore a backup with `furrowly restore <file>`, or see [backup-and-recovery.md](backup-and-recovery.md) for every step and exit code.
+
 ## The background crawl
 
 `furrowly service install` sets up a repeating background crawl; `furrowly service status` says whether it is loaded and `furrowly service uninstall` removes it. That scheduled job is not the only background crawl: `furrowly serve` (started by the apps) also crawls every `crawl.background_interval_mins` while it runs, whether or not you installed the service.
