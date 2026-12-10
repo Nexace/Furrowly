@@ -24,6 +24,8 @@ for f in LICENSE-MIT LICENSE-APACHE NOTICE THIRD_PARTY_LICENSES.md; do
   [ -f "$repo/$f" ] || { echo "error: $repo/$f is missing; every artifact must carry it" >&2; exit 1; }
   cp "$repo/$f" "$stage/$f"
 done
+cp "$repo/third_party/onnxruntime-1.31.0/LICENSE" "$stage/ONNXRUNTIME-LICENSE"
+cp "$repo/third_party/onnxruntime-1.31.0/ThirdPartyNotices.txt" "$stage/ONNXRUNTIME-THIRD-PARTY-NOTICES.txt"
 
 if [ "$identity" = "-" ]; then
   cat >"$stage/Open Furrowly first.txt" <<'NOTE'

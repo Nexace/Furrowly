@@ -48,7 +48,7 @@ jobs:
         run: |
           furrowly --version | grep -F "$VERSION"
           test -f /usr/share/krunner/dbusplugins/furrowly.desktop
-          for l in LICENSE-MIT LICENSE-APACHE NOTICE THIRD_PARTY_LICENSES.md; do
+          for l in LICENSE-MIT LICENSE-APACHE NOTICE THIRD_PARTY_LICENSES.md ONNXRUNTIME-LICENSE ONNXRUNTIME-THIRD-PARTY-NOTICES.txt; do
             test -f "/usr/share/licenses/furrowly-bin/$l"
           done
 
@@ -80,6 +80,8 @@ jobs:
           command -v furrowly-desktop
           # licence texts from bundle.resources (docs/release-notes-for-desktop-bundles.md)
           dpkg -L furrowly | grep -q '/licenses/LICENSE-MIT$'
+          dpkg -L furrowly | grep -q '/licenses/ONNXRUNTIME-LICENSE$'
+          dpkg -L furrowly | grep -q '/licenses/ONNXRUNTIME-THIRD-PARTY-NOTICES.txt$'
           apt-get remove -y furrowly
 
   appimage:

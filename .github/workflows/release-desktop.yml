@@ -145,6 +145,8 @@ jobs:
           # Every artifact carries the licences. The MSI and NSIS installers get them from
           # bundle.resources (docs/release-notes-for-desktop-bundles.md).
           cp LICENSE-MIT LICENSE-APACHE NOTICE THIRD_PARTY_LICENSES.md stage/furrowly/
+          cp third_party/onnxruntime-1.31.0/LICENSE stage/furrowly/ONNXRUNTIME-LICENSE
+          cp third_party/onnxruntime-1.31.0/ThirdPartyNotices.txt stage/furrowly/ONNXRUNTIME-THIRD-PARTY-NOTICES.txt
           cp "$(dirname "$b")/furrowly-desktop.exe" stage/furrowly/
           # PowerToys Run plugin (Task 30)
           dotnet publish apps/powertoys/Community.PowerToys.Run.Plugin.Furrowly -c Release -o stage/furrowly/PowerToysRunPlugin
@@ -259,7 +261,7 @@ jobs:
           cp "$b"/deb/*.deb "$out/furrowly_${V}_amd64.deb"
           dpkg-deb -c "$out/furrowly_${V}_amd64.deb" > deb.lst
           # Licence texts come from bundle.resources (docs/release-notes-for-desktop-bundles.md).
-          for l in LICENSE-MIT LICENSE-APACHE NOTICE THIRD_PARTY_LICENSES.md; do
+          for l in LICENSE-MIT LICENSE-APACHE NOTICE THIRD_PARTY_LICENSES.md ONNXRUNTIME-LICENSE ONNXRUNTIME-THIRD-PARTY-NOTICES.txt; do
             grep -q "/licenses/$l\$" deb.lst || { echo "deb is missing licenses/$l" >&2; exit 1; }
           done
           for p in ./usr/bin/furrowly ./usr/bin/furrowly-rerank ./usr/bin/furrowly-krunner ./usr/share/krunner/dbusplugins/furrowly.desktop; do
@@ -274,6 +276,8 @@ jobs:
           install -Dm644 packaging/linux/krunner/dev.furrowly.KRunner.service -t "$s/share/dbus-1/services"
           install -Dm644 packaging/linux/furrowly-desktop.desktop "$s/share/applications/furrowly.desktop"
           install -Dm644 LICENSE-MIT LICENSE-APACHE NOTICE THIRD_PARTY_LICENSES.md -t "$s/share/licenses/furrowly"
+          install -Dm644 third_party/onnxruntime-1.31.0/LICENSE "$s/share/licenses/furrowly/ONNXRUNTIME-LICENSE"
+          install -Dm644 third_party/onnxruntime-1.31.0/ThirdPartyNotices.txt "$s/share/licenses/furrowly/ONNXRUNTIME-THIRD-PARTY-NOTICES.txt"
           for sz in 32x32 128x128; do # TAURI-DEPENDENT: icons live in apps/desktop
             install -Dm644 "apps/desktop/src-tauri/icons/$sz.png" "$s/share/icons/hicolor/$sz/apps/furrowly.png"
           done

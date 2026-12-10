@@ -23,7 +23,7 @@ package() {
   install -Dm644 share/krunner/dbusplugins/furrowly.desktop -t "$pkgdir/usr/share/krunner/dbusplugins"
   install -Dm644 share/dbus-1/services/dev.furrowly.KRunner.service -t "$pkgdir/usr/share/dbus-1/services"
   install -Dm644 share/applications/furrowly.desktop -t "$pkgdir/usr/share/applications"
-  install -Dm644 share/licenses/furrowly/{LICENSE-MIT,LICENSE-APACHE,NOTICE,THIRD_PARTY_LICENSES.md} -t "$pkgdir/usr/share/licenses/$pkgname"
+  install -Dm644 share/licenses/furrowly/{LICENSE-MIT,LICENSE-APACHE,NOTICE,THIRD_PARTY_LICENSES.md,ONNXRUNTIME-LICENSE,ONNXRUNTIME-THIRD-PARTY-NOTICES.txt} -t "$pkgdir/usr/share/licenses/$pkgname"
   for sz in 32x32 128x128; do
     install -Dm644 "share/icons/hicolor/$sz/apps/furrowly.png" -t "$pkgdir/usr/share/icons/hicolor/$sz/apps"
   done
