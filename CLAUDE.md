@@ -18,17 +18,17 @@ Pick the worker by task difficulty, and set `model` and `effort` on every subage
 | --- | --- |
 | Hard: architecture, cross-cutting changes, tricky debugging, security (SSRF, untrusted page content), review of complex code | Claude subagent, `opus` |
 | Moderate: a well-specified feature, focused tests | Claude subagent, `sonnet` |
-| Simple: mechanical edits, renames, boilerplate, docs, small tests, lookups | OpenCode with DeepSeek V4.1 Flash, or a `haiku` subagent |
+| Simple: mechanical edits, renames, boilerplate, docs, small tests, lookups | OpenCode with Muse Ember 1.1 (free), or a `haiku` subagent |
 
 ### OpenCode for simple tasks
 
 Run from the terminal in the repository root:
 
 ```bash
-opencode run -m "opencode-go/deepseek-v4.1-flash#high" "<task>"
+opencode run -m "opencode-go/muse-ember-1.1-free#xhigh" "<task>"
 ```
 
-Use `#max` instead of `#high` for simple tasks that need more care.
+DeepSeek V4.1 Flash (`opencode-go/deepseek-v4.1-flash#high`, or `#max` for tasks that need more care) is the fallback if Muse Ember is unavailable.
 
 - Give OpenCode one small, fully specified task at a time, with the files to touch and what done looks like.
 - Review every OpenCode diff before accepting it, and run the tests.
