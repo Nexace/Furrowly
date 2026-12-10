@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use super::MonitorError;
 
-const MAX_LINES: usize = 5_000;
+const MAX_LINES: usize = 2_000;
 const MAX_IGNORES: usize = 20;
 const MAX_IGNORE_BYTES: usize = 200;
 const IGNORE_SIZE_LIMIT: usize = 65_536;
@@ -177,7 +177,7 @@ fn mask(line: &str) -> String {
 }
 
 /// Lines after removing ignored text (patterns see the raw line), masking volatile text,
-/// collapsing whitespace and dropping empty lines; at most 5,000 lines.
+/// collapsing whitespace and dropping empty lines; at most 2,000 lines.
 pub fn normalize(markdown: &str, ignore: &[Regex]) -> Vec<String> {
     markdown
         .lines()
@@ -744,7 +744,7 @@ mod tests {
     #[test]
     fn normalize_caps_lines() {
         let text: String = (0..6000).map(|i| format!("line {i}\n")).collect();
-        assert_eq!(n(&text).len(), 5_000);
+        assert_eq!(n(&text).len(), 2_000);
     }
 
     fn urls(list: &[&str]) -> Vec<String> {

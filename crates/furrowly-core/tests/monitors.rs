@@ -75,19 +75,22 @@ async fn site(body: String) -> (MockServer, Site) {
 struct Rig {
     engine: Arc<Engine>,
     clock: Arc<ManualClock>,
-    _dir: TempDir,
+    dir: TempDir,
 }
 
-async fn rig_with(config: impl FnOnce(&mut Config), power: PowerState) -> Rig {
-    let dir = TempDir::new().unwrap();
+async fn engine_at(
+    dir: &std::path::Path,
+    clock: &Arc<ManualClock>,
+    config: impl FnOnce(&mut Config),
+    power: PowerState,
+) -> Arc<Engine> {
     let mut c = Config {
-        data_dir: dir.path().to_path_buf(),
+        data_dir: dir.to_path_buf(),
         ..Config::default()
     };
     c.providers.clear();
     c.crawl.per_host_delay_ms = 0;
     config(&mut c);
-    let clock = Arc::new(ManualClock::new(T0));
     let options = EngineOptions {
         limits: FetchLimits {
             allow_private: true,
@@ -101,12 +104,15 @@ async fn rig_with(config: impl FnOnce(&mut Config), power: PowerState) -> Rig {
     let engine = Engine::open_with_options(c, options)
         .await
         .unwrap()
-        .with_secrets_file(dir.path().join("credentials.toml"));
-    Rig {
-        engine: Arc::new(engine),
-        clock,
-        _dir: dir,
-    }
+        .with_secrets_file(dir.join("credentials.toml"));
+    Arc::new(engine)
+}
+
+async fn rig_with(config: impl FnOnce(&mut Config), power: PowerState) -> Rig {
+    let dir = TempDir::new().unwrap();
+    let clock = Arc::new(ManualClock::new(T0));
+    let engine = engine_at(dir.path(), &clock, config, power).await;
+    Rig { engine, clock, dir }
 }
 
 async fn rig() -> Rig {
@@ -601,6 +607,283 @@ async fn a_monitor_is_never_checked_twice_at_once() {
         r.engine.check_monitor(&m.id).await.unwrap().verdict,
         "skipped"
     );
+}
+
+fn webhook_to(hook: &MockServer) -> Option<furrowly_core::jobs::webhook::WebhookTarget> {
+    serde_json::from_value(serde_json::json!({ "url": format!("{}/hook", hook.uri()) })).ok()
+}
+
+async fn hook() -> MockServer {
+    let hook = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/hook"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&hook)
+        .await;
+    hook
+}
+
+async fn posts(hook: &MockServer) -> Vec<Value> {
+    hook.received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|q| q.url.path() == "/hook")
+        .map(|q| serde_json::from_slice(&q.body).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn degraded_search_is_a_failure_not_a_check() {
+    let hits = |tag: &str| {
+        (1..=3)
+            .map(|i| {
+                (
+                    format!("https://{tag}.test/{i}"),
+                    format!("Title {i}"),
+                    "Snippet".to_string(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let (primary, fallback) = (MockServer::start().await, MockServer::start().await);
+    furrowly_testkit::mount_searxng(&primary, &hits("a")).await;
+    furrowly_testkit::mount_searxng(&fallback, &hits("b")).await;
+    let r = rig_with(
+        |c| {
+            c.providers = vec![
+                ProviderConfig::Searxng {
+                    base_url: primary.uri(),
+                },
+                ProviderConfig::Searxng {
+                    base_url: fallback.uri(),
+                },
+            ]
+        },
+        PowerState::default(),
+    )
+    .await;
+    let m = r
+        .engine
+        .add_monitor(
+            MonitorSpec {
+                url: None,
+                query: Some("rust ownership".into()),
+                ..spec("https://unused.test/")
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let verdicts = check_n(&r, &m.id, 5).await;
+    assert_eq!(verdicts[4], "no_change");
+
+    // The primary breaks and the fallback answers with other URLs: not a healthy search.
+    primary.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/search"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&primary)
+        .await;
+    assert_eq!(check_n(&r, &m.id, 1).await, ["error"]);
+    let mon = &r.engine.monitors(Owner::All).await.unwrap()[0];
+    assert_eq!(mon.fail_count, 1);
+
+    primary.reset().await;
+    furrowly_testkit::mount_searxng(&primary, &hits("a")).await;
+    assert_eq!(check_n(&r, &m.id, 1).await, ["no_change"]);
+    assert_eq!(kinds(&events(&r, &m.id).await), [EventKind::Baseline]);
+}
+
+#[tokio::test]
+async fn two_processes_checking_at_once_commit_one_check() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/page"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(400))
+                .set_body_raw(page(""), "text/html; charset=utf-8"),
+        )
+        .mount(&server)
+        .await;
+    let r = rig().await;
+    // A second engine on the same data dir: its claim set is its own, like the CLI's.
+    let other = engine_at(r.dir.path(), &r.clock, |_| {}, PowerState::default()).await;
+    let m = r
+        .engine
+        .add_monitor(spec(&format!("{}/page", server.uri())), None)
+        .await
+        .unwrap();
+    let (a, b) = tokio::join!(r.engine.check_monitor(&m.id), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        other.check_monitor(&m.id).await
+    });
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_eq!(a.verdict, "baseline");
+    assert_eq!(b.verdict, "skipped", "{b:?}");
+    assert_eq!(b.reason.as_deref(), Some("concurrent check"));
+    assert_eq!(kinds(&events(&r, &m.id).await), [EventKind::Baseline]);
+    assert_eq!(r.engine.monitors(Owner::All).await.unwrap()[0].checks, 1);
+}
+
+#[tokio::test]
+async fn unreadable_state_restarts_the_baseline_with_one_error_event() {
+    let (server, _site) = site(page("")).await;
+    let r = rig().await;
+    let m = r
+        .engine
+        .add_monitor(spec(&format!("{}/page", server.uri())), None)
+        .await
+        .unwrap();
+    check_n(&r, &m.id, 2).await;
+    let db = rusqlite::Connection::open(r.dir.path().join("furrowly.db")).unwrap();
+    db.execute("UPDATE monitors SET state = x'deadbeef'", [])
+        .unwrap();
+
+    assert_eq!(check_n(&r, &m.id, 1).await, ["baseline"]);
+    let mon = &r.engine.monitors(Owner::All).await.unwrap()[0];
+    assert!(mon.last_error.as_deref().unwrap().contains("state"));
+    assert_eq!(check_n(&r, &m.id, 3).await, ["warmup", "warmup", "warmup"]);
+    let ev = events(&r, &m.id).await;
+    assert_eq!(
+        kinds(&ev),
+        [EventKind::Baseline, EventKind::Error, EventKind::Baseline]
+    );
+    let mon = &r.engine.monitors(Owner::All).await.unwrap()[0];
+    assert_eq!(mon.last_error, None, "a normal check clears it");
+}
+
+#[tokio::test]
+async fn runner_start_replays_unsent_events_once() {
+    let (server, _site) = site(page("")).await;
+    let hook = hook().await;
+    let r = rig_with(
+        |c| c.api.webhook_allow_local = vec![hook.uri()],
+        PowerState::default(),
+    )
+    .await;
+    let mut s = spec(&format!("{}/page", server.uri()));
+    s.webhook = webhook_to(&hook);
+    let m = r.engine.add_monitor(s, None).await.unwrap();
+    // The process died before delivering: events with both sent flags clear.
+    let db = rusqlite::Connection::open(r.dir.path().join("furrowly.db")).unwrap();
+    let row = |at: i64, kind: &str, webhook_sent: i64| {
+        db.execute(
+            "INSERT INTO monitor_events (monitor_id, at, kind, summary, webhook_sent)
+             VALUES (?1, ?2, ?3, 'stored text', ?4)",
+            rusqlite::params![m.id, at, kind, webhook_sent],
+        )
+        .unwrap();
+    };
+    r.clock.advance(100_000);
+    let now = r.clock_now();
+    row(now - 60, "change", 0);
+    row(now - 120, "error", 0);
+    row(now - 90_000, "change", 0); // older than a day
+    row(now - 30, "baseline", 0); // not an alert
+    row(now - 40, "change", 1); // already delivered
+
+    let stop = CancellationToken::new();
+    let runner = MonitorRunner::start(r.engine.clone(), stop.clone()).unwrap();
+    let start = Instant::now();
+    while posts(&hook).await.len() < 2 {
+        assert!(start.elapsed() < Duration::from_secs(10), "no replay");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    stop.cancel();
+    runner.join().await;
+
+    let got = posts(&hook).await;
+    assert_eq!(got.len(), 2, "{got:?}");
+    let mut kinds_sent: Vec<_> = got
+        .iter()
+        .map(|p| p["data"][0]["kind"].as_str().unwrap().to_owned())
+        .collect();
+    kinds_sent.sort();
+    assert_eq!(kinds_sent, ["change", "error"]);
+    let unsent: i64 = db
+        .query_row(
+            "SELECT count(*) FROM monitor_events WHERE webhook_sent = 0 AND kind IN ('change','error')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(unsent, 1, "only the day-old one is left");
+}
+
+#[tokio::test]
+async fn a_muted_monitor_stores_manual_check_events_but_delivers_nothing() {
+    let (server, site) = site(page("")).await;
+    let hook = hook().await;
+    let r = rig_with(
+        |c| c.api.webhook_allow_local = vec![hook.uri()],
+        PowerState::default(),
+    )
+    .await;
+    let mut s = spec(&format!("{}/page", server.uri()));
+    s.webhook = webhook_to(&hook);
+    let m = r.engine.add_monitor(s, None).await.unwrap();
+    check_n(&r, &m.id, 4).await;
+    for i in 0..4 {
+        site.set(page(if i % 2 == 0 { V2_EXTRA } else { "" }));
+        check_n(&r, &m.id, 1).await;
+    }
+    let mon = &r.engine.monitors(Owner::All).await.unwrap()[0];
+    assert!(mon.muted_until.is_some_and(|until| until > r.clock_now()));
+    let delivered = posts(&hook).await.len();
+    assert!(delivered >= 1);
+
+    site.set(page(
+        "<p>A third variant arrives with a sentence nobody has seen before today.</p>",
+    ));
+    assert_eq!(check_n(&r, &m.id, 1).await, ["change"]);
+    let ev = events(&r, &m.id).await;
+    assert_eq!(
+        ev.last().unwrap().kind,
+        EventKind::Change,
+        "{:?}",
+        kinds(&ev)
+    );
+    assert_eq!(posts(&hook).await.len(), delivered, "the mute holds");
+}
+
+#[tokio::test]
+async fn a_remote_key_cannot_drive_back_to_back_checks() {
+    let (server, _site) = site(page("")).await;
+    let r = rig().await;
+    let url = format!("{}/page", server.uri());
+    let owned = r
+        .engine
+        .add_monitor(spec(&url), Some("key1"))
+        .await
+        .unwrap();
+    let key = || Owner::Key("key1");
+    let first = r.engine.check_monitor_for(&owned.id, key()).await.unwrap();
+    assert_eq!(first.verdict, "baseline");
+    let again = r.engine.check_monitor_for(&owned.id, key()).await.unwrap();
+    assert_eq!(again.verdict, "skipped");
+    assert_eq!(again.reason.as_deref(), Some("checked recently"));
+    assert_eq!(count_requests(&server).await, 1);
+    r.clock.advance(899);
+    let early = r.engine.check_monitor_for(&owned.id, key()).await.unwrap();
+    assert_eq!(early.reason.as_deref(), Some("checked recently"));
+    r.clock.advance(1);
+    let later = r.engine.check_monitor_for(&owned.id, key()).await.unwrap();
+    assert_ne!(later.verdict, "skipped");
+    // The local user and the operator are not limited, nor are the user's own monitors.
+    let local = r.engine.add_monitor(spec(&url), None).await.unwrap();
+    for _ in 0..2 {
+        let report = r.engine.check_monitor(&local.id).await.unwrap();
+        assert_ne!(report.verdict, "skipped");
+    }
+    let report = r
+        .engine
+        .check_monitor_for(&owned.id, Owner::All)
+        .await
+        .unwrap();
+    assert_ne!(report.verdict, "skipped");
 }
 
 #[tokio::test]

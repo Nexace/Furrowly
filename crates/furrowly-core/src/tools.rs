@@ -2608,7 +2608,7 @@ mod tests {
 
     #[tokio::test]
     async fn monitor_list_sanitizes_stored_text() {
-        use crate::monitor::store::CheckUpdate;
+        use crate::monitor::store::{CheckUpdate, Snapshot};
         let dir = tempfile::tempdir().unwrap();
         let engine = engine_in(&dir, false).await;
         let added = call_tool(
@@ -2626,6 +2626,10 @@ mod tests {
             .with_store(move |s| {
                 s.record_check(
                     &id,
+                    Snapshot {
+                        checks: 0,
+                        fail_count: 0,
+                    },
                     CheckUpdate::Failed {
                         next_check_at: 1_800_000_000,
                         fail_count: 1,
