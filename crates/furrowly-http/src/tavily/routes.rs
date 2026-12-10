@@ -318,7 +318,12 @@ async fn search(
     if !results.is_empty()
         && let Ok(hits) = st
             .engine
-            .search_passages(&query, results.len() * chunks * 300, results.len() * chunks)
+            .search_passages_as(
+                &query,
+                results.len() * chunks * 300,
+                results.len() * chunks,
+                index,
+            )
             .await
     {
         for hit in hits {

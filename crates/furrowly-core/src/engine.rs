@@ -984,9 +984,10 @@ impl Engine {
             .await
     }
 
-    /// [`Engine::search_filtered`]; `discover: false` keeps the results out of the crawl
-    /// frontier even with `crawl.discover_from_search` (callers that may not grow the index,
-    /// such as a `search`-scope team key).
+    /// [`Engine::search_filtered`]; `discover: false` (callers that may not grow the index,
+    /// such as a `search`-scope team key) keeps the results out of the crawl frontier even
+    /// with `crawl.discover_from_search`, and leaves the shared ranking and eviction signals
+    /// (`last_accessed`, `access_count`) untouched.
     pub async fn search_with_discovery(
         &self,
         query: &str,
@@ -1038,14 +1039,19 @@ impl Engine {
             let pool = match query_vector {
                 None => {
                     self.with_store(move |store| {
-                        local::candidates_matching(
-                            store,
-                            &q,
-                            depth,
-                            &local_filter,
-                            &|host| prefs.is_blocked(host),
-                            personalize,
-                        )
+                        let blocked = |host: &str| prefs.is_blocked(host);
+                        if discover {
+                            local::candidates_matching(
+                                store,
+                                &q,
+                                depth,
+                                &local_filter,
+                                &blocked,
+                                personalize,
+                            )
+                        } else {
+                            local::candidates_untouched(store, &q, depth, &local_filter, &blocked)
+                        }
                     })
                     .await?
                 }
@@ -1097,7 +1103,9 @@ impl Engine {
                         )?;
                         let fused = rrf_fuse_local(bm25, nearest, depth);
                         // What `candidates_matching` does for the documents it returns.
-                        local::touch_candidates(store, &fused, personalize);
+                        if discover {
+                            local::touch_candidates(store, &fused, personalize);
+                        }
                         Ok(fused)
                     })
                     .await?
@@ -1398,9 +1406,22 @@ impl Engine {
         token_budget: usize,
         max_passages: usize,
     ) -> Result<Vec<PassageHit>, EngineError> {
+        self.search_passages_as(query, token_budget, max_passages, true)
+            .await
+    }
+
+    /// [`Engine::search_passages`]; `touch: false` leaves `last_accessed` and `access_count`
+    /// alone (a caller that may not write to the shared index).
+    pub async fn search_passages_as(
+        &self,
+        query: &str,
+        token_budget: usize,
+        max_passages: usize,
+        touch: bool,
+    ) -> Result<Vec<PassageHit>, EngineError> {
         let query = query.to_owned();
         let prefs = self.prefs().await?;
-        let personalize = self.config.ranking.personalize;
+        let personalize = touch.then_some(self.config.ranking.personalize);
         if !self.config.rerank.enabled {
             return self
                 .with_store(move |store| {

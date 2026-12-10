@@ -1925,4 +1925,54 @@ mod final_review {
             }
         }
     }
+
+    async fn signals(t: &Team, url: &str) -> (Value, Value) {
+        let out =
+            furrowly_core::tools::call_tool(&t.st.engine, "index_inspect", json!({ "url": url }))
+                .await
+                .unwrap();
+        let doc = &out.structured["document"];
+        (doc["last_accessed"].clone(), doc["access_count"].clone())
+    }
+
+    /// A key that may not write to the index cannot move the shared ranking and eviction
+    /// signals by searching, and does not see them.
+    #[tokio::test]
+    async fn remote_searches_leave_access_signals_alone() {
+        let t = team().await;
+        let page = t.page("/a");
+        t.st.engine.index_url(&page).await.unwrap();
+        let before = signals(&t, &page).await;
+        let key = t.key(Scope::Search).await;
+        let calls = [
+            (
+                "/api/v1/tools/web_search",
+                json!({"query": "rust", "mode": "local"}),
+            ),
+            ("/api/v1/tools/web_search", json!({"query": "rust"})),
+            ("/api/v1/tools/search_local_index", json!({"query": "rust"})),
+            ("/api/v1/tools/search_passages", json!({"query": "rust"})),
+            ("/search", json!({"query": "rust"})),
+            ("/v2/scrape", json!({"url": page, "maxAge": 600_000})),
+        ];
+        for (p, body) in calls {
+            let r = t.post(&key, p, body).await;
+            assert_eq!(r.status(), 200, "{p}");
+        }
+        assert_eq!(signals(&t, &page).await, before);
+        let r = t.tool(&key, "index_inspect", json!({ "url": page })).await;
+        let body: Value = serde_json::from_str(&r.text().await.unwrap()).unwrap();
+        let doc = &body["structured"]["document"];
+        assert!(doc["url"].is_string(), "{body}");
+        assert!(doc.get("last_accessed").is_none() && doc.get("access_count").is_none());
+        // Control: the local user's search does count.
+        furrowly_core::tools::call_tool(
+            &t.st.engine,
+            "search_local_index",
+            json!({"query": "rust"}),
+        )
+        .await
+        .unwrap();
+        assert_ne!(signals(&t, &page).await.1, before.1);
+    }
 }

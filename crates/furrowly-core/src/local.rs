@@ -469,19 +469,20 @@ pub fn search_passages_filtered(
         max_passages,
         f,
         &|_| false,
-        true,
+        Some(true),
         None,
     )
 }
 
 /// Like [`search_passages`], skipping hosts for which `blocked` is true; see [`search_docs_with`].
+/// `count_access: None` leaves `last_accessed` and `access_count` untouched.
 pub fn search_passages_with(
     store: &Store,
     query: &str,
     token_budget: usize,
     max_passages: usize,
     blocked: &dyn Fn(&str) -> bool,
-    count_access: bool,
+    count_access: Option<bool>,
 ) -> Result<Vec<PassageHit>, StoreError> {
     passage_hits(
         store,
@@ -510,7 +511,7 @@ pub fn search_package_passages(
         max_passages,
         &LocalFilter::default(),
         &|_| false,
-        true,
+        Some(true),
         Some(package_id),
     )
 }
@@ -525,7 +526,7 @@ fn passage_hits(
     max_passages: usize,
     f: &LocalFilter,
     blocked: &dyn Fn(&str) -> bool,
-    count_access: bool,
+    count_access: Option<bool>,
     package_id: Option<i64>,
 ) -> Result<Vec<PassageHit>, StoreError> {
     let mut hits = Vec::new();
@@ -552,7 +553,9 @@ fn passage_hits(
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
-    touch(store, &touched, count_access);
+    if let Some(count_access) = count_access {
+        touch(store, &touched, count_access);
+    }
     Ok(hits)
 }
 

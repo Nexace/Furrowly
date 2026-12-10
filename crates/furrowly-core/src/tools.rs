@@ -897,8 +897,8 @@ pub async fn call_tool_as(
         "browser_screenshot" => browser_screenshot(engine, parse(args)?).await,
         "browser_read" => browser_read(engine, parse(args)?).await,
         "browser_close" => browser_close(engine, parse(args)?).await,
-        "search_passages" => search_passages(engine, parse(args)?).await,
-        "search_local_index" => search_local_index(engine, parse(args)?).await,
+        "search_passages" => search_passages(engine, parse(args)?, index).await,
+        "search_local_index" => search_local_index(engine, parse(args)?, index).await,
         "search_docs" => {
             let args: SearchDocsArgs = parse(args)?;
             if caller.remote && args.project_dir.is_some() {
@@ -913,7 +913,7 @@ pub async fn call_tool_as(
         "page_changes" => page_changes(engine, parse(args)?).await,
         "related_pages" => related_pages(engine, parse(args)?).await,
         "research" => research(engine, parse(args)?, index).await,
-        "index_inspect" => index_inspect(engine, parse(args)?).await,
+        "index_inspect" => index_inspect(engine, parse(args)?, caller.remote).await,
         "index_status" => index_status(engine, parse::<NoArgs>(args)?).await,
         other => Err(ToolError::UnknownTool(other.to_owned())),
     }
@@ -1579,11 +1579,12 @@ fn parse_date(name: &str, value: Option<String>) -> Result<Option<NaiveDate>, To
 async fn search_passages(
     engine: &Engine,
     args: SearchPassagesArgs,
+    touch: bool,
 ) -> Result<ToolOutput, ToolError> {
     let budget = clamp(args.token_budget, 2000, 8000);
     let max = clamp(args.max_passages, 5, 20);
     let hits = engine
-        .search_passages(&args.query, budget, max)
+        .search_passages_as(&args.query, budget, max, touch)
         .await
         .map_err(failed)?;
     let blocks = hits
@@ -1600,10 +1601,17 @@ async fn search_passages(
 async fn search_local_index(
     engine: &Engine,
     args: SearchLocalArgs,
+    touch: bool,
 ) -> Result<ToolOutput, ToolError> {
     let limit = clamp(args.limit, 10, 50);
     let response = engine
-        .search(&args.query, Mode::Local, limit)
+        .search_with_discovery(
+            &args.query,
+            Mode::Local,
+            limit,
+            &SearchFilters::default(),
+            touch,
+        )
         .await
         .map_err(failed)?;
     let now = unix_now();
@@ -1740,7 +1748,12 @@ async fn page_changes(engine: &Engine, args: PageChangesArgs) -> Result<ToolOutp
     }
 }
 
-async fn index_inspect(engine: &Engine, args: IndexInspectArgs) -> Result<ToolOutput, ToolError> {
+/// `remote`: the shared access signals (`last_accessed`, `access_count`) are left out.
+async fn index_inspect(
+    engine: &Engine,
+    args: IndexInspectArgs,
+    remote: bool,
+) -> Result<ToolOutput, ToolError> {
     let Some(url) = args.url else {
         let (crawl, domains) = tokio::join!(engine.crawl_status(), engine.domains(20, 0));
         let (crawl, domains) = (crawl.map_err(failed)?, domains.map_err(failed)?);
@@ -1761,28 +1774,34 @@ async fn index_inspect(engine: &Engine, args: IndexInspectArgs) -> Result<ToolOu
                 .iter()
                 .map(|s| json!({"fetched_at": s.fetched_at, "content_hash": s.content_hash, "bytes": s.bytes}))
                 .collect();
+            let mut structured = json!({
+                "found": true,
+                "document": {
+                    "url": doc.url,
+                    "source": doc.source,
+                    "fetched_at": doc.fetched_at,
+                    "last_accessed": doc.last_accessed,
+                    "access_count": doc.access_count,
+                    "pinned": doc.pinned,
+                    "content_kind": doc.content_kind,
+                    "crawl_status": doc.crawl_status,
+                    "fail_count": doc.fail_count,
+                    "next_refresh_at": doc.next_refresh_at,
+                    "changed_at": doc.changed_at,
+                    "content_hash": doc.content_hash,
+                    "bytes": doc.bytes,
+                },
+                "snapshots": snapshots,
+                "queued": found.queued,
+            });
+            // Remote callers do not see the shared access signals (who reads what).
+            if remote && let Some(doc) = structured["document"].as_object_mut() {
+                doc.remove("last_accessed");
+                doc.remove("access_count");
+            }
             Ok(output(
                 vec![labelled(&doc.url, doc.fetched_at, &doc.title)],
-                json!({
-                    "found": true,
-                    "document": {
-                        "url": doc.url,
-                        "source": doc.source,
-                        "fetched_at": doc.fetched_at,
-                        "last_accessed": doc.last_accessed,
-                        "access_count": doc.access_count,
-                        "pinned": doc.pinned,
-                        "content_kind": doc.content_kind,
-                        "crawl_status": doc.crawl_status,
-                        "fail_count": doc.fail_count,
-                        "next_refresh_at": doc.next_refresh_at,
-                        "changed_at": doc.changed_at,
-                        "content_hash": doc.content_hash,
-                        "bytes": doc.bytes,
-                    },
-                    "snapshots": snapshots,
-                    "queued": found.queued,
-                }),
+                structured,
             ))
         }
         _ => not_found(),

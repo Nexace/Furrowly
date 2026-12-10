@@ -250,7 +250,8 @@ impl Engine {
                 && opts.shape == Shape::default()
                 && opts.actions.is_empty()
                 && opts.profile.is_none();
-            if cacheable && let Some(hit) = self.scrape_cached(&url, age).await? {
+            // A caller that may not store pages leaves the access signals alone too.
+            if cacheable && let Some(hit) = self.scrape_cached(&url, age, opts.index).await? {
                 return Ok(hit);
             }
         }
@@ -410,6 +411,7 @@ impl Engine {
         &self,
         url: &Url,
         max_age: Duration,
+        touch: bool,
     ) -> Result<Option<ScrapeOutput>, EngineError> {
         let now = self.clock.now();
         let max = i64::try_from(max_age.as_secs()).unwrap_or(i64::MAX);
@@ -423,7 +425,9 @@ impl Engine {
                     return Ok(None);
                 }
                 let markdown = store.markdown(doc.id)?;
-                store.touch(doc.id)?;
+                if touch {
+                    store.touch(doc.id)?;
+                }
                 Ok(Some((doc, markdown)))
             })
             .await?;
