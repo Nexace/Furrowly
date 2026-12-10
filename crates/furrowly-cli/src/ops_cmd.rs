@@ -33,8 +33,8 @@ pub async fn doctor(config: &Config, deep: bool, json: bool) -> Result<()> {
         deep,
         core_running: crate::serve::answers(&config.data_dir).await,
     };
-    let db = config.db_path();
-    let report = tokio::task::spawn_blocking(move || doctor::run(&db, opts)).await?;
+    // Blocking calls run inline: the command has nothing else to schedule.
+    let report = doctor::run(&config.db_path(), opts);
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -57,7 +57,7 @@ fn map(error: BackupError) -> anyhow::Error {
 
 pub async fn backup(config: &Config, action: BackupAction) -> Result<()> {
     let db = config.db_path();
-    tokio::task::spawn_blocking(move || match action {
+    match action {
         BackupAction::Create { file } => {
             let manifest = backup::create(&db, &file).map_err(map)?;
             println!(
@@ -79,8 +79,7 @@ pub async fn backup(config: &Config, action: BackupAction) -> Result<()> {
             );
             Ok(())
         }
-    })
-    .await?
+    }
 }
 
 pub async fn restore(config: &Config, file: PathBuf, dry_run: bool) -> Result<()> {
@@ -92,12 +91,7 @@ pub async fn restore(config: &Config, file: PathBuf, dry_run: bool) -> Result<()
         .into());
     }
     let db = config.db_path();
-    let outcome = tokio::task::spawn_blocking(move || {
-        backup::restore(&file, &db, RestoreOptions { dry_run }).map(|o| (o, db))
-    })
-    .await?
-    .map_err(map)?;
-    let (outcome, db) = outcome;
+    let outcome = backup::restore(&file, &db, RestoreOptions { dry_run }).map_err(map)?;
     let m = &outcome.manifest;
     if outcome.dry_run {
         println!(
