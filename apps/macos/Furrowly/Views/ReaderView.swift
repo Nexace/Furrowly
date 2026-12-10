@@ -17,16 +17,18 @@ struct ReaderView: View {
 
     var body: some View {
         let now = Date()
-        return VStack(alignment: .leading, spacing: 0) {
-            status
-            if let page = model.page {
-                header(page, now: now)
-                content
-            } else if model.needsFetchConfirmation {
-                fetchConfirmation
-            } else if model.errorMessage == nil {
-                ProgressView("Loading…")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+        return ZStack {
+            NebulaBackground()
+            VStack(alignment: .leading, spacing: 0) {
+                status
+                if let page = model.page {
+                    article(page, now: now)
+                } else if model.needsFetchConfirmation {
+                    fetchConfirmation
+                } else if model.errorMessage == nil {
+                    ProgressView("Loading…")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             }
         }
         .frame(minWidth: 640, minHeight: 400)
@@ -90,31 +92,43 @@ struct ReaderView: View {
         }
     }
 
-    private func header(_ page: PageDTO, now: Date) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(verbatim: page.title)
-                .font(.title)
-                .multilineTextAlignment(.leading)
-                .textSelection(.enabled)
-                .accessibilityAddTraits(.isHeader)
-            urlLine(page.url)
-            HStack(spacing: 8) {
-                Text(verbatim: provenance(page, now: now))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                if model.isTruncated {
-                    Text(verbatim: "Truncated")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.orange)
+    /// The saved copy: eyebrow, title, source line and the page body in one glass article.
+    private func article(_ page: PageDTO, now: Date) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                NebulaEyebrow(text: "SAVED COPY  /  \(host(page.url).uppercased())")
+                Text(verbatim: page.title)
+                    .font(Nebula.display(40))
+                    .tracking(-1.6)
+                    .foregroundStyle(Nebula.text)
+                    .multilineTextAlignment(.leading)
+                    .textSelection(.enabled)
+                    .accessibilityAddTraits(.isHeader)
+                HStack(spacing: 8) {
+                    urlLine(page.url)
+                    Text(verbatim: "\u{00B7} \(provenance(page, now: now))")
+                        .font(Nebula.body(12, .medium))
+                        .foregroundStyle(Nebula.muted)
+                    if model.isTruncated {
+                        NebulaPill(text: "Truncated")
+                    }
+                    Spacer(minLength: 0)
                 }
-                Spacer(minLength: 0)
+                Divider().overlay(Nebula.line)
+                content
             }
+            .padding(24)
+            .frame(maxWidth: 760, alignment: .leading)
+            .nebulaGlass(radius: Nebula.radius24, fill: 0.7, raised: true)
+            .nebulaAppear()
+            .padding(24)
+            .frame(maxWidth: .infinity)
         }
-        .frame(maxWidth: 720, alignment: .leading)
-        .padding(.horizontal, 24)
-        .padding(.top, 24)
-        .padding(.bottom, 8)
-        .frame(maxWidth: .infinity)
+        .scrollIndicators(.hidden)
+    }
+
+    private func host(_ string: String) -> String {
+        URL(string: string)?.host ?? string
     }
 
     @ViewBuilder private func urlLine(_ string: String) -> some View {
@@ -123,11 +137,13 @@ struct ReaderView: View {
                 openURL(url)
             } label: {
                 Text(verbatim: string)
-                    .font(.caption)
+                    .font(Nebula.mono(11))
                     .multilineTextAlignment(.leading)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
             }
             .buttonStyle(.plain)
-            .foregroundStyle(Color.accentColor)
+            .foregroundStyle(Nebula.accent)
             .help("Open this page in your browser")
         } else {
             Text(verbatim: string)
@@ -138,19 +154,14 @@ struct ReaderView: View {
     }
 
     private var content: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 12) {
-                ForEach(Array(model.blocks.enumerated()), id: \.offset) { _, block in
-                    BlockView(block: block)
-                }
+        LazyVStack(alignment: .leading, spacing: 14) {
+            ForEach(Array(model.blocks.enumerated()), id: \.offset) { _, block in
+                BlockView(block: block)
             }
-            .frame(maxWidth: 720, alignment: .leading)
-            .padding(.horizontal, 24)
-            .padding(.vertical, 16)
-            .frame(maxWidth: .infinity)
-            .textSelection(.enabled)
-            .environment(\.openURL, bodyLinks)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .textSelection(.enabled)
+        .environment(\.openURL, bodyLinks)
     }
 
     /// Defence in depth for links inside the parsed page: only http, https and mailto reach the browser.

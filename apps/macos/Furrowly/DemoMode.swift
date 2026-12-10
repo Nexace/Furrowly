@@ -63,6 +63,17 @@ struct DemoCore: CoreAPI {
             return try decoder.decode(R.self, from: Data(Self.resourcesJSON.utf8))
         case "index.status":
             return try decoder.decode(R.self, from: Data(#"{"documents":248,"passages":3416,"db_bytes":155189248,"budget_bytes":2147483648}"#.utf8))
+        case "index.domains":
+            let now = Int64(Date().timeIntervalSince1970)
+            return try decoder.decode(R.self, from: Data("""
+            [{"domain":"sqlite.org","documents":42,"bytes":18874368,"last_fetched":\(now - 600)},
+             {"domain":"developer.mozilla.org","documents":61,"bytes":41943040,"last_fetched":\(now - 3_600)},
+             {"domain":"webkit.org","documents":19,"bytes":9437184,"last_fetched":\(now - 120)},
+             {"domain":"w3.org","documents":27,"bytes":14680064,"last_fetched":\(now - 86_400)},
+             {"domain":"inkandswitch.com","documents":8,"bytes":3145728,"last_fetched":\(now - 172_800)}]
+            """.utf8))
+        case "pins.list":
+            return try decoder.decode(R.self, from: Data("[]".utf8))
         case "crawl.queue":
             let now = Int64(Date().timeIntervalSince1970)
             return try decoder.decode(R.self, from: Data("""

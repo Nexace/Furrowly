@@ -29,7 +29,8 @@ enum Nebula {
     static let text = dynamic(light: 0x172435, dark: 0xF0F5FD)
     static let muted = dynamic(light: 0x4B5866, dark: 0xAEBFD7)
     static let accent = dynamic(light: 0xA33008, dark: 0xFFA071)
-    static let tint = dynamic(light: 0xF9E1D5, dark: 0x382433)
+    // Half way between the design's tint (F9E1D5 / 382433) and the surface: a lighter wash.
+    static let tint = dynamic(light: 0xF9EDE8, dark: 0x24243A)
     static let green = dynamic(light: 0x166652, dark: 0x7AD9B7)
     static let action = dynamic(light: 0xBE3A0D, dark: 0xCF410A)
     static let onAction = Color.white

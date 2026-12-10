@@ -16,49 +16,62 @@ struct BlockView: View {
         case .heading(let level, let text):
             Text(text)
                 .font(headingFont(level))
+                .foregroundStyle(Nebula.text)
+                .padding(.top, 6)
                 .textSelection(.enabled)
                 .accessibilityAddTraits(.isHeader)
                 .frame(maxWidth: .infinity, alignment: .leading)
         case .paragraph(let text):
             Text(text)
+                .font(Nebula.body(16, .regular))
+                .foregroundStyle(Nebula.text)
+                .lineSpacing(4)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
         case .code(let code):
             ScrollView(.horizontal) {
                 Text(verbatim: code)
-                    .font(.system(.callout, design: .monospaced))
+                    .font(Nebula.mono(13))
+                    .foregroundStyle(Nebula.text)
                     .fixedSize(horizontal: true, vertical: false)
-                    .padding(10)
+                    .padding(12)
             }
-            .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
+            .background(Nebula.chrome.opacity(0.7), in: RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous))
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(Text("Code block"))
             .accessibilityValue(Text(verbatim: code))
         case .listItem(let depth, let ordinal, let text):
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(verbatim: ordinal.map { "\($0)." } ?? "•")
+                    .foregroundStyle(Nebula.accent)
                 Text(text)
             }
+            .font(Nebula.body(16, .regular))
+            .foregroundStyle(Nebula.text)
             .padding(.leading, CGFloat(max(0, depth)) * 16)
         case .quote(let text):
-            HStack(alignment: .top, spacing: 8) {
+            HStack(alignment: .top, spacing: 12) {
                 RoundedRectangle(cornerRadius: 1.5)
-                    .fill(.secondary)
+                    .fill(Nebula.accent)
                     .frame(width: 3)
                 Text(text)
+                    .font(Nebula.body(16, .regular))
+                    .foregroundStyle(Nebula.text)
                     .textSelection(.enabled)
             }
+            .padding(14)
+            .background(Nebula.tint, in: RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous))
         case .rule:
-            Divider()
+            Divider().overlay(Nebula.line)
         }
     }
 
     private func headingFont(_ level: Int) -> Font {
         switch level {
-        case 1: .title
-        case 2: .title2
-        case 3: .title3
-        default: .headline
+        case 1: Nebula.display(30)
+        case 2: Nebula.body(22, .semibold)
+        case 3: Nebula.body(18, .semibold)
+        default: Nebula.body(16, .semibold)
         }
     }
 }
