@@ -305,6 +305,10 @@ pub struct FetchOutput {
     pub markdown: String,
     pub fetched_at: i64,
     pub indexed: IndexOutcome,
+    /// How the request ended; `stale` when a failed refresh returned the stored copy.
+    pub scrape_status: crate::status::ScrapeStatus,
+    pub retryable: bool,
+    pub stale: bool,
 }
 
 /// Everything `Engine::open_with_options` can inject (tests, the CLI and the MCP server).
@@ -1486,6 +1490,9 @@ impl Engine {
             markdown: out.markdown,
             fetched_at: out.fetched_at,
             indexed: out.indexed,
+            scrape_status: out.scrape_status,
+            retryable: out.retryable,
+            stale: out.stale,
         })
     }
 
@@ -1942,6 +1949,9 @@ impl Engine {
                 markdown,
                 fetched_at: doc.fetched_at,
                 indexed: IndexOutcome::Indexed,
+                scrape_status: crate::status::ScrapeStatus::Success,
+                retryable: false,
+                stale: false,
             }))
         })
         .await

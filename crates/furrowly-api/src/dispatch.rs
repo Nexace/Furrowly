@@ -247,7 +247,10 @@ fn engine_error(error: EngineError) -> RpcError {
         EngineError::Fetch(_) => code::UPSTREAM,
         _ => code::INTERNAL,
     };
-    rpc(kind, &error.public_message())
+    let mut e = rpc(kind, &error.public_message());
+    // Additive: the scrape status and retry advice of a failed fetch.
+    e.data = Some(furrowly_core::status::status_of_error(&error).json());
+    e
 }
 
 /// Control characters out, length capped: for text that is not ours (skip reasons, bind errors).
@@ -1124,6 +1127,11 @@ mod tests {
 
         let e = engine_error(EngineError::Fetch(FetchError::Http(500)));
         assert_eq!(e.code, code::UPSTREAM);
+        // Additive status and retry advice (an HTTP 500 is not retried blindly).
+        assert_eq!(
+            e.data,
+            Some(serde_json::json!({"status": "network_error", "retryable": false}))
+        );
 
         // Local paths and OS text never leave the process.
         let io = EngineError::Io(io::Error::other("/home/me/.secret/furrowly.db is locked"));

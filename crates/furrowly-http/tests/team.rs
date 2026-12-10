@@ -1743,7 +1743,8 @@ mod final_review {
 
     /// A page whose text only a script would fill in: `render: auto` would open the browser.
     const JS_PAGE: &str = "<html><head><title>JS</title><script>document.title='x'</script>\
-        </head><body><div id=\"app\"></div></body></html>";
+        </head><body><div id=\"app\"></div>\
+        <p>Loading the app.</p></body></html>";
 
     async fn mount_js(t: &Team) {
         Mock::given(method("GET"))

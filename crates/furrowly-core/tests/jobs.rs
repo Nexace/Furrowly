@@ -1487,3 +1487,83 @@ async fn job_readers_and_cancel_follow_the_owner() {
     );
     assert!(engine.cancel_job(&id, &a).await.unwrap());
 }
+
+/// First request 429 with `Retry-After`, then the page.
+struct LimitedOnce {
+    calls: AtomicUsize,
+    retry_after: &'static str,
+}
+
+impl Respond for LimitedOnce {
+    fn respond(&self, _: &Request) -> ResponseTemplate {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            ResponseTemplate::new(429).insert_header("retry-after", self.retry_after)
+        } else {
+            html(page("Limited", &[]))
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_rate_limited_item_waits_outside_its_slot_and_then_succeeds() {
+    let site = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/limited"))
+        .respond_with(LimitedOnce {
+            calls: AtomicUsize::new(0),
+            retry_after: "1",
+        })
+        .mount(&site)
+        .await;
+    serve(&site, "/b", page("B", &[])).await;
+    let dir = TempDir::new().unwrap();
+    let mut c = config(&dir, 0);
+    c.crawl.concurrency = 2;
+    let engine = engine_with(&dir, c).await;
+    let id = engine
+        .start_batch(
+            batch(vec![url(&site, "/limited"), url(&site, "/b")]),
+            None,
+            &Caller::local(),
+        )
+        .await
+        .unwrap();
+    let running = Running::start(&engine);
+    running.notify.notify_one();
+    let row = wait_for(&engine, &id, finished).await;
+    assert_eq!(row.status, JobStatus::Completed);
+    assert_eq!(row.counts.done, 2);
+    // Both items share one host: /b only gets the host turn while /limited waits out its
+    // Retry-After, so the waiting item holds neither the turn nor a slot.
+    let order: Vec<String> = site
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.url.path().to_owned())
+        .filter(|p| p != "/robots.txt")
+        .collect();
+    assert_eq!(order, ["/limited", "/b", "/limited"]);
+    running.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_forbidden_item_fails_after_one_request() {
+    let site = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/denied"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&site)
+        .await;
+    let (engine, _dir) = engine(0).await;
+    let id = engine
+        .start_batch(batch(vec![url(&site, "/denied")]), None, &Caller::local())
+        .await
+        .unwrap();
+    let running = Running::start(&engine);
+    running.notify.notify_one();
+    let row = wait_for(&engine, &id, finished).await;
+    assert_eq!(row.counts.done, 0);
+    assert_eq!(hits(&site, "/denied").await, 1);
+    running.shutdown().await;
+}

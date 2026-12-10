@@ -38,7 +38,7 @@ use crate::dataset::{
     RowCandidate, STOP_MAX_FETCHES, STOP_MAX_ROWS, STOP_MAX_SECONDS, dataset_pages, normalize_key,
     row_candidate,
 };
-use crate::engine::{Engine, Mode};
+use crate::engine::{Engine, EngineError, Mode};
 use crate::map::SitemapMode;
 use crate::robots::MAX_CRAWL_DELAY;
 use crate::schedule::host_delay;
@@ -63,6 +63,10 @@ const BUSY_BACKOFF: Duration = Duration::from_secs(2);
 /// Tries an item gets while the browser is busy before it fails with [`BUSY_ERROR`].
 const BUSY_ATTEMPTS: u32 = 20;
 const BUSY_ERROR: &str = "browser busy";
+/// Tries an item gets when a transient fetch failure (timeout, 429, 502-504) sends it back.
+const RETRY_ATTEMPTS: u32 = 3;
+/// Longest a retrying item waits, whatever `Retry-After` says (the item is out of its slot).
+const RETRY_WAIT_MAX: Duration = Duration::from_secs(60);
 /// Most time a shutdown spends delivering webhook events that are still queued.
 const WEBHOOK_DRAIN: Duration = Duration::from_secs(10);
 /// Time one scrape or extraction may take, counted from when it starts.
@@ -1162,6 +1166,9 @@ enum Res {
     Requeue,
     /// Every browser session was taken: back to pending after a pause, up to [`BUSY_ATTEMPTS`].
     Busy,
+    /// A transient fetch failure: back to pending after the wait, with the host turn and the
+    /// slot already free, up to [`RETRY_ATTEMPTS`]. Carries the wait and the failure text.
+    Retry(Duration, String),
 }
 
 /// Records one finished item, enforces the result cap and enqueues crawl links.
@@ -1254,7 +1261,12 @@ async fn apply(
                 .await?;
             p.emitter.resolve(o.seq, None);
         }
-        Res::Requeue | Res::Busy => {
+        Res::Retry(_, why) if p.busy_attempts(o.seq) >= RETRY_ATTEMPTS => {
+            ctx.finish(id, o.seq, ItemStatus::Failed, None, Some(why))
+                .await?;
+            p.emitter.resolve(o.seq, None);
+        }
+        Res::Requeue | Res::Busy | Res::Retry(..) => {
             let (id, seq) = (id.to_owned(), o.seq);
             ctx.engine
                 .with_store(move |s| set_items(s, &id, Some(seq), "running", "pending", None))
@@ -1346,11 +1358,16 @@ fn set_items(
 /// One item, start to finish. Never returns an error: failures are the item's result.
 async fn process(ctx: Arc<Ctx>, plan: Arc<Plan>, item: JobItem) -> Outcome {
     let res = run_item(&ctx, &plan, &item).await;
-    if matches!(res, Res::Busy) {
+    let wait = match &res {
+        Res::Busy => Some(ctx.busy_backoff),
+        Res::Retry(wait, _) => Some(*wait),
+        _ => None,
+    };
+    if let Some(wait) = wait {
         // The host turn and slot are free again; only this task waits.
         tokio::select! {
             () = ctx.shutdown.cancelled() => {}
-            () = tokio::time::sleep(ctx.busy_backoff) => {}
+            () = tokio::time::sleep(wait) => {}
         }
     }
     Outcome {
@@ -1407,10 +1424,14 @@ async fn run_item(ctx: &Ctx, plan: &Plan, item: &JobItem) -> Res {
     let engine = &ctx.engine;
     let work = async {
         match plan {
-            Plan::Crawl { spec, .. } => scrape_item(engine, &item.url, &spec.scrape).await,
-            Plan::Batch(spec) => scrape_item(engine, &item.url, &spec.scrape).await,
+            Plan::Crawl { spec, .. } => {
+                scrape_item(engine, &item.url, &spec.scrape, ctx.busy_backoff).await
+            }
+            Plan::Batch(spec) => {
+                scrape_item(engine, &item.url, &spec.scrape, ctx.busy_backoff).await
+            }
             Plan::Extract(req) => extract_item(engine, &item.url, req).await,
-            Plan::Dataset(d) => dataset_item(engine, &item.url, d).await,
+            Plan::Dataset(d) => dataset_item(engine, &item.url, d, ctx.busy_backoff).await,
         }
     };
     tokio::time::timeout(ctx.item_timeout, work)
@@ -1418,8 +1439,27 @@ async fn run_item(ctx: &Ctx, plan: &Plan, item: &JobItem) -> Res {
         .unwrap_or_else(|_| Res::Failed("timed out".into()))
 }
 
-async fn scrape_item(engine: &Engine, url: &Url, opts: &ScrapeOptions) -> Res {
-    match engine.scrape(url.as_str(), opts).await {
+/// One try, no sleeping: a transient failure goes back to the queue with its wait, so the
+/// worker slot and the host turn are not held while the item waits.
+fn failed_or_retry(e: &EngineError, busy_backoff: Duration) -> Res {
+    let transient = matches!(e, EngineError::Fetch(f) if crate::retry::is_transient(f));
+    if !transient {
+        return Res::Failed(e.public_message());
+    }
+    let wait = crate::status::status_of_error(e)
+        .retry_after()
+        .unwrap_or(busy_backoff)
+        .min(RETRY_WAIT_MAX);
+    Res::Retry(wait, e.public_message())
+}
+
+async fn scrape_item(
+    engine: &Engine,
+    url: &Url,
+    opts: &ScrapeOptions,
+    busy_backoff: Duration,
+) -> Res {
+    match engine.scrape_once(url.as_str(), opts).await {
         Ok(mut out) => {
             let links = std::mem::take(&mut out.links);
             let doc = document(&out, &opts.formats, &links);
@@ -1430,7 +1470,7 @@ async fn scrape_item(engine: &Engine, url: &Url, opts: &ScrapeOptions) -> Res {
             }
         }
         Err(e) if e.is_browser_busy() => Res::Busy,
-        Err(e) => Res::Failed(e.public_message()),
+        Err(e) => failed_or_retry(&e, busy_backoff),
     }
 }
 
@@ -1460,7 +1500,7 @@ async fn extract_item(engine: &Engine, url: &Url, req: &ExtractRequest) -> Res {
 
 /// One dataset page: its list rows, or else the page itself as one entity. The result is a
 /// [`PageRows`]; links are returned only for list pages.
-async fn dataset_item(engine: &Engine, url: &Url, d: &DatasetPlan) -> Res {
+async fn dataset_item(engine: &Engine, url: &Url, d: &DatasetPlan, busy_backoff: Duration) -> Res {
     let opts = ScrapeOptions {
         formats: Formats {
             raw_html: true,
@@ -1470,10 +1510,10 @@ async fn dataset_item(engine: &Engine, url: &Url, d: &DatasetPlan) -> Res {
         index: d.req.index,
         ..ScrapeOptions::default()
     };
-    let out = match engine.scrape(url.as_str(), &opts).await {
+    let out = match engine.scrape_once(url.as_str(), &opts).await {
         Ok(out) => out,
         Err(e) if e.is_browser_busy() => return Res::Busy,
-        Err(e) => return Res::Failed(e.public_message()),
+        Err(e) => return failed_or_retry(&e, busy_backoff),
     };
     let base = &out.final_url;
     let html = out.raw_html.as_deref().unwrap_or_default();

@@ -514,13 +514,20 @@ async fn extract(
                         .flatten(),
                 });
             }
-            Some(Err(e)) => failed.push(TavilyFailed {
-                url: urls[index].clone(),
-                error: e.public_message(),
-            }),
+            Some(Err(e)) => {
+                let info = furrowly_core::status::status_of_error(&e);
+                failed.push(TavilyFailed {
+                    url: urls[index].clone(),
+                    error: e.public_message(),
+                    status: Some(info.status.as_str().to_owned()),
+                    retryable: Some(info.retryable),
+                });
+            }
             None => failed.push(TavilyFailed {
                 url: urls[index].clone(),
                 error: "internal error".to_owned(),
+                status: None,
+                retryable: None,
             }),
         }
     }

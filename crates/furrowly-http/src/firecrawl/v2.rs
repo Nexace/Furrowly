@@ -262,6 +262,9 @@ pub(crate) fn to_document(
             status_code: Some(out.status),
             content_type: non_empty(&out.content_type),
             error: None,
+            scrape_status: Some(out.scrape_status.as_str().to_owned()),
+            retryable: Some(out.retryable),
+            stale: out.stale.then_some(true),
         },
     }
 }

@@ -1111,6 +1111,10 @@ async fn fetch_page(
             "indexed": index_outcome(&page.indexed),
             "rendered": page.rendered,
             "notices": notices,
+            "status": page.scrape_status.as_str(),
+            "retryable": page.retryable,
+            "stale": page.stale,
+            "age_secs": page.age_secs,
         }),
     ))
 }
