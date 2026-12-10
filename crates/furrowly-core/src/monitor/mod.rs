@@ -15,6 +15,8 @@ pub enum MonitorError {
     TooMany(u32),
     #[error("monitor limit for this key reached")]
     KeyLimit,
+    #[error("monitor limit for team keys reached")]
+    RemoteLimit,
     #[error("monitor runner already running")]
     AlreadyRunning,
     #[error("monitor not found")]

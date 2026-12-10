@@ -471,11 +471,13 @@ impl Store {
         Ok(true)
     }
 
-    /// Returns queued or running jobs, oldest first. A row that no longer decodes is failed as
+    /// Returns queued or running jobs, oldest first, never one of a revoked key. A row that no longer decodes is failed as
     /// `corrupt job` so it cannot block the runner.
     pub fn runnable_jobs(&self, limit: usize) -> Result<Vec<JobRow>, StoreError> {
         let sql = format!(
             "SELECT {JOB_FIELDS} FROM jobs j WHERE j.status IN ('queued', 'running')
+             AND (j.owner IS NULL OR j.owner NOT IN
+                  (SELECT id FROM api_keys WHERE revoked_at IS NOT NULL))
              ORDER BY j.created_at, j.rowid LIMIT ?1"
         );
         let (rows, corrupt) = read_jobs_lossy(self.conn(), &sql, [to_limit(limit)])?;

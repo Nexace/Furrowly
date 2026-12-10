@@ -25,6 +25,8 @@ pub const KEY_MAX_ACTIVE_JOBS: u32 = 5;
 pub const REMOTE_MAX_ACTIVE_JOBS: u32 = 15;
 /// Monitors one key may hold at once.
 pub const KEY_MAX_MONITORS: u32 = 50;
+/// Monitors of all team keys together (the rest of `monitors.max_monitors` stays local).
+pub const REMOTE_MAX_MONITORS: u32 = 150;
 
 str_enum! {
     /// What a team key may do. Ordered: `Admin` implies `Index` implies `Search`.
@@ -114,8 +116,9 @@ impl Engine {
     }
 
     pub async fn revoke_api_key(&self, id: String) -> Result<bool, EngineError> {
-        let now = self.clock.now();
-        self.with_store(move |s| s.revoke_api_key(&id, now)).await
+        let (now, keep) = (self.clock.now(), self.retention_secs());
+        self.with_store(move |s| s.revoke_api_key(&id, now, keep))
+            .await
     }
 
     /// Writes `entry` with `at` set to now.

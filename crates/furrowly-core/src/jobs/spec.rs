@@ -315,7 +315,7 @@ fn visible_job(s: &Store, id: &str, caller: &Caller) -> Result<Option<JobRow>, S
 }
 
 impl Engine {
-    fn retention_secs(&self) -> i64 {
+    pub(crate) fn retention_secs(&self) -> i64 {
         i64::from(self.config.api.job_retention_hours) * 3600
     }
 

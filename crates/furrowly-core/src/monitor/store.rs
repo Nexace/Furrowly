@@ -14,7 +14,7 @@ use crate::filters::SearchFilters;
 use crate::jobs::webhook::WebhookTarget;
 use crate::scrape::RenderMode;
 use crate::store::{ParseEnumError, Store, StoreError, str_enum};
-use crate::team::KEY_MAX_MONITORS;
+use crate::team::{KEY_MAX_MONITORS, REMOTE_MAX_MONITORS};
 use crate::urlnorm::{Url, canonicalize};
 
 pub const DEFAULT_INTERVAL_SECS: u64 = 3_600;
@@ -376,6 +376,16 @@ impl Store {
             if own >= i64::from(KEY_MAX_MONITORS) {
                 return Err(MonitorError::KeyLimit);
             }
+            let remote: i64 = tx
+                .query_row(
+                    "SELECT count(*) FROM monitors WHERE owner IS NOT NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(StoreError::from)?;
+            if remote >= i64::from(REMOTE_MAX_MONITORS) {
+                return Err(MonitorError::RemoteLimit);
+            }
         }
         tx.execute(
             "INSERT INTO monitors (id, owner, kind, url, selector, query, filters, render,
@@ -519,11 +529,13 @@ impl Store {
         Ok(n > 0)
     }
 
-    /// Ids of enabled, unmuted monitors due at `now`, most overdue first.
+    /// Ids of enabled, unmuted monitors due at `now`, most overdue first, never one of a
+    /// revoked key.
     pub fn due_monitors(&self, now: i64, limit: usize) -> Result<Vec<String>, StoreError> {
         let mut stmt = self.conn().prepare(
             "SELECT id FROM monitors
              WHERE enabled = 1 AND next_check_at <= ?1 AND (muted_until IS NULL OR muted_until <= ?1)
+             AND (owner IS NULL OR owner NOT IN (SELECT id FROM api_keys WHERE revoked_at IS NOT NULL))
              ORDER BY next_check_at, id LIMIT ?2",
         )?;
         let ids = stmt

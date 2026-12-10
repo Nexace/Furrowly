@@ -185,12 +185,36 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Revokes the key and, in the same transaction, disables its monitors and cancels its
+    /// active jobs (datasets included; pending items skipped, kept for `job_retention_secs`).
     /// `false` when there is no such live key.
-    pub fn revoke_api_key(&mut self, id: &str, now: i64) -> Result<bool, StoreError> {
-        let changed = self.conn().execute(
+    pub fn revoke_api_key(
+        &mut self,
+        id: &str,
+        now: i64,
+        job_retention_secs: i64,
+    ) -> Result<bool, StoreError> {
+        let tx = self
+            .conn_mut()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
             "UPDATE api_keys SET revoked_at = ?2 WHERE id = ?1 AND revoked_at IS NULL",
             params![id, now],
         )?;
+        if changed > 0 {
+            tx.execute("UPDATE monitors SET enabled = 0 WHERE owner = ?1", [id])?;
+            tx.execute(
+                "UPDATE job_items SET status = 'skipped' WHERE status = 'pending' AND job_id IN
+                 (SELECT id FROM jobs WHERE owner = ?1 AND status IN ('queued', 'running'))",
+                [id],
+            )?;
+            tx.execute(
+                "UPDATE jobs SET status = 'cancelled', finished_at = ?2, expires_at = ?3,
+                 updated_at = ?2 WHERE owner = ?1 AND status IN ('queued', 'running')",
+                params![id, now, now.saturating_add(job_retention_secs)],
+            )?;
+        }
+        tx.commit()?;
         Ok(changed > 0)
     }
 }

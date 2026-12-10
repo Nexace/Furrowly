@@ -107,12 +107,12 @@ fn verify_good_bad_revoked() {
     let unknown = format!("fwk_aaaaaaaa_{}", &new.key[13..]);
     assert_eq!(store.verify_api_key(&unknown, NOW).unwrap(), None);
 
-    assert!(store.revoke_api_key(&new.id, NOW + 5).unwrap());
+    assert!(store.revoke_api_key(&new.id, NOW + 5, 60).unwrap());
     assert!(
-        !store.revoke_api_key(&new.id, NOW + 6).unwrap(),
+        !store.revoke_api_key(&new.id, NOW + 6, 60).unwrap(),
         "already revoked"
     );
-    assert!(!store.revoke_api_key("zzzzzzzz", NOW).unwrap());
+    assert!(!store.revoke_api_key("zzzzzzzz", NOW, 60).unwrap());
     assert_eq!(store.verify_api_key(&new.key, NOW + 10).unwrap(), None);
     assert_eq!(store.list_api_keys().unwrap()[0].revoked_at, Some(NOW + 5));
 }
@@ -613,4 +613,97 @@ fn audit_limit_and_long_or_unicode_fields_capped() {
     }
     assert!(got.route.chars().all(|c| c == 'é'));
     assert!(got.target_host.unwrap().chars().all(|c| c == '名'));
+}
+
+// --- final review: revocation and the remote monitor cap ---
+
+fn monitor_spec(url: &str) -> furrowly_core::monitor::store::MonitorSpec {
+    serde_json::from_value(json!({ "url": url })).unwrap()
+}
+
+#[tokio::test]
+async fn revoking_a_key_stops_its_monitors_and_jobs() {
+    use furrowly_core::jobs::{CrawlSpec, JobStatus};
+    use furrowly_core::monitor::store::Owner;
+    let e = env(None).await;
+    let key = e
+        .engine
+        .create_api_key("k".into(), Scope::Index, None)
+        .await
+        .unwrap();
+    let caller = Caller {
+        key_id: Some(key.id.clone()),
+        scope: Scope::Index,
+        remote: true,
+    };
+    let page = format!("{}/a", e.site.uri());
+    call_tool_as(&e.engine, "monitor_add", json!({ "url": page }), &caller)
+        .await
+        .unwrap();
+    call_tool(
+        &e.engine,
+        "monitor_add",
+        json!({ "url": format!("{}/b", e.site.uri()) }),
+    )
+    .await
+    .unwrap();
+    let url = furrowly_core::urlnorm::canonicalize(&page).unwrap();
+    let job = e
+        .engine
+        .start_crawl(CrawlSpec::new(url), None, &caller)
+        .await
+        .unwrap();
+    assert!(e.engine.revoke_api_key(key.id.clone()).await.unwrap());
+    let monitors = e.engine.monitors(Owner::All).await.unwrap();
+    assert_eq!(monitors.len(), 2);
+    assert!(
+        monitors.iter().all(|m| m.enabled == m.owner.is_none()),
+        "only the key's monitor is disabled"
+    );
+    let row = e.engine.job(&job, &Caller::local()).await.unwrap().unwrap();
+    assert_eq!(row.status, JobStatus::Cancelled);
+    assert_eq!(row.counts.pending, 0);
+
+    // Belt and braces: even switched back on, a revoked key's work is never picked up.
+    let db = e._dir.path().join("furrowly.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute("UPDATE monitors SET enabled = 1, next_check_at = 0", [])
+        .unwrap();
+    conn.execute("UPDATE jobs SET status = 'queued'", [])
+        .unwrap();
+    let store = Store::open(&db).unwrap();
+    let due = store.due_monitors(i64::MAX / 2, 10).unwrap();
+    assert_eq!(due.len(), 1, "only the local monitor is due");
+    assert!(store.runnable_jobs(10).unwrap().is_empty());
+}
+
+#[test]
+fn remote_monitors_capped_across_keys() {
+    use furrowly_core::monitor::MonitorError;
+    use furrowly_core::team::{KEY_MAX_MONITORS, REMOTE_MAX_MONITORS};
+    let (mut store, _db, _dir) = store();
+    let keys: Vec<String> = (0..4)
+        .map(|i| {
+            store
+                .create_api_key(&format!("k{i}"), Scope::Index, None, NOW)
+                .unwrap()
+                .id
+        })
+        .collect();
+    let per_key = REMOTE_MAX_MONITORS / KEY_MAX_MONITORS;
+    for (k, key) in keys.iter().take(per_key as usize).enumerate() {
+        for i in 0..KEY_MAX_MONITORS {
+            let spec = monitor_spec(&format!("https://m{k}-{i}.example/"));
+            store
+                .add_monitor(&spec, Some(key), false, 1000, NOW)
+                .unwrap();
+        }
+    }
+    let spec = monitor_spec("https://over.example/");
+    assert!(matches!(
+        store.add_monitor(&spec, Some(&keys[3]), false, 1000, NOW),
+        Err(MonitorError::RemoteLimit)
+    ));
+    // The local user's monitors do not count toward the remote cap.
+    store.add_monitor(&spec, None, false, 1000, NOW).unwrap();
 }

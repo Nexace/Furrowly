@@ -144,7 +144,9 @@ impl MonitorShared {
 fn monitor_err(e: MonitorError) -> EngineError {
     match e {
         MonitorError::Store(e) => EngineError::Store(e),
-        MonitorError::KeyLimit => EngineError::LimitReached(MonitorError::KeyLimit.to_string()),
+        limit @ (MonitorError::KeyLimit | MonitorError::RemoteLimit) => {
+            EngineError::LimitReached(limit.to_string())
+        }
         other => EngineError::InvalidInput(other.to_string()),
     }
 }
