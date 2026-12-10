@@ -1,0 +1,64 @@
+---
+source: crates/furrowly-core/tests/doctor.rs
+expression: "json.replace(env!(\"CARGO_PKG_VERSION\"), \"VERSION\")"
+---
+{
+  "version": "VERSION",
+  "status": "OK",
+  "checks": [
+    {
+      "name": "schema_version",
+      "status": "OK",
+      "reason": "schema version 8",
+      "next_step": null
+    },
+    {
+      "name": "integrity",
+      "status": "OK",
+      "reason": "PRAGMA integrity_check found no problems",
+      "next_step": null
+    },
+    {
+      "name": "index_counts",
+      "status": "OK",
+      "reason": "6 documents, 12 passages, 0 vectors, 0 links",
+      "next_step": null
+    },
+    {
+      "name": "fts_consistency",
+      "status": "OK",
+      "reason": "12 passages, 12 full-text rows, FTS5 integrity-check passed",
+      "next_step": null
+    },
+    {
+      "name": "foreign_keys",
+      "status": "OK",
+      "reason": "no foreign key violations",
+      "next_step": null
+    },
+    {
+      "name": "passages_have_documents",
+      "status": "OK",
+      "reason": "none found",
+      "next_step": null
+    },
+    {
+      "name": "vectors_have_documents",
+      "status": "OK",
+      "reason": "every vector matches its document",
+      "next_step": null
+    },
+    {
+      "name": "links_have_documents",
+      "status": "OK",
+      "reason": "none found",
+      "next_step": null
+    },
+    {
+      "name": "jobs_have_runner",
+      "status": "OK",
+      "reason": "no job is marked running",
+      "next_step": null
+    }
+  ]
+}

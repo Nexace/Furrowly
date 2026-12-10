@@ -1,0 +1,327 @@
+//! `furrowly doctor`: the checks, their statuses and exit codes, on healthy, old, damaged and
+//! missing indexes.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+
+use common::index_with;
+use furrowly_core::doctor::{self, Options, Report, Status};
+use rusqlite::Connection;
+
+fn run(path: &Path, deep: bool) -> Report {
+    doctor::run(
+        path,
+        Options {
+            deep,
+            core_running: false,
+        },
+    )
+}
+
+fn status_of(report: &Report, name: &str) -> Status {
+    report
+        .checks
+        .iter()
+        .find(|c| c.name == name)
+        .unwrap_or_else(|| panic!("no check {name}: {}", report.render()))
+        .status
+}
+
+fn raw(path: &Path) -> Connection {
+    Connection::open(path).unwrap()
+}
+
+fn healthy() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = index_with(dir.path(), "furrowly.db", 6);
+    (dir, path)
+}
+
+#[test]
+fn a_healthy_index_is_all_ok_in_both_modes() {
+    let (_dir, path) = healthy();
+    for deep in [false, true] {
+        let report = run(&path, deep);
+        assert_eq!(report.exit_code(), 0, "{}", report.render());
+        assert_eq!(report.status, Status::Ok);
+        assert!(
+            report
+                .checks
+                .iter()
+                .all(|c| matches!(c.status, Status::Ok | Status::Skipped)),
+            "{}",
+            report.render()
+        );
+    }
+    assert_eq!(status_of(&run(&path, true), "foreign_keys"), Status::Ok);
+    assert_eq!(
+        status_of(&run(&path, false), "foreign_keys"),
+        Status::Skipped
+    );
+}
+
+#[test]
+fn doctor_does_not_change_the_index() {
+    let (_dir, path) = healthy();
+    let before = std::fs::read(&path).unwrap();
+    run(&path, true);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+#[test]
+fn every_past_schema_is_degraded_never_failed_and_not_migrated() {
+    for version in 1..=8 {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db");
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/db")
+                .join(format!("v{version}.sqlite")),
+            &path,
+        )
+        .unwrap();
+        let report = run(&path, true);
+        let expected = if version == doctor::expected_schema_version() {
+            0
+        } else {
+            1
+        };
+        assert_eq!(
+            report.exit_code(),
+            expected,
+            "v{version}: {}",
+            report.render()
+        );
+        assert_eq!(
+            raw(&path)
+                .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            version,
+            "the doctor must not migrate"
+        );
+    }
+}
+
+#[test]
+fn a_newer_schema_is_failed() {
+    let (_dir, path) = healthy();
+    raw(&path).pragma_update(None, "user_version", 99).unwrap();
+    let report = run(&path, false);
+    assert_eq!(status_of(&report, "schema_version"), Status::Failed);
+    assert_eq!(report.exit_code(), 2);
+}
+
+#[test]
+fn a_database_with_ruined_pages_is_failed_with_guidance() {
+    let (_dir, path) = healthy();
+    let mut bytes = std::fs::read(&path).unwrap();
+    // Pages 2 to 5 (4 KiB each) hold b-tree roots and leaves: all ones is no valid page.
+    for byte in &mut bytes[4096..4096 * 5] {
+        *byte = 0xFF;
+    }
+    std::fs::write(&path, &bytes).unwrap();
+    for deep in [false, true] {
+        let report = run(&path, deep);
+        assert_eq!(report.exit_code(), 2, "deep={deep}: {}", report.render());
+        let failed = report
+            .checks
+            .iter()
+            .find(|c| c.status == Status::Failed)
+            .unwrap();
+        assert!(
+            failed
+                .next_step
+                .as_deref()
+                .unwrap()
+                .contains("furrowly restore")
+        );
+    }
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        bytes,
+        "never repaired or deleted"
+    );
+}
+
+#[test]
+fn a_file_that_is_not_a_database_is_failed_not_a_panic() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("furrowly.db");
+    std::fs::write(
+        &path,
+        b"this is certainly not a sqlite database, just text".repeat(100),
+    )
+    .unwrap();
+    let report = run(&path, true);
+    assert_eq!(report.exit_code(), 2, "{}", report.render());
+    assert!(path.exists());
+}
+
+#[test]
+fn a_missing_index_or_directory_could_not_run() {
+    let dir = tempfile::tempdir().unwrap();
+    for path in [
+        dir.path().join("furrowly.db"),
+        dir.path().join("nope/furrowly.db"),
+    ] {
+        let report = run(&path, false);
+        assert_eq!(report.exit_code(), 3, "{}", report.render());
+        assert!(
+            report.checks[0].reason.contains("no index"),
+            "{}",
+            report.render()
+        );
+        assert!(!path.exists(), "the doctor must not create the index");
+    }
+}
+
+#[test]
+fn a_directory_in_place_of_the_index_could_not_run() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(run(dir.path(), false).exit_code(), 3);
+}
+
+#[cfg(unix)]
+fn running_as_root() -> bool {
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() == 0 }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_read_only_file_is_checked_and_a_read_only_directory_is_reported() {
+    use std::os::unix::fs::PermissionsExt;
+    if running_as_root() {
+        return;
+    }
+    let (dir, path) = healthy();
+    // A read-only file in a writable directory still works: -shm can be created next to it.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    assert_eq!(run(&path, false).exit_code(), 0);
+    // Deep mode cannot run the FTS5 command on a read-only file: that check is skipped.
+    let deep = run(&path, true);
+    assert_eq!(
+        status_of(&deep, "fts_consistency"),
+        Status::Skipped,
+        "{}",
+        deep.render()
+    );
+    assert_eq!(deep.exit_code(), 0);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    // A WAL index in a read-only directory without -shm cannot be opened at all.
+    for suffix in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+    }
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+    let report = run(&path, false);
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(report.exit_code(), 3, "{}", report.render());
+    assert!(
+        report.checks[0]
+            .next_step
+            .as_deref()
+            .unwrap()
+            .contains("read-only")
+    );
+}
+
+#[test]
+fn invariants_report_orphans_without_repairing() {
+    let (_dir, path) = healthy();
+    {
+        let conn = raw(&path);
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO passages (doc_id, ordinal, text) VALUES (9999, 0, 'orphan');
+             INSERT INTO doc_vectors (doc_id, model, content_hash, dims, count, vecs)
+               VALUES (9998, 'm', 'h', 2, 1, x'0102');
+             INSERT INTO links (src_doc_id, dst_url, anchor) VALUES (9997, 'https://a.test/', 'a');
+             INSERT INTO jobs (id, kind, status, request, max_items, created_at, updated_at)
+               VALUES ('j1', 'crawl', 'running', '{}', 1, 1, 1);",
+        )
+        .unwrap();
+    }
+    let report = run(&path, true);
+    assert_eq!(report.exit_code(), 1, "{}", report.render());
+    for name in [
+        "passages_have_documents",
+        "vectors_have_documents",
+        "links_have_documents",
+        "jobs_have_runner",
+        "foreign_keys",
+        "fts_consistency", // the orphan passage has no full-text row
+    ] {
+        assert_eq!(
+            status_of(&report, name),
+            Status::Degraded,
+            "{name}: {}",
+            report.render()
+        );
+    }
+    // With a core up, a running job is expected.
+    let with_core = doctor::run(
+        &path,
+        Options {
+            deep: false,
+            core_running: true,
+        },
+    );
+    assert_eq!(status_of(&with_core, "jobs_have_runner"), Status::Ok);
+    let n: i64 = raw(&path)
+        .query_row(
+            "SELECT count(*) FROM passages WHERE doc_id = 9999",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 1, "report only: the orphan is still there");
+}
+
+#[test]
+fn a_stale_vector_is_pending_not_corruption() {
+    let (_dir, path) = healthy();
+    {
+        let conn = raw(&path);
+        let id: i64 = conn
+            .query_row("SELECT min(id) FROM documents", [], |r| r.get(0))
+            .unwrap();
+        conn.execute(
+            "INSERT INTO doc_vectors (doc_id, model, content_hash, dims, count, vecs)
+             VALUES (?1, 'm', 'an old hash', 2, 1, x'0102')",
+            [id],
+        )
+        .unwrap();
+    }
+    let report = run(&path, true);
+    assert_eq!(report.exit_code(), 0, "{}", report.render());
+    let check = report
+        .checks
+        .iter()
+        .find(|c| c.name == "vectors_have_documents")
+        .unwrap();
+    assert!(
+        check.reason.contains("pending re-embedding"),
+        "{}",
+        check.reason
+    );
+}
+
+#[test]
+fn the_json_shape_is_stable() {
+    let (_dir, path) = healthy();
+    let json = serde_json::to_string_pretty(&run(&path, true)).unwrap();
+    insta::assert_snapshot!(json.replace(env!("CARGO_PKG_VERSION"), "VERSION"));
+    let report = run(&path, false);
+    let json = serde_json::to_value(&report).unwrap();
+    let keys: Vec<_> = json.as_object().unwrap().keys().cloned().collect();
+    assert_eq!(keys, ["checks", "status", "version"]);
+    let check_keys: Vec<_> = json["checks"][0]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(check_keys, ["name", "next_step", "reason", "status"]);
+}

@@ -1,0 +1,583 @@
+//! `furrowly doctor`: read-only integrity checks of the index file.
+//!
+//! The doctor never repairs, never migrates and never touches the network. It opens the index
+//! read-only (the one exception: `--deep` opens a second connection read-write for the FTS5
+//! `integrity-check` command, which is an `INSERT` in syntax only and stores nothing). A damaged
+//! file produces a `FAILED` check with guidance, not a panic and not a deletion.
+//!
+//! Every check is a plain `fn(&Ctx) -> Check` in [`CHECKS`]; adding one (H8 does) means adding a
+//! function and a table row.
+
+use std::path::Path;
+
+use rusqlite::{Connection, ErrorCode, OpenFlags};
+use serde::Serialize;
+
+/// Seconds a check waits for a lock another process holds.
+const BUSY_SECS: u64 = 5;
+/// Rows quoted in a reason; the rest are counted.
+const SAMPLE: usize = 3;
+
+/// How the doctor was asked to run.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Options {
+    /// `integrity_check`, the FTS5 `integrity-check` command and `foreign_key_check`.
+    pub deep: bool,
+    /// A core answers on the local socket, so `running` jobs have a live runner.
+    pub core_running: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum Status {
+    Ok,
+    Degraded,
+    Failed,
+    Skipped,
+}
+
+impl Status {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Status::Ok => "OK",
+            Status::Degraded => "DEGRADED",
+            Status::Failed => "FAILED",
+            Status::Skipped => "SKIPPED",
+        }
+    }
+}
+
+/// One finished check. The serialized fields are a stable interface.
+#[derive(Debug, Clone, Serialize)]
+pub struct Check {
+    pub name: &'static str,
+    pub status: Status,
+    pub reason: String,
+    pub next_step: Option<String>,
+}
+
+impl Check {
+    fn ok(name: &'static str, reason: impl Into<String>) -> Check {
+        Check::new(name, Status::Ok, reason, None)
+    }
+
+    fn skipped(name: &'static str, reason: impl Into<String>) -> Check {
+        Check::new(name, Status::Skipped, reason, None)
+    }
+
+    fn degraded(name: &'static str, reason: impl Into<String>, next: impl Into<String>) -> Check {
+        Check::new(name, Status::Degraded, reason, Some(next.into()))
+    }
+
+    fn new(
+        name: &'static str,
+        status: Status,
+        reason: impl Into<String>,
+        next_step: Option<String>,
+    ) -> Check {
+        Check {
+            name,
+            status,
+            reason: reason.into(),
+            next_step,
+        }
+    }
+
+    /// The check for a failed SQLite call, with the right advice for the kind of failure.
+    fn from_error(name: &'static str, error: &rusqlite::Error) -> Check {
+        let code = error.sqlite_error_code();
+        match code {
+            Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => Check::degraded(
+                name,
+                "the index is locked by another process",
+                "Try again in a moment.",
+            ),
+            Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => Check::new(
+                name,
+                Status::Failed,
+                format!("the index file is damaged: {error}"),
+                Some(CORRUPT_STEP.to_owned()),
+            ),
+            _ => Check::new(
+                name,
+                Status::Failed,
+                format!("could not read the index: {error}"),
+                Some(CORRUPT_STEP.to_owned()),
+            ),
+        }
+    }
+}
+
+const CORRUPT_STEP: &str = "Nothing was changed. Restore the newest backup with `furrowly restore <file>` (verify it first with `furrowly backup verify <file>`), or move furrowly.db and its -wal and -shm files aside to start with an empty index. See docs/backup-and-recovery.md.";
+
+/// The whole result. `status` is the worst of the checks (`SKIPPED` counts as `OK`).
+#[derive(Debug, Clone, Serialize)]
+pub struct Report {
+    pub version: String,
+    pub status: Status,
+    pub checks: Vec<Check>,
+    /// The doctor could not inspect the file at all (exit code 3).
+    #[serde(skip)]
+    pub could_not_run: bool,
+}
+
+impl Report {
+    /// 0 all OK, 1 degraded, 2 failed, 3 could not run.
+    pub fn exit_code(&self) -> u8 {
+        if self.could_not_run {
+            return 3;
+        }
+        match self.status {
+            Status::Ok | Status::Skipped => 0,
+            Status::Degraded => 1,
+            Status::Failed => 2,
+        }
+    }
+
+    fn from_checks(checks: Vec<Check>, could_not_run: bool) -> Report {
+        let status = checks
+            .iter()
+            .map(|c| c.status)
+            .filter(|s| *s != Status::Skipped)
+            .max()
+            .unwrap_or(Status::Ok);
+        Report {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            status,
+            checks,
+            could_not_run,
+        }
+    }
+}
+
+/// What a check reads. The connection is read-only.
+pub struct Ctx<'a> {
+    pub path: &'a Path,
+    pub conn: Connection,
+    pub opts: Options,
+}
+
+impl Ctx<'_> {
+    pub fn table_exists(&self, name: &str) -> rusqlite::Result<bool> {
+        self.conn.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE name = ?1 AND type IN ('table', 'view')",
+            [name],
+            |row| row.get::<_, i64>(0).map(|n| n > 0),
+        )
+    }
+
+    pub fn count(&self, sql: &str) -> rusqlite::Result<i64> {
+        self.conn.query_row(sql, [], |row| row.get(0))
+    }
+}
+
+type CheckFn = fn(&Ctx) -> Check;
+
+/// Checks in run order. A `FAILED` check among the first [`STRUCTURAL`] ones means the file
+/// cannot be trusted to answer the others, which are then `SKIPPED`.
+const CHECKS: &[(&str, CheckFn)] = &[
+    ("schema_version", check_schema_version),
+    ("integrity", check_integrity),
+    ("index_counts", check_counts),
+    ("fts_consistency", check_fts),
+    ("foreign_keys", check_foreign_keys),
+    ("passages_have_documents", check_passages),
+    ("vectors_have_documents", check_vectors),
+    ("links_have_documents", check_links),
+    ("jobs_have_runner", check_jobs),
+];
+const STRUCTURAL: usize = 2;
+
+/// The `user_version` this build expects.
+pub fn expected_schema_version() -> i64 {
+    crate::schema::LATEST
+}
+
+/// Opens `path` read-only, never creating it and never writing to it.
+pub(crate) fn open_read_only(path: &Path) -> rusqlite::Result<Connection> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(std::time::Duration::from_secs(BUSY_SECS))?;
+    Ok(conn)
+}
+
+/// Runs the checks against the index at `path`.
+pub fn run(path: &Path, opts: Options) -> Report {
+    let conn = match open_index(path) {
+        Ok(conn) => conn,
+        Err(check) => return Report::from_checks(vec![check], true),
+    };
+    let ctx = Ctx { path, conn, opts };
+    let mut checks = Vec::new();
+    let mut unreadable = false;
+    for (index, (name, check)) in CHECKS.iter().enumerate() {
+        if unreadable {
+            checks.push(Check::skipped(
+                name,
+                "not run: the index file failed an earlier check",
+            ));
+            continue;
+        }
+        let result = check(&ctx);
+        if index < STRUCTURAL && result.status == Status::Failed {
+            unreadable = true;
+        }
+        checks.push(result);
+    }
+    Report::from_checks(checks, false)
+}
+
+fn open_index(path: &Path) -> Result<Connection, Check> {
+    const NAME: &str = "index_file";
+    let could_not = |reason: String, next: &str| {
+        Check::new(NAME, Status::Failed, reason, Some(next.to_owned()))
+    };
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => {
+            return Err(could_not(
+                format!("{} is not a file", path.display()),
+                "Check data_dir in furrowly.toml or FURROWLY_DATA_DIR.",
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(could_not(
+                format!("there is no index at {}", path.display()),
+                "Nothing to check yet. Index a page (`furrowly fetch <url>`) to create one, restore a backup with `furrowly restore <file>`, or check data_dir in furrowly.toml and FURROWLY_DATA_DIR.",
+            ));
+        }
+        Err(error) => {
+            return Err(could_not(
+                format!("cannot read {}: {error}", path.display()),
+                "Check that your user can read the data directory.",
+            ));
+        }
+    }
+    let unreadable = |error: &rusqlite::Error| {
+        could_not(
+            format!("cannot open {} for reading: {error}", path.display()),
+            "The directory may be read-only or unreadable: a WAL index needs its -shm file. Run the doctor as the user that owns the data directory, or copy the directory somewhere writable.",
+        )
+    };
+    let conn = open_read_only(path).map_err(|error| match error.sqlite_error_code() {
+        Some(ErrorCode::CannotOpen) => unreadable(&error),
+        _ => Check::from_error(NAME, &error),
+    })?;
+    // The first read is what opens the WAL; a damaged file is the checks' business, not ours.
+    match conn.query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0)) {
+        Err(error)
+            if matches!(
+                error.sqlite_error_code(),
+                Some(ErrorCode::CannotOpen | ErrorCode::ReadOnly)
+            ) =>
+        {
+            Err(unreadable(&error))
+        }
+        _ => Ok(conn),
+    }
+}
+
+fn check_schema_version(ctx: &Ctx) -> Check {
+    const NAME: &str = "schema_version";
+    let found = match ctx.count("PRAGMA user_version") {
+        Ok(found) => found,
+        Err(error) => return Check::from_error(NAME, &error),
+    };
+    let expected = expected_schema_version();
+    match found.cmp(&expected) {
+        std::cmp::Ordering::Equal => Check::ok(NAME, format!("schema version {found}")),
+        std::cmp::Ordering::Less => Check::degraded(
+            NAME,
+            format!("schema version {found}, this build expects {expected}"),
+            "Any furrowly command that opens the index upgrades it. Run `furrowly backup create <file>` first.",
+        ),
+        std::cmp::Ordering::Greater => Check::new(
+            NAME,
+            Status::Failed,
+            format!("schema version {found} is newer than this build understands ({expected})"),
+            Some("Upgrade furrowly. Do not open this index with an older build.".to_owned()),
+        ),
+    }
+}
+
+/// The quoted rows of a pragma that lists problems and answers `ok` when there are none.
+fn pragma_problems(conn: &Connection, pragma: &str) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn.prepare(&format!("PRAGMA {pragma}"))?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    let mut rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    if rows.len() == 1 && rows[0] == "ok" {
+        rows.clear();
+    }
+    Ok(rows)
+}
+
+fn summary(rows: &[String]) -> String {
+    let shown = rows
+        .iter()
+        .take(SAMPLE)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("; ");
+    match rows.len().saturating_sub(SAMPLE) {
+        0 => shown,
+        more => format!("{shown}; and {more} more"),
+    }
+}
+
+fn check_integrity(ctx: &Ctx) -> Check {
+    const NAME: &str = "integrity";
+    let pragma = if ctx.opts.deep {
+        "integrity_check"
+    } else {
+        "quick_check"
+    };
+    match pragma_problems(&ctx.conn, pragma) {
+        Ok(rows) if rows.is_empty() => {
+            Check::ok(NAME, format!("PRAGMA {pragma} found no problems"))
+        }
+        Ok(rows) => Check::new(
+            NAME,
+            Status::Failed,
+            format!("PRAGMA {pragma} reported: {}", summary(&rows)),
+            Some(CORRUPT_STEP.to_owned()),
+        ),
+        Err(error) => Check::from_error(NAME, &error),
+    }
+}
+
+fn check_counts(ctx: &Ctx) -> Check {
+    const NAME: &str = "index_counts";
+    let counts = || -> rusqlite::Result<Check> {
+        let mut parts = Vec::new();
+        for (table, label) in [
+            ("documents", "documents"),
+            ("passages", "passages"),
+            ("doc_vectors", "vectors"),
+            ("links", "links"),
+        ] {
+            if ctx.table_exists(table)? {
+                let n = ctx.count(&format!("SELECT count(*) FROM {table}"))?;
+                parts.push(format!("{n} {label}"));
+            }
+        }
+        if parts.is_empty() {
+            return Ok(Check::skipped(NAME, "the index has no tables yet"));
+        }
+        Ok(Check::ok(NAME, parts.join(", ")))
+    };
+    counts().unwrap_or_else(|e| Check::from_error(NAME, &e))
+}
+
+/// The FTS5 table holds one row per passage; `deep` also runs FTS5's own consistency command.
+fn check_fts(ctx: &Ctx) -> Check {
+    const NAME: &str = "fts_consistency";
+    let inner = || -> rusqlite::Result<Check> {
+        if !ctx.table_exists("passages")? || !ctx.table_exists("passages_fts_docsize")? {
+            return Ok(Check::skipped(NAME, "the index has no search tables yet"));
+        }
+        let passages = ctx.count("SELECT count(*) FROM passages")?;
+        let fts = ctx.count("SELECT count(*) FROM passages_fts_docsize")?;
+        if passages != fts {
+            return Ok(Check::degraded(
+                NAME,
+                format!("{passages} passages but {fts} full-text rows; searches may miss pages"),
+                "Back up the index, then re-index the affected pages. Nothing was changed.",
+            ));
+        }
+        if !ctx.opts.deep {
+            return Ok(Check::ok(
+                NAME,
+                format!(
+                    "{passages} passages, {fts} full-text rows (run with --deep for the FTS5 check)"
+                ),
+            ));
+        }
+        fts_integrity(ctx.path)?;
+        Ok(Check::ok(
+            NAME,
+            format!("{passages} passages, {fts} full-text rows, FTS5 integrity-check passed"),
+        ))
+    };
+    match inner() {
+        Ok(check) => check,
+        // `integrity-check` reports a damaged FTS index as a "malformed" error.
+        Err(error) if error.sqlite_error_code() == Some(ErrorCode::DatabaseCorrupt) => Check::new(
+            NAME,
+            Status::Failed,
+            format!("the full-text index is inconsistent: {error}"),
+            Some(CORRUPT_STEP.to_owned()),
+        ),
+        Err(error)
+            if error.sqlite_error_code() == Some(ErrorCode::ReadOnly)
+                || error.sqlite_error_code() == Some(ErrorCode::CannotOpen) =>
+        {
+            Check::skipped(
+                NAME,
+                "the FTS5 integrity-check command needs a writable index; the directory is read-only",
+            )
+        }
+        Err(error) => Check::from_error(NAME, &error),
+    }
+}
+
+/// FTS5's `integrity-check` is an `INSERT` in syntax, so it needs a writable connection. It
+/// changes nothing; a failed command leaves the file as it was.
+fn fts_integrity(path: &Path) -> rusqlite::Result<()> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(std::time::Duration::from_secs(BUSY_SECS))?;
+    conn.execute(
+        "INSERT INTO passages_fts(passages_fts) VALUES('integrity-check')",
+        [],
+    )
+    .map(drop)
+}
+
+fn check_foreign_keys(ctx: &Ctx) -> Check {
+    const NAME: &str = "foreign_keys";
+    if !ctx.opts.deep {
+        return Check::skipped(NAME, "only with --deep");
+    }
+    let rows = (|| -> rusqlite::Result<Vec<String>> {
+        let mut stmt = ctx.conn.prepare("PRAGMA foreign_key_check")?;
+        let rows = stmt.query_map([], |row| {
+            Ok(format!(
+                "{} row {} has no {}",
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<i64>>(1)?.unwrap_or_default(),
+                row.get::<_, String>(2)?
+            ))
+        })?;
+        rows.collect()
+    })();
+    match rows {
+        Ok(rows) if rows.is_empty() => Check::ok(NAME, "no foreign key violations"),
+        Ok(rows) => Check::degraded(
+            NAME,
+            format!("{} foreign key violations: {}", rows.len(), summary(&rows)),
+            "Back up the index first. Nothing was changed; a restore from a backup is the safe repair.",
+        ),
+        Err(error) => Check::from_error(NAME, &error),
+    }
+}
+
+/// A check that counts offending rows of a query and reports them with fixed wording.
+fn orphan_check(ctx: &Ctx, name: &'static str, tables: &[&str], sql: &str, problem: &str) -> Check {
+    let inner = || -> rusqlite::Result<Check> {
+        for table in tables {
+            if !ctx.table_exists(table)? {
+                return Ok(Check::skipped(
+                    name,
+                    format!("the index has no {table} table at its schema version"),
+                ));
+            }
+        }
+        Ok(match ctx.count(sql)? {
+            0 => Check::ok(name, "none found"),
+            n => Check::degraded(
+                name,
+                format!("{n} {problem}"),
+                "Back up the index first. Nothing was changed; a restore from a backup is the safe repair.",
+            ),
+        })
+    };
+    inner().unwrap_or_else(|e| Check::from_error(name, &e))
+}
+
+fn check_passages(ctx: &Ctx) -> Check {
+    orphan_check(
+        ctx,
+        "passages_have_documents",
+        &["passages", "documents"],
+        "SELECT count(*) FROM passages p WHERE NOT EXISTS (SELECT 1 FROM documents d WHERE d.id = p.doc_id)",
+        "passages belong to no document",
+    )
+}
+
+/// Orphan vectors are damage; vectors of changed documents are only pending a re-embed.
+fn check_vectors(ctx: &Ctx) -> Check {
+    const NAME: &str = "vectors_have_documents";
+    let orphans = orphan_check(
+        ctx,
+        NAME,
+        &["doc_vectors", "documents"],
+        "SELECT count(*) FROM doc_vectors v WHERE NOT EXISTS (SELECT 1 FROM documents d WHERE d.id = v.doc_id)",
+        "vectors belong to no document",
+    );
+    if orphans.status != Status::Ok {
+        return orphans;
+    }
+    match ctx.count(
+        "SELECT count(*) FROM doc_vectors v JOIN documents d ON d.id = v.doc_id
+         WHERE v.content_hash != d.content_hash",
+    ) {
+        Ok(0) => Check::ok(NAME, "every vector matches its document"),
+        Ok(n) => Check::ok(
+            NAME,
+            format!(
+                "{n} vectors are pending re-embedding (their document changed since); this is not damage"
+            ),
+        ),
+        Err(error) => Check::from_error(NAME, &error),
+    }
+}
+
+fn check_links(ctx: &Ctx) -> Check {
+    orphan_check(
+        ctx,
+        "links_have_documents",
+        &["links", "documents"],
+        "SELECT count(*) FROM links l WHERE NOT EXISTS (SELECT 1 FROM documents d WHERE d.id = l.src_doc_id)",
+        "links come from no document",
+    )
+}
+
+fn check_jobs(ctx: &Ctx) -> Check {
+    const NAME: &str = "jobs_have_runner";
+    let inner = || -> rusqlite::Result<Check> {
+        if !ctx.table_exists("jobs")? {
+            return Ok(Check::skipped(
+                NAME,
+                "the index has no jobs table at its schema version",
+            ));
+        }
+        let running = ctx.count("SELECT count(*) FROM jobs WHERE status = 'running'")?;
+        Ok(match (running, ctx.opts.core_running) {
+            (0, _) => Check::ok(NAME, "no job is marked running"),
+            (n, true) => Check::ok(NAME, format!("{n} jobs running; a core is up")),
+            (n, false) => Check::degraded(
+                NAME,
+                format!("{n} jobs are marked running but no core is running"),
+                "Start the core (`furrowly serve`): it puts them back in the queue. Nothing was changed.",
+            ),
+        })
+    };
+    inner().unwrap_or_else(|e| Check::from_error(NAME, &e))
+}
+
+impl Report {
+    /// The plain-text form: one line per check, then the next steps.
+    pub fn render(&self) -> String {
+        let mut out = format!(
+            "furrowly doctor {}: {}\n",
+            self.version,
+            self.status.as_str()
+        );
+        for check in &self.checks {
+            out.push_str(&format!(
+                "  [{:<8}] {}: {}\n",
+                check.status.as_str(),
+                check.name,
+                check.reason
+            ));
+            if let (Some(next), true) = (&check.next_step, check.status != Status::Ok) {
+                out.push_str(&format!("             next: {next}\n"));
+            }
+        }
+        out
+    }
+}

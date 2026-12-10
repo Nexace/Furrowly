@@ -2,6 +2,7 @@
 
 pub mod answer;
 pub mod archive;
+pub mod backup;
 pub mod browser;
 pub mod budget;
 pub mod chunk;
@@ -10,6 +11,7 @@ pub mod config;
 pub mod crawler;
 pub mod dataset;
 pub mod docs;
+pub mod doctor;
 pub mod engine;
 pub mod evict;
 pub mod extract;

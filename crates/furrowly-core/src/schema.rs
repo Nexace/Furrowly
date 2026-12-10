@@ -194,6 +194,9 @@ const STEPS: [(i64, Step); 8] = [
     (8, step_v8),
 ];
 
+/// The `user_version` of a database this build has fully migrated.
+pub(crate) const LATEST: i64 = STEPS.len() as i64;
+
 fn step_v1(tx: &Transaction) -> Result<(), StoreError> {
     Ok(tx.execute_batch(V1)?)
 }
