@@ -83,3 +83,9 @@ Each of these is described in [docs/configuration.md](docs/configuration.md); [d
 - **Answers**: `furrowly search --answer` adds a cited answer from your own LLM; it needs `[llm] base_url`.
 - **Semantic search** (off by default): `furrowly models install minilm-l6-embed-int8`, `[semantic] enabled = true`, then `furrowly vectors status|build|clear` and `furrowly similar`. It was gated on an offline Natural Questions benchmark only; see [docs/benchmarks/phase-7.md](docs/benchmarks/phase-7.md).
 - **Team mode**: a shared HTTPS listener with API keys; see [docs/team-mode.md](docs/team-mode.md).
+
+## License
+
+Furrowly is licensed under either of the [Apache License, Version 2.0](LICENSE-APACHE) or the [MIT license](LICENSE-MIT), at your option. Third-party crates, models and data terms are listed in [NOTICE](NOTICE) and [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md). Search results from Marginalia are CC-BY-NC-SA 4.0; see the Marginalia section above before redistributing an index.
+
+Unless you explicitly state otherwise, any contribution you intentionally submit for inclusion in Furrowly is dual licensed as above, without additional terms or conditions.

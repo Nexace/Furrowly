@@ -4,7 +4,7 @@ PackageVersion: @VERSION@
 PackageLocale: en-US
 Publisher: Furrowly
 PackageName: Furrowly
-License: Proprietary # TODO: set the real SPDX license (repo has no LICENSE yet)
+License: MIT OR Apache-2.0
 ShortDescription: Private, self-growing local web search
 PackageUrl: https://github.com/<owner>/furrowly
 ManifestType: defaultLocale

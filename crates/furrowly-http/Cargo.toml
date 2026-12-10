@@ -3,6 +3,7 @@ name = "furrowly-http"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 
 [dependencies]
 furrowly-api = { path = "../furrowly-api" }
