@@ -2,3 +2,4 @@
 *.tgz binary
 *.fpack binary
 graphify-out/graph.json merge=graphify
+*.sqlite binary
