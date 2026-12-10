@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
@@ -25,7 +25,9 @@ const LOCAL_TERMS: usize = 12;
 const WEB_TERMS: usize = 6;
 /// Tokens whose document frequency is looked up (the most frequent ones in the page), so a long
 /// page costs a bounded number of index queries.
-const DF_CANDIDATES: usize = 60;
+const DF_CANDIDATES: usize = 30;
+/// Time the document-frequency lookups may take in total (the store is locked meanwhile).
+const DF_BUDGET: Duration = Duration::from_millis(150);
 /// Passages embedded for a page that has no stored vectors: one worker batch.
 const EMBED_PASSAGES: usize = 32;
 /// Results per host.
@@ -82,7 +84,8 @@ impl Engine {
     /// applies); it is stored only when `index` is true (a caller that may not grow the index
     /// passes false, and its text is then used for this call alone). The vector method runs when
     /// semantic search is active, else the term method; both drop the page itself and keep at
-    /// most 3 results per host. `include_web` merges in a live search for the page's top terms.
+    /// most 3 results per host. `include_web` merges in a live search for the page's top terms
+    /// that other indexed pages also contain (those terms are sent to the search provider).
     pub async fn find_similar(
         &self,
         req: &SimilarRequest,
@@ -120,15 +123,21 @@ impl Engine {
         } else {
             Vec::new()
         };
-        // A word with df 1 in an indexed page occurs only in that page; an unindexed page's
-        // words can match anything already indexed.
+        // A word with df 1 in an indexed page occurs only in that page; for an unindexed page
+        // only words with df >= 1 are known to the index at all.
         let min_df = if source.doc_id.is_some() { 2 } else { 1 };
+        // Only words the index knows beyond this page: they feed both queries, so a name or id
+        // that occurs only here never leaves the machine in the web query.
+        let known: Vec<&str> = terms
+            .iter()
+            .filter(|(_, df)| *df >= min_df)
+            .map(|(t, _)| t.as_str())
+            .collect();
         if method == SimilarMethod::Terms {
-            let query = terms
+            let query = known
                 .iter()
-                .filter(|(_, df)| *df >= min_df)
                 .take(LOCAL_TERMS)
-                .map(|(t, _)| t.as_str())
+                .copied()
                 .collect::<Vec<_>>()
                 .join(" ");
             let (filter, prefs) = (filter.clone(), Arc::clone(&prefs));
@@ -148,11 +157,11 @@ impl Engine {
 
         let mut web = Vec::new();
         let mut provider = None;
-        if req.include_web && !terms.is_empty() {
-            let query = terms
+        if req.include_web && !known.is_empty() {
+            let query = known
                 .iter()
                 .take(WEB_TERMS)
-                .map(|(t, _)| t.as_str())
+                .copied()
                 .collect::<Vec<_>>()
                 .join(" ");
             match self
@@ -313,13 +322,17 @@ impl Engine {
                     })
                     .unwrap_or_default(),
             };
-            ranked_terms(s, &text)
+            ranked_terms(s, &text, DF_BUDGET)
         })
         .await
     }
 }
 
-fn ranked_terms(store: &Store, text: &str) -> Result<Vec<(String, u64)>, crate::store::StoreError> {
+fn ranked_terms(
+    store: &Store,
+    text: &str,
+    budget: Duration,
+) -> Result<Vec<(String, u64)>, crate::store::StoreError> {
     let mut tf: HashMap<String, u32> = HashMap::new();
     for token in tokenize(text) {
         if (token.chars().count() >= 3 || token.chars().any(is_cjk))
@@ -328,8 +341,8 @@ fn ranked_terms(store: &Store, text: &str) -> Result<Vec<(String, u64)>, crate::
             *tf.entry(token).or_default() += 1;
         }
     }
-    // shortcut: df is looked up for the DF_CANDIDATES most frequent words only; a rare word of a
-    // very long page can be missed. Raise the cap if term quality matters more than latency.
+    // shortcut: df is looked up for the DF_CANDIDATES most frequent words only, and for as long as
+    // `budget` allows (at least one word); a rare word of a very long page can be missed.
     let mut tokens: Vec<(String, u32)> = tf.into_iter().collect();
     tokens.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     tokens.truncate(DF_CANDIDATES);
@@ -338,10 +351,14 @@ fn ranked_terms(store: &Store, text: &str) -> Result<Vec<(String, u64)>, crate::
         .query_row("SELECT count(*) FROM documents", [], |row| row.get(0))?;
     let n = docs.max(0) as f64 + 1.0;
     let mut scored = Vec::with_capacity(tokens.len());
+    let started = Instant::now();
     for (token, tf) in tokens {
         let df = local::count_matches(store, &token)?;
         let weight = f64::from(tf) * (n / df.max(1) as f64).ln();
         scored.push((weight, token, df));
+        if started.elapsed() > budget {
+            break;
+        }
     }
     scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     Ok(scored.into_iter().map(|(_, t, df)| (t, df)).collect())
@@ -354,7 +371,7 @@ mod tests {
     #[test]
     fn cjk_words_skip_the_length_minimum_and_stop_words_go() {
         let store = Store::open(std::path::Path::new(":memory:")).unwrap();
-        let terms = ranked_terms(&store, "東京 東京 the of an tokyo").unwrap();
+        let terms = ranked_terms(&store, "東京 東京 the of an tokyo", DF_BUDGET).unwrap();
         let words: Vec<&str> = terms.iter().map(|(t, _)| t.as_str()).collect();
         assert!(words.contains(&"東") && words.contains(&"京"), "{words:?}");
         assert!(words.contains(&"tokyo"), "{words:?}");
@@ -362,5 +379,17 @@ mod tests {
             !words.contains(&"the") && !words.contains(&"an"),
             "{words:?}"
         );
+    }
+
+    #[test]
+    fn df_lookups_stop_when_the_budget_is_spent() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let text = "alpha alpha alpha beta beta gamma delta";
+        let all = ranked_terms(&store, text, Duration::from_secs(60)).unwrap();
+        assert_eq!(all.len(), 4);
+        // Nothing left to spend: the first word is still scored, the rest are not.
+        let cut = ranked_terms(&store, text, Duration::ZERO).unwrap();
+        assert_eq!(cut.len(), 1);
+        assert_eq!(cut[0].0, "alpha");
     }
 }

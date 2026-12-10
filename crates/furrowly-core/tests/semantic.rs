@@ -475,6 +475,17 @@ async fn similar_env(
     semantic: bool,
     allow_private: bool,
 ) -> Engine {
+    similar_env_with(dir, docs, semantic, allow_private, None).await
+}
+
+/// [`similar_env`] with a SearXNG provider at `provider` (a wiremock base URL).
+async fn similar_env_with(
+    dir: &TempDir,
+    docs: &[(&str, &str)],
+    semantic: bool,
+    allow_private: bool,
+    provider: Option<String>,
+) -> Engine {
     {
         let mut store = open_store(dir.path());
         for (url, text) in docs {
@@ -483,6 +494,10 @@ async fn similar_env(
     }
     let mut config = Config {
         data_dir: dir.path().to_path_buf(),
+        providers: provider
+            .map(|base_url| furrowly_core::config::ProviderConfig::Searxng { base_url })
+            .into_iter()
+            .collect(),
         ..Config::default()
     };
     if semantic {
@@ -1232,4 +1247,98 @@ async fn status_backlog_count_is_reused_and_refreshed_by_a_tick() {
     // A tick that lists the whole backlog knows its size without a count: 7 listed, 7 stored.
     assert_eq!(e.engine.embed_backlog_tick(64).await.unwrap(), 7);
     assert_eq!(status_backlog(&e).await, 0);
+}
+
+/// The `q` of every search the provider received.
+async fn provider_queries(provider: &MockServer) -> Vec<String> {
+    provider
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/search")
+        .filter_map(|r| {
+            r.url
+                .query_pairs()
+                .find(|(k, _)| k == "q")
+                .map(|(_, v)| v.into_owned())
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn web_query_never_carries_a_term_only_this_page_has() {
+    let provider = MockServer::start().await;
+    furrowly_testkit::mount_searxng(
+        &provider,
+        &[("https://web.example/x", "Web hit", "a snippet")],
+    )
+    .await;
+    let dir = TempDir::new().unwrap();
+    let docs = [
+        (
+            "https://src.example/s",
+            "rust async tokio executor futures zorblax zorblax zorblax zorblax",
+        ),
+        RUST_B,
+        RUST_C,
+    ];
+    let engine = similar_env_with(&dir, &docs, false, false, Some(provider.uri())).await;
+    let similar = engine
+        .find_similar(
+            &SimilarRequest {
+                url: "https://src.example/s".to_owned(),
+                ..SimilarRequest::default()
+            },
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(found(&similar).contains(&"https://web.example/x".to_owned()));
+    let queries = provider_queries(&provider).await;
+    assert_eq!(queries.len(), 1, "{queries:?}");
+    assert!(!queries[0].contains("zorblax"), "{queries:?}");
+    assert!(
+        queries[0].contains("tokio") || queries[0].contains("rust"),
+        "{queries:?}"
+    );
+}
+
+#[tokio::test]
+async fn web_query_for_a_fetched_page_carries_only_words_the_index_knows() {
+    let provider = MockServer::start().await;
+    furrowly_testkit::mount_searxng(&provider, &[("https://web.example/x", "Web hit", "s")]).await;
+    let dir = TempDir::new().unwrap();
+    let engine = similar_env_with(&dir, &six_docs(), false, true, Some(provider.uri())).await;
+    let (_site, url) = page_site(&article(
+        "Rust async tokio executor futures quuxify quuxify quuxify quuxify quuxify",
+    ))
+    .await;
+    engine
+        .find_similar(
+            &SimilarRequest {
+                url,
+                ..SimilarRequest::default()
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    let queries = provider_queries(&provider).await;
+    assert_eq!(queries.len(), 1, "{queries:?}");
+    assert!(!queries[0].contains("quuxify"), "{queries:?}");
+
+    // A page sharing no word with the index sends nothing at all.
+    let (_site, url) = page_site(&article("xyzzyqq plughh quuxify frobnitz")).await;
+    engine
+        .find_similar(
+            &SimilarRequest {
+                url,
+                ..SimilarRequest::default()
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(provider_queries(&provider).await.len(), 1);
 }
