@@ -36,7 +36,7 @@ use crate::scrape::{Formats, RenderMode, ScrapeOptions, ScreenshotOpts};
 use crate::semantic::similar::SimilarRequest;
 use crate::store::IndexStatus;
 use crate::structured::extract::{ExtractRequest, ExtractTargets, MAX_EXTRACT_URLS};
-use crate::team::{Caller, tool_scope};
+use crate::team::{Caller, REMOTE_BROWSER_REFUSED, restrict_render, tool_scope};
 use crate::urlnorm::Url;
 use crate::urlpolicy::has_credentials;
 
@@ -811,6 +811,13 @@ pub fn tool_specs() -> Vec<ToolSpec> {
     ]
 }
 
+/// R24: a remote caller's fetches never drive the shared browser, whatever it asked.
+fn no_browser(caller: &Caller, render: &mut Option<RenderArg>) {
+    if caller.remote {
+        *render = Some(RenderArg::Never);
+    }
+}
+
 fn parse<T: DeserializeOwned>(args: Value) -> Result<T, ToolError> {
     let args = if args.is_null() { json!({}) } else { args };
     serde_json::from_value(args)
@@ -847,18 +854,37 @@ pub async fn call_tool_as(
     match name {
         // An Advanced answer indexes the pages it fetches only for a caller that may index.
         "web_search" => web_search(engine, parse(args)?, index).await,
-        "fetch_page" => fetch_page(engine, parse(args)?, index).await,
+        "fetch_page" => {
+            let mut args: FetchPageArgs = parse(args)?;
+            if caller.remote && args.screenshot == Some(true) {
+                return Err(ToolError::InvalidArgs(REMOTE_BROWSER_REFUSED.to_owned()));
+            }
+            no_browser(caller, &mut args.render);
+            fetch_page(engine, args, index).await
+        }
         "find_similar" => find_similar(engine, parse(args)?, index).await,
         "map_site" => map_site(engine, parse(args)?).await,
-        "monitor_add" => monitor_add(engine, parse(args)?, caller).await,
+        "monitor_add" => {
+            let mut spec: MonitorSpec = parse(args)?;
+            spec.render = restrict_render(caller, spec.render);
+            monitor_add(engine, spec, caller).await
+        }
         "monitor_check" => monitor_check(engine, parse(args)?, caller).await,
         "monitor_list" => monitor_list(engine, parse::<NoArgs>(args)?, caller).await,
         "monitor_log" => monitor_log(engine, parse(args)?, caller).await,
         "monitor_remove" => monitor_remove(engine, parse(args)?, caller).await,
-        "dataset_start" => dataset_start(engine, parse(args)?, caller).await,
+        "dataset_start" => {
+            let mut spec: DatasetSpec = parse(args)?;
+            spec.render = restrict_render(caller, spec.render);
+            dataset_start(engine, spec, caller).await
+        }
         "dataset_get" => dataset_get(engine, parse(args)?, caller).await,
         "dataset_cancel" => dataset_cancel(engine, parse(args)?, caller).await,
-        "extract" => extract(engine, parse(args)?, index).await,
+        "extract" => {
+            let mut args: ExtractArgs = parse(args)?;
+            no_browser(caller, &mut args.render);
+            extract(engine, args, index).await
+        }
         "browser_open" => browser_open(engine, parse(args)?).await,
         "browser_snapshot" => browser_snapshot(engine, parse(args)?).await,
         "browser_click" => browser_click(engine, parse(args)?).await,
@@ -873,7 +899,15 @@ pub async fn call_tool_as(
         "browser_close" => browser_close(engine, parse(args)?).await,
         "search_passages" => search_passages(engine, parse(args)?).await,
         "search_local_index" => search_local_index(engine, parse(args)?).await,
-        "search_docs" => search_docs(engine, parse(args)?).await,
+        "search_docs" => {
+            let args: SearchDocsArgs = parse(args)?;
+            if caller.remote && args.project_dir.is_some() {
+                return Err(ToolError::InvalidArgs(
+                    "project_dir is not available to remote callers".to_owned(),
+                ));
+            }
+            search_docs(engine, args).await
+        }
         "index_docs" => index_docs(engine, parse(args)?).await,
         "index_url" => index_url(engine, parse(args)?).await,
         "page_changes" => page_changes(engine, parse(args)?).await,

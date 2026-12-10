@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::TeamConfig;
 use crate::engine::{Engine, EngineError};
 use crate::monitor::store::Owner;
-use crate::scrape::ScrapeOptions;
+use crate::scrape::{RenderMode, ScrapeOptions};
 use crate::store::{ParseEnumError, str_enum};
 
 pub use audit::{AUDIT_LIMIT, AuditEntry};
@@ -139,10 +139,33 @@ impl Engine {
     }
 }
 
-/// Clears `index` on scrape options when the caller may not write to the shared index
-/// (the Firecrawl scrape routes on the team listener).
-pub fn restrict_scrape(caller: &Caller, opts: &mut ScrapeOptions) {
+/// The answer to a remote caller that asks for the browser: the same text whatever profile
+/// it names, so it learns nothing about which profiles exist.
+pub const REMOTE_BROWSER_REFUSED: &str =
+    "profile, actions and screenshots are not available on the team listener";
+
+/// Scrape options for `caller`. Below `index` scope nothing is stored. A remote caller never
+/// reaches the shared browser: render is `never`, a wait is dropped, and a profile, actions
+/// or a screenshot are refused with [`REMOTE_BROWSER_REFUSED`].
+pub fn restrict_scrape(caller: &Caller, opts: &mut ScrapeOptions) -> Result<(), &'static str> {
     opts.index &= caller.may_index();
+    if caller.remote {
+        if opts.profile.is_some() || !opts.actions.is_empty() || opts.formats.screenshot.is_some() {
+            return Err(REMOTE_BROWSER_REFUSED);
+        }
+        opts.render = RenderMode::Never;
+        opts.wait_for = None;
+    }
+    Ok(())
+}
+
+/// `render` for `caller`: `never` for a remote caller, whatever it asked.
+pub fn restrict_render(caller: &Caller, render: RenderMode) -> RenderMode {
+    if caller.remote {
+        RenderMode::Never
+    } else {
+        render
+    }
 }
 
 /// The scope a remote caller needs for `tool`; `None` means never callable remotely

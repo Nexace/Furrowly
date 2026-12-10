@@ -18,7 +18,7 @@ use furrowly_core::jobs::{
 };
 use furrowly_core::map::SitemapMode;
 use furrowly_core::structured::extract::{ExtractRequest, ExtractTargets, PageExtraction};
-use furrowly_core::team::Caller;
+use furrowly_core::team::{Caller, restrict_scrape};
 use furrowly_core::urlnorm::{Url, canonicalize};
 use furrowly_core::urlpolicy::{has_credentials, is_crawlable};
 use serde_json::{Map, Value, json};
@@ -216,7 +216,7 @@ fn split_urls(
 
 /// Scrape options for items of a job. Jobs keep their results, so `json` (a per-page LLM or
 /// structured call) is not available; the core refuses profiles.
-fn job_scrape(dto: Option<&ScrapeOptionsDto>) -> Result<ScrapeOptions, Fail> {
+fn job_scrape(dto: Option<&ScrapeOptionsDto>, caller: &Caller) -> Result<ScrapeOptions, Fail> {
     let default = ScrapeOptionsDto::default();
     let dto = dto.unwrap_or(&default);
     if dto
@@ -228,7 +228,9 @@ fn job_scrape(dto: Option<&ScrapeOptionsDto>) -> Result<ScrapeOptions, Fail> {
             "Unsupported by Furrowly: json format in crawl and batch jobs",
         ));
     }
-    to_scrape_options(dto).map_err(bad)
+    let mut opts = to_scrape_options(dto).map_err(bad)?;
+    restrict_scrape(caller, &mut opts).map_err(bad)?;
+    Ok(opts)
 }
 
 fn webhook(dto: Option<&WebhookDto>) -> Result<Option<WebhookTarget>, Fail> {
@@ -298,7 +300,7 @@ pub(crate) async fn crawl_json(
 ) -> Result<Value, Fail> {
     reject(&crawl_ignored_and_rejected(&req).1)?;
     let mut spec = CrawlSpec::new(parse_url(&req.url)?);
-    spec.scrape = job_scrape(req.scrape_options.as_ref())?;
+    spec.scrape = job_scrape(req.scrape_options.as_ref(), caller)?;
     spec.include = req.include_paths;
     spec.exclude = req.exclude_paths;
     spec.regex_on_full_url = req.regex_on_full_url;
@@ -348,7 +350,7 @@ async fn start_batch(
         .map(|u| canonicalize(u).map_err(|_| internal()))
         .collect::<Result<Vec<_>, _>>()?;
     let mut spec = BatchSpec::new(urls);
-    spec.scrape = job_scrape(req.scrape_options.as_ref())?;
+    spec.scrape = job_scrape(req.scrape_options.as_ref(), &caller)?;
     let hook = webhook(req.webhook.as_ref())?;
     let id = st
         .engine
@@ -374,7 +376,7 @@ async fn start_extract(
     let req: ExtractRequestDto = decode(json_object(body)?)?;
     reject(&extract_ignored_and_rejected(&req).1)?;
     // Only the render mode of the scrape options applies to extraction.
-    let render = job_scrape(req.scrape_options.as_ref())?.render;
+    let render = job_scrape(req.scrape_options.as_ref(), &caller)?.render;
     let (valid, invalid) = split_urls(&req.urls, req.ignore_invalid_urls, true)?;
     let spec = ExtractJobSpec {
         request: ExtractRequest {

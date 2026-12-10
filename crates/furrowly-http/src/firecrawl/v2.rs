@@ -260,7 +260,7 @@ pub(crate) async fn scrape_document(
         return Err(bad(format!("Unsupported by Furrowly: {}", join(&rejected))));
     }
     let mut opts = to_scrape_options(dto).map_err(bad)?;
-    restrict_scrape(caller, &mut opts);
+    restrict_scrape(caller, &mut opts).map_err(bad)?;
     let json_spec = dto.formats.iter().find_map(|f| match f {
         FormatSpec::Json { schema, prompt } => Some((schema, prompt)),
         _ => None,

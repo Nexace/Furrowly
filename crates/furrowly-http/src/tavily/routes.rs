@@ -470,7 +470,7 @@ async fn extract(
             .map_or(Duration::from_secs(30), Duration::from_secs_f64),
         ..ScrapeOptions::default()
     };
-    restrict_scrape(&caller, &mut opts);
+    restrict_scrape(&caller, &mut opts).map_err(Error::bad)?;
     let pages = scrape_all(st.engine.clone(), urls.clone(), opts).await;
     let chunks = dto.chunks_per_source as usize;
     let query = dto

@@ -9,7 +9,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use furrowly_core::config::{Config, ProviderConfig};
 use furrowly_core::engine::Engine;
 use furrowly_core::fetch::FetchLimits;
-use furrowly_core::scrape::ScrapeOptions;
+use furrowly_core::scrape::{RenderMode, ScrapeOptions};
 use furrowly_core::store::{Store, StoreError};
 use furrowly_core::team::{AuditEntry, Caller, Scope, restrict_scrape, tool_decision, tool_scope};
 use furrowly_core::tools::{ToolError, call_tool, call_tool_as, tool_specs};
@@ -471,12 +471,45 @@ async fn search_scope_find_similar_does_not_index() {
 fn firecrawl_scrape_helper_clears_index_for_search_keys() {
     let mut opts = ScrapeOptions::default();
     assert!(opts.index);
-    restrict_scrape(&remote(Scope::Index), &mut opts);
-    assert!(opts.index);
-    restrict_scrape(&Caller::local(), &mut opts);
-    assert!(opts.index);
-    restrict_scrape(&remote(Scope::Search), &mut opts);
+    restrict_scrape(&Caller::local(), &mut opts).unwrap();
+    assert!(
+        opts.index && opts.render == RenderMode::Auto,
+        "local: unchanged"
+    );
+    restrict_scrape(&remote(Scope::Index), &mut opts).unwrap();
+    assert!(
+        opts.index && opts.render == RenderMode::Never,
+        "remote: no browser"
+    );
+    restrict_scrape(&remote(Scope::Search), &mut opts).unwrap();
     assert!(!opts.index);
+    let profile = ScrapeOptions {
+        profile: Some("work".into()),
+        ..ScrapeOptions::default()
+    };
+    for opts in [
+        profile.clone(),
+        ScrapeOptions {
+            profile: None,
+            ..profile
+        },
+    ] {
+        let mut opts = ScrapeOptions {
+            formats: furrowly_core::scrape::Formats {
+                screenshot: opts
+                    .profile
+                    .is_none()
+                    .then_some(furrowly_core::scrape::ScreenshotOpts { full_page: false }),
+                ..Default::default()
+            },
+            ..opts
+        };
+        assert_eq!(
+            restrict_scrape(&remote(Scope::Admin), &mut opts),
+            Err(furrowly_core::team::REMOTE_BROWSER_REFUSED)
+        );
+        assert!(restrict_scrape(&Caller::local(), &mut opts).is_ok());
+    }
 }
 
 #[tokio::test]

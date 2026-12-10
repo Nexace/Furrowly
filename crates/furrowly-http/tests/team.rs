@@ -1726,3 +1726,150 @@ mod ownership {
         assert_eq!(v["url"], local);
     }
 }
+
+// --- final review ---
+mod final_review {
+    use super::*;
+
+    /// A page whose text only a script would fill in: `render: auto` would open the browser.
+    const JS_PAGE: &str = "<html><head><title>JS</title><script>document.title='x'</script>\
+        </head><body><div id=\"app\"></div></body></html>";
+
+    async fn mount_js(t: &Team) {
+        Mock::given(method("GET"))
+            .and(path("/js"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(JS_PAGE.as_bytes(), "text/html; charset=utf-8"),
+            )
+            .mount(&t.site)
+            .await;
+    }
+
+    fn assert_no_browser(t: &Team) {
+        let status = t.st.engine.browser().status();
+        assert!(!status.running && status.sessions == 0, "{status:?}");
+    }
+
+    #[tokio::test]
+    async fn remote_profile_refused_the_same_whether_it_exists() {
+        let t = team().await;
+        std::fs::create_dir_all(t._dir.path().join("data/browser/profiles/work")).unwrap();
+        assert!(
+            t.st.engine
+                .browser()
+                .profiles()
+                .contains(&"work".to_owned())
+        );
+        let key = t.key(Scope::Index).await;
+        let mut texts = Vec::new();
+        for name in ["work", "nosuch", "../bad name"] {
+            for p in ["/v2/scrape", "/v1/scrape"] {
+                let body = json!({"url": t.page("/a"), "profile": {"name": name}});
+                let r = t.post(&key, p, body).await;
+                assert_eq!(r.status(), 400, "{p} {name}");
+                texts.push(r.text().await.unwrap());
+            }
+            let crawl = json!({"url": t.page("/a"), "scrapeOptions": {"profile": {"name": name}}});
+            let r = t.post(&key, "/v2/crawl", crawl).await;
+            assert_eq!(r.status(), 400, "crawl {name}");
+            texts.push(r.text().await.unwrap());
+        }
+        assert!(texts.iter().all(|x| x == &texts[0]), "{texts:?}");
+        assert!(
+            texts[0].contains("not available on the team listener"),
+            "{}",
+            texts[0]
+        );
+        assert_no_browser(&t);
+    }
+
+    #[tokio::test]
+    async fn remote_actions_and_screenshots_refused() {
+        let t = team().await;
+        let key = t.key(Scope::Index).await;
+        for body in [
+            json!({"url": t.page("/a"), "actions": [{"type": "wait", "milliseconds": 10}]}),
+            json!({"url": t.page("/a"), "formats": ["markdown", "screenshot"]}),
+        ] {
+            let r = t.post(&key, "/v2/scrape", body.clone()).await;
+            assert_eq!(r.status(), 400, "{body}");
+            let text = r.text().await.unwrap();
+            assert!(
+                text.contains("not available on the team listener"),
+                "{text}"
+            );
+        }
+        let batch = json!({"urls": [t.page("/a")], "scrapeOptions": {"actions": [{"type": "wait", "milliseconds": 10}]}});
+        assert_eq!(t.post(&key, "/v2/batch/scrape", batch).await.status(), 400);
+        let r = t
+            .tool(
+                &key,
+                "fetch_page",
+                json!({"url": t.page("/a"), "screenshot": true}),
+            )
+            .await;
+        assert_eq!(r.status(), 400);
+        assert_no_browser(&t);
+    }
+
+    #[tokio::test]
+    async fn remote_render_is_always_never() {
+        let t = team().await;
+        mount_js(&t).await;
+        let key = t.key(Scope::Index).await;
+        for (p, body) in [
+            ("/v2/scrape", json!({"url": t.page("/js")})),
+            ("/v2/scrape", json!({"url": t.page("/js"), "waitFor": 500})),
+            ("/v1/scrape", json!({"url": t.page("/js")})),
+            (
+                "/extract",
+                json!({"urls": [t.page("/js")], "extract_depth": "advanced"}),
+            ),
+        ] {
+            let r = t.post(&key, p, body.clone()).await;
+            assert_eq!(r.status(), 200, "{p} {body}");
+        }
+        let r = t
+            .tool(
+                &key,
+                "fetch_page",
+                json!({"url": t.page("/js"), "render": "always"}),
+            )
+            .await;
+        assert_eq!(r.status(), 200);
+        let body: Value = serde_json::from_str(&r.text().await.unwrap()).unwrap();
+        assert_eq!(body["structured"]["rendered"], false, "{body}");
+        let r = t
+            .tool(
+                &key,
+                "extract",
+                json!({"urls": [t.page("/js")], "render": "always",
+                       "schema": {"type": "object", "properties": {"title": {"type": "string"}}}}),
+            )
+            .await;
+        assert_eq!(r.status(), 200);
+        let monitor = json!({"url": t.page("/js"), "render": "always"});
+        let r = t.tool(&key, "monitor_add", monitor).await;
+        assert_eq!(r.status(), 200);
+        assert_no_browser(&t);
+    }
+
+    #[tokio::test]
+    async fn remote_search_docs_refuses_project_dir() {
+        let t = team().await;
+        let key = t.key(Scope::Search).await;
+        let args = json!({"ecosystem": "crates", "package": "serde", "query": "derive",
+                          "project_dir": "/etc"});
+        let r = t.tool(&key, "search_docs", args).await;
+        assert_eq!(r.status(), 400);
+        let text = r.text().await.unwrap();
+        assert!(
+            text.contains("project_dir is not available to remote callers"),
+            "{text}"
+        );
+        let args = json!({"ecosystem": "crates", "package": "serde", "query": "derive"});
+        let r = t.tool(&key, "search_docs", args).await;
+        assert!(!r.text().await.unwrap().contains("project_dir"));
+    }
+}
