@@ -163,7 +163,9 @@ impl EngineError {
             | EngineError::Settings(
                 SettingsError::InvalidBudget(_)
                 | SettingsError::MissingKey(_)
-                | SettingsError::InvalidDomain(_),
+                | SettingsError::InvalidDomain(_)
+                | SettingsError::SemanticGate
+                | SettingsError::ModelNotInstalled(_),
             )
             | EngineError::Shape(_)
             | EngineError::Extract(_)
@@ -483,6 +485,7 @@ struct Live {
     record_history: bool,
     browsing_integration: bool,
     http_enabled: bool,
+    semantic_enabled: bool,
 }
 
 /// Never spawns: the worker starts on the first rerank call.
@@ -566,6 +569,7 @@ impl Engine {
             record_history: config.record_history,
             browsing_integration: config.browsing_integration,
             http_enabled: config.http_enabled,
+            semantic_enabled: config.semantic.enabled,
         };
         let db_path = config.db_path();
         let store = join(tokio::task::spawn_blocking(move || {
@@ -720,7 +724,12 @@ impl Engine {
 
     /// Semantic search may run: switched on, and the evaluation gate passed (or a test forces it).
     fn semantic_allowed(&self) -> bool {
-        self.config.semantic.enabled && (SEMANTIC_GATE_PASSED || self.semantic_worker.is_some())
+        self.semantic_enabled() && (SEMANTIC_GATE_PASSED || self.semantic_worker.is_some())
+    }
+
+    /// `semantic.enabled` as last saved; `settings.update` can switch it while running.
+    pub fn semantic_enabled(&self) -> bool {
+        self.read_live(|live| live.semantic_enabled)
     }
 
     /// The embedder when semantic search is allowed and the model is installed. A model installed
@@ -732,7 +741,7 @@ impl Engine {
         let mut slot = self.embedder.lock().unwrap_or_else(PoisonError::into_inner);
         if slot.built.is_err() && slot.tried.elapsed() >= RERANK_RETRY {
             slot.tried = Instant::now();
-            slot.built = build_embedder(&self.config, self.semantic_worker.as_ref());
+            slot.built = build_embedder(&self.settings(), self.semantic_worker.as_ref());
         }
         slot.built.clone()
     }
@@ -1625,7 +1634,7 @@ impl Engine {
     pub async fn status(&self) -> Result<IndexStatus, EngineError> {
         let budget = self.storage_budget();
         let mut status = self.with_store(move |store| store.status(budget)).await?;
-        if self.config.semantic.enabled {
+        if self.semantic_enabled() {
             let model = self.config.semantic.model.clone();
             let (docs, bytes) = {
                 let model = model.clone();
@@ -2222,6 +2231,10 @@ impl Engine {
             record_history: live.record_history,
             browsing_integration: live.browsing_integration,
             http_enabled: live.http_enabled,
+            semantic: crate::config::SemanticConfig {
+                enabled: live.semantic_enabled,
+                ..self.config.semantic.clone()
+            },
             ..(*self.config).clone()
         })
     }
@@ -2253,6 +2266,13 @@ impl Engine {
             live.record_history = next.record_history;
             live.browsing_integration = next.browsing_integration;
             live.http_enabled = next.http_enabled;
+            live.semantic_enabled = next.semantic.enabled;
+        }
+        if patch.semantic_enabled.is_some() {
+            // Rebuilt now, not after the 30 s retry: the switch takes effect at once.
+            let mut slot = self.embedder.lock().unwrap_or_else(PoisonError::into_inner);
+            slot.tried = Instant::now();
+            slot.built = build_embedder(&next, self.semantic_worker.as_ref());
         }
         let (budget, policy, now) = (
             next.storage_budget_bytes,
@@ -2265,6 +2285,21 @@ impl Engine {
             self.sync_allowlist(list).await?;
         }
         Ok(self.settings())
+    }
+
+    /// One small search against `provider` alone, for a settings screen's test button. Nothing
+    /// is saved and the live provider chain is untouched; a provider slower than `wait` is a
+    /// network error.
+    pub async fn test_provider(
+        &self,
+        provider: &ProviderConfig,
+        wait: Duration,
+    ) -> Result<(), ProviderError> {
+        let provider = Provider::from_config(provider, self.fetcher.client().clone());
+        match tokio::time::timeout(wait, provider.search("furrowly", 1)).await {
+            Ok(found) => found.map(|_| ()),
+            Err(_) => Err(ProviderError::Network("timed out".into())),
+        }
     }
 
     /// Approves newly listed domains and drops approvals no longer listed; documents stay.

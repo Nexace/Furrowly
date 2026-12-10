@@ -1,0 +1,11 @@
+{
+  "jsonrpc": "2.0",
+  "id": 31,
+  "method": "providers.test",
+  "params": {
+    "provider": {
+      "type": "brave",
+      "api_key": "pasted-key"
+    }
+  }
+}

@@ -178,7 +178,7 @@ async fn download_files(
     partial: &Path,
     files: &[&ModelFile],
     client: &reqwest::Client,
-    progress: &mut dyn FnMut(u64, u64),
+    progress: &mut (dyn FnMut(u64, u64) + Send),
 ) -> Result<String, ModelError> {
     let total: u64 = files.iter().map(|f| f.size).sum();
     let mut done = 0;
@@ -239,7 +239,7 @@ pub async fn install_model(
     m: &ModelManifest,
     arch: &str,
     client: &reqwest::Client,
-    progress: &mut dyn FnMut(u64, u64),
+    progress: &mut (dyn FnMut(u64, u64) + Send),
 ) -> Result<PathBuf, ModelError> {
     let files = m.files_for(arch);
     // Architecture-specific files exist in the manifest but none match: no build for this CPU.

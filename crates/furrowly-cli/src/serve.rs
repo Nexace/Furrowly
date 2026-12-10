@@ -156,8 +156,9 @@ pub async fn serve(
     }));
 
     // The engine refuses to embed while the evaluation gate has not passed; not starting the
-    // loop at all keeps a gate-less build from even trying.
-    let semantic = (config.semantic.enabled && SEMANTIC_GATE_PASSED).then(|| {
+    // loop at all keeps a gate-less build from even trying. It runs while semantic search is
+    // off too, since `settings.update` can switch it on.
+    let semantic = SEMANTIC_GATE_PASSED.then(|| {
         tokio::spawn(semantic_loop(SemanticLoop {
             engine: engine.clone(),
             data_dir: config.data_dir.clone(),
@@ -495,6 +496,9 @@ async fn semantic_loop(s: SemanticLoop) {
             () = s.shutdown.cancelled() => return,
             () = sleep(s.every) => {}
         }
+        if !s.engine.semantic_enabled() {
+            continue;
+        }
         // `furrowly vectors build` or clear holds the lock: skip this tick. The lock is held for
         // the tick only.
         let _lock = match try_vectors_lock(&s.data_dir) {
@@ -721,7 +725,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let activity = Arc::new(Activity::default());
         let shutdown = CancellationToken::new();
-        // Semantic search is off in this engine, so every tick is an error.
+        // Semantic search is off in this engine, so every tick is skipped.
         let task = tokio::spawn(semantic_loop(SemanticLoop {
             engine: engine_in(dir.path()).await,
             data_dir: dir.path().to_path_buf(),

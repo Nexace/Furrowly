@@ -1,0 +1,15 @@
+{
+  "jsonrpc": "2.0",
+  "id": 30,
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\"monitors\":[]}"
+      }
+    ],
+    "structured": {
+      "monitors": []
+    }
+  }
+}

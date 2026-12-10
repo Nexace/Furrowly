@@ -7,8 +7,10 @@ use serde::Deserialize;
 use url::Url;
 
 use crate::config::{
-    CONFIG_FILE, Config, ConfigError, ProviderConfig, config_dir, de_opt_provider_list,
+    CONFIG_FILE, Config, ConfigError, ProviderConfig, SEMANTIC_GATE_PASSED, config_dir,
+    de_opt_provider_list,
 };
+use crate::models::{ModelState, model_state, models_dir};
 
 /// Storage budget presets offered by the settings UI.
 pub const BUDGET_OPTIONS: [u64; 4] = [500_000_000, 1_000_000_000, 5_000_000_000, 10_000_000_000];
@@ -25,6 +27,8 @@ pub struct SettingsPatch {
     pub record_history: Option<bool>,
     pub browsing_integration: Option<bool>,
     pub http_enabled: Option<bool>,
+    /// Turning semantic search on needs the evaluation gate and the installed model.
+    pub semantic_enabled: Option<bool>,
 }
 
 /// A provider update. A client may echo the displayed (redacted) SearXNG URL back unchanged;
@@ -57,6 +61,23 @@ pub enum SettingsError {
     MissingKey(&'static str),
     #[error("invalid domain {0:?}")]
     InvalidDomain(String),
+    #[error("semantic search did not pass its evaluation gate")]
+    SemanticGate,
+    #[error("model {0} is not installed; install it first")]
+    ModelNotInstalled(String),
+}
+
+/// Semantic search may be switched on: the gate passed and its model is installed.
+pub fn semantic_ready(config: &Config, gate_passed: bool) -> Result<(), SettingsError> {
+    if !gate_passed {
+        return Err(SettingsError::SemanticGate);
+    }
+    match model_state(&models_dir(config), &config.semantic.model) {
+        ModelState::Installed { .. } => Ok(()),
+        ModelState::NotInstalled => Err(SettingsError::ModelNotInstalled(
+            config.semantic.model.clone(),
+        )),
+    }
 }
 
 /// A provider URL without userinfo, query and fragment, which can carry credentials; empty
@@ -119,7 +140,7 @@ impl Config {
                     }
                     ProviderPatch::Brave { api_key } => ProviderConfig::Brave {
                         api_key: match api_key {
-                            Some(key) => key.clone(),
+                            Some(key) => key.trim().to_owned(),
                             None => self
                                 .providers
                                 .iter()
@@ -132,7 +153,7 @@ impl Config {
                     },
                     ProviderPatch::Tavily { api_key } => ProviderConfig::Tavily {
                         api_key: match api_key {
-                            Some(key) => key.clone(),
+                            Some(key) => key.trim().to_owned(),
                             None => self
                                 .providers
                                 .iter()
@@ -152,7 +173,11 @@ impl Config {
                         });
                         let (old_key, base_url) = stored.unwrap_or_default();
                         ProviderConfig::Marginalia {
-                            api_key: api_key.clone().or(old_key),
+                            api_key: api_key
+                                .as_deref()
+                                .map(str::trim)
+                                .map(str::to_owned)
+                                .or(old_key),
                             base_url,
                         }
                     }
@@ -181,6 +206,12 @@ impl Config {
         }
         if let Some(http_enabled) = patch.http_enabled {
             config.http_enabled = http_enabled;
+        }
+        if let Some(on) = patch.semantic_enabled {
+            if on {
+                semantic_ready(&config, SEMANTIC_GATE_PASSED)?;
+            }
+            config.semantic.enabled = on;
         }
         Ok(config)
     }
@@ -233,6 +264,24 @@ impl Config {
             "http_enabled".to_owned(),
             toml::Value::Boolean(self.http_enabled),
         );
+        // `[semantic]` is otherwise file-only: only `enabled` is managed, and the section is
+        // not added for a default "off".
+        if self.semantic.enabled || table.contains_key("semantic") {
+            let section = table
+                .entry("semantic")
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            match section {
+                toml::Value::Table(semantic) => {
+                    let _ = semantic.insert(
+                        "enabled".to_owned(),
+                        toml::Value::Boolean(self.semantic.enabled),
+                    );
+                }
+                _ => {
+                    return Err(ConfigError::Invalid("semantic must be a table".into()));
+                }
+            }
+        }
         let text = toml::to_string_pretty(&table)
             .map_err(|error| ConfigError::Invalid(format!("failed to encode config: {error}")))?;
         write_atomic(path, text.as_bytes())
@@ -431,6 +480,95 @@ mod tests {
             Config::default().apply(&patch),
             Err(SettingsError::MissingKey("brave"))
         ));
+    }
+
+    #[test]
+    fn pasted_keys_are_trimmed() {
+        let patch = SettingsPatch {
+            providers: Some(vec![
+                ProviderPatch::Brave {
+                    api_key: Some(" b\n".into()),
+                },
+                ProviderPatch::Tavily {
+                    api_key: Some("\tt ".into()),
+                },
+                ProviderPatch::Marginalia {
+                    api_key: Some(" m ".into()),
+                },
+            ]),
+            ..SettingsPatch::default()
+        };
+        assert_eq!(
+            Config::default().apply(&patch).unwrap().providers,
+            vec![
+                ProviderConfig::Brave {
+                    api_key: "b".into()
+                },
+                ProviderConfig::Tavily {
+                    api_key: "t".into()
+                },
+                ProviderConfig::Marginalia {
+                    api_key: Some("m".into()),
+                    base_url: None
+                },
+            ]
+        );
+    }
+
+    fn install_fake_model(cfg: &Config, name: &str) {
+        let dir = crate::models::models_dir(cfg).join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("model.onnx"), b"x").unwrap();
+        std::fs::write(dir.join("manifest.sha256"), "00  model.onnx\n").unwrap();
+    }
+
+    #[test]
+    fn semantic_needs_the_gate_and_the_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            data_dir: dir.path().to_path_buf(),
+            ..Config::default()
+        };
+        let on = SettingsPatch {
+            semantic_enabled: Some(true),
+            record_history: Some(false),
+            ..SettingsPatch::default()
+        };
+        assert!(matches!(
+            cfg.apply(&on),
+            Err(SettingsError::ModelNotInstalled(_))
+        ));
+        install_fake_model(&cfg, &cfg.semantic.model);
+        assert!(matches!(
+            semantic_ready(&cfg, false),
+            Err(SettingsError::SemanticGate)
+        ));
+        let next = cfg.apply(&on).unwrap();
+        assert!(next.semantic.enabled && !next.record_history);
+        // Switching off never needs the model.
+        let off = SettingsPatch {
+            semantic_enabled: Some(false),
+            ..SettingsPatch::default()
+        };
+        assert!(!Config::default().apply(&off).unwrap().semantic.enabled);
+    }
+
+    #[test]
+    fn save_writes_semantic_enabled_and_keeps_its_other_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("furrowly.toml");
+        write_config(&path, "[semantic]\ncandidates = 40\n");
+        let mut cfg = Config::default();
+        cfg.semantic.enabled = true;
+        cfg.save(&path).unwrap();
+        let table: toml::Table = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(table["semantic"]["enabled"].as_bool(), Some(true));
+        assert_eq!(table["semantic"]["candidates"].as_integer(), Some(40));
+        // Off and never configured: no section is added.
+        let bare = dir.path().join("bare.toml");
+        Config::default().save(&bare).unwrap();
+        let table: toml::Table = toml::from_str(&std::fs::read_to_string(&bare).unwrap()).unwrap();
+        assert!(table.get("semantic").is_none());
     }
 
     #[test]

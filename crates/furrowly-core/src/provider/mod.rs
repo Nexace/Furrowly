@@ -85,23 +85,24 @@ impl Provider {
     }
 
     /// Builds the configured provider. Brave and Tavily reuse the caller's guarded client;
-    /// SearXNG is user-configured and trusted, so it gets its own unguarded client.
+    /// SearXNG is user-configured and trusted, so it gets its own unguarded client. Keys are
+    /// trimmed: a pasted key often carries a newline.
     pub fn from_config(cfg: &ProviderConfig, client: reqwest::Client) -> Provider {
         match cfg {
             ProviderConfig::Searxng { base_url } => {
                 Provider::Searxng(Searxng::new(searxng::trusted_client(), base_url.clone()))
             }
             ProviderConfig::Brave { api_key } => {
-                Provider::Brave(Brave::new(client, BRAVE_BASE, api_key.clone()))
+                Provider::Brave(Brave::new(client, BRAVE_BASE, api_key.trim().to_owned()))
             }
             ProviderConfig::Tavily { api_key } => {
-                Provider::Tavily(Tavily::new(client, TAVILY_BASE, api_key.clone()))
+                Provider::Tavily(Tavily::new(client, TAVILY_BASE, api_key.trim().to_owned()))
             }
             ProviderConfig::Marginalia { api_key, base_url } => {
                 Provider::Marginalia(Marginalia::new(
                     client,
                     base_url.as_deref().unwrap_or(MARGINALIA_BASE),
-                    api_key.clone().unwrap_or_default(),
+                    api_key.as_deref().unwrap_or_default().trim().to_owned(),
                 ))
             }
         }

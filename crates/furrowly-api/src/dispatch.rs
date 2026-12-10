@@ -5,20 +5,28 @@
 //! never interpreted here. No error text comes from `Display` or `Debug` of an internal error:
 //! it is `EngineError::public_message()` or a fixed string. API keys never reach a result.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::Duration;
 
 use furrowly_core::config::{Config, ProviderConfig};
 use furrowly_core::engine::{DomainStats, Engine, EngineError, IndexOutcome as CoreOutcome, Mode};
 use furrowly_core::feedback::Vote as CoreVote;
+use furrowly_core::fetch::{FetchLimits, Fetcher};
 use furrowly_core::frontier::QueuedUrl;
 use furrowly_core::governor::ProcessSampler;
 use furrowly_core::merge::{Origin, SearchResult};
+use furrowly_core::models::{ModelManifest, ModelState, install_model, manifest, manifests};
+use furrowly_core::models::{model_state, models_dir};
+use furrowly_core::provider::ProviderError;
 use furrowly_core::render::markdown_to_safe_html;
-use furrowly_core::settings::{BUDGET_OPTIONS, SettingsPatch};
+use furrowly_core::rerank::worker_exe;
+use furrowly_core::settings::{BUDGET_OPTIONS, SettingsError, SettingsPatch};
 use furrowly_core::store::{ClearScope, DocRecord};
+use furrowly_core::tools::{ToolContent, ToolError, call_tool};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -27,10 +35,13 @@ use tokio::task::JoinHandle;
 use crate::proto::{
     ApiMode, ClearParams, ClearResultDto, DOMAINS_LIMIT_MAX, DomainDto, DomainsParams, Empty,
     FeedbackParams, HISTORY_LIMIT_MAX, HistoryEntryDto, HistoryParams, HttpStatusDto, IndexOutcome,
-    IndexOutcomeDto, IndexStatusDto, OriginDto, PageDto, PageFormat, PageParams, PageSource,
-    PinDto, ProviderDto, QUEUE_LIMIT_MAX, QueueItemDto, QueueParams, QueueState, ResourcesDto,
-    RpcError, SEARCH_LIMIT_MAX, SearchParams, SearchResponseDto, SearchResultDto, SettingsDto,
-    SettingsPatchDto, TokenDto, UrlParams, Vote, code, method,
+    IndexOutcomeDto, IndexStatusDto, InstallProgressDto, ModelDto, ModelKind, ModelNameParams,
+    OriginDto, PageDto, PageFormat, PageParams, PageSource, PinDto, ProviderDto,
+    ProviderErrorClass, ProviderTestParams, ProviderTestResultDto, QUEUE_LIMIT_MAX, QueueItemDto,
+    QueueParams, QueueState, RerankerStatusDto, ResourcesDto, RpcError, SEARCH_LIMIT_MAX,
+    SearchParams, SearchResponseDto, SearchResultDto, SettingsDto, SettingsPatchDto,
+    TOOLS_CALL_ALLOWED, TeamStatusDto, TokenDto, ToolContentDto, ToolResultDto, ToolsCallParams,
+    UrlParams, Vote, capability, code, method,
 };
 use crate::session::Handler;
 use crate::transport::Activity;
@@ -45,7 +56,25 @@ const PINS_LIMIT: usize = 200;
 /// Longest error or skip text relayed from the engine or from the HTTP listener.
 const MAX_TEXT: usize = 200;
 /// Capabilities this core advertises; each only when its method table is present.
-const CAPABILITIES: [&str; 3] = ["pins", "crawl_queue", "resources_live"];
+const CAPABILITIES: [&str; 7] = [
+    "pins",
+    "crawl_queue",
+    "resources_live",
+    capability::TOOLS,
+    capability::PROVIDER_TEST,
+    capability::MODELS,
+    capability::SETTINGS_EXTENDED,
+];
+/// How long `providers.test` waits for its one search.
+const PROVIDER_TEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longest key or SearXNG URL `providers.test` takes; real ones are far shorter.
+const MAX_PROVIDER_FIELD: usize = 2048;
+/// Longest model name `models.install` looks up.
+const MAX_MODEL_NAME: usize = 64;
+/// A model download may take minutes; each request still has this ceiling.
+const MODEL_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
+const WORKER_MISSING: &str = "the furrowly-rerank worker is not installed next to furrowly \
+(release downloads include it); on a source build run: cargo build --release -p furrowly-rerank";
 
 /// What the core's HTTP listener is doing, reported by `resources.get`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,6 +109,45 @@ pub struct ServerContext {
 struct Inner {
     ctx: ServerContext,
     caps: Vec<&'static str>,
+    installs: Arc<Installs>,
+}
+
+/// Model installs started through `models.install`, by model name.
+#[derive(Default)]
+struct Installs(Mutex<HashMap<String, Install>>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Install {
+    Running { done: u64, total: u64 },
+    Failed(String),
+}
+
+impl Installs {
+    fn get(&self, name: &str) -> Option<Install> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(name)
+            .cloned()
+    }
+
+    fn set(&self, name: &str, state: Option<Install>) {
+        let mut map = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match state {
+            Some(state) => map.insert(name.to_owned(), state),
+            None => map.remove(name),
+        };
+    }
+
+    /// Marks `name` running; refused while an install of it already runs.
+    fn claim(&self, name: &str, total: u64) -> Result<(), RpcError> {
+        let mut map = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(Install::Running { .. }) = map.get(name) {
+            return Err(rpc(code::BUSY, "this model is already being installed"));
+        }
+        map.insert(name.to_owned(), Install::Running { done: 0, total });
+        Ok(())
+    }
 }
 
 /// Answers every API method for one core; shared by all connections.
@@ -93,6 +161,7 @@ impl Dispatcher {
             inner: Arc::new(Inner {
                 ctx,
                 caps: CAPABILITIES.to_vec(),
+                installs: Arc::default(),
             }),
         }
     }
@@ -105,6 +174,7 @@ impl Dispatcher {
             inner: Arc::new(Inner {
                 ctx: self.inner.ctx.clone(),
                 caps,
+                installs: self.inner.installs.clone(),
             }),
         }
     }
@@ -331,6 +401,9 @@ impl SettingsDto {
             browsing_integration: config.browsing_integration,
             http_enabled: config.http_enabled,
             http_port: config.api.port,
+            semantic_enabled: None,
+            reranker_status: None,
+            team: None,
         }
     }
 }
@@ -408,6 +481,9 @@ fn required_capability(name: &str) -> Option<&'static str> {
     match name {
         method::PINS_LIST | method::PINS_ADD | method::PINS_REMOVE => Some("pins"),
         method::CRAWL_QUEUE => Some("crawl_queue"),
+        method::TOOLS_CALL => Some(capability::TOOLS),
+        method::PROVIDERS_TEST => Some(capability::PROVIDER_TEST),
+        method::MODELS_STATUS | method::MODELS_INSTALL => Some(capability::MODELS),
         _ => None,
     }
 }
@@ -483,9 +559,12 @@ async fn call(inner: &Inner, name: &str, params: Value) -> Result<Value, RpcErro
             engine.clear_history().await.map_err(engine_error)?;
             reply(Empty {})
         }
-        method::SETTINGS_GET => reply(settings(engine, &engine.settings()).await?),
+        method::SETTINGS_GET => reply(settings(inner, &engine.settings()).await?),
         method::SETTINGS_UPDATE => {
             let patch: SettingsPatchDto = parse(params)?;
+            if patch.semantic_enabled.is_some() && !extended(inner) {
+                return Err(unavailable());
+            }
             let patch: SettingsPatch =
                 parse(serde_json::to_value(patch).map_err(|_| invalid_params())?)?;
             // The returned config holds API keys: it is turned into the DTO and dropped here.
@@ -495,7 +574,7 @@ async fn call(inner: &Inner, name: &str, params: Value) -> Result<Value, RpcErro
                 *on = updated.http_enabled;
                 changed
             });
-            reply(settings(engine, &updated).await?)
+            reply(settings(inner, &updated).await?)
         }
         method::HTTP_TOKEN => reply(TokenDto {
             token: ctx.token.get(),
@@ -537,6 +616,14 @@ async fn call(inner: &Inner, name: &str, params: Value) -> Result<Value, RpcErro
                 .await
                 .map_err(engine_error)?;
             reply(queue.iter().map(QueueItemDto::from).collect::<Vec<_>>())
+        }
+        method::TOOLS_CALL => reply(tools_call(engine, parse(params)?).await?),
+        method::PROVIDERS_TEST => reply(provider_test(engine, parse(params)?).await?),
+        method::MODELS_STATUS => reply(models_status(inner)),
+        method::MODELS_INSTALL => {
+            let p: ModelNameParams = parse(params)?;
+            models_install(inner, &p.name)?;
+            reply(Empty {})
         }
         _ => Err(rpc(code::METHOD_NOT_FOUND, "Method not found")),
     }
@@ -613,7 +700,12 @@ async fn page_get(engine: &Engine, p: PageParams) -> Result<PageDto, RpcError> {
     })
 }
 
-async fn settings(engine: &Engine, config: &Config) -> Result<SettingsDto, RpcError> {
+fn extended(inner: &Inner) -> bool {
+    inner.caps.contains(&capability::SETTINGS_EXTENDED)
+}
+
+async fn settings(inner: &Inner, config: &Config) -> Result<SettingsDto, RpcError> {
+    let engine = &inner.ctx.engine;
     let allowlist = engine
         .approved_domains()
         .await
@@ -621,7 +713,259 @@ async fn settings(engine: &Engine, config: &Config) -> Result<SettingsDto, RpcEr
         .into_iter()
         .map(|d| d.domain)
         .collect();
-    Ok(SettingsDto::from_config(config, allowlist))
+    let mut dto = SettingsDto::from_config(config, allowlist);
+    if extended(inner) {
+        let reranker = engine.status().await.map_err(engine_error)?.reranker;
+        let keys = engine.list_api_keys().await.map_err(engine_error)?;
+        dto.semantic_enabled = Some(config.semantic.enabled);
+        dto.reranker_status = Some(RerankerStatusDto {
+            enabled: reranker.enabled,
+            installed: reranker.installed,
+            running: reranker.running,
+            // The reason can quote worker output.
+            disabled_reason: reranker.disabled_reason.as_deref().map(clean),
+        });
+        dto.team = Some(TeamStatusDto {
+            bound: config.team.bind.is_some(),
+            key_count: keys.iter().filter(|k| k.revoked_at.is_none()).count() as u64,
+        });
+    }
+    Ok(dto)
+}
+
+/// Runs an allowlisted core tool as the local user, the same call the native HTTP API makes.
+async fn tools_call(engine: &Engine, p: ToolsCallParams) -> Result<ToolResultDto, RpcError> {
+    if !TOOLS_CALL_ALLOWED.contains(&p.name.as_str()) {
+        return Err(rpc(
+            code::INVALID_PARAMS,
+            "this tool is not available over the local API",
+        ));
+    }
+    let output = call_tool(engine, &p.name, p.args)
+        .await
+        .map_err(|error| match error {
+            ToolError::InvalidArgs(message) => rpc(code::INVALID_PARAMS, &clean(&message)),
+            ToolError::Failed(message) => rpc(code::UPSTREAM, &clean(&message)),
+            ToolError::RateLimited(message) => rpc(code::BUSY, &clean(&message)),
+            // Neither happens for the local caller and an allowlisted name.
+            ToolError::UnknownTool(_) | ToolError::Forbidden(_) => invalid_params(),
+        })?;
+    Ok(ToolResultDto {
+        content: output
+            .content
+            .into_iter()
+            .map(|item| match item {
+                ToolContent::Text(text) => ToolContentDto::Text { text },
+                ToolContent::Image { mime, base64 } => ToolContentDto::Image {
+                    mime_type: mime,
+                    data: base64,
+                },
+            })
+            .collect(),
+        structured: output.structured,
+    })
+}
+
+fn test_result(class: Option<ProviderErrorClass>, message: &str) -> ProviderTestResultDto {
+    ProviderTestResultDto {
+        ok: class.is_none(),
+        error_class: class,
+        message: message.to_owned(),
+    }
+}
+
+/// What a failed provider search means to someone filling in the settings. The URL and key
+/// were checked before the search, so a refusal is the key or the server's own access rule.
+fn provider_error_class(error: &ProviderError) -> ProviderErrorClass {
+    match error {
+        ProviderError::NotConfigured => ProviderErrorClass::Auth,
+        ProviderError::RateLimited { .. } => ProviderErrorClass::RateLimited,
+        ProviderError::Network(_) => ProviderErrorClass::Network,
+        ProviderError::Http(_) | ProviderError::Parse(_) => ProviderErrorClass::Other,
+    }
+}
+
+/// One small search against one provider, saving nothing. Keys never appear in the result:
+/// every message is fixed text or the provider error's public form.
+async fn provider_test(
+    engine: &Engine,
+    p: ProviderTestParams,
+) -> Result<ProviderTestResultDto, RpcError> {
+    let config = engine.settings();
+    let provider = match (p.index, p.provider) {
+        (Some(index), None) => config
+            .providers
+            .get(index as usize)
+            .cloned()
+            .ok_or_else(|| rpc(code::INVALID_PARAMS, "no provider at that index"))?,
+        (None, Some(candidate)) => {
+            let field = match &candidate {
+                crate::proto::ProviderPatch::Searxng { base_url } => Some(base_url),
+                crate::proto::ProviderPatch::Brave { api_key }
+                | crate::proto::ProviderPatch::Tavily { api_key }
+                | crate::proto::ProviderPatch::Marginalia { api_key } => api_key.as_ref(),
+            };
+            if field.is_some_and(|f| f.len() > MAX_PROVIDER_FIELD) {
+                return Err(invalid_params());
+            }
+            let patch: SettingsPatch = parse(serde_json::json!({ "providers": [candidate] }))?;
+            // `apply` resolves a missing key or an echoed URL to the stored one, and trims keys.
+            match config.apply(&patch) {
+                Ok(next) => next.providers.into_iter().next().ok_or_else(internal)?,
+                Err(SettingsError::InvalidUrl(_)) => {
+                    return Ok(test_result(
+                        Some(ProviderErrorClass::BadUrl),
+                        "provider URL must be http or https",
+                    ));
+                }
+                Err(SettingsError::MissingKey(_)) => {
+                    return Ok(test_result(
+                        Some(ProviderErrorClass::NotConfigured),
+                        "this provider needs an API key",
+                    ));
+                }
+                Err(_) => return Err(invalid_params()),
+            }
+        }
+        _ => {
+            return Err(rpc(
+                code::INVALID_PARAMS,
+                "give exactly one of index and provider",
+            ));
+        }
+    };
+    let missing_key = match &provider {
+        ProviderConfig::Searxng { base_url } => {
+            let fine = furrowly_core::urlnorm::Url::parse(base_url).is_ok_and(|url| {
+                matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
+            });
+            if !fine {
+                return Ok(test_result(
+                    Some(ProviderErrorClass::BadUrl),
+                    "provider URL must be http or https",
+                ));
+            }
+            false
+        }
+        ProviderConfig::Brave { api_key } | ProviderConfig::Tavily { api_key } => {
+            api_key.trim().is_empty()
+        }
+        // An empty key uses the shared public one.
+        ProviderConfig::Marginalia { .. } => false,
+    };
+    if missing_key {
+        return Ok(test_result(
+            Some(ProviderErrorClass::NotConfigured),
+            "this provider needs an API key",
+        ));
+    }
+    Ok(
+        match engine.test_provider(&provider, PROVIDER_TEST_TIMEOUT).await {
+            Ok(()) => test_result(None, "the provider answered"),
+            Err(error) => test_result(
+                Some(provider_error_class(&error)),
+                &clean(&error.public_message()),
+            ),
+        },
+    )
+}
+
+fn model_kind(config: &Config, name: &str) -> ModelKind {
+    if config.semantic.model == name {
+        ModelKind::Embed
+    } else {
+        ModelKind::Reranker
+    }
+}
+
+fn worker_present() -> bool {
+    worker_exe().is_some_and(|exe| exe.is_file())
+}
+
+fn models_status(inner: &Inner) -> Vec<ModelDto> {
+    let config = inner.ctx.engine.settings();
+    let (dir, arch, worker) = (
+        models_dir(&config),
+        std::env::consts::ARCH,
+        worker_present(),
+    );
+    manifests()
+        .iter()
+        .map(|m| {
+            let (installed, size_bytes) = match model_state(&dir, &m.name) {
+                ModelState::Installed { bytes, .. } => (true, bytes),
+                ModelState::NotInstalled => (false, m.download_size(arch)),
+            };
+            let (installing, install_error) = match inner.installs.get(&m.name) {
+                Some(Install::Running { done, total }) => (
+                    Some(InstallProgressDto {
+                        done_bytes: done,
+                        total_bytes: total,
+                    }),
+                    None,
+                ),
+                Some(Install::Failed(message)) => (None, Some(message)),
+                None => (None, None),
+            };
+            ModelDto {
+                name: m.name.clone(),
+                display_name: m.display_name.clone(),
+                kind: model_kind(&config, &m.name),
+                installed,
+                size_bytes,
+                licence: m.license.clone(),
+                worker_present: worker,
+                installing,
+                install_error,
+            }
+        })
+        .collect()
+}
+
+/// Starts the `furrowly models install` download in the background and returns at once; the
+/// same pinned sizes and hashes are checked, and the worker must be present.
+fn models_install(inner: &Inner, name: &str) -> Result<(), RpcError> {
+    let unknown = || rpc(code::INVALID_PARAMS, "unknown model");
+    if name.len() > MAX_MODEL_NAME {
+        return Err(unknown());
+    }
+    let m: &'static ModelManifest = manifest(name).ok_or_else(unknown)?;
+    let arch = std::env::consts::ARCH;
+    if m.files_for(arch).is_empty() {
+        return Err(rpc(
+            code::INVALID_PARAMS,
+            "this model has no build for this CPU",
+        ));
+    }
+    // Checked before any download: without the worker the model is dead weight.
+    if !worker_present() {
+        return Err(rpc(code::UNAVAILABLE, WORKER_MISSING));
+    }
+    let client = Fetcher::new(FetchLimits {
+        timeout: MODEL_DOWNLOAD_TIMEOUT,
+        ..FetchLimits::default()
+    })
+    .map_err(|_| internal())?
+    .client()
+    .clone();
+    inner.installs.claim(&m.name, m.download_size(arch))?;
+    let dir = models_dir(&inner.ctx.engine.settings());
+    let (installs, activity) = (inner.installs.clone(), inner.ctx.activity.clone());
+    // Detached: the request returns now and the download outlives it.
+    tokio::spawn(async move {
+        let progress = installs.clone();
+        let done = install_model(&dir, m, arch, &client, &mut |done, total| {
+            // A download in progress keeps the core from stopping as idle.
+            activity.touch();
+            progress.set(&m.name, Some(Install::Running { done, total }));
+        })
+        .await;
+        let state = done
+            .err()
+            .map(|error| Install::Failed(clean(&error.to_string())));
+        installs.set(&m.name, state);
+    });
+    Ok(())
 }
 
 async fn resources(inner: &Inner) -> Result<ResourcesDto, RpcError> {
@@ -865,6 +1209,60 @@ mod tests {
         assert!(
             hostile.len() > PAGE_JSON_BUDGET / 7,
             "cut only as far as needed"
+        );
+    }
+
+    #[test]
+    fn every_allowlisted_tool_is_a_real_tool_with_an_object_schema() {
+        let specs = furrowly_core::tools::tool_specs();
+        for name in TOOLS_CALL_ALLOWED {
+            let spec = specs.iter().find(|s| s.name == name);
+            let spec = spec.unwrap_or_else(|| panic!("{name} is not a core tool"));
+            assert_eq!(spec.input_schema["type"], "object", "{name}");
+        }
+        // Nothing that drives the browser or adds pages behind the user's back.
+        for name in TOOLS_CALL_ALLOWED {
+            assert!(
+                !name.starts_with("browser_") && name != "fetch_page",
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_second_install_of_the_same_model_is_refused_while_one_runs() {
+        let installs = Installs::default();
+        installs.claim("m", 10).unwrap();
+        assert_eq!(installs.claim("m", 10).unwrap_err().code, code::BUSY);
+        installs.claim("other", 5).unwrap();
+        installs.set("m", Some(Install::Failed("download failed".into())));
+        installs.claim("m", 10).unwrap();
+        installs.set("m", None);
+        assert_eq!(installs.get("m"), None);
+    }
+
+    #[test]
+    fn provider_errors_map_to_classes() {
+        use std::time::Duration;
+        let class = |e: ProviderError| provider_error_class(&e);
+        assert_eq!(
+            class(ProviderError::NotConfigured),
+            ProviderErrorClass::Auth
+        );
+        assert_eq!(
+            class(ProviderError::RateLimited {
+                retry_after: Duration::from_secs(1)
+            }),
+            ProviderErrorClass::RateLimited
+        );
+        assert_eq!(
+            class(ProviderError::Network("x".into())),
+            ProviderErrorClass::Network
+        );
+        assert_eq!(class(ProviderError::Http(500)), ProviderErrorClass::Other);
+        assert_eq!(
+            class(ProviderError::Parse("x".into())),
+            ProviderErrorClass::Other
         );
     }
 
