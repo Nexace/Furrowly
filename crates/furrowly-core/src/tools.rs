@@ -1587,11 +1587,11 @@ async fn search_passages(
 ) -> Result<ToolOutput, ToolError> {
     let budget = clamp(args.token_budget, 2000, 8000);
     let max = clamp(args.max_passages, 5, 20);
-    let hits = engine
-        .search_passages_as(&args.query, budget, max, touch)
+    let (hits, notice) = engine
+        .search_passages_notice(&args.query, budget, max, touch)
         .await
         .map_err(failed)?;
-    let blocks = hits
+    let mut blocks: Vec<String> = hits
         .iter()
         .map(|h| labelled(&h.url, h.fetched_at, &format!("{}\n\n{}", h.title, h.text)))
         .collect();
@@ -1599,7 +1599,14 @@ async fn search_passages(
         .iter()
         .map(|h| json!({"url": h.url, "fetched_at": h.fetched_at, "est_tokens": h.est_tokens}))
         .collect();
-    Ok(output(blocks, json!({ "passages": passages })))
+    // The notice is engine text (not page text); an agent otherwise never learns that reranking
+    // was on but did not run.
+    let notices: Vec<String> = notice.into_iter().collect();
+    blocks.extend(notices.iter().map(|n| format!("Note: {n}")));
+    Ok(output(
+        blocks,
+        json!({ "passages": passages, "notices": notices }),
+    ))
 }
 
 async fn search_local_index(

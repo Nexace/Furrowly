@@ -29,7 +29,7 @@ use crate::transport::{ConnectError, Endpoint, FRAME_TIMEOUT, connect, connect_t
 /// the core, `hello`, queueing for a slot and the answer), unless overridden.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 /// After starting the core, how long to keep trying to connect, and how often.
-const AUTOSTART_WAIT: Duration = Duration::from_secs(3);
+const AUTOSTART_WAIT: Duration = Duration::from_secs(10);
 const AUTOSTART_RETRY: Duration = Duration::from_millis(500);
 /// Longest `RpcError::message` the client hands on.
 const MAX_RPC_MESSAGE: usize = 512;

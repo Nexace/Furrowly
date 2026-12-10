@@ -1538,11 +1538,33 @@ impl Engine {
         max_passages: usize,
         touch: bool,
     ) -> Result<Vec<PassageHit>, EngineError> {
+        let (hits, notice) = self
+            .search_passages_notice(query, token_budget, max_passages, touch)
+            .await?;
+        if let Some(notice) = notice {
+            // Said once per process: with the model missing every call would repeat it.
+            static MISSING_SAID: AtomicBool = AtomicBool::new(false);
+            if notice != RERANK_MISSING || !MISSING_SAID.swap(true, Ordering::Relaxed) {
+                eprintln!("furrowly: {notice}");
+            }
+        }
+        Ok(hits)
+    }
+
+    /// [`Engine::search_passages_as`] that hands the reranker notice back (reranking is on but
+    /// could not run) instead of printing it, for callers that can show it to their user.
+    pub async fn search_passages_notice(
+        &self,
+        query: &str,
+        token_budget: usize,
+        max_passages: usize,
+        touch: bool,
+    ) -> Result<(Vec<PassageHit>, Option<String>), EngineError> {
         let query = query.to_owned();
         let prefs = self.prefs().await?;
         let personalize = touch.then_some(self.config.ranking.personalize);
         if !self.config.rerank.enabled {
-            return self
+            let hits = self
                 .with_store(move |store| {
                     local::search_passages_with(
                         store,
@@ -1553,7 +1575,8 @@ impl Engine {
                         personalize,
                     )
                 })
-                .await;
+                .await?;
+            return Ok((hits, None));
         }
         // Rerank a BM25 pool, then apply the budget to the reranked order.
         let depth = max_passages.max(self.config.rerank.candidates);
@@ -1571,14 +1594,10 @@ impl Engine {
             })
             .await?;
         let (hits, notice) = self.rerank_head(&query, hits, |h| h.text.clone()).await;
-        if let Some(notice) = notice {
-            // Said once per process: with the model missing every call would repeat it.
-            static MISSING_SAID: AtomicBool = AtomicBool::new(false);
-            if notice != RERANK_MISSING || !MISSING_SAID.swap(true, Ordering::Relaxed) {
-                eprintln!("furrowly: {notice}");
-            }
-        }
-        Ok(local::take_within_budget(hits, token_budget, max_passages))
+        Ok((
+            local::take_within_budget(hits, token_budget, max_passages),
+            notice,
+        ))
     }
 
     /// Reorders the first `min(items.len(), candidates, 64)` items by reranker score; the rest

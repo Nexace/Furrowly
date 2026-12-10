@@ -30,10 +30,9 @@ pub enum Os {
     Windows,
 }
 
-/// Windows toast script, shown under the app id `Furrowly`. Unverified on real Windows:
-/// toasts for an unregistered app id may be dropped. A fallback id,
-/// `{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe`, is not
-/// used now.
+/// Windows toast script, shown under the Windows PowerShell app id (the toast source reads
+/// "Windows PowerShell"): Windows drops toasts from an app id that has no Start Menu
+/// registration, and Furrowly has none yet. Unverified on real Windows.
 ///
 /// Windows toast script. It reads the text from the environment and escapes it; it
 /// contains no page text and no double quotes (so command-line quoting cannot alter it).
@@ -45,7 +44,7 @@ $b = [Security.SecurityElement]::Escape($env:FURROWLY_NOTE_BODY); \
 $x = New-Object Windows.Data.Xml.Dom.XmlDocument; \
 $x.LoadXml('<toast><visual><binding template=''ToastText02''><text id=''1''>' + $t + '</text><text id=''2''>' + $b + '</text></binding></visual></toast>'); \
 $n = New-Object Windows.UI.Notifications.ToastNotification $x; \
-[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Furrowly').Show($n)";
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe').Show($n)";
 
 /// Strips control, bidi and zero-width characters (`research::sanitize` keeps `\n` and
 /// `\t`, so those become spaces here) and keeps at most `max` characters.

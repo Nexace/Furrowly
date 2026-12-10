@@ -25,7 +25,7 @@ furrowly monitor rm <id>
 
 **Noise control.** Page text is normalized before comparing: volatile dates, counters and cache-busters are masked. The first check is a baseline and the next three only collect history, so none of them alerts. A change smaller than `--min-change` characters (default 20) is ignored, as is any line matching an `--ignore` regular expression (repeatable, at most 20). A check compares against the last five versions, so a rotating ad that comes back is not reported as a new change. A monitor that keeps flipping between versions is muted for 24 hours. A failing check is retried with a growing delay and is reported as an error only after three failures in a row.
 
-**Desktop notifications** use the system notifier: `osascript` on macOS, `notify-send` on Linux and a PowerShell toast on Windows. The Windows toast has not been verified on a real Windows machine. Page text is cleaned before it is shown.
+**Desktop notifications** use the system notifier: `osascript` on macOS, `notify-send` on Linux and a PowerShell toast on Windows, which Windows shows as coming from "Windows PowerShell". The Windows toast has not been verified on a real Windows machine. Page text is cleaned before it is shown.
 
 ## Datasets
 

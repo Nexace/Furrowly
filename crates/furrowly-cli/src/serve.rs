@@ -47,7 +47,7 @@ const STOP_GRACE: Duration = Duration::from_secs(2);
 /// How often the embedding backlog is worked on.
 const SEMANTIC_TICK: Duration = Duration::from_secs(60);
 /// How long `--detach` waits for the core to answer.
-const DETACH_WAIT: Duration = Duration::from_secs(3);
+const DETACH_WAIT: Duration = Duration::from_secs(10);
 
 fn idle_timeout() -> Duration {
     std::env::var(IDLE_ENV)
@@ -558,7 +558,7 @@ pub async fn detach(config: &Config, config_arg: Option<&Path>) -> Result<()> {
     if up {
         return Ok(());
     }
-    eprintln!("furrowly: the core did not answer within 3 seconds");
+    eprintln!("furrowly: the core did not answer within 10 seconds");
     Err(ExitWith(1).into())
 }
 
