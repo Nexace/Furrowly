@@ -1,5 +1,7 @@
 # Installing Furrowly
 
+> **Note:** The Windows/Linux desktop bundles and the `furrowly-desktop` entries in this page, and the design-token steps in CONTRIBUTING.md, apply only once the desktop app exists. The desktop app is not in this branch, so treat those entries as planned, not present.
+
 Downloads are on the project's GitHub Releases page. Every release has a `SHA256SUMS` file; see [Verify a download](#verify-a-download).
 
 Status: none of these install paths has been tested on a clean machine yet. The release pipeline has not been run on a real tag, and the package-manager channels (Homebrew tap, Scoop bucket, winget, AUR) are defined in `packaging/` but not necessarily published. Treat each section as the intended procedure and report what differs.

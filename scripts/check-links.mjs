@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Checks relative links and #anchors in README.md, CONTRIBUTING.md, SECURITY.md and docs/*.md.
+// Checks relative links and #anchors in README.md, CONTRIBUTING.md, SECURITY.md and docs/**/*.md (except docs/plans).
 // Node built-ins only. External (http, https, mailto) links are not fetched.
 // shortcut: anchors use GitHub's slug rule for ATX headings only (no raw-HTML ids), upgrade if a doc needs one.
 import { readFileSync, existsSync, readdirSync, statSync } from 'node:fs';
@@ -13,8 +13,8 @@ export function slug(heading) {
     .trim()
     .toLowerCase()
     .replace(/<[^>]*>/g, '')
-    .replace(/[`*_~]/g, '')
-    .replace(/[^\p{L}\p{N}\- ]/gu, '')
+    .replace(/[`*~]/g, '')
+    .replace(/[^\p{L}\p{N}_\- ]/gu, '')
     .replace(/ /g, '-');
 }
 
@@ -56,31 +56,43 @@ export function links(text) {
   return found;
 }
 
-function files() {
-  const list = ['README.md', 'CONTRIBUTING.md', 'SECURITY.md'].map((f) => join(root, f));
-  const docs = join(root, 'docs');
-  for (const name of readdirSync(docs).sort()) {
-    const p = join(docs, name);
-    if (name.endsWith('.md') && statSync(p).isFile()) list.push(p);
-  }
-  return list.filter((f) => existsSync(f));
+function collectFiles(base) {
+  // README.md, CONTRIBUTING.md and SECURITY.md are required: a missing one is a problem, not a skip.
+  const required = ['README.md', 'CONTRIBUTING.md', 'SECURITY.md'].map((f) => join(base, f));
+  const missing = required.filter((f) => !existsSync(f));
+  const list = required.filter((f) => existsSync(f));
+  const docs = join(base, 'docs');
+  const plans = join(docs, 'plans');
+  const walk = (dir) => {
+    if (!existsSync(dir)) return;
+    for (const name of readdirSync(dir).sort()) {
+      const p = join(dir, name);
+      if (p === plans) continue;
+      if (statSync(p).isDirectory()) walk(p);
+      else if (name.endsWith('.md')) list.push(p);
+    }
+  };
+  walk(docs);
+  return { list, missing };
 }
 
-function check() {
+export function check(rootDir = root) {
+  const base = resolve(rootDir);
   const cache = new Map();
   const anchorsOf = (file) => {
     if (!cache.has(file)) cache.set(file, anchors(readFileSync(file, 'utf8')));
     return cache.get(file);
   };
-  const problems = [];
-  for (const file of files()) {
-    const name = relative(root, file);
+  const { list, missing } = collectFiles(base);
+  const problems = missing.map((f) => `${relative(base, f)}: missing required file`);
+  for (const file of list) {
+    const name = relative(base, file);
     for (const { target, line } of links(readFileSync(file, 'utf8'))) {
       if (/^[a-z][a-z0-9+.-]*:/i.test(target)) continue; // http, https, mailto, ...
       const [pathPart, rawFragment] = target.split('#');
       const fragment = rawFragment === undefined ? undefined : decodeURIComponent(rawFragment);
       const dest = pathPart === '' ? file : resolve(dirname(file), decodeURIComponent(pathPart));
-      if (relative(root, dest).startsWith('..')) {
+      if (relative(base, dest).startsWith('..')) {
         problems.push(`${name}:${line}: ${target} leaves the repository`);
         continue;
       }
@@ -93,11 +105,11 @@ function check() {
       }
     }
   }
-  return { problems, count: files().length };
+  return { problems, count: list.length };
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const { problems, count } = check();
+  const { problems, count } = check(process.argv[2]);
   if (problems.length > 0) {
     console.error(problems.join('\n'));
     console.error(`\n${problems.length} broken link(s) in ${count} files`);

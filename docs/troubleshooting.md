@@ -58,13 +58,13 @@ furrowly: fetch error: network error
 notice: Tavily: provider not configured
 ```
 
-(or `Brave:`, or `Marginalia:`.) The provider answered "unauthorized" or "forbidden", so the key is missing, mistyped, expired or for a different service. Furrowly trims spaces and line breaks from a pasted key, so look for a missing character or a key from another provider. Fix `api_key` in `furrowly.toml`, then search again. Other messages you may see from a provider:
+(or `Brave:`, or `Marginalia:`.) The provider answered "unauthorized" or "forbidden", so the key is missing, mistyped, expired or for a different service. Furrowly trims spaces and line breaks from a pasted key, so look for a missing character or a key from another provider. Fix `api_key` in `furrowly.toml`, then search again. For SearXNG the same `provider not configured` message usually means something else (see the table below): with the JSON format disabled, a SearXNG instance answers 403 and Furrowly prints `SearXNG: provider not configured`. That is not a key problem — SearXNG has no `api_key` to fix. Other messages you may see from a provider:
 
 | Message | Meaning |
 | --- | --- |
 | `Tavily: rate limited, retry after 60s` (shown as a duration) | You used up the plan's allowance or went too fast. Wait, or use a second provider. |
 | `Tavily: HTTP status 500` | The provider had a problem. Try again later. |
-| `SearXNG: failed to parse results` | Your instance did not return JSON. Add `json` to `search.formats` in its settings (see [providers.md](providers.md)). |
+| `SearXNG: provider not configured` | Your instance answered 403, most likely because the JSON output format is disabled. Add `json` to `search.formats` in the SearXNG `settings.yml` (the default list is only `html`), then restart the instance (see [providers.md](providers.md)). Do not fix this by changing `api_key` — SearXNG needs no key, and the 403 is about the format, not a key. |
 
 When one provider fails, Furrowly tries the next one in your list.
 
@@ -76,7 +76,7 @@ When one provider fails, Furrowly tries the next one in your list.
 | `furrowly: fetch error: HTTP status 403` | The site refused the request. Furrowly does not try to get around this. Try another source. Some sites need a signed-in browser; Furrowly does not sign in for you. |
 | `furrowly: fetch error: HTTP status 404` | The address is wrong or the page is gone. |
 | `furrowly: fetch error: blocked: the host is a private or reserved address` | Furrowly refuses to fetch addresses on your own machine or network (`localhost`, `192.168.x.x`, and so on) so a web page cannot use it to reach them. |
-| `skipped: the URL carries credentials` | The address contains a user name and password. Remove them. |
+| `furrowly: refused: the URL carries credentials` (from `fetch`) or `skipped: the URL carries credentials` (from `index`) | The address contains a user name and password. Remove them. The `skipped: ...` wording is for `index` only. |
 | `furrowly: fetch error: unsupported content type` | The address is an image, video or other file Furrowly cannot read. It reads web pages, plain text, PDFs and Word, Excel and PowerPoint files (`.docx`, `.xlsx`, `.pptx`). |
 | `furrowly: fetch error: rate limited` | The site asked for fewer requests. Wait and try again. |
 | `furrowly: fetch error: request timed out` | The site was too slow. Try again. |
@@ -133,13 +133,13 @@ There is a typing mistake in the file at the line shown, often a missing bracket
 
 ## The background crawl
 
-`furrowly service install` sets up a repeating background crawl; `furrowly service status` says whether it is loaded and `furrowly service uninstall` removes it.
+`furrowly service install` sets up a repeating background crawl; `furrowly service status` says whether it is loaded and `furrowly service uninstall` removes it. That scheduled job is not the only background crawl: `furrowly serve` (started by the apps) also crawls every `crawl.background_interval_mins` while it runs, whether or not you installed the service.
 
-- **macOS:** a launchd agent named `dev.furrowly.crawl`, with its plist in `~/Library/LaunchAgents`. Its output goes to `logs/crawl.log` in the data folder. `furrowly service status` prints `launchd job dev.furrowly.crawl is not loaded (...)` when it is off. The first time you open the app, macOS may refuse it because it is not signed with an Apple Developer ID. See [install.md](install.md) for the right-click Open step.
+- **macOS:** a launchd agent named `dev.furrowly.crawl`, with its plist in `~/Library/LaunchAgents`. Its output goes to `logs/crawl.log` in the data folder. `furrowly service status` prints `launchd job dev.furrowly.crawl is not loaded (...)` when it is off. The first time you open the app, macOS may refuse it because it is not signed with an Apple Developer ID. On macOS 15 and later, after you have tried to open it once, go to System Settings > Privacy & Security > Open Anyway and click Open Anyway for Furrowly (see [install.md](install.md)).
 - **Linux:** a systemd user timer, `furrowly-crawl.timer`, with units in `~/.config/systemd/user`. If `systemctl --user` fails, you may be in a session without a user systemd (some containers and SSH sessions). Check with `systemctl --user status furrowly-crawl.timer` and `journalctl --user -u furrowly-crawl.service`. To keep it running when you are logged out, use `loginctl enable-linger $USER`. The installer also sets up a socket unit, `furrowly-core.socket`, that starts the core when the apps connect.
 - **Windows:** a Task Scheduler task named `Furrowly\Crawl`, run on the crawl interval (every 30 minutes by default, `crawl.background_interval_mins`) through `conhost.exe --headless` so no console window appears. Open Task Scheduler to see its last result. Windows may show a SmartScreen warning the first time you run an unsigned installer: choose **More info**, then **Run anyway**, after checking the download as described in [install.md](install.md).
 
-The crawl only fetches pages you queued, domains you approved with `furrowly index --domain`, and feeds you followed. It does nothing if you have not added any.
+A crawl fetches pages you queued, domains you approved with `furrowly index --domain`, and feeds you followed — and more. Every crawl re-queues due pages (up to 500 per run), so every indexed page is re-fetched in the background about weekly (the first interval is 7 days), including pages saved by a one-off `furrowly fetch` or the browser extension. A crawl can therefore still fetch pages even if you have not queued, approved or followed anything new.
 
 ## The app cannot reach the core
 

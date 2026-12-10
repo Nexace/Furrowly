@@ -66,7 +66,7 @@ api_key = "..."
 ```
 
 - **SearXNG**: self-hosted metasearch, no API key.
-- **Tavily**: needs an API key. As of 2026-12-08, tavily.com lists a free plan with 1,000 API credits a month and no card required.
+- **Tavily**: needs an API key. As of 2026-12-10, tavily.com lists a free plan with 1,000 API credits a month and no card required.
 - **Brave Search API**: needs an API key; see Brave's pricing for plans.
 - **Marginalia** (optional, supplementary): see below.
 
@@ -84,7 +84,7 @@ type = "marginalia"
 api_key = "your-key"   # optional
 ```
 
-- A free key is available by emailing contact@marginalia-search.com.
+- A free key is available from the [Marginalia API page](https://about.marginalia-search.com/article/api/) (the page gives the email address to write to).
 - Without `api_key`, Furrowly uses Marginalia's shared `public` key. Marginalia describes it as
   a key for experiments, every Furrowly user shares its quota, and it is heavily rate limited;
   when a search fails the chain moves on to the next provider.
