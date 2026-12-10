@@ -38,3 +38,4 @@ OpenCode runs: 0. Claude subagents: 2 (H3-A, H4-A implementers, Sonnet high).
 ## Task log
 
 (appended as gates close)
+- H3-A (outbound URL policy audit): implementer Sonnet high, commits ed20978, d7e4f5b; Opus review: Spec FAIL on one Important (docs said secret-carrying calls follow no redirects, but Brave and Marginalia keys were re-sent on a cross-host 302); fix round 1/5 (00383a9): Brave, Tavily, Marginalia, test_provider, GitHub stars and Raindrop now use the no-redirect client; scoped re-review: all ADDRESSED, no new findings. Merged d43acf0. Gaps recorded, not fixed (all need config or no untrusted input): literal-IP first URL in `Fetcher::client()` (`#[ignore]` test), `is_crawlable` accepts literal private IPs (fetcher refuses at connect), SearXNG client follows 5 unguarded redirects (R26), no port allow-list (M4). Deferred minors: none open.
