@@ -1,5 +1,49 @@
 # furrowly
-Furrowly Search — a lightweight, self-hosted web search engine that grows a private index of the web from what you and your AI agents read. Rust core, MCP server, offline search, and a source on every result.
+Furrowly Search is a small, self-hosted search engine that builds a private index of the web pages you and your AI agents read. It runs on your computer (macOS, Windows and Linux), works offline on what it has saved, and shows the source of every result. It has a command line, an MCP server for AI agents, and desktop apps.
+
+<!-- screenshots go here after the UI lands -->
+
+## Quickstart
+
+**1. Install.** Download a release for your system and follow [docs/install.md](docs/install.md) (macOS builds are not signed by Apple, so the first launch needs one extra step, described there). To build from source you need Rust 1.89 or newer:
+
+```sh
+cargo build --release -p furrowly-cli    # the program is target/release/furrowly
+target/release/furrowly --help
+```
+
+**2. Set up search.** Furrowly can search the pages it has saved without any setup. To also search the live web, add a search provider. The quickest is Tavily's free plan: put its key in `furrowly.toml` in your config directory ([where that is](docs/providers.md#where-the-settings-live)):
+
+```toml
+[[providers]]
+type = "tavily"
+api_key = "tvly-..."
+```
+
+SearXNG, Brave and Marginalia work the same way; see [docs/providers.md](docs/providers.md) for each one and its limits. You can skip this step and use `--mode local`.
+
+**3. Search and read.** Read a page to save it, then search what you have saved (the commands below assume `furrowly` is on your PATH; from a source build use `target/release/furrowly`):
+
+```sh
+furrowly fetch https://example.com        # prints the page as Markdown and saves it
+furrowly search "example domain"          # your saved pages, plus the web if a provider is set up
+furrowly search "example domain" --mode local
+```
+
+Each result shows its address and where it came from (your index or the web). To let an AI agent use Furrowly, add it to your agent as an MCP server: the command is `furrowly` with the argument `mcp`.
+
+Furrowly sends nothing anywhere you did not ask it to: no telemetry, no update checks. [docs/privacy.md](docs/privacy.md) lists exactly what can leave your computer and when.
+
+## Documentation
+
+- [Install](docs/install.md) and [how it works](docs/how-it-works.md)
+- [Set up search providers](docs/providers.md)
+- [Privacy](docs/privacy.md): what stays on your machine and what leaves it
+- [Troubleshooting](docs/troubleshooting.md)
+- [Configuration and features](docs/configuration.md), with a [sample `furrowly.toml`](docs/furrowly.sample.toml)
+- [Team mode](docs/team-mode.md) and the [local API](docs/local-api.md)
+- [Contributing](CONTRIBUTING.md) and [security reporting](SECURITY.md)
+- [License](#license)
 
 ## Search providers
 
@@ -26,7 +70,7 @@ api_key = "..."
 - **Brave Search API**: needs an API key; see Brave's pricing for plans.
 - **Marginalia** (optional, supplementary): see below.
 
-The desktop apps and the settings API edit the same list.
+The desktop apps and the settings API edit the same list. A longer guide, with the free-tier facts and their dates, is in [docs/providers.md](docs/providers.md).
 
 ### Marginalia (optional)
 
