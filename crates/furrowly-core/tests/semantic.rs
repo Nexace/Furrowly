@@ -296,9 +296,14 @@ async fn manual_build_ignores_the_battery_pause_and_clear_keeps_other_models() {
     // the configured model leaves it.
     {
         let mut store = open_store(e.dir.path());
-        let id = store.embed_backlog("other", 1).unwrap()[0].0;
+        let (id, _, hash) = store.embed_backlog("other", 1).unwrap().remove(0);
         store
-            .put_doc_vectors(id, "other", "h", &furrowly_core::semantic::codec::pack(&[]))
+            .put_doc_vectors(
+                id,
+                "other",
+                &hash,
+                &furrowly_core::semantic::codec::pack(&[]),
+            )
             .unwrap();
     }
     assert_eq!(e.engine.clear_vectors().await.unwrap(), 2);
@@ -1304,6 +1309,167 @@ async fn web_query_never_carries_a_term_only_this_page_has() {
     );
 }
 
+// --- final review: write race, idle backoff, hybrid fallback ---
+
+fn slow_worker() -> Vec<(String, String)> {
+    vec![("FAKE_RERANK_DELAY_MS".to_owned(), "500".to_owned())]
+}
+
+/// Deletes the `three.example` document (the first in the backlog) while its batch is at the
+/// worker, then stores a new one, which takes the freed id.
+async fn replace_the_first_document(dir: &Path) {
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let mut store = open_store(&dir);
+        let scope = furrowly_core::store::ClearScope::Domain("three.example".into());
+        assert_eq!(store.delete_documents(&scope).unwrap(), 1);
+        store
+            .upsert(&doc("https://new.example/n", "brand new words"))
+            .unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_document_replaced_while_embedding_is_skipped_not_an_error() {
+    let e = env_with(None, true, PowerState::default(), None, slow_worker()).await;
+    let (tick, ()) = tokio::join!(
+        e.engine.embed_backlog_tick(16),
+        replace_the_first_document(e.dir.path())
+    );
+    // The other two are stored; the vectors of the deleted document (its id is now the new
+    // page's) are dropped, not written to the new page.
+    assert_eq!(tick.unwrap(), 2);
+    assert_eq!(backlog(&e), 1);
+    assert_eq!(e.engine.embed_backlog_tick(16).await.unwrap(), 1);
+    assert_eq!(backlog(&e), 0);
+    assert_eq!(open_store(e.dir.path()).vector_stats(MODEL).unwrap().0, 3);
+}
+
+/// An engine over `DOCS` that can fetch loopback pages, semantic search on.
+async fn idle_env() -> Env {
+    let dir = TempDir::new().unwrap();
+    {
+        let mut store = open_store(dir.path());
+        for (url, text) in DOCS {
+            store.upsert(&doc(url, text)).unwrap();
+        }
+    }
+    install_fake_model(dir.path());
+    let mut config = Config {
+        data_dir: dir.path().to_path_buf(),
+        ..Config::default()
+    };
+    config.semantic.enabled = true;
+    let engine = Engine::open_with_options(
+        config,
+        EngineOptions {
+            limits: FetchLimits {
+                allow_private: true,
+                timeout: Duration::from_secs(5),
+                ..FetchLimits::default()
+            },
+            ..EngineOptions::default()
+        },
+    )
+    .await
+    .unwrap()
+    .with_semantic_worker(FAKE.clone(), Vec::new());
+    Env { engine, dir }
+}
+
+#[tokio::test]
+async fn an_empty_backlog_is_not_scanned_again_until_a_document_is_written() {
+    let e = idle_env().await;
+    assert_eq!(e.engine.embed_backlog_tick(16).await.unwrap(), 3);
+    assert_eq!(e.engine.embed_backlog_tick(16).await.unwrap(), 0);
+    // A write this engine cannot see (another process): the idle tick does not scan for it...
+    open_store(e.dir.path())
+        .upsert(&doc("https://other.example/o", "written elsewhere"))
+        .unwrap();
+    assert_eq!(e.engine.embed_backlog_tick(16).await.unwrap(), 0);
+    assert_eq!(backlog(&e), 1);
+    // ...but the manual build always does.
+    assert_eq!(e.engine.embed_backlog_manual(16).await.unwrap(), 1);
+
+    // A document stored through the engine ends the idle spell at once.
+    assert_eq!(e.engine.embed_backlog_tick(16).await.unwrap(), 0);
+    let (_site, url) = page_site(&article("fresh page about gardening")).await;
+    e.engine.index_url(&url).await.unwrap();
+    assert_eq!(backlog(&e), 1);
+    assert_eq!(e.engine.embed_backlog_tick(16).await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn an_idle_engine_looks_again_after_the_recheck_interval() {
+    let e = idle_env().await;
+    let engine = e.engine.with_backlog_recheck(Duration::from_millis(200));
+    assert_eq!(engine.embed_backlog_tick(16).await.unwrap(), 3);
+    assert_eq!(engine.embed_backlog_tick(16).await.unwrap(), 0);
+    open_store(e.dir.path())
+        .upsert(&doc("https://other.example/o", "written elsewhere"))
+        .unwrap();
+    assert_eq!(engine.embed_backlog_tick(16).await.unwrap(), 0);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(engine.embed_backlog_tick(16).await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn clearing_vectors_ends_the_idle_spell() {
+    let e = idle_env().await;
+    assert_eq!(e.engine.embed_backlog_tick(16).await.unwrap(), 3);
+    assert_eq!(e.engine.embed_backlog_tick(16).await.unwrap(), 0);
+    assert_eq!(e.engine.clear_vectors().await.unwrap(), 3);
+    assert_eq!(e.engine.embed_backlog_tick(16).await.unwrap(), 3);
+}
+
+#[tokio::test]
+async fn documents_that_failed_do_not_keep_the_backlog_busy() {
+    // Only a poison document is left: the scan that finds nothing but skipped documents counts
+    // as an empty one.
+    let e = env_with(
+        None,
+        true,
+        PowerState::default(),
+        None,
+        vec![("FAKE_EMBED_POISON".into(), "sourdough".into())],
+    )
+    .await;
+    assert_eq!(e.engine.embed_backlog_tick(16).await.unwrap(), 2);
+    // The next scan lists only the poison document, which is skipped: the backlog is idle.
+    assert_eq!(e.engine.embed_backlog_tick(16).await.unwrap(), 0);
+    open_store(e.dir.path())
+        .upsert(&doc("https://other.example/o", "written elsewhere"))
+        .unwrap();
+    assert_eq!(e.engine.embed_backlog_tick(16).await.unwrap(), 0);
+    assert_eq!(backlog(&e), 2);
+}
+
+fn break_with_sql(e: &Env, sql: &str) {
+    rusqlite::Connection::open(e.dir.path().join("furrowly.db"))
+        .unwrap()
+        .execute_batch(sql)
+        .unwrap();
+}
+
+#[tokio::test]
+async fn hybrid_keeps_keyword_results_when_the_vector_table_is_gone() {
+    let e = embedded(|_| {}, alias()).await;
+    break_with_sql(&e, "DROP TABLE doc_vectors");
+    let found = e
+        .engine
+        .search("watch repair", Mode::Local, 10)
+        .await
+        .unwrap();
+    assert_eq!(urls(&found), [WATCH.0]);
+    assert_eq!(
+        found.notices,
+        ["semantic search unavailable (the vector scan failed); keyword results only"]
+    );
+}
+
 #[tokio::test]
 async fn web_query_for_a_fetched_page_carries_only_words_the_index_knows() {
     let provider = MockServer::start().await;
@@ -1341,4 +1507,24 @@ async fn web_query_for_a_fetched_page_carries_only_words_the_index_knows() {
         .await
         .unwrap();
     assert_eq!(provider_queries(&provider).await.len(), 1);
+}
+
+#[tokio::test]
+async fn hybrid_keeps_keyword_results_when_the_hit_lookup_fails() {
+    let e = embedded(|_| {}, alias()).await;
+    // The scan finds this document; reading it back fails on its stored URL.
+    break_with_sql(
+        &e,
+        "UPDATE documents SET url = 'not a url' WHERE url = 'https://win.example/w'",
+    );
+    let found = e
+        .engine
+        .search("watch repair", Mode::Local, 10)
+        .await
+        .unwrap();
+    assert_eq!(urls(&found), [WATCH.0]);
+    assert_eq!(
+        found.notices,
+        ["semantic search unavailable (the vector lookup failed); keyword results only"]
+    );
 }

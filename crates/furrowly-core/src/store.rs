@@ -2,6 +2,8 @@
 
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
@@ -310,6 +312,8 @@ pub enum ClearScope {
 /// A document index stored in a local SQLite database.
 pub struct Store {
     conn: Connection,
+    /// Bumped by every committed document write through this `Store`; see [`Store::doc_writes`].
+    doc_writes: Arc<AtomicU64>,
 }
 
 impl Store {
@@ -324,7 +328,17 @@ impl Store {
              PRAGMA cache_size = -8000;",
         )?;
         schema::migrate(&mut conn)?;
-        Ok(Store { conn })
+        Ok(Store {
+            conn,
+            doc_writes: Arc::new(AtomicU64::new(0)),
+        })
+    }
+
+    /// A counter that grows with every document this `Store` inserts or changes (not with other
+    /// processes' writes), for callers that skip work while nothing was written. Read it before
+    /// the work it guards.
+    pub fn doc_writes(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.doc_writes)
     }
 
     /// Phase 1 entry point: stores a document with the default weekly refresh. Re-storing an
@@ -335,6 +349,7 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let id = upsert_default(&tx, doc)?;
         tx.commit()?;
+        self.doc_writes.fetch_add(1, Ordering::Release);
         Ok(id)
     }
 
@@ -349,6 +364,7 @@ impl Store {
             .map(|doc| upsert_default(&tx, doc))
             .collect::<Result<Vec<_>, _>>()?;
         tx.commit()?;
+        self.doc_writes.fetch_add(1, Ordering::Release);
         Ok(ids)
     }
 
@@ -364,6 +380,9 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let outcome = upsert_in_tx(&tx, doc, meta)?;
         tx.commit()?;
+        if outcome.change != Change::Unchanged {
+            self.doc_writes.fetch_add(1, Ordering::Release);
+        }
         Ok(outcome)
     }
 
@@ -1230,6 +1249,22 @@ mod tests {
             fetched_at,
             source: DocSource::AgentFetch,
         }
+    }
+
+    #[test]
+    fn doc_writes_counts_stored_documents() {
+        let (_dir, mut store) = open_store();
+        let writes = store.doc_writes();
+        assert_eq!(writes.load(Ordering::Acquire), 0);
+        store.upsert(&doc("https://a.test/", "alpha", 1)).unwrap();
+        assert_eq!(writes.load(Ordering::Acquire), 1);
+        store
+            .upsert_batch(&[doc("https://b.test/", "beta", 1)])
+            .unwrap();
+        assert_eq!(writes.load(Ordering::Acquire), 2);
+        // A failed or read-only call leaves it alone.
+        store.touch_many(&[1]).unwrap();
+        assert_eq!(writes.load(Ordering::Acquire), 2);
     }
 
     #[test]

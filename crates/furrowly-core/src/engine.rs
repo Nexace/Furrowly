@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -428,6 +428,12 @@ pub struct Engine {
     embed_skip: Mutex<HashSet<i64>>,
     /// The embedding backlog size and when it was taken; see [`Engine::backlog_count`].
     backlog_count: Mutex<Option<(Instant, u64)>>,
+    /// The store's document-write counter when a backlog scan last found nothing to embed, and
+    /// when; see [`Engine::embed_backlog_tick`].
+    backlog_idle: Mutex<Option<(u64, Instant)>>,
+    doc_writes: Arc<AtomicU64>,
+    /// How long an empty backlog is trusted without a document write; see [`BACKLOG_RECHECK`].
+    backlog_recheck: Duration,
     /// Test-only (`with_semantic_worker`): the worker and its environment, which also lets
     /// semantic search run while [`SEMANTIC_GATE_PASSED`] is false.
     semantic_worker: Option<(PathBuf, Vec<(String, String)>)>,
@@ -452,6 +458,9 @@ const RERANK_RETRY: Duration = Duration::from_secs(30);
 
 /// How long `Engine::status` reuses the embedding backlog size (counting scans every document).
 const BACKLOG_COUNT_TTL: Duration = Duration::from_secs(30);
+/// After a scan that found nothing to embed, automatic ticks skip the scan until this engine
+/// stores a document or this long has passed (documents other processes store are noticed then).
+const BACKLOG_RECHECK: Duration = Duration::from_secs(10 * 60);
 
 /// Notice when reranking is on but the model is not installed.
 const RERANK_MISSING: &str =
@@ -561,6 +570,7 @@ impl Engine {
             Ok::<_, EngineError>(Store::open(&db_path)?)
         }))
         .await??;
+        let doc_writes = store.doc_writes();
         let browser = BrowserManager::new(
             config.browser.clone(),
             config.data_dir.clone(),
@@ -595,6 +605,9 @@ impl Engine {
             embedder: Mutex::new(embedder),
             embed_skip: Mutex::new(HashSet::new()),
             backlog_count: Mutex::new(None),
+            backlog_idle: Mutex::new(None),
+            doc_writes,
+            backlog_recheck: BACKLOG_RECHECK,
             semantic_worker: None,
             monitor: crate::monitor::runner::MonitorShared::default(),
         })
@@ -629,6 +642,13 @@ impl Engine {
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner)
             .built = built;
+        self
+    }
+
+    /// Tests only: how long an empty embedding backlog is trusted (default 10 minutes).
+    #[doc(hidden)]
+    pub fn with_backlog_recheck(mut self, every: Duration) -> Self {
+        self.backlog_recheck = every;
         self
     }
 
@@ -776,10 +796,16 @@ impl Engine {
 
     /// Embeds up to `max_docs` documents that have no vectors yet, or stale ones, most recently
     /// accessed first: their first 64 passages through the worker, then one `doc_vectors` row each
-    /// (a document without passages gets an empty one, so it leaves the backlog). The content
-    /// hash stored is the one read with the passages, so a document edited meanwhile is simply
-    /// embedded again later. Returns how many documents were stored. Does nothing, and never
-    /// starts the worker, while there is no work or the power policy pauses background work.
+    /// (a document without passages gets an empty one, so it leaves the backlog). The row is
+    /// written only if the document still exists with the content hash read with its passages:
+    /// one deleted or edited meanwhile (its id may even belong to another page by then) is
+    /// skipped, not an error, and an edited one is embedded again by a later tick. Returns how
+    /// many documents were stored. Does nothing, and never starts the worker, while there is no
+    /// work or the power policy pauses background work.
+    ///
+    /// After a scan that finds nothing to embed, later ticks skip the scan until this engine
+    /// stores a document or 10 minutes have passed (a document another process stored is found
+    /// then); [`Engine::embed_backlog_manual`] always scans.
     ///
     /// A document whose embedding fails with a timeout, a crash or a bad reply is skipped for the
     /// rest of this process, so one poison document cannot stall the backlog. A bad reply
@@ -792,7 +818,8 @@ impl Engine {
     }
 
     /// [`Engine::embed_backlog_tick`] for a build the user asked for: the power policy does not
-    /// pause it (errors still end it). Use it only while holding the vectors lock.
+    /// pause it and an empty backlog is not trusted (errors still end it). Use it only while
+    /// holding the vectors lock.
     pub async fn embed_backlog_manual(&self, max_docs: usize) -> Result<usize, EngineError> {
         self.embed_backlog_docs(max_docs, false).await
     }
@@ -806,20 +833,40 @@ impl Engine {
             .backlog_count
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = None;
+        // Every document is back in the backlog.
+        *self
+            .backlog_idle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
         Ok(n)
     }
 
+    /// `automatic`: a background tick, which the power policy pauses and which trusts an empty
+    /// backlog for a while (see [`Engine::embed_backlog_tick`]).
     async fn embed_backlog_docs(
         &self,
         max_docs: usize,
-        respect_power: bool,
+        automatic: bool,
     ) -> Result<usize, EngineError> {
         let embedder = self.embedder()?;
         if let RerankerState::Disabled { reason } = embedder.state() {
             return Err(SemanticError::Off(reason).into());
         }
-        if respect_power
+        if automatic
             && should_pause(&self.power.sample(), self.config.resources.pause_on_battery).is_some()
+        {
+            return Ok(0);
+        }
+        // Read before the scan: a document stored during it makes the next tick scan again.
+        let writes = self.doc_writes.load(Ordering::Acquire);
+        if automatic
+            && self
+                .backlog_idle
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some_and(|(at_writes, at)| {
+                    at_writes == writes && at.elapsed() < self.backlog_recheck
+                })
         {
             return Ok(0);
         }
@@ -837,13 +884,20 @@ impl Engine {
                 .await?
         };
         let listed = backlog.len();
-        let mut done = 0;
-        let mut bad_reply = None;
-        for (doc_id, _, _) in backlog
+        let todo: Vec<_> = backlog
             .into_iter()
             .filter(|(id, _, _)| !skipped.contains(id))
             .take(max_docs)
-        {
+            .collect();
+        // Nothing to embed (or only documents that failed): trust that until something is written.
+        *self
+            .backlog_idle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) =
+            todo.is_empty().then(|| (writes, Instant::now()));
+        let mut done = 0;
+        let mut bad_reply = None;
+        for (doc_id, _, _) in todo {
             let Some((hash, passages)) = self
                 .with_store(move |s| passages_for_embedding(s, doc_id))
                 .await?
@@ -869,9 +923,12 @@ impl Engine {
             };
             let packed = pack(&vectors);
             let model = model.clone();
-            self.with_store(move |s| s.put_doc_vectors(doc_id, &model, &hash, &packed))
+            let stored = self
+                .with_store(move |s| s.put_doc_vectors(doc_id, &model, &hash, &packed))
                 .await?;
-            done += 1;
+            if stored {
+                done += 1;
+            }
         }
         // A listing shorter than asked for was the whole backlog: its size is known without a
         // count, minus what this tick stored.
@@ -1082,25 +1139,36 @@ impl Engine {
                         )
                         .await;
                     // A failed scan leaves the keyword results, with the notice.
+                    let scan_failed = scan.is_err();
                     let ids = scan.unwrap_or_else(|_| {
                         notices.push(unavailable_notice("the vector scan failed"));
                         Vec::new()
                     });
-                    self.with_store(move |store| {
-                        let nearest = local::hits_for_docs(
-                            store,
-                            &model,
-                            &vector,
-                            &ids,
-                            &local_filter,
-                            &|host| prefs.is_blocked(host),
-                        )?;
-                        let fused = rrf_fuse_local(bm25, nearest, depth);
-                        // What `candidates_matching` does for the documents it returns.
-                        local::touch_candidates(store, &fused, personalize);
-                        Ok(fused)
-                    })
-                    .await?
+                    let (fused, lookup_failed) = self
+                        .with_store(move |store| {
+                            // Failing to read the vector hits back must not lose the keyword
+                            // pool, which is already in hand.
+                            let (nearest, failed) = match local::hits_for_docs(
+                                store,
+                                &model,
+                                &vector,
+                                &ids,
+                                &local_filter,
+                                &|host| prefs.is_blocked(host),
+                            ) {
+                                Ok(nearest) => (nearest, false),
+                                Err(_) => (Vec::new(), true),
+                            };
+                            let fused = rrf_fuse_local(bm25, nearest, depth);
+                            // What `candidates_matching` does for the documents it returns.
+                            local::touch_candidates(store, &fused, personalize);
+                            Ok((fused, failed))
+                        })
+                        .await?;
+                    if lookup_failed && !scan_failed {
+                        notices.push(unavailable_notice("the vector lookup failed"));
+                    }
+                    fused
                 }
             };
             let (pool, notice) = self
@@ -2815,7 +2883,7 @@ mod tests {
                     fetched_at: 1,
                     source: DocSource::AgentFetch,
                 })?;
-                s.put_doc_vectors(id, "m", "h", &packed)
+                s.put_doc_vectors(id, "m", &s.test_hash(id), &packed)
             })
             .await
             .unwrap();

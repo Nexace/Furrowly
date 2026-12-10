@@ -844,7 +844,7 @@ mod tests {
                 .id;
             // Passage 1 (the long one) matches basis vector 1.
             store
-                .put_doc_vectors(id, "m", "h", &pack(&[basis(0), basis(1)]))
+                .put_doc_vectors(id, "m", &store.test_hash(id), &pack(&[basis(0), basis(1)]))
                 .unwrap();
             ids.push((id, 0.5));
         }
@@ -1568,7 +1568,12 @@ mod tests {
             v
         };
         store
-            .put_doc_vectors(id, "m", "h", &pack(&[basis(0), basis(1), basis(2)]))
+            .put_doc_vectors(
+                id,
+                "m",
+                &store.test_hash(id),
+                &pack(&[basis(0), basis(1), basis(2)]),
+            )
             .unwrap();
         // The document shrinks to one passage after embedding: the best index (2) is now past it.
         add_doc(&mut store, url, "T", &["only passage left"], 2);
