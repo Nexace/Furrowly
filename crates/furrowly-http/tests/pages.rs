@@ -270,7 +270,16 @@ impl Env {
         all.into_iter().map(|h| h.query).collect()
     }
 
-    async fn send(&self, r: Request<Body>) -> Response<Body> {
+    /// Sends `r` as a browser signed in to the pages: with the session cookie unless `r`
+    /// carries a cookie of its own. Signed-out requests are in `tests/session.rs`.
+    async fn send(&self, mut r: Request<Body>) -> Response<Body> {
+        if !r.headers().contains_key("cookie") {
+            let session = format!(
+                "furrowly_session={}",
+                furrowly_http::guard::session_value(TOK)
+            );
+            r.headers_mut().insert("cookie", session.parse().unwrap());
+        }
         self.app.clone().oneshot(r).await.unwrap()
     }
 

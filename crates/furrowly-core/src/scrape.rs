@@ -15,6 +15,7 @@ use crate::engine::{
 };
 use crate::extract::{Shape, ShapeError, shaped_extract};
 use crate::fetch::{Body, Validators};
+use crate::office::OfficeKind;
 use crate::store::{ContentKind, DocSource};
 use crate::urlnorm::{Url, canonicalize};
 
@@ -249,7 +250,8 @@ impl Engine {
                 && opts.shape == Shape::default()
                 && opts.actions.is_empty()
                 && opts.profile.is_none();
-            if cacheable && let Some(hit) = self.scrape_cached(&url, age).await? {
+            // A caller that may not store pages leaves the access signals alone too.
+            if cacheable && let Some(hit) = self.scrape_cached(&url, age, opts.index).await? {
                 return Ok(hit);
             }
         }
@@ -288,6 +290,7 @@ impl Engine {
                 _ => None,
             };
             let parsed = self.parse(raw, &final_url).await?;
+            notices.extend(parsed.notices.iter().cloned());
             let thin =
                 is_html && parsed.extracted.text.chars().count() < AUTO_RENDER_MIN_TEXT_CHARS;
             let mut page = Page {
@@ -408,6 +411,7 @@ impl Engine {
         &self,
         url: &Url,
         max_age: Duration,
+        touch: bool,
     ) -> Result<Option<ScrapeOutput>, EngineError> {
         let now = self.clock.now();
         let max = i64::try_from(max_age.as_secs()).unwrap_or(i64::MAX);
@@ -421,7 +425,9 @@ impl Engine {
                     return Ok(None);
                 }
                 let markdown = store.markdown(doc.id)?;
-                store.touch(doc.id)?;
+                if touch {
+                    store.touch(doc.id)?;
+                }
                 Ok(Some((doc, markdown)))
             })
             .await?;
@@ -433,6 +439,9 @@ impl Engine {
                 ContentKind::Html => "text/html",
                 ContentKind::Pdf => "application/pdf",
                 ContentKind::Text => "text/plain",
+                ContentKind::Docx => OfficeKind::Docx.mime(),
+                ContentKind::Xlsx => OfficeKind::Xlsx.mime(),
+                ContentKind::Pptx => OfficeKind::Pptx.mime(),
             }
             .to_owned(),
             title: doc.title,

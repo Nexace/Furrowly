@@ -1,0 +1,21 @@
+{
+  "hits": [
+    {
+      "objectID": "111",
+      "title": "Rust 2026 edition announced",
+      "url": "https://blog.example.com/rust-2026",
+      "points": 321,
+      "num_comments": 45,
+      "created_at_i": 1767225600
+    },
+    {
+      "objectID": "222",
+      "title": "Ask HN: Is Rust worth learning?",
+      "url": null,
+      "points": 10,
+      "num_comments": 7,
+      "created_at_i": 1767312000
+    }
+  ],
+  "nbHits": 2
+}

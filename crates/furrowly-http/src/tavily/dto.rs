@@ -10,6 +10,7 @@
 //! response has no field for this, so SDK users read the header.
 
 use chrono::{Days, NaiveDate};
+use furrowly_core::answer::AnswerDepth;
 use furrowly_core::filters::{Category, FilterError, SearchFilters};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -142,6 +143,9 @@ pub struct TavilySearchResponse {
     pub request_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<Value>,
+    /// LLM-written, derived from untrusted pages; `[n]` cites the n-th entry of `results`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -215,6 +219,16 @@ fn dedup(mut names: Vec<String>) -> Vec<String> {
     names
 }
 
+/// The answer depth `include_answer` asks for: `true` or "basic", or "advanced".
+pub fn answer_depth(value: &Value) -> Option<AnswerDepth> {
+    match value {
+        Value::Bool(true) => Some(AnswerDepth::Basic),
+        Value::String(s) if s.eq_ignore_ascii_case("basic") => Some(AnswerDepth::Basic),
+        Value::String(s) if s.eq_ignore_ascii_case("advanced") => Some(AnswerDepth::Advanced),
+        _ => None,
+    }
+}
+
 /// Search fields accepted but ignored, plus unknown fields; defaults are omitted.
 pub fn search_ignored(d: &TavilySearchDto) -> Vec<String> {
     let mut ignored: Vec<String> = d.extra.keys().cloned().collect();
@@ -234,7 +248,6 @@ pub fn search_ignored(d: &TavilySearchDto) -> Vec<String> {
         ("auto_parameters", &d.auto_parameters),
         ("filter_by_language", &d.filter_by_language),
         ("filter_by_published_date", &d.filter_by_published_date),
-        ("include_answer", &d.include_answer),
         ("include_domains_mode", &d.include_domains_mode),
         ("include_image_descriptions", &d.include_image_descriptions),
         ("include_images", &d.include_images),
@@ -244,6 +257,10 @@ pub fn search_ignored(d: &TavilySearchDto) -> Vec<String> {
         if !is_unset(value) {
             ignored.push(name.to_owned());
         }
+    }
+    // An answer that was asked for but not produced is reported by the handler.
+    if !is_unset(&d.include_answer) && answer_depth(&d.include_answer).is_none() {
+        ignored.push("include_answer".to_owned());
     }
     dedup(ignored)
 }
@@ -320,13 +337,22 @@ mod tests {
     }
 
     #[test]
-    fn include_answer_true_is_ignored_not_error() {
+    fn include_answer_values_map_to_depths() {
+        for (value, depth) in [
+            (json!(true), Some(AnswerDepth::Basic)),
+            (json!("basic"), Some(AnswerDepth::Basic)),
+            (json!("advanced"), Some(AnswerDepth::Advanced)),
+            (json!(false), None),
+            (Value::Null, None),
+            (json!("deep"), None),
+        ] {
+            assert_eq!(answer_depth(&value), depth, "{value}");
+        }
+        // A supported value is not "ignored" here; the handler adds it when no answer came back.
         let dto = search(json!({"query": "rust", "include_answer": true}));
-        assert!(search_ignored(&dto).contains(&"include_answer".to_string()));
-        assert!(
-            !search_ignored(&search(json!({"query": "rust"})))
-                .contains(&"include_answer".to_string())
-        );
+        assert!(!search_ignored(&dto).contains(&"include_answer".to_string()));
+        let unknown = search(json!({"query": "rust", "include_answer": "deep"}));
+        assert!(search_ignored(&unknown).contains(&"include_answer".to_string()));
     }
 
     #[test]
@@ -365,6 +391,7 @@ mod tests {
             response_time: 0.5,
             request_id: "request-1".into(),
             usage: None,
+            answer: None,
         };
         let value = serde_json::to_value(&response).expect("json");
         assert_eq!(value["request_id"], "request-1");
@@ -391,7 +418,7 @@ mod tests {
             "query": "rust",
             "search_depth": "advanced",
             "topic": "finance",
-            "include_answer": "advanced",
+            "include_answer": "deep",
             "include_images": true,
             "safe_search": true,
             "max_age_hours": 24,

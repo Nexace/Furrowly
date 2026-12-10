@@ -92,6 +92,8 @@ pub enum ModelError {
     },
     #[error("{file}: checksum mismatch")]
     ChecksumMismatch { file: String },
+    #[error("model {0} is already being installed")]
+    AlreadyInstalling(String),
     #[error("filesystem error: {0}")]
     Io(String),
 }
@@ -178,7 +180,7 @@ async fn download_files(
     partial: &Path,
     files: &[&ModelFile],
     client: &reqwest::Client,
-    progress: &mut dyn FnMut(u64, u64),
+    progress: &mut (dyn FnMut(u64, u64) + Send),
 ) -> Result<String, ModelError> {
     let total: u64 = files.iter().map(|f| f.size).sum();
     let mut done = 0;
@@ -239,7 +241,7 @@ pub async fn install_model(
     m: &ModelManifest,
     arch: &str,
     client: &reqwest::Client,
-    progress: &mut dyn FnMut(u64, u64),
+    progress: &mut (dyn FnMut(u64, u64) + Send),
 ) -> Result<PathBuf, ModelError> {
     let files = m.files_for(arch);
     // Architecture-specific files exist in the manifest but none match: no build for this CPU.
@@ -248,6 +250,20 @@ pub async fn install_model(
     }
     let dir = model_dir(models_dir, &m.name)?;
     let partial = models_dir.join(format!("{}.partial", m.name));
+    // An OS advisory lock: a crashed installer frees it, so there is no stale lock file to clean.
+    fs::create_dir_all(models_dir)?;
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(models_dir.join(format!("{}.lock", m.name)))?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => {
+            return Err(ModelError::AlreadyInstalling(m.name.clone()));
+        }
+        Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+    }
     let _ = fs::remove_dir_all(&partial);
     fs::create_dir_all(&partial)?;
     let result = async {
@@ -263,6 +279,7 @@ pub async fn install_model(
     if result.is_err() {
         let _ = fs::remove_dir_all(&partial);
     }
+    drop(lock);
     result
 }
 
@@ -293,17 +310,37 @@ mod tests {
 
     #[test]
     fn each_supported_arch_gets_one_model_and_tokenizer() {
-        let m = manifest("minilm-l6-int8").unwrap();
-        for arch in ["aarch64", "x86_64"] {
-            let paths: Vec<_> = m.files_for(arch).iter().map(|f| f.path.as_str()).collect();
-            assert_eq!(paths.iter().filter(|p| **p == "model.onnx").count(), 1);
-            assert_eq!(paths.iter().filter(|p| **p == "tokenizer.json").count(), 1);
+        for name in ["minilm-l6-int8", "minilm-l6-embed-int8"] {
+            let m = manifest(name).unwrap();
+            for arch in ["aarch64", "x86_64"] {
+                let paths: Vec<_> = m.files_for(arch).iter().map(|f| f.path.as_str()).collect();
+                assert_eq!(paths.iter().filter(|p| **p == "model.onnx").count(), 1);
+                assert_eq!(paths.iter().filter(|p| **p == "tokenizer.json").count(), 1);
+            }
+            assert!(
+                m.files_for("riscv64")
+                    .iter()
+                    .all(|f| f.path != "model.onnx")
+            );
+            assert_eq!(m.license, "Apache-2.0");
         }
-        assert!(
-            m.files_for("riscv64")
-                .iter()
-                .all(|f| f.path != "model.onnx")
-        );
-        assert_eq!(m.license, "Apache-2.0");
+    }
+
+    #[test]
+    fn embed_manifest_is_one_pinned_revision() {
+        let m = manifest("minilm-l6-embed-int8").unwrap();
+        let revisions: std::collections::HashSet<_> = m
+            .files
+            .iter()
+            .map(|f| {
+                f.url
+                    .split("/resolve/")
+                    .nth(1)
+                    .and_then(|r| r.split('/').next())
+            })
+            .collect();
+        assert_eq!(revisions.len(), 1, "{revisions:?}");
+        assert_eq!(m.download_size("aarch64"), 466_247 + 23_026_053);
+        assert_eq!(m.download_size("x86_64"), 466_247 + 23_046_789);
     }
 }

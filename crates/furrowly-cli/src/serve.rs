@@ -22,12 +22,13 @@ use furrowly_api::{
     Activity, Dispatcher, HttpStatus, ListenError, MAX_RESPONSE_FRAME, ServerContext,
     TokenProvider, connect, listen, read_frame, write_frame,
 };
-use furrowly_core::config::{Config, config_dir};
+use furrowly_core::config::{Config, SEMANTIC_GATE_PASSED, config_dir};
 use furrowly_core::crawler::RunMode;
 use furrowly_core::engine::Engine;
 use furrowly_core::governor::ProcessSampler;
 use furrowly_core::jobs::runner::RunnerActivity;
 use furrowly_core::secrets::secrets_path;
+use furrowly_core::semantic::try_vectors_lock;
 use furrowly_http::token::{load_or_create_token, rotate_token};
 use furrowly_http::{ApiState, RequestHook};
 use serde_json::json;
@@ -43,8 +44,10 @@ pub const SERVE_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 const IDLE_ENV: &str = "FURROWLY_SERVE_IDLE_SECS";
 /// How long a stopping core waits for its listener and crawl task to finish.
 const STOP_GRACE: Duration = Duration::from_secs(2);
+/// How often the embedding backlog is worked on.
+const SEMANTIC_TICK: Duration = Duration::from_secs(60);
 /// How long `--detach` waits for the core to answer.
-const DETACH_WAIT: Duration = Duration::from_secs(3);
+const DETACH_WAIT: Duration = Duration::from_secs(10);
 
 fn idle_timeout() -> Duration {
     std::env::var(IDLE_ENV)
@@ -127,6 +130,7 @@ pub async fn serve(
     let shutdown = CancellationToken::new();
     let http_busy = Arc::new(AtomicUsize::new(0));
     let jobs: Arc<Mutex<Option<RunnerActivity>>> = Arc::default();
+    let monitors: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::default();
     let http = tokio::spawn(http_supervisor(HttpSupervisor {
         ctx: ctx.clone(),
         token: live_token,
@@ -134,6 +138,7 @@ pub async fn serve(
         work: HttpWork {
             busy: http_busy.clone(),
             jobs: jobs.clone(),
+            monitors: monitors.clone(),
         },
         shutdown: shutdown.clone(),
     }));
@@ -149,6 +154,20 @@ pub async fn serve(
         activity: ctx.activity.clone(),
         shutdown: shutdown.clone(),
     }));
+
+    // The engine refuses to embed while the evaluation gate has not passed; not starting the
+    // loop at all keeps a gate-less build from even trying. It runs while semantic search is
+    // off too, since `settings.update` can switch it on.
+    let semantic = SEMANTIC_GATE_PASSED.then(|| {
+        tokio::spawn(semantic_loop(SemanticLoop {
+            engine: engine.clone(),
+            data_dir: config.data_dir.clone(),
+            every: SEMANTIC_TICK,
+            docs_per_tick: config.semantic.backlog_docs_per_tick,
+            activity: ctx.activity.clone(),
+            shutdown: shutdown.clone(),
+        }))
+    });
 
     let listener = listen(
         &config.data_dir,
@@ -167,6 +186,12 @@ pub async fn serve(
                     .unwrap_or_else(PoisonError::into_inner)
                     .as_ref()
                     .is_some_and(RunnerActivity::busy)
+                // A monitor only fires while a core runs, so an enabled one keeps it up.
+                || monitors
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .as_ref()
+                    .is_some_and(|any| any.load(Ordering::Relaxed))
         }, idle_timeout()) => None,
         () = crate::signal::shutdown() => None,
     };
@@ -179,6 +204,9 @@ pub async fn serve(
     };
     shutdown.cancel();
     let _ = timeout(STOP_GRACE, crawl).await;
+    if let Some(semantic) = semantic {
+        let _ = timeout(STOP_GRACE, semantic).await;
+    }
     // The supervisor waits up to STOP_GRACE for its own tasks.
     let _ = timeout(STOP_GRACE * 2, http).await;
     engine.browser().shutdown().await;
@@ -254,6 +282,12 @@ async fn http_supervisor(s: HttpSupervisor) {
                 task.abort();
             }
         }
+        // The runner stopped with the API (an aborted task cannot clear this itself): its
+        // flag must not hold the core up.
+        *s.work
+            .monitors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
         if !again {
             return;
         }
@@ -333,8 +367,9 @@ async fn start_http(
         })),
     };
     Some(tokio::spawn(async move {
-        let ready = |runner: Option<RunnerActivity>| {
+        let ready = |runner: Option<RunnerActivity>, any_monitor: Option<Arc<AtomicBool>>| {
             *work.jobs.lock().unwrap_or_else(PoisonError::into_inner) = runner;
+            *work.monitors.lock().unwrap_or_else(PoisonError::into_inner) = any_monitor;
         };
         match crate::api_cmd::run_http(state, listener, shutdown, ready).await {
             Ok(()) => set(false, port, None),
@@ -346,12 +381,13 @@ async fn start_http(
     }))
 }
 
-/// What keeps the core up on the HTTP side: requests in flight, and the job runner once
-/// `run_http` started one.
+/// What keeps the core up on the HTTP side: requests in flight, the job runner once
+/// `run_http` started one, and whether the monitor runner has an enabled monitor.
 #[derive(Clone)]
 struct HttpWork {
     busy: Arc<AtomicUsize>,
     jobs: Arc<Mutex<Option<RunnerActivity>>>,
+    monitors: Arc<Mutex<Option<Arc<AtomicBool>>>>,
 }
 
 /// HTTP requests are use of the core: each touches `activity`, and `busy` keeps `idle` from
@@ -439,6 +475,69 @@ async fn crawl_loop(c: CrawlLoop) {
     }
 }
 
+struct SemanticLoop {
+    engine: Arc<Engine>,
+    data_dir: PathBuf,
+    every: Duration,
+    docs_per_tick: usize,
+    activity: Arc<Activity>,
+    shutdown: CancellationToken,
+}
+
+/// Embeds up to `docs_per_tick` documents without vectors every `every`. The engine skips a tick
+/// while the power policy pauses background work. A tick counts as activity only when it stored
+/// something, so a core with nothing left to embed can still idle out. An error is printed once
+/// until it changes (a missing model would otherwise repeat every minute).
+async fn semantic_loop(s: SemanticLoop) {
+    let mut last_error = None;
+    let mut lock_error_logged = false;
+    loop {
+        tokio::select! {
+            () = s.shutdown.cancelled() => return,
+            () = sleep(s.every) => {}
+        }
+        if !s.engine.semantic_enabled() {
+            continue;
+        }
+        // `furrowly vectors build` or clear holds the lock: skip this tick. The lock is held for
+        // the tick only.
+        let _lock = match try_vectors_lock(&s.data_dir) {
+            Ok(Some(lock)) => {
+                lock_error_logged = false;
+                lock
+            }
+            Ok(None) => continue,
+            Err(error) => {
+                // Once until it clears: a broken data dir would otherwise repeat every tick.
+                if !lock_error_logged {
+                    eprintln!("furrowly serve: vectors lock: {}", error.kind());
+                    lock_error_logged = true;
+                }
+                continue;
+            }
+        };
+        let tick = s.engine.embed_backlog_tick(s.docs_per_tick);
+        tokio::select! {
+            () = s.shutdown.cancelled() => return,
+            done = tick => match done {
+                Ok(embedded) => {
+                    last_error = None;
+                    if embedded > 0 {
+                        s.activity.touch();
+                    }
+                }
+                Err(error) => {
+                    let message = error.public_message();
+                    if last_error.as_ref() != Some(&message) {
+                        eprintln!("furrowly serve: embedding backlog: {message}");
+                    }
+                    last_error = Some(message);
+                }
+            }
+        }
+    }
+}
+
 /// `furrowly serve --detach`: start a core if none answers, and return once it does.
 pub async fn detach(config: &Config, config_arg: Option<&Path>) -> Result<()> {
     let data_dir = &config.data_dir;
@@ -459,7 +558,7 @@ pub async fn detach(config: &Config, config_arg: Option<&Path>) -> Result<()> {
     if up {
         return Ok(());
     }
-    eprintln!("furrowly: the core did not answer within 3 seconds");
+    eprintln!("furrowly: the core did not answer within 10 seconds");
     Err(ExitWith(1).into())
 }
 
@@ -619,6 +718,27 @@ mod tests {
             shutdown: CancellationToken::new(),
         };
         (state, activity)
+    }
+
+    #[tokio::test]
+    async fn semantic_loop_survives_errors_and_stops_on_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let activity = Arc::new(Activity::default());
+        let shutdown = CancellationToken::new();
+        // Semantic search is off in this engine, so every tick is skipped.
+        let task = tokio::spawn(semantic_loop(SemanticLoop {
+            engine: engine_in(dir.path()).await,
+            data_dir: dir.path().to_path_buf(),
+            every: Duration::from_millis(20),
+            docs_per_tick: 16,
+            activity: activity.clone(),
+            shutdown: shutdown.clone(),
+        }));
+        sleep(Duration::from_millis(200)).await;
+        assert!(!task.is_finished());
+        assert_eq!(activity.since_last(), None, "a failed tick is not activity");
+        shutdown.cancel();
+        assert!(timeout(Duration::from_secs(2), task).await.is_ok());
     }
 
     async fn wait_until(within: Duration, mut done: impl FnMut() -> bool) -> bool {
@@ -843,6 +963,21 @@ mod tests {
         on: bool,
         inherited: Option<std::net::TcpListener>,
     ) -> (ServerContext, CancellationToken, JoinHandle<()>) {
+        let work = HttpWork {
+            busy: Arc::new(AtomicUsize::new(0)),
+            jobs: Arc::default(),
+            monitors: Arc::default(),
+        };
+        supervisor_with(dir, port, on, inherited, work).await
+    }
+
+    async fn supervisor_with(
+        dir: &Path,
+        port: u16,
+        on: bool,
+        inherited: Option<std::net::TcpListener>,
+        work: HttpWork,
+    ) -> (ServerContext, CancellationToken, JoinHandle<()>) {
         let token = Arc::new(FileToken::open(secrets_path(dir)).unwrap());
         let live = token.live.clone();
         let ctx = ServerContext {
@@ -863,10 +998,7 @@ mod tests {
             ctx: ctx.clone(),
             token: live,
             inherited,
-            work: HttpWork {
-                busy: Arc::new(AtomicUsize::new(0)),
-                jobs: Arc::default(),
-            },
+            work,
             shutdown: shutdown.clone(),
         }));
         (ctx, shutdown, task)
@@ -923,6 +1055,26 @@ mod tests {
         ctx.http_enabled.send_replace(true);
         assert!(wait_until(Duration::from_secs(10), || listening(&ctx)).await);
         assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
+        shutdown.cancel();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn monitor_flag_is_cleared_when_http_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = HttpWork {
+            busy: Arc::new(AtomicUsize::new(0)),
+            jobs: Arc::default(),
+            monitors: Arc::default(),
+        };
+        let slot = work.monitors.clone();
+        let (ctx, shutdown, task) =
+            supervisor_with(dir.path(), free_port(), true, None, work).await;
+        assert!(wait_until(Duration::from_secs(10), || listening(&ctx)).await);
+        // The real runner filled the slot; make it a flag that would hold the core up.
+        *slot.lock().unwrap() = Some(Arc::new(AtomicBool::new(true)));
+        ctx.http_enabled.send_replace(false);
+        assert!(wait_until(Duration::from_secs(10), || slot.lock().unwrap().is_none()).await);
         shutdown.cancel();
         task.await.unwrap();
     }

@@ -12,7 +12,7 @@ use furrowly_core::models::{
     ModelError, ModelManifest, ModelState, install_model, manifest, manifests, model_state,
     models_dir, remove_model,
 };
-use furrowly_core::rerank::worker_exe;
+use furrowly_core::rerank::{WORKER_MISSING, worker_present};
 
 use crate::UsageError;
 
@@ -38,13 +38,14 @@ fn mb(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / 1_000_000.0)
 }
 
-/// Release downloads ship the worker (macOS: Apple Silicon only); a cargo-built `furrowly` needs it built too.
-const WORKER_MISSING: &str = "the furrowly-rerank worker is not installed next to furrowly \
-(release downloads include it); on a source build run: \
-cargo build --release -p furrowly-rerank";
-
-fn worker_present() -> bool {
-    worker_exe().is_some_and(|exe| exe.is_file())
+/// What to print after an install: how to turn the model on.
+fn enable_hint(model: &str, installed: &Path, config_path: &Path) -> String {
+    let (installed, config) = (installed.display(), config_path.display());
+    if model == "minilm-l6-embed-int8" {
+        format!("Installed to {installed}. Enable with [semantic] enabled = true in {config}.")
+    } else {
+        format!("Installed to {installed}. Enable with [rerank] enabled = true in {config}.")
+    }
 }
 
 fn find(name: &str) -> Result<&'static ModelManifest> {
@@ -135,11 +136,7 @@ pub async fn run(action: &ModelsAction, config: &Config, config_path: &Path) -> 
                 ModelError::UnsupportedArch(_) => anyhow::Error::from(UsageError(e.to_string())),
                 e => anyhow::anyhow!("{e}"),
             })?;
-            println!(
-                "Installed to {}. Enable with [rerank] enabled = true in {}.",
-                installed.display(),
-                config_path.display()
-            );
+            println!("{}", enable_hint(name, &installed, config_path));
         }
         ModelsAction::Remove { name } => {
             find(name)?;
@@ -152,4 +149,19 @@ pub async fn run(action: &ModelsAction, config: &Config, config_path: &Path) -> 
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_message_names_the_right_switch() {
+        let (dir, cfg) = (Path::new("/m/x"), Path::new("/c/furrowly.toml"));
+        let rerank = enable_hint("minilm-l6-int8", dir, cfg);
+        assert!(rerank.contains("[rerank] enabled = true"), "{rerank}");
+        let embed = enable_hint("minilm-l6-embed-int8", dir, cfg);
+        assert!(embed.contains("[semantic] enabled = true"), "{embed}");
+        assert!(!embed.contains("[rerank]"), "{embed}");
+    }
 }

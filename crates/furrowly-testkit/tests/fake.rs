@@ -10,9 +10,14 @@ use furrowly_core::worker::proto::{read_msg, write_msg};
 const EXE: &str = env!("CARGO_BIN_EXE_fake_rerank_worker");
 
 fn spawn(mode: &str, args: &[&str]) -> Child {
+    spawn_env(mode, args, &[])
+}
+
+fn spawn_env(mode: &str, args: &[&str], env: &[(&str, &str)]) -> Child {
     let mut cmd = Command::new(EXE);
     cmd.args(["--model-dir", "ignored", "--max-len", "256"])
         .args(args)
+        .envs(env.iter().copied())
         .env("FAKE_RERANK_MODE", mode)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -170,4 +175,117 @@ fn crash_once_then_behaves_like_keyword() {
     );
     shutdown(&mut second);
     std::fs::remove_file(&marker).ok();
+}
+
+fn embed(child: &mut Child, texts: &[&str]) -> Vec<Vec<f32>> {
+    let texts = texts.iter().map(|t| (*t).to_owned()).collect();
+    match call(child, &RerankRequest::Embed { texts }) {
+        RerankResponse::Vectors { dims, vectors } => {
+            assert_eq!(dims, 384);
+            assert!(vectors.iter().all(|v| v.len() == dims));
+            vectors
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+fn cos(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+#[test]
+fn embed_mode_returns_deterministic_unit_vectors() {
+    let mut child = spawn("keyword", &["--task", "embed"]);
+    let a = embed(&mut child, &["How to Bake bread", "tax", ""]);
+    assert_eq!(a.len(), 3);
+    for v in &a {
+        assert!((cos(v, v) - 1.0).abs() < 1e-4, "{}", cos(v, v));
+    }
+    // Same text, same vector; case does not matter.
+    let b = embed(&mut child, &["how to bake BREAD"]);
+    assert_eq!(a[0], b[0]);
+    assert!(cos(&a[0], &a[1]).abs() < 0.3);
+    shutdown(&mut child);
+}
+
+#[test]
+fn embed_mode_shared_words_are_closer() {
+    let mut child = spawn("keyword", &["--task", "embed"]);
+    let v = embed(
+        &mut child,
+        &[
+            "sourdough bread baking guide",
+            "bread baking tips",
+            "corporate tax deadline",
+        ],
+    );
+    assert!(cos(&v[0], &v[1]) > cos(&v[0], &v[2]) + 0.3);
+    shutdown(&mut child);
+}
+
+#[test]
+fn embed_alias_makes_synonyms_identical() {
+    let alias = [("FURROWLY_FAKE_EMBED_ALIAS", "automobile=car, Truck=car")];
+    let mut child = spawn_env("keyword", &["--task", "embed"], &alias);
+    let v = embed(
+        &mut child,
+        &["fast car", "fast automobile", "fast truck", "fast boat"],
+    );
+    assert_eq!(v[0], v[1]);
+    assert_eq!(v[0], v[2]);
+    assert!(cos(&v[0], &v[3]) < 0.9);
+    shutdown(&mut child);
+}
+
+#[test]
+fn embed_mode_refuses_score_and_too_many_texts_and_keeps_serving() {
+    let mut child = spawn("keyword", &["--task", "embed"]);
+    let r = call(
+        &mut child,
+        &RerankRequest::Score {
+            query: "q".into(),
+            docs: vec!["a winner".into()],
+        },
+    );
+    assert!(matches!(r, RerankResponse::Error { .. }), "{r:?}");
+    let r = call(
+        &mut child,
+        &RerankRequest::Embed {
+            texts: vec!["t".into(); 65],
+        },
+    );
+    assert!(matches!(r, RerankResponse::Error { .. }), "{r:?}");
+    assert_eq!(embed(&mut child, &["still serving"]).len(), 1);
+    assert!(matches!(
+        call(&mut child, &RerankRequest::Stats),
+        RerankResponse::Stats { .. }
+    ));
+    shutdown(&mut child);
+}
+
+#[test]
+fn rerank_mode_refuses_embed() {
+    let mut child = spawn("keyword", &[]);
+    let r = call(
+        &mut child,
+        &RerankRequest::Embed {
+            texts: vec!["t".into()],
+        },
+    );
+    assert!(matches!(r, RerankResponse::Error { .. }), "{r:?}");
+    let r = call(
+        &mut child,
+        &RerankRequest::Score {
+            query: "q".into(),
+            docs: vec!["a winner".into()],
+        },
+    );
+    assert_eq!(r, RerankResponse::Scores { scores: vec![1.0] });
+    shutdown(&mut child);
+}
+
+#[test]
+fn unknown_task_exits_2() {
+    let mut child = spawn("keyword", &["--task", "bogus"]);
+    assert_eq!(wait(&mut child, Duration::from_secs(3)).code(), Some(2));
 }

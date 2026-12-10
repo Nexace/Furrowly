@@ -1,0 +1,25 @@
+{
+  "items": [
+    {
+      "title": "How do I borrow &amp; mutate in Rust?",
+      "link": "https://stackoverflow.com/questions/1/how-do-i-borrow",
+      "score": 42,
+      "answer_count": 3,
+      "is_answered": true,
+      "accepted_answer_id": 99,
+      "tags": ["rust", "borrow-checker", "ownership", "lifetime", "mutability", "extra"],
+      "creation_date": 1700000000
+    },
+    {
+      "title": "Unanswered question",
+      "link": "https://stackoverflow.com/questions/2/unanswered",
+      "score": 0,
+      "answer_count": 0,
+      "tags": ["rust"],
+      "creation_date": 1700000100
+    }
+  ],
+  "has_more": false,
+  "quota_max": 300,
+  "quota_remaining": 299
+}

@@ -2,7 +2,7 @@
     "version": "@VERSION@",
     "description": "Private, self-growing local web search",
     "homepage": "https://github.com/<owner>/furrowly",
-    "license": "Proprietary",
+    "license": "MIT|Apache-2.0",
     "url": "https://github.com/<owner>/furrowly/releases/download/v@VERSION@/Furrowly-@VERSION@-windows-x64.zip",
     "hash": "@SHA256@",
     "extract_dir": "furrowly",

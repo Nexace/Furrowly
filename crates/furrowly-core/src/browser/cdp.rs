@@ -1,10 +1,13 @@
-//! A minimal Chrome DevTools Protocol client over the browser's loopback websocket:
-//! JSON-RPC ids, flattened `sessionId`s, and one reader task that hands responses to
-//! their callers and fans events out on a bounded broadcast channel.
+//! A minimal Chrome DevTools Protocol client: JSON-RPC ids, flattened `sessionId`s, one
+//! writer task, and one reader task that hands responses to their callers and fans events
+//! out on a bounded broadcast channel. On Unix it speaks over the `--remote-debugging-pipe`
+//! pipes only the browser holds (NUL-terminated JSON); elsewhere over the browser's loopback
+//! websocket, which any local process can reach.
 //!
 //! A page can make the browser send a message over [`MAX_MESSAGE`] (a huge POST body in a
-//! paused request, a huge dialog text). [`Capped`] skips such a frame without buffering it
-//! and hands the reader a small note in its place: a response fails its call, a message of a
+//! paused request, a huge dialog text). [`Capped`] (websocket) and `NulFrames` (pipe) skip
+//! such a message without buffering it
+//! and hand the reader a small note in its place: a response fails its call, a message of a
 //! target session becomes an [`OVERSIZED`] event (the interceptor closes that page, since the
 //! lost message may have been one its guards needed), and anything else ends the connection,
 //! which kills the browser. Either way no request the guards did not see goes out.
@@ -17,14 +20,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use futures_util::stream::SplitSink;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, Stream, StreamExt};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::{broadcast, oneshot, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
-use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use url::Url;
@@ -43,7 +44,6 @@ pub(crate) const OVERSIZED: &str = "Furrowly.oversized";
 /// sends it: CDP messages only have `id`, `method`, `params`, `result`, `error`, `sessionId`.
 const NOTE: &str = "furrowlyOversized";
 
-type Sink = SplitSink<WebSocketStream<Capped<TcpStream>>, Message>;
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
 /// `None` once the reader has stopped, so every receiver sees `Closed`.
 type Events = Arc<Mutex<Option<broadcast::Sender<CdpEvent>>>>;
@@ -56,12 +56,14 @@ pub struct CdpEvent {
 }
 
 pub struct CdpConn {
-    sink: tokio::sync::Mutex<Sink>,
+    /// To the writer task, so a call dropped mid-write never leaves half a message behind.
+    out: mpsc::UnboundedSender<String>,
     pending: Pending,
     next_id: AtomicU64,
     events: Events,
     closed: watch::Receiver<bool>,
     reader: JoinHandle<()>,
+    writer: JoinHandle<()>,
 }
 
 impl CdpConn {
@@ -84,17 +86,77 @@ impl CdpConn {
         let (ws, _) = tokio::time::timeout(CONNECT_TIMEOUT, connect)
             .await
             .map_err(|_| BrowserError::Launch("DevTools connection timed out".into()))??;
-        let (sink, mut stream) = ws.split();
+        let (mut sink, stream) = ws.split();
+        let incoming = stream
+            .take_while(|m| std::future::ready(m.is_ok()))
+            .filter_map(|m| {
+                std::future::ready(match m {
+                    Ok(Message::Text(text)) => Some(text.as_bytes().to_vec()),
+                    _ => None,
+                })
+            });
+        let (out, mut msgs) = mpsc::unbounded_channel::<String>();
+        Ok(Self::start(Box::pin(incoming), out, async move {
+            while let Some(m) = msgs.recv().await {
+                if sink.send(Message::Text(m.into())).await.is_err() {
+                    break;
+                }
+            }
+        }))
+    }
+
+    /// Speaks CDP over the `--remote-debugging-pipe` pipes: `from_browser` is the read end of
+    /// the browser's fd 4, `to_browser` the write end of its fd 3.
+    #[cfg(unix)]
+    pub(crate) fn over_pipe(
+        from_browser: std::io::PipeReader,
+        to_browser: std::io::PipeWriter,
+    ) -> io::Result<CdpConn> {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::unix::pipe;
+        let rx = pipe::Receiver::from_owned_fd(from_browser.into())?;
+        let mut tx = pipe::Sender::from_owned_fd(to_browser.into())?;
+        let (out, mut msgs) = mpsc::unbounded_channel::<String>();
+        Ok(Self::start(pipe_messages(rx), out, async move {
+            while let Some(m) = msgs.recv().await {
+                let mut m = m.into_bytes();
+                m.push(0);
+                if tx.write_all(&m).await.is_err() {
+                    break;
+                }
+            }
+        }))
+    }
+
+    /// Runs the reader over `incoming` (whole messages) and `writer`, which drains the
+    /// receiver of `out` and returns when the browser stops taking messages.
+    fn start(
+        mut incoming: impl Stream<Item = Vec<u8>> + Send + Unpin + 'static,
+        out: mpsc::UnboundedSender<String>,
+        writer: impl Future<Output = ()> + Send + 'static,
+    ) -> CdpConn {
         let pending = Pending::default();
         let (tx, _) = broadcast::channel(EVENT_CAPACITY);
         let events: Events = Arc::new(Mutex::new(Some(tx.clone())));
         let (closed_tx, closed) = watch::channel(false);
+        let closed_tx = Arc::new(closed_tx);
+        let writer = {
+            let (pending, closed_tx) = (pending.clone(), closed_tx.clone());
+            tokio::spawn(async move {
+                writer.await;
+                // A browser that stops reading would leave every call waiting for its timeout.
+                closed_tx.send_replace(true);
+                pending
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clear();
+            })
+        };
         let reader = {
             let (pending, shared, events) = (pending.clone(), events.clone(), tx);
             tokio::spawn(async move {
-                while let Some(Ok(msg)) = stream.next().await {
-                    let Message::Text(text) = msg else { continue };
-                    let Ok(mut v) = serde_json::from_str::<Value>(text.as_str()) else {
+                while let Some(raw) = incoming.next().await {
+                    let Ok(mut v) = serde_json::from_slice::<Value>(&raw) else {
                         continue;
                     };
                     if v.get(NOTE).is_some() {
@@ -157,19 +219,32 @@ impl CdpConn {
                     .clear();
             })
         };
-        Ok(CdpConn {
-            sink: tokio::sync::Mutex::new(sink),
+        CdpConn {
+            out,
             pending,
             next_id: AtomicU64::new(1),
             events,
             closed,
             reader,
-        })
+            writer,
+        }
     }
 
     /// One CDP command, on the browser (`None`) or a flattened target session.
     pub async fn call(
         &self,
+        session: Option<&str>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, BrowserError> {
+        self.call_within(CALL_TIMEOUT, session, method, params)
+            .await
+    }
+
+    /// [`call`](Self::call) with its own deadline: the first call waits for the browser to start.
+    pub(crate) async fn call_within(
+        &self,
+        timeout: Duration,
         session: Option<&str>,
         method: &str,
         params: Value,
@@ -187,12 +262,9 @@ impl CdpConn {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(id, tx);
-        let res = tokio::time::timeout(CALL_TIMEOUT, async {
-            self.sink
-                .lock()
-                .await
-                .send(Message::Text(msg.to_string().into()))
-                .await
+        let res = tokio::time::timeout(timeout, async {
+            self.out
+                .send(msg.to_string())
                 .map_err(|_| BrowserError::Cdp("browser connection closed".into()))?;
             rx.await
                 .map_err(|_| BrowserError::Cdp("browser connection closed".into()))?
@@ -226,11 +298,89 @@ impl CdpConn {
 impl Drop for CdpConn {
     fn drop(&mut self) {
         self.reader.abort();
+        self.writer.abort();
     }
 }
 
 /// Bytes kept from each end of a skipped frame: enough for `{"id":N` and `"sessionId":"…"}`.
 const KEEP: usize = 128;
+
+/// Appends the last [`KEEP`] bytes of `bytes` to `tail`, which keeps at most [`KEEP`].
+fn keep_tail(tail: &mut VecDeque<u8>, bytes: &[u8]) {
+    for &b in &bytes[bytes.len().saturating_sub(KEEP)..] {
+        if tail.len() == KEEP {
+            tail.pop_front();
+        }
+        tail.push_back(b);
+    }
+}
+
+/// Splits the browser's NUL-terminated pipe messages. One over [`MAX_MESSAGE`] is dropped as
+/// it arrives and replaced by its [`note`], as [`Capped`] does for a websocket frame.
+#[cfg(unix)]
+#[derive(Default)]
+struct NulFrames {
+    buf: Vec<u8>,
+    /// Head and tail of the message being skipped.
+    skip: Option<(Vec<u8>, VecDeque<u8>)>,
+}
+
+#[cfg(unix)]
+impl NulFrames {
+    fn feed(&mut self, mut data: &[u8], out: &mut VecDeque<Vec<u8>>) {
+        while !data.is_empty() {
+            let end = data.iter().position(|&b| b == 0);
+            let part = &data[..end.unwrap_or(data.len())];
+            match &mut self.skip {
+                Some((_, tail)) => keep_tail(tail, part),
+                None => {
+                    self.buf.extend_from_slice(part);
+                    if self.buf.len() > MAX_MESSAGE {
+                        let mut tail = VecDeque::with_capacity(KEEP);
+                        keep_tail(&mut tail, &self.buf);
+                        let head = self.buf[..KEEP].to_vec();
+                        self.buf = Vec::new();
+                        self.skip = Some((head, tail));
+                    }
+                }
+            }
+            let Some(end) = end else { break };
+            out.push_back(match self.skip.take() {
+                Some((head, mut tail)) => note(&head, tail.make_contiguous()),
+                None => std::mem::take(&mut self.buf),
+            });
+            data = &data[end + 1..];
+        }
+    }
+}
+
+/// Whole messages from the browser's pipe; ends at EOF or a read error, dropping a partial one.
+#[cfg(unix)]
+fn pipe_messages(
+    rx: tokio::net::unix::pipe::Receiver,
+) -> impl Stream<Item = Vec<u8>> + Send + Unpin + 'static {
+    use tokio::io::AsyncReadExt;
+    let state = (
+        rx,
+        NulFrames::default(),
+        VecDeque::new(),
+        vec![0u8; 64 * 1024],
+    );
+    Box::pin(futures_util::stream::unfold(
+        state,
+        |(mut rx, mut frames, mut ready, mut chunk)| async move {
+            loop {
+                if let Some(m) = ready.pop_front() {
+                    return Some((m, (rx, frames, ready, chunk)));
+                }
+                match rx.read(&mut chunk).await {
+                    Ok(0) | Err(_) => return None,
+                    Ok(n) => frames.feed(&chunk[..n], &mut ready),
+                }
+            }
+        },
+    ))
+}
 
 /// Passes a websocket client stream through, except that a frame whose payload is over
 /// [`MAX_MESSAGE`] is read and discarded as it arrives and replaced by a small text frame
@@ -310,12 +460,7 @@ impl<S> Capped<S> {
                     let chunk = &data[..n];
                     let room = KEEP - head.len();
                     head.extend(&chunk[..room.min(n)]);
-                    for &b in &chunk[n.saturating_sub(KEEP)..] {
-                        if tail.len() == KEEP {
-                            tail.pop_front();
-                        }
-                        tail.push_back(b);
-                    }
+                    keep_tail(tail, chunk);
                     data = &data[n..];
                     *left -= n as u64;
                     if *left == 0 {
@@ -437,5 +582,203 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Capped<S> {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::unix::pipe;
+
+    fn frames(chunks: &[&[u8]]) -> Vec<Vec<u8>> {
+        let (mut f, mut out) = (NulFrames::default(), VecDeque::new());
+        for c in chunks {
+            f.feed(c, &mut out);
+        }
+        out.into()
+    }
+
+    #[test]
+    fn nul_frames_split_reads_and_several_per_read() {
+        let all: &[u8] = b"{\"id\":1}\0{\"id\":2}\0";
+        let one_by_one: Vec<&[u8]> = all.chunks(1).collect();
+        let want = vec![b"{\"id\":1}".to_vec(), b"{\"id\":2}".to_vec()];
+        assert_eq!(frames(&one_by_one), want);
+        assert_eq!(frames(&[all]), want);
+        // A partial frame waits for its NUL.
+        let (done, part): (&[u8], &[u8]) = (b"{\"id\":1}\0{\"id\"", b":2}\0");
+        assert_eq!(frames(&[done]), want[..1]);
+        assert_eq!(frames(&[done, part]), want);
+    }
+
+    #[test]
+    fn nul_frames_skip_an_oversized_message_without_buffering_it() {
+        let (mut f, mut out) = (NulFrames::default(), VecDeque::new());
+        let chunk = vec![b'x'; 64 * 1024];
+        f.feed(br#"{"id":7,"result":{"data":""#, &mut out);
+        let mut sent = 0;
+        while sent <= MAX_MESSAGE {
+            f.feed(&chunk, &mut out);
+            sent += chunk.len();
+            assert!(
+                f.buf.len() <= MAX_MESSAGE + chunk.len(),
+                "buffered {}",
+                f.buf.len()
+            );
+        }
+        assert!(f.buf.capacity() <= MAX_MESSAGE + 2 * chunk.len());
+        f.feed(b"\"}}\0{\"id\":8}\0", &mut out);
+        let got: Vec<Value> = out
+            .iter()
+            .map(|m| serde_json::from_slice(m).unwrap())
+            .collect();
+        assert_eq!(got[0][NOTE], true);
+        assert_eq!(got[0]["id"], 7);
+        assert_eq!(got[1], json!({"id": 8}));
+        assert_eq!(got.len(), 2);
+        // A target's oversized event keeps its session id.
+        let (mut f, mut out) = (NulFrames::default(), VecDeque::new());
+        f.feed(
+            br#"{"method":"Fetch.requestPaused","params":{"requestId":"r","x":""#,
+            &mut out,
+        );
+        f.feed(&vec![b'y'; MAX_MESSAGE + 1], &mut out);
+        f.feed(br#""},"sessionId":"ABC123"}"#, &mut out);
+        f.feed(b"\0", &mut out);
+        let v: Value = serde_json::from_slice(&out[0]).unwrap();
+        assert_eq!(
+            (v["sessionId"].as_str(), v["requestId"].as_str()),
+            (Some("ABC123"), Some("r"))
+        );
+    }
+
+    /// `CdpConn` over two pipes, and the fake browser's ends.
+    fn pair() -> (CdpConn, BufReader<pipe::Receiver>, pipe::Sender) {
+        let (from_browser, browser_out) = std::io::pipe().unwrap();
+        let (browser_in, to_browser) = std::io::pipe().unwrap();
+        let conn = CdpConn::over_pipe(from_browser, to_browser).unwrap();
+        let rx = pipe::Receiver::from_owned_fd(browser_in.into()).unwrap();
+        (
+            conn,
+            BufReader::new(rx),
+            pipe::Sender::from_owned_fd(browser_out.into()).unwrap(),
+        )
+    }
+
+    async fn request(rx: &mut BufReader<pipe::Receiver>) -> Value {
+        let mut buf = Vec::new();
+        rx.read_until(0, &mut buf).await.unwrap();
+        assert_eq!(buf.pop(), Some(0));
+        serde_json::from_slice(&buf).unwrap()
+    }
+
+    #[tokio::test]
+    async fn pipe_calls_events_and_sessions() {
+        let (conn, mut rx, mut tx) = pair();
+        let mut events = conn.events();
+        let peer = tokio::spawn(async move {
+            let req = request(&mut rx).await;
+            assert_eq!(req["method"], "A.a");
+            assert_eq!(req["sessionId"], "S1");
+            // An event and the response in one write, then a reply split over two.
+            let both = format!(
+                "{{\"method\":\"Page.x\",\"params\":{{\"a\":1}},\"sessionId\":\"S1\"}}\0{{\"id\":{},\"result\":{{\"ok\":true}}}}\0",
+                req["id"]
+            );
+            tx.write_all(both.as_bytes()).await.unwrap();
+            let req = request(&mut rx).await;
+            let reply = format!(
+                "{{\"id\":{},\"error\":{{\"message\":\"nope\"}}}}\0",
+                req["id"]
+            );
+            let (a, b) = reply.as_bytes().split_at(5);
+            tx.write_all(a).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            tx.write_all(b).await.unwrap();
+            (rx, tx)
+        });
+        let got = conn.call(Some("S1"), "A.a", json!({})).await.unwrap();
+        assert_eq!(got, json!({"ok": true}));
+        let ev = events.recv().await.unwrap();
+        assert_eq!(
+            (ev.method.as_str(), ev.session.as_deref()),
+            ("Page.x", Some("S1"))
+        );
+        assert_eq!(ev.params["a"], 1);
+        let err = conn.call(None, "B.b", json!({})).await.unwrap_err();
+        assert_eq!(err, BrowserError::Cdp("B.b: nope".into()));
+        let _ends = peer.await.unwrap();
+        assert!(!conn.is_closed());
+    }
+
+    #[tokio::test]
+    async fn pipe_oversized_response_fails_only_its_call() {
+        let (conn, mut rx, mut tx) = pair();
+        tokio::spawn(async move {
+            let req = request(&mut rx).await;
+            let huge = "x".repeat(MAX_MESSAGE + 10);
+            let reply = format!(
+                "{{\"id\":{},\"result\":{{\"data\":\"{huge}\"}}}}\0",
+                req["id"]
+            );
+            tx.write_all(reply.as_bytes()).await.unwrap();
+            let req = request(&mut rx).await;
+            let reply = format!("{{\"id\":{},\"result\":{{\"ok\":true}}}}\0", req["id"]);
+            tx.write_all(reply.as_bytes()).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        let first = conn.call(None, "A.a", json!({})).await;
+        assert!(matches!(first, Err(BrowserError::Cdp(_))), "{first:?}");
+        assert_eq!(conn.call(None, "B.b", json!({})).await.unwrap()["ok"], true);
+        assert!(!conn.is_closed());
+    }
+
+    /// The browser exiting mid-message: in-flight calls fail at once, events close, and the
+    /// partial message is never delivered.
+    #[tokio::test]
+    async fn pipe_eof_fails_calls_and_closes_events() {
+        let (conn, mut rx, mut tx) = pair();
+        let mut events = conn.events();
+        tokio::spawn(async move {
+            let _ = request(&mut rx).await;
+            tx.write_all(b"{\"method\":\"Page.half\",\"par")
+                .await
+                .unwrap();
+        });
+        let got = tokio::time::timeout(Duration::from_secs(5), conn.call(None, "A.a", json!({})))
+            .await
+            .expect("EOF must fail the call at once");
+        assert_eq!(
+            got,
+            Err(BrowserError::Cdp("browser connection closed".into()))
+        );
+        assert!(matches!(
+            events.recv().await,
+            Err(broadcast::error::RecvError::Closed)
+        ));
+        assert!(conn.is_closed());
+        assert!(conn.call(None, "B.b", json!({})).await.is_err());
+    }
+
+    /// A peer that stops reading (closes its read end) fails calls at once instead of after
+    /// the call timeout; another connection is unaffected.
+    #[tokio::test]
+    async fn pipe_peer_closing_its_read_end_fails_calls() {
+        let (conn, rx, _tx) = pair();
+        drop(rx);
+        let got = tokio::time::timeout(Duration::from_secs(5), conn.call(None, "A.a", json!({})))
+            .await
+            .expect("a closed pipe must fail the call at once");
+        assert!(matches!(got, Err(BrowserError::Cdp(_))), "{got:?}");
+        assert!(conn.is_closed());
+        let (other, mut rx, mut tx) = pair();
+        tokio::spawn(async move {
+            let req = request(&mut rx).await;
+            let reply = format!("{{\"id\":{},\"result\":{{}}}}\0", req["id"]);
+            tx.write_all(reply.as_bytes()).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        assert_eq!(other.call(None, "A.a", json!({})).await.unwrap(), json!({}));
     }
 }

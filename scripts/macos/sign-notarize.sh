@@ -1,6 +1,10 @@
 #!/bin/bash
-# Sign and notarize the macOS app. Never uses `codesign --deep`: nested code is
-# signed inside-out, first the core, then the app around it.
+# Sign (and, only with a Developer ID, notarize) the macOS app. Never uses `codesign --deep`:
+# nested code is signed inside-out, first the core, then the app around it.
+#
+# Default (no FURROWLY_SIGN_IDENTITY): ad-hoc signing, the unsigned distribution path. The result
+# runs after the first-run override in docs/install.md. The Developer ID and notarize paths below
+# are optional and used only when the release workflow finds the Apple secrets.
 #
 #   sign-notarize.sh app            sign target/universal/furrowly, archive and
 #                                   export target/macos/export/Furrowly.app
@@ -8,7 +12,7 @@
 #
 # Environment:
 #   FURROWLY_SIGN_IDENTITY  SHA-1 of a "Developer ID Application" identity in the
-#                           keychain search list; unset or "-" means ad-hoc (dry run)
+#                           keychain search list; unset or "-" means ad-hoc (default)
 #   FURROWLY_TEAM_ID        Apple team ID (required unless ad-hoc)
 #   NOTARY_KEY_PATH, NOTARY_KEY_ID, NOTARY_ISSUER_ID
 #                           App Store Connect API key (notarize only)
@@ -36,7 +40,7 @@ sign_app() {
 
   local xcode_sign
   if [ "$identity" = "-" ]; then
-    echo "ad-hoc signing (dry run): the result will not pass Gatekeeper"
+    echo "ad-hoc signing (unsigned distribution): Gatekeeper needs the first-run override"
     codesign --force --options runtime --identifier dev.furrowly.core --sign - "$signed_core"
     codesign --force --options runtime --identifier dev.furrowly.rerank --sign - "$signed_rerank"
     xcode_sign=(CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=)

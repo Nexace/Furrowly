@@ -63,7 +63,7 @@ Selecting the shipped setting after seeing the sweep is a form of tuning on the 
 - Machine: Apple M5, 10 cores, 16 GB RAM, macOS 27.2.1 (arm64).
 - Rust 1.99.0, `cargo build --release` with the workspace profile (`lto = true`, `codegen-units = 1`, `opt-level = "s"`, dependencies `opt-level = "z"`).
 - Reranker: ONNX Runtime through `ort` 2.0.0-rc.15, 4 intra-op threads, int8 model `model_qint8_arm64.onnx`.
-- Datasets: BEIR Natural Questions subsets built by `furrowly-eval build-dataset` (algorithm: Task 7 in [docs/plans/phase-5.md](../plans/phase-5.md); seed 42; archive SHA-256 `2553bf7bfbab47b1436ca00a34bce57320e18e611fd00999a2a3a1b4714be752`, pinned from the first download). The committed manifests in `eval/datasets/` reproduce byte for byte: both datasets were rebuilt and matched.
+- Datasets: BEIR Natural Questions subsets built by `furrowly-eval build-dataset` (algorithm: Task 7 in `docs/plans/phase-5.md` (not tracked); seed 42; archive SHA-256 `2553bf7bfbab47b1436ca00a34bce57320e18e611fd00999a2a3a1b4714be752`, pinned from the first download). The committed manifests in `eval/datasets/` reproduce byte for byte: both datasets were rebuilt and matched.
 - Timing: one discarded warm-up pass over all queries, then one timed pass. Only the retrieval call (plus rerank) is timed.
 
 ## Idle memory

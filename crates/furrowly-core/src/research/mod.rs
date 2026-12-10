@@ -17,6 +17,7 @@ use self::compare::{COMPARE_NOTE, Comparison, compare};
 use self::rank::{BundlePassage, bm25_rank, select_passages};
 use crate::chunk::{self, chunk};
 use crate::engine::{Engine, EngineError, Mode, join_blocking};
+use crate::filters::SearchFilters;
 use crate::links::outbound_links;
 use crate::local::{self, est_tokens};
 use crate::merge::{RRF_K, SearchResult};
@@ -72,6 +73,8 @@ pub struct ResearchRequest {
     pub query: String,
     pub subqueries: Vec<String>,
     pub budget: ResearchBudget,
+    /// Add fetched pages to the local index (false for a `search`-scope team key).
+    pub index: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -346,6 +349,7 @@ impl Engine {
     pub async fn research(&self, req: ResearchRequest) -> Result<ResearchBundle, EngineError> {
         let started = Instant::now();
         let budget = req.budget.clamped();
+        let index = req.index;
         let deadline = started + Duration::from_secs(budget.max_seconds);
         let query = clean(req.query.trim(), QUERY_CHARS).trim().to_owned();
         if query.is_empty() {
@@ -367,13 +371,16 @@ impl Engine {
         let mut notices = Vec::new();
 
         let mut lists = Vec::new();
+        let no_filters = SearchFilters::default();
         for q in &queries {
             if Instant::now() >= deadline {
                 hit(&mut limits, Limit::Time);
                 break;
             }
             used.searches += 1;
-            match timeout_at(deadline, self.search(q, Mode::Hybrid, RESULTS_PER_SEARCH)).await {
+            let search =
+                self.search_with_discovery(q, Mode::Hybrid, RESULTS_PER_SEARCH, &no_filters, index);
+            match timeout_at(deadline, search).await {
                 Ok(Ok(response)) => {
                     for n in &response.notices {
                         notice(&mut notices, n);
@@ -462,7 +469,7 @@ impl Engine {
             }
             (
                 i,
-                Some(timeout_at(deadline, self.fetch_page(&url, true)).await),
+                Some(timeout_at(deadline, self.fetch_page(&url, index)).await),
             )
         }))
         .buffer_unordered(FETCH_CONCURRENCY)

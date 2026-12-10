@@ -21,6 +21,10 @@ pub(crate) fn configure(cmd: &mut Command, memory_mb: u32) {
     }
     #[cfg(windows)]
     cmd.creation_flags(windows_sys::Win32::System::Threading::BELOW_NORMAL_PRIORITY_CLASS);
+    // glibc reserves 64 MiB of address space per thread arena, which a 600 MiB `RLIMIT_AS`
+    // cannot afford with an inference thread pool.
+    #[cfg(target_os = "linux")]
+    cmd.env("MALLOC_ARENA_MAX", "2");
     #[cfg(unix)]
     {
         let bytes = u64::from(memory_mb) * 1024 * 1024;

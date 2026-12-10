@@ -23,6 +23,7 @@ str_enum! {
         Crawl => "crawl",
         BatchScrape => "batch_scrape",
         Extract => "extract",
+        Dataset => "dataset",
     }
 }
 
@@ -55,6 +56,8 @@ pub struct NewJob {
     pub request: Value,
     pub webhook: Option<Value>,
     pub max_items: u32,
+    /// The team key that created the job; `None` for the local API.
+    pub owner: Option<String>,
 }
 
 /// Item counts by status for one job.
@@ -84,6 +87,7 @@ pub struct JobRow {
     pub finished_at: Option<i64>,
     pub expires_at: Option<i64>,
     pub counts: ItemCounts,
+    pub owner: Option<String>,
 }
 
 /// A job item leased for processing.

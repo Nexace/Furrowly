@@ -1,7 +1,9 @@
 //! Configuration: defaults, TOML file and environment overrides.
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fmt;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -90,6 +92,10 @@ pub struct Config {
     pub browser: BrowserConfig,
     pub llm: LlmConfig,
     pub rerank: RerankConfig,
+    pub monitors: MonitorConfig,
+    pub semantic: SemanticConfig,
+    pub specialists: SpecialistsConfig,
+    pub team: TeamConfig,
 }
 
 impl Default for Config {
@@ -111,6 +117,10 @@ impl Default for Config {
             browser: BrowserConfig::default(),
             llm: LlmConfig::default(),
             rerank: RerankConfig::default(),
+            monitors: MonitorConfig::default(),
+            semantic: SemanticConfig::default(),
+            specialists: SpecialistsConfig::default(),
+            team: TeamConfig::default(),
         }
     }
 }
@@ -325,27 +335,184 @@ impl Default for RerankConfig {
     }
 }
 
+/// Whether the semantic search evaluation gate passed (docs/benchmarks/phase-7.md). Set from
+/// the gate verdict; while false, `semantic.enabled = true` is refused.
+pub const SEMANTIC_GATE_PASSED: bool = true;
+
+/// Page and search monitors (file-only section).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct MonitorConfig {
+    pub desktop_notifications: bool,
+    /// At most 200 per data dir (clamped on load).
+    pub max_monitors: u32,
+    /// Checks running at once (at least 1).
+    pub max_concurrent_checks: usize,
+}
+
+impl Default for MonitorConfig {
+    fn default() -> Self {
+        Self {
+            desktop_notifications: true,
+            max_monitors: 200,
+            max_concurrent_checks: 2,
+        }
+    }
+}
+
+/// Opt-in semantic (vector) search; see [`SEMANTIC_GATE_PASSED`].
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct SemanticConfig {
+    pub enabled: bool,
+    pub model: String,
+    /// Documents taken from the vector scan, 1..=200 (an error outside the range).
+    pub candidates: usize,
+    pub timeout_ms: u64,
+    /// Seconds without a request before the worker unloads (at least 1).
+    pub idle_unload_secs: u64,
+    pub backlog_docs_per_tick: usize,
+}
+
+impl Default for SemanticConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            model: "minilm-l6-embed-int8".into(),
+            candidates: 50,
+            timeout_ms: 2000,
+            idle_unload_secs: 60,
+            backlog_docs_per_tick: 16,
+        }
+    }
+}
+
+/// Specialist sources: arXiv, OpenAlex, GitHub, Hacker News, Wikipedia, Stack Exchange.
+#[derive(Clone, Deserialize)]
+#[serde(default)]
+pub struct SpecialistsConfig {
+    pub enabled: bool,
+    pub arxiv: bool,
+    pub openalex: bool,
+    pub github: bool,
+    pub hackernews: bool,
+    pub wikipedia: bool,
+    pub stackexchange: bool,
+    /// An email or URL for the User-Agent; Wikipedia stays off until it is set.
+    pub contact: Option<String>,
+    pub stackexchange_key: Option<String>,
+    /// Test/advanced seam, file-only: base URL per source (keys in [`SPECIALIST_BASE_KEYS`]).
+    pub bases: BTreeMap<String, String>,
+}
+
+impl Default for SpecialistsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            arxiv: true,
+            openalex: true,
+            github: true,
+            hackernews: true,
+            wikipedia: true,
+            stackexchange: true,
+            contact: None,
+            stackexchange_key: None,
+            bases: BTreeMap::new(),
+        }
+    }
+}
+
+// Manual impl so the Stack Exchange key never reaches logs through `Debug`.
+impl fmt::Debug for SpecialistsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SpecialistsConfig")
+            .field("enabled", &self.enabled)
+            .field("arxiv", &self.arxiv)
+            .field("openalex", &self.openalex)
+            .field("github", &self.github)
+            .field("hackernews", &self.hackernews)
+            .field("wikipedia", &self.wikipedia)
+            .field("stackexchange", &self.stackexchange)
+            .field("contact", &self.contact)
+            .field(
+                "stackexchange_key",
+                &self.stackexchange_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("bases", &self.bases)
+            .finish()
+    }
+}
+
+const SPECIALIST_BASE_KEYS: [&str; 6] = [
+    "arxiv",
+    "openalex",
+    "github",
+    "hackernews",
+    "wikipedia",
+    "stackexchange",
+];
+
+/// Team listener (file-only section). Unset `bind` keeps the API on loopback.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct TeamConfig {
+    pub bind: Option<SocketAddr>,
+    pub tls_cert: Option<PathBuf>,
+    pub tls_key: Option<PathBuf>,
+    pub public_hosts: Vec<String>,
+}
+
+/// `host` or `host:port`: no scheme, path, query, fragment or userinfo.
+fn valid_public_host(entry: &str) -> bool {
+    if entry.is_empty()
+        || entry.ends_with(':')
+        || entry.contains(['/', '?', '#', '@', '\\', '*'])
+        || entry.contains(char::is_whitespace)
+    {
+        return false;
+    }
+    Url::parse(&format!("http://{entry}"))
+        .is_ok_and(|url| url.host_str().is_some() && url.path() == "/")
+}
+
 impl Config {
     /// Load from `path`, or the platform config path when `None`. A missing
     /// file means defaults; `FURROWLY_DATA_DIR` overrides `data_dir`.
     pub fn load(path: Option<&Path>) -> Result<Config, ConfigError> {
         let path = path.map_or_else(|| config_dir().join(CONFIG_FILE), Path::to_path_buf);
         let mut config = match std::fs::read_to_string(&path) {
-            Ok(text) => toml::from_str(&text).map_err(|source| ConfigError::Parse {
-                path: path.clone(),
-                source,
-            })?,
+            Ok(text) => toml::from_str(&text).map_err(|e| parse_error(&path, &text, &e))?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Config::default(),
             Err(source) => return Err(ConfigError::Read { path, source }),
         };
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if !WARNED.load(Ordering::Relaxed)
+            && warn_if_key_file_readable(&path, &config, &mut std::io::stderr())
+        {
+            WARNED.store(true, Ordering::Relaxed);
+        }
         apply_data_dir_env(&mut config, std::env::var_os(DATA_DIR_ENV).as_deref());
         config.rerank.candidates = config.rerank.candidates.clamp(1, 64);
         // The worker refuses --max-len outside 8..=512, and an idle limit of 0 would unload it
         // between every request.
         config.rerank.max_seq_len = config.rerank.max_seq_len.clamp(8, 512);
         config.rerank.idle_unload_secs = config.rerank.idle_unload_secs.max(1);
+        config.semantic.idle_unload_secs = config.semantic.idle_unload_secs.max(1);
+        config.monitors.max_monitors = config.monitors.max_monitors.min(200);
+        config.monitors.max_concurrent_checks = config.monitors.max_concurrent_checks.clamp(1, 16);
         config.validate()?;
         Ok(config)
+    }
+
+    /// The gate is a parameter so tests can exercise the refusal while the constant is true.
+    fn validate_semantic(&self, gate_passed: bool) -> Result<(), ConfigError> {
+        if self.semantic.enabled && !gate_passed {
+            return Err(ConfigError::Invalid(
+                "semantic search did not pass its evaluation gate; see docs/benchmarks/phase-7.md"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -425,6 +592,62 @@ impl Config {
                 ));
             }
         }
+        if !(1..=200).contains(&self.semantic.candidates) {
+            return Err(ConfigError::Invalid(format!(
+                "semantic.candidates must be 1..=200, got {}",
+                self.semantic.candidates
+            )));
+        }
+        if !(100..=60_000).contains(&self.semantic.timeout_ms) {
+            return Err(ConfigError::Invalid(format!(
+                "semantic.timeout_ms must be 100..=60000, got {}",
+                self.semantic.timeout_ms
+            )));
+        }
+        if !(1..=256).contains(&self.semantic.backlog_docs_per_tick) {
+            return Err(ConfigError::Invalid(format!(
+                "semantic.backlog_docs_per_tick must be 1..=256, got {}",
+                self.semantic.backlog_docs_per_tick
+            )));
+        }
+        self.validate_semantic(SEMANTIC_GATE_PASSED)?;
+        if let Some(contact) = &self.specialists.contact
+            && (contact.chars().count() > 200 || contact.chars().any(char::is_control))
+        {
+            return Err(ConfigError::Invalid(
+                "specialists.contact must be at most 200 characters with no control characters"
+                    .into(),
+            ));
+        }
+        for (name, base) in &self.specialists.bases {
+            let ok_url = Url::parse(base).is_ok_and(|url| {
+                matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
+            });
+            if !SPECIALIST_BASE_KEYS.contains(&name.as_str()) || !ok_url {
+                return Err(ConfigError::Invalid(format!(
+                    "specialists.bases.{name} must name a known source ({}) with an http(s) URL",
+                    SPECIALIST_BASE_KEYS.join(", ")
+                )));
+            }
+        }
+        if let Some(bind) = self.team.bind
+            && !bind.ip().is_loopback()
+            && (self.team.tls_cert.is_none()
+                || self.team.tls_key.is_none()
+                || self.team.public_hosts.is_empty())
+        {
+            return Err(ConfigError::Invalid(
+                "team.bind off loopback needs team.tls_cert, team.tls_key and team.public_hosts"
+                    .into(),
+            ));
+        }
+        for host in &self.team.public_hosts {
+            if !valid_public_host(host) {
+                return Err(ConfigError::Invalid(format!(
+                    "team.public_hosts entry {host:?} must be host or host:port, without scheme or path"
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -490,11 +713,12 @@ pub enum ConfigError {
         #[source]
         source: std::io::Error,
     },
-    #[error("failed to parse config file {path}: {source}")]
+    #[error("failed to parse config file {path} at line {line}, column {column}: {message}")]
     Parse {
         path: PathBuf,
-        #[source]
-        source: toml::de::Error,
+        line: usize,
+        column: usize,
+        message: String,
     },
     #[error("failed to write config file {path}: {source}")]
     Write {
@@ -506,6 +730,64 @@ pub enum ConfigError {
     InvalidSize(String),
     #[error("invalid configuration: {0}")]
     Invalid(String),
+}
+
+/// Builds a [`ConfigError::Parse`] without toml's quoted source line (it may hold an API key);
+/// a message that could quote the offending value is cut at its first quote.
+pub(crate) fn parse_error(path: &Path, text: &str, e: &toml::de::Error) -> ConfigError {
+    let start = e.span().map_or(0, |s| s.start.min(text.len()));
+    let before = text.get(..start).unwrap_or("");
+    let line = before.matches('\n').count() + 1;
+    let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+    // "unknown variant/field" and "missing field" names come from the config vocabulary. Every
+    // other message may quote the offending value (a pasted key), so it is cut at the first quote.
+    let raw = e.message();
+    let message = if raw.starts_with("unknown ") || raw.starts_with("missing ") {
+        raw.to_owned()
+    } else {
+        match raw.find(['`', '"']) {
+            Some(i) => format!("{} (value hidden)", raw[..i].trim_end()),
+            None => raw.to_owned(),
+        }
+    };
+    ConfigError::Parse {
+        path: path.to_path_buf(),
+        line,
+        column,
+        message,
+    }
+}
+
+/// On Unix, warns (never printing a key) when a config file that holds a provider or
+/// StackExchange key can be read by group or others. Returns whether it warned.
+pub(crate) fn warn_if_key_file_readable(
+    path: &Path,
+    config: &Config,
+    out: &mut dyn std::io::Write,
+) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let has_key = config.specialists.stackexchange_key.is_some()
+            || config.providers.iter().any(|p| match p {
+                ProviderConfig::Brave { .. } | ProviderConfig::Tavily { .. } => true,
+                ProviderConfig::Marginalia { api_key, .. } => api_key.is_some(),
+                ProviderConfig::Searxng { .. } => false,
+            });
+        let mode = std::fs::metadata(path).map(|m| m.permissions().mode() & 0o777);
+        if has_key && mode.is_ok_and(|m| m & 0o077 != 0) {
+            let _ = writeln!(
+                out,
+                "furrowly: warning: {} holds API keys and is readable by other users; run: chmod 600 {}",
+                path.display(),
+                path.display()
+            );
+            return true;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (path, config, out);
+    false
 }
 
 /// Parse `"500"`, `"500MB"`, `"1GB"` or `"10 gb"` into bytes (decimal units).
@@ -582,12 +864,72 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    #[test]
+    fn parse_error_never_quotes_the_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("furrowly.toml");
+        for text in [
+            "[[providers]]\ntype = \"brave\"\napi_key = \"FAKEKEY123 oops\n",
+            "[[providers]]\ntype = \"brave\"\napi_key = FAKEKEY123\n",
+            "[[providers]]\ntype = \"brave\"\napi_key = \"FAKEKEY123\"\nextra = [\n",
+            "[[providers]]\ntype = \"brave\"\napi_key = \"ab\\\"FAKEKEY123\"\nextra = [\n",
+            "[specialists]\nstackexchange_key = 5\n[[providers]]\ntype = \"brave\"\napi_key = true\n",
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let err = Config::load(Some(&path)).unwrap_err();
+            let shown = format!("{err} {err:?}");
+            assert!(!shown.contains("FAKEKEY123"), "{shown}");
+            assert!(
+                matches!(err, ConfigError::Parse { line, .. } if line >= 2),
+                "{shown}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn warns_once_for_readable_key_file_without_the_key() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("furrowly.toml");
+        std::fs::write(
+            &path,
+            "[[providers]]\ntype = \"brave\"\napi_key = \"FAKEKEY123\"\n",
+        )
+        .unwrap();
+        let config: Config = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let set = |m| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(m)).unwrap();
+        set(0o644);
+        let mut out = Vec::new();
+        assert!(warn_if_key_file_readable(&path, &config, &mut out));
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.contains("chmod 600") && !out.contains("FAKEKEY123"),
+            "{out}"
+        );
+        set(0o600);
+        assert!(!warn_if_key_file_readable(&path, &config, &mut Vec::new()));
+        set(0o644);
+        let keyless: Config = toml::from_str("").unwrap();
+        assert!(!warn_if_key_file_readable(&path, &keyless, &mut Vec::new()));
+    }
+
     fn write_toml(contents: &str) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("furrowly.toml");
         let mut file = std::fs::File::create(&path).unwrap();
         file.write_all(contents.as_bytes()).unwrap();
         (dir, path)
+    }
+
+    #[test]
+    fn the_sample_config_loads_and_keeps_the_defaults() {
+        let (_dir, file) = write_toml(include_str!("../../../docs/furrowly.sample.toml"));
+        let c = Config::load(Some(&file)).unwrap();
+        assert!(!c.semantic.enabled && c.team.bind.is_none());
+        assert_eq!(c.monitors.max_monitors, 200);
+        assert_eq!(c.semantic.model, "minilm-l6-embed-int8");
+        assert!(c.specialists.arxiv && c.specialists.contact.is_none());
     }
 
     #[test]
@@ -1076,6 +1418,158 @@ model = "llama3"
                 (want_len, want_idle),
                 "{len} {idle}"
             );
+        }
+    }
+
+    fn team(bind: &str, cert: bool, hosts: &[&str]) -> Config {
+        Config {
+            team: TeamConfig {
+                bind: Some(bind.parse().unwrap()),
+                tls_cert: cert.then(|| "cert.pem".into()),
+                tls_key: cert.then(|| "key.pem".into()),
+                public_hosts: hosts.iter().map(ToString::to_string).collect(),
+            },
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn phase7_defaults() {
+        let c = Config::default();
+        assert!(!c.semantic.enabled);
+        assert_eq!(c.semantic.candidates, 50);
+        assert_eq!(c.semantic.model, "minilm-l6-embed-int8");
+        assert!(c.monitors.desktop_notifications);
+        assert_eq!(
+            (c.monitors.max_monitors, c.monitors.max_concurrent_checks),
+            (200, 2)
+        );
+        assert!(c.team.bind.is_none());
+        assert!(c.specialists.enabled && c.specialists.wikipedia && c.specialists.stackexchange);
+        assert!(c.specialists.bases.is_empty());
+        assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn team_non_loopback_needs_tls_and_hosts() {
+        assert!(team("0.0.0.0:47616", false, &[]).validate().is_err());
+        assert!(team("0.0.0.0:47616", true, &[]).validate().is_err());
+        assert!(team("0.0.0.0:47616", false, &["a.lan"]).validate().is_err());
+        assert!(team("0.0.0.0:47616", true, &["a.lan"]).validate().is_ok());
+        assert!(team("127.0.0.1:47616", false, &[]).validate().is_ok());
+    }
+
+    #[test]
+    fn public_hosts_reject_scheme_and_path() {
+        for bad in [
+            "a.lan:",
+            "*.a.lan",
+            "https://a.lan",
+            "a.lan/x",
+            "",
+            "a.lan:99999",
+            "u@a.lan",
+            "a lan",
+        ] {
+            assert!(
+                team("127.0.0.1:1", false, &[bad]).validate().is_err(),
+                "{bad}"
+            );
+        }
+        for ok in ["a.lan", "a.lan:8443", "[::1]:8443"] {
+            assert!(team("127.0.0.1:1", false, &[ok]).validate().is_ok(), "{ok}");
+        }
+    }
+
+    #[test]
+    fn semantic_enable_accepted_now_the_gate_passed() {
+        const { assert!(SEMANTIC_GATE_PASSED) };
+        let mut c = Config::default();
+        c.semantic.enabled = true;
+        assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn semantic_enable_refused_while_gate_not_passed() {
+        let mut c = Config::default();
+        assert!(c.validate_semantic(false).is_ok(), "off needs no gate");
+        c.semantic.enabled = true;
+        assert!(c.validate_semantic(true).is_ok());
+        let err = c.validate_semantic(false).unwrap_err().to_string();
+        assert!(err.contains("docs/benchmarks/phase-7.md"), "{err}");
+    }
+
+    #[test]
+    fn semantic_candidates_range_and_load_clamps() {
+        for (n, ok) in [(0, false), (1, true), (200, true), (201, false)] {
+            let mut c = Config::default();
+            c.semantic.candidates = n;
+            assert_eq!(c.validate().is_ok(), ok, "{n}");
+        }
+        let (_dir, file) = write_toml(
+            "[semantic]\nidle_unload_secs = 0\n[monitors]\nmax_monitors = 9999\nmax_concurrent_checks = 0\n",
+        );
+        let c = Config::load(Some(&file)).unwrap();
+        assert_eq!(c.semantic.idle_unload_secs, 1);
+        assert_eq!(
+            (c.monitors.max_monitors, c.monitors.max_concurrent_checks),
+            (200, 1)
+        );
+    }
+
+    #[test]
+    fn semantic_timeout_and_backlog_bounds_and_check_clamp() {
+        for (t, ok) in [(99, false), (100, true), (60_000, true), (60_001, false)] {
+            let mut c = Config::default();
+            c.semantic.timeout_ms = t;
+            assert_eq!(c.validate().is_ok(), ok, "timeout {t}");
+        }
+        for (n, ok) in [(0, false), (1, true), (256, true), (257, false)] {
+            let mut c = Config::default();
+            c.semantic.backlog_docs_per_tick = n;
+            assert_eq!(c.validate().is_ok(), ok, "backlog {n}");
+        }
+        let (_dir, file) = write_toml("[monitors]\nmax_concurrent_checks = 500\n");
+        assert_eq!(
+            Config::load(Some(&file))
+                .unwrap()
+                .monitors
+                .max_concurrent_checks,
+            16
+        );
+    }
+
+    #[test]
+    fn specialists_debug_redacts_stackexchange_key() {
+        let mut c = Config::default();
+        c.specialists.stackexchange_key = Some("se_secret_123".into());
+        let dbg = format!("{c:?}");
+        assert!(!dbg.contains("se_secret_123"), "{dbg}");
+        assert!(
+            dbg.contains("stackexchange_key: Some(\"<redacted>\")"),
+            "{dbg}"
+        );
+    }
+
+    #[test]
+    fn specialists_contact_and_bases_validated() {
+        let mut c = Config::default();
+        c.specialists.contact = Some("x".repeat(201));
+        assert!(c.validate().is_err());
+        c.specialists.contact = Some("me@example.org\n".into());
+        assert!(c.validate().is_err());
+        c.specialists.contact = Some("me@example.org".into());
+        assert!(c.validate().is_ok());
+        let (_dir, file) = write_toml("[specialists.bases]\narxiv = \"http://127.0.0.1:9\"\n");
+        let c = Config::load(Some(&file)).unwrap();
+        assert_eq!(c.specialists.bases["arxiv"], "http://127.0.0.1:9");
+        for toml in [
+            "[specialists.bases]\narxiv = \"ftp://x\"\n",
+            "[specialists.bases]\narxiv = \"nope\"\n",
+            "[specialists.bases]\nbing = \"http://x\"\n",
+        ] {
+            let (_dir, file) = write_toml(toml);
+            assert!(Config::load(Some(&file)).is_err(), "{toml}");
         }
     }
 }

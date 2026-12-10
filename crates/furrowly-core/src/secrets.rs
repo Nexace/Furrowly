@@ -1,4 +1,4 @@
-//! API tokens (Raindrop, GitHub, the local API, the LLM provider) kept in
+//! API tokens (Raindrop, GitHub, the local API, the LLM provider, OpenAlex) kept in
 //! `<config_dir>/credentials.toml`.
 //!
 //! Tokens never reach logs, error messages, `Debug` output, the database or
@@ -23,6 +23,7 @@ pub enum SecretKey {
     Github,
     ApiToken,
     LlmApiKey,
+    OpenalexApiKey,
 }
 
 impl SecretKey {
@@ -32,6 +33,7 @@ impl SecretKey {
             SecretKey::Github => "FURROWLY_GITHUB_TOKEN",
             SecretKey::ApiToken => "FURROWLY_API_TOKEN",
             SecretKey::LlmApiKey => "FURROWLY_LLM_API_KEY",
+            SecretKey::OpenalexApiKey => "FURROWLY_OPENALEX_API_KEY",
         }
     }
 }
@@ -51,6 +53,8 @@ pub struct Secrets {
     pub api_token: Option<String>,
     #[serde(default)]
     pub llm_api_key: Option<String>,
+    #[serde(default)]
+    pub openalex_api_key: Option<String>,
 }
 
 /// On-disk form, used only by `save_secret`.
@@ -64,6 +68,8 @@ struct FileRepr<'a> {
     api_token: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     llm_api_key: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    openalex_api_key: Option<&'a str>,
 }
 
 /// Trims; blank means unset; control characters (newline, NUL, ...) are an error.
@@ -97,6 +103,10 @@ impl fmt::Debug for Secrets {
             )
             .field("api_token", &format_args!("{}", show(&self.api_token)))
             .field("llm_api_key", &format_args!("{}", show(&self.llm_api_key)))
+            .field(
+                "openalex_api_key",
+                &format_args!("{}", show(&self.openalex_api_key)),
+            )
             .finish()
     }
 }
@@ -108,6 +118,7 @@ impl Secrets {
             SecretKey::Github => &mut self.github_token,
             SecretKey::ApiToken => &mut self.api_token,
             SecretKey::LlmApiKey => &mut self.llm_api_key,
+            SecretKey::OpenalexApiKey => &mut self.openalex_api_key,
         }
     }
 
@@ -117,6 +128,7 @@ impl Secrets {
             ("github_token", &mut self.github_token),
             ("api_token", &mut self.api_token),
             ("llm_api_key", &mut self.llm_api_key),
+            ("openalex_api_key", &mut self.openalex_api_key),
         ] {
             if let Some(v) = t.take() {
                 *t = clean(name, &v)?;
@@ -169,6 +181,7 @@ pub fn load_secrets_with(
         SecretKey::Github,
         SecretKey::ApiToken,
         SecretKey::LlmApiKey,
+        SecretKey::OpenalexApiKey,
     ] {
         if let Some(v) = env(key.env_name())
             .map(|v| clean(key.env_name(), &v))
@@ -246,6 +259,7 @@ pub fn save_secret(path: &Path, key: SecretKey, value: &str) -> Result<(), Secre
         github_token: secrets.github_token.as_deref(),
         api_token: secrets.api_token.as_deref(),
         llm_api_key: secrets.llm_api_key.as_deref(),
+        openalex_api_key: secrets.openalex_api_key.as_deref(),
     })
     .map_err(|_| SecretsError::Parse("cannot serialize".into()))?;
 
@@ -301,6 +315,7 @@ mod tests {
             github_token: Some(tok.into()),
             api_token: Some(tok.into()),
             llm_api_key: Some(tok.into()),
+            openalex_api_key: Some(tok.into()),
         }
     }
 
@@ -500,6 +515,23 @@ mod tests {
         assert!(dbg.contains("api_token: Some(<redacted>)"), "{dbg}");
         assert!(!dbg.contains("api_tok_123"), "{dbg}");
         assert!(!dbg.contains("llm_key_456"), "{dbg}");
+    }
+
+    #[test]
+    fn openalex_key_round_trips_and_is_redacted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = secrets_path(tmp.path());
+        save_secret(&path, SecretKey::OpenalexApiKey, "oa_key_789").unwrap();
+        save_secret(&path, SecretKey::Github, "gh_tok").unwrap();
+        let s = load_secrets_with(&path, &no_env).unwrap();
+        assert_eq!(s.openalex_api_key.as_deref(), Some("oa_key_789"));
+        assert_eq!(s.github_token.as_deref(), Some("gh_tok"));
+        let dbg = format!("{s:?}");
+        assert!(dbg.contains("openalex_api_key: Some(<redacted>)"), "{dbg}");
+        assert!(!dbg.contains("oa_key_789"), "{dbg}");
+        let env = |name: &str| (name == "FURROWLY_OPENALEX_API_KEY").then(|| "oa_env".to_string());
+        let s = load_secrets_with(&path, &env).unwrap();
+        assert_eq!(s.openalex_api_key.as_deref(), Some("oa_env"));
     }
 
     #[test]

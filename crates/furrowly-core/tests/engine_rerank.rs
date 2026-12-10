@@ -159,6 +159,27 @@ async fn enabled_without_model_gives_notice() {
 }
 
 #[tokio::test]
+async fn passages_hand_the_notice_back_when_the_model_is_missing() {
+    let e = env(Some("keyword"), false, 60).await;
+    let (hits, notice) = e
+        .engine
+        .search_passages_notice(QUERY, 1000, 5, true)
+        .await
+        .unwrap();
+    assert_eq!(notice.as_deref(), Some(MISSING));
+    assert!(!hits.is_empty());
+
+    // Reranking off: nothing to say.
+    let off = env(None, false, 60).await;
+    let (_, notice) = off
+        .engine
+        .search_passages_notice(QUERY, 1000, 5, true)
+        .await
+        .unwrap();
+    assert_eq!(notice, None);
+}
+
+#[tokio::test]
 async fn rerank_reorders_local_results() {
     let baseline = urls(&env(None, true, 60).await.engine_search().await);
     assert!(!is_winner(&baseline[0]), "{baseline:?}");

@@ -32,6 +32,8 @@ jobs:
           if [[ -n $EVENT_TAG ]]; then v=${EVENT_TAG#v}; else v=$INPUT_VERSION; fi
           t="furrowly-$v-linux-x86_64.tar.gz"
           sha=$(curl -fsSL "https://github.com/$REPO/releases/download/v$v/$t.sha256" | awk '{print $1}')
+          curl -fsSL "https://github.com/$REPO/releases/download/v$v/SHA256SUMS" | grep -qx "$sha  $t" \
+            || { echo "SHA256SUMS has no matching line for $t" >&2; exit 1; }
           useradd -m builder
           echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
           install -d -o builder /home/builder/pkg
@@ -40,12 +42,15 @@ jobs:
           echo "VERSION=$v" >> "$GITHUB_ENV"
       - name: namcap, build, install
         run: |
-          # namcap prints warnings (for example the TODO license); only its exit status is checked.
+          # namcap prints warnings; only its exit status is checked.
           sudo -u builder bash -c 'cd ~/pkg && namcap PKGBUILD && makepkg -si --noconfirm'
       - name: Assert install
         run: |
           furrowly --version | grep -F "$VERSION"
           test -f /usr/share/krunner/dbusplugins/furrowly.desktop
+          for l in LICENSE-MIT LICENSE-APACHE NOTICE THIRD_PARTY_LICENSES.md ONNXRUNTIME-LICENSE ONNXRUNTIME-THIRD-PARTY-NOTICES.txt; do
+            test -f "/usr/share/licenses/furrowly-bin/$l"
+          done
 
   deb:
     runs-on: ubuntu-latest
@@ -66,12 +71,17 @@ jobs:
           curl -fsSLO "$base/$f"
           want=$(curl -fsSL "$base/$f.sha256" | awk '{print $1}')
           echo "$want  $f" | sha256sum -c -
+          curl -fsSL "$base/SHA256SUMS" | grep -qx "$want  $f"
       - name: Install, check, remove
         run: |
           set -euo pipefail
           apt-get install -y ./furrowly_*.deb
           furrowly --version | grep -F "$VERSION"
           command -v furrowly-desktop
+          # licence texts from bundle.resources (docs/release-notes-for-desktop-bundles.md)
+          dpkg -L furrowly | grep -q '/licenses/LICENSE-MIT$'
+          dpkg -L furrowly | grep -q '/licenses/ONNXRUNTIME-LICENSE$'
+          dpkg -L furrowly | grep -q '/licenses/ONNXRUNTIME-THIRD-PARTY-NOTICES.txt$'
           apt-get remove -y furrowly
 
   appimage:
@@ -85,6 +95,7 @@ jobs:
           base="https://github.com/$REPO/releases/download/v$v"
           curl -fsSLO "$base/$f"
           curl -fsSL "$base/$f.sha256" | awk -v f="$f" '{print $1 "  " f}' | sha256sum -c -
+          curl -fsSL "$base/SHA256SUMS" | grep -qx "$(sha256sum "$f")"
           chmod +x "$f"
           echo "APPIMAGE=$f" >> "$GITHUB_ENV"
       - name: Extract and check CLI

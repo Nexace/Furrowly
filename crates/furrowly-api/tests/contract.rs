@@ -300,3 +300,82 @@ fn error_fixtures_parse() {
         assert_eq!(error.code, expected_code, "wrong code in {name}");
     }
 }
+
+/// The later v1 additions keep their fixtures in `added/`, outside the base method table.
+#[test]
+fn added_method_fixtures_roundtrip_and_parse() {
+    let dir = fixtures_dir().join("added");
+    let read = |name: String| -> Value {
+        serde_json::from_str(&fs::read_to_string(dir.join(&name)).expect("read fixture"))
+            .expect("fixture is json")
+    };
+    let mut files: Vec<String> = fs::read_dir(&dir)
+        .expect("read added fixtures")
+        .map(|e| e.expect("entry").file_name().into_string().expect("utf8"))
+        .collect();
+    files.sort();
+    let mut want: Vec<String> = method::ADDED
+        .iter()
+        .flat_map(|m| [format!("{m}.request.json"), format!("{m}.response.json")])
+        .collect();
+    want.sort();
+    assert_eq!(files, want);
+
+    for m in method::ADDED {
+        let request = read(format!("{m}.request.json"));
+        assert_eq!(request["method"], *m);
+        let params = &request["params"];
+        let back = match *m {
+            method::TOOLS_CALL => roundtrip::<ToolsCallParams>(params),
+            method::PROVIDERS_TEST => roundtrip::<ProviderTestParams>(params),
+            method::MODELS_STATUS => roundtrip::<Empty>(params),
+            method::MODELS_INSTALL => roundtrip::<ModelNameParams>(params),
+            other => panic!("no params type for {other}"),
+        };
+        assert_eq!(&back, params, "{m}");
+
+        let result = read(format!("{m}.response.json"))["result"].clone();
+        match *m {
+            method::TOOLS_CALL => {
+                serde_json::from_value::<ToolResultDto>(result).expect("tools.call result");
+            }
+            method::PROVIDERS_TEST => {
+                serde_json::from_value::<ProviderTestResultDto>(result)
+                    .expect("providers.test result");
+            }
+            method::MODELS_STATUS => {
+                let models: Vec<ModelDto> = serde_json::from_value(result).expect("models");
+                assert_eq!(models[0].kind, ModelKind::Reranker);
+                assert!(models[1].installing.is_some());
+            }
+            method::MODELS_INSTALL => {
+                serde_json::from_value::<Empty>(result).expect("models.install result");
+            }
+            other => panic!("no result type for {other}"),
+        }
+    }
+}
+
+#[test]
+fn added_names_do_not_clash_with_the_base_table() {
+    for m in method::ADDED {
+        assert!(!method::ALL.contains(m), "{m}");
+    }
+    let classes: Vec<ProviderErrorClass> = serde_json::from_value(json!([
+        "auth",
+        "network",
+        "rate_limited",
+        "bad_url",
+        "not_configured",
+        "other",
+        "from_the_future"
+    ]))
+    .unwrap();
+    assert_eq!(classes.last(), Some(&ProviderErrorClass::Unknown));
+    // An older core's settings lack the extended fields and still parse.
+    let text = fs::read_to_string(fixtures_dir().join("settings.update.response.json")).unwrap();
+    let old: Response = serde_json::from_str(&text).unwrap();
+    let settings: SettingsDto = serde_json::from_value(old.result.unwrap()).unwrap();
+    assert_eq!(settings.semantic_enabled, None);
+    assert_eq!(settings.team, None);
+}

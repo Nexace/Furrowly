@@ -21,7 +21,9 @@ use furrowly_core::engine::{Engine, EngineError, Mode, public_notice};
 use furrowly_core::extract::strip_markdown;
 use furrowly_core::fetch::FetchError;
 use furrowly_core::filters::FilterError;
+use furrowly_core::research::sanitize;
 use furrowly_core::scrape::{RenderMode, ScrapeOptions, ScrapeOutput};
+use furrowly_core::team::restrict_scrape;
 use furrowly_core::urlnorm::Url;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -29,9 +31,11 @@ use tokio::task::JoinSet;
 
 use super::dto::{
     TavilyExtractDto, TavilyExtractResponse, TavilyExtracted, TavilyFailed, TavilyResult,
-    TavilySearchDto, TavilySearchResponse, extract_ignored, search_ignored, to_filters,
+    TavilySearchDto, TavilySearchResponse, answer_depth, extract_ignored, search_ignored,
+    to_filters,
 };
 use crate::firecrawl::v2::untrusted;
+use crate::team::Who;
 use crate::{ApiState, Family, error_response};
 
 const MAX_RESULTS: u32 = 20;
@@ -275,16 +279,20 @@ fn raw_mode(value: &Value) -> Option<bool> {
 
 async fn search(
     State(st): State<ApiState>,
+    Who(caller): Who,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, Error> {
     let started = Instant::now();
+    // Every page this route fetches (raw content, answer sources) stores only for a caller
+    // that may write to the shared index.
+    let index = caller.may_index();
     let dto: TavilySearchDto = decode(body)?;
     validate_search(&dto)?;
-    let ignored = search_ignored(&dto);
+    let mut ignored = search_ignored(&dto);
     let filters = to_filters(&dto, today()).map_err(|e| filter_error(&e))?;
     let query = dto.query.trim().to_owned();
 
-    let (results, notices) = if dto.max_results == 0 {
+    let (results, mut notices) = if dto.max_results == 0 {
         (Vec::new(), Vec::new())
     } else {
         let search = if dto.exact_match {
@@ -294,7 +302,13 @@ async fn search(
         };
         let found = st
             .engine
-            .search_filtered(&search, Mode::Hybrid, dto.max_results as usize, &filters)
+            .search_with_discovery(
+                &search,
+                Mode::Hybrid,
+                dto.max_results as usize,
+                &filters,
+                index,
+            )
             .await
             .map_err(|e| engine_error(&e))?;
         (found.results, found.notices)
@@ -305,7 +319,12 @@ async fn search(
     if !results.is_empty()
         && let Ok(hits) = st
             .engine
-            .search_passages(&query, results.len() * chunks * 300, results.len() * chunks)
+            .search_passages_as(
+                &query,
+                results.len() * chunks * 300,
+                results.len() * chunks,
+                index,
+            )
             .await
     {
         for hit in hits {
@@ -320,7 +339,7 @@ async fn search(
         .iter()
         .enumerate()
         .map(|(rank, r)| TavilyResult {
-            title: r.title.clone(),
+            title: sanitize(&r.title),
             url: r.url.to_string(),
             content: passages
                 .get(r.url.as_str())
@@ -333,7 +352,7 @@ async fn search(
                         .join(" [...] ")
                 })
                 .filter(|text| !text.is_empty())
-                .unwrap_or_else(|| r.snippet.clone()),
+                .map_or_else(|| sanitize(&r.snippet), |text| sanitize(&text)),
             // Reciprocals of the 1-based rank: 1.0 for the best result, falling from there.
             score: 1.0 / (rank as f64 + 1.0),
             raw_content: None,
@@ -354,9 +373,31 @@ async fn search(
             .iter()
             .map(|r| r.url.to_string())
             .collect::<Vec<_>>();
-        fill_raw(st.engine.clone(), urls, &mut out, text).await;
+        fill_raw(st.engine.clone(), urls, &mut out, text, index).await;
     }
 
+    // Nothing reaches the LLM unless the body asked for an answer and `llm.base_url` is set.
+    let mut answer = None;
+    if let Some(depth) = answer_depth(&dto.include_answer) {
+        // An advanced answer fetches the top pages again even when `include_raw_content`
+        // already did; accepted, not deduplicated.
+        let (found, answer_notices) = st
+            .engine
+            .answer(&query, &results, depth, index)
+            .await
+            .unwrap_or_else(|e| {
+                (
+                    None,
+                    vec![format!("answer skipped: {}", e.public_message())],
+                )
+            });
+        notices.extend(answer_notices);
+        answer = found.map(|a| sanitize(&a.text));
+        if answer.is_none() {
+            ignored.push("include_answer".to_owned());
+            ignored.sort();
+        }
+    }
     let body = TavilySearchResponse {
         query: dto.query.clone(),
         images: Vec::new(),
@@ -364,6 +405,7 @@ async fn search(
         response_time: started.elapsed().as_secs_f64(),
         request_id: request_id(),
         usage: dto.include_usage.then(|| json!({"credits": 0})),
+        answer,
     };
     Ok(with_notices(
         with_ignored(untrusted(Json(body)), &ignored),
@@ -373,9 +415,16 @@ async fn search(
 
 /// Fetches the top results through `scrape`, at most [`RAW_CONCURRENCY`] at a time;
 /// a failed fetch leaves `raw_content` absent.
-async fn fill_raw(engine: Arc<Engine>, urls: Vec<String>, out: &mut [TavilyResult], text: bool) {
+async fn fill_raw(
+    engine: Arc<Engine>,
+    urls: Vec<String>,
+    out: &mut [TavilyResult],
+    text: bool,
+    index: bool,
+) {
     let opts = ScrapeOptions {
         render: RenderMode::Never,
+        index,
         ..ScrapeOptions::default()
     };
     let mut set = JoinSet::new();
@@ -391,17 +440,18 @@ async fn fill_raw(engine: Arc<Engine>, urls: Vec<String>, out: &mut [TavilyResul
             break;
         };
         if let Ok((index, Ok(page))) = joined {
-            out[index].raw_content = Some(if text {
+            out[index].raw_content = Some(sanitize(&if text {
                 strip_markdown(&page.markdown)
             } else {
                 page.markdown
-            });
+            }));
         }
     }
 }
 
 async fn extract(
     State(st): State<ApiState>,
+    Who(caller): Who,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, Error> {
     let started = Instant::now();
@@ -415,7 +465,7 @@ async fn extract(
     validate_extract(&dto)?;
     let ignored = extract_ignored(&dto);
 
-    let opts = ScrapeOptions {
+    let mut opts = ScrapeOptions {
         render: if dto.extract_depth == "advanced" {
             RenderMode::Auto
         } else {
@@ -426,6 +476,7 @@ async fn extract(
             .map_or(Duration::from_secs(30), Duration::from_secs_f64),
         ..ScrapeOptions::default()
     };
+    restrict_scrape(&caller, &mut opts).map_err(Error::bad)?;
     let pages = scrape_all(st.engine.clone(), urls.clone(), opts).await;
     let chunks = dto.chunks_per_source as usize;
     let query = dto
@@ -445,11 +496,11 @@ async fn extract(
                         notices.push(notice.clone());
                     }
                 }
-                let text = if dto.format == "text" {
+                let text = sanitize(&if dto.format == "text" {
                     strip_markdown(&page.markdown)
                 } else {
                     page.markdown
-                };
+                });
                 results.push(TavilyExtracted {
                     url: urls[index].clone(),
                     raw_content: match query {

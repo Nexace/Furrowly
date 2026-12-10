@@ -13,6 +13,7 @@ use furrowly_core::crawler::{CrawlReport, RunMode};
 use furrowly_core::engine::{Changes, CrawlSummary, Engine, ForgetTarget};
 use furrowly_core::prefs::{Prefs, RuleAction, Topic};
 use furrowly_core::secrets::{SecretKey, SecretsError, save_secret, secrets_path};
+use furrowly_core::store::VectorStatus;
 use furrowly_core::tools::{ToolContent, ToolError, ToolOutput, call_tool, untrusted_header};
 
 use crate::{ExitWith, UsageError, age, mb, outcome_label, service, unix_now};
@@ -32,6 +33,7 @@ pub enum SecretName {
     Raindrop,
     Github,
     Llm,
+    Openalex,
 }
 
 #[derive(Subcommand)]
@@ -91,14 +93,16 @@ pub enum ServiceAction {
     Status,
 }
 
-/// Page-derived or otherwise foreign text on one line: control characters become spaces.
+/// Page-derived or otherwise foreign text on one line: bidi and zero-width characters are
+/// dropped and control characters become spaces.
 pub fn clean(text: &str) -> String {
-    text.chars()
+    furrowly_core::research::sanitize(text)
+        .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()
 }
 
-fn plural(count: u64, noun: &str) -> String {
+pub(crate) fn plural(count: u64, noun: &str) -> String {
     format!("{count} {noun}{}", if count == 1 { "" } else { "s" })
 }
 
@@ -110,6 +114,7 @@ pub fn secret(action: &SecretAction) -> Result<()> {
         SecretName::Raindrop => (SecretKey::Raindrop, "raindrop"),
         SecretName::Github => (SecretKey::Github, "github"),
         SecretName::Llm => (SecretKey::LlmApiKey, "llm"),
+        SecretName::Openalex => (SecretKey::OpenalexApiKey, "openalex"),
     };
     if std::io::stdin().is_terminal() {
         return Err(UsageError(
@@ -310,6 +315,17 @@ fn print_report(report: &CrawlReport, json: bool, interrupted: bool) -> Result<(
         println!("error: {}", clean(error));
     }
     Ok(())
+}
+
+/// The `furrowly status` line for the semantic index.
+pub fn vectors_line(v: &VectorStatus) -> String {
+    format!(
+        "vectors: {} docs, {:.1} MB, backlog {}, {}",
+        v.docs,
+        v.bytes as f64 / 1_000_000.0,
+        v.backlog,
+        v.state
+    )
 }
 
 pub fn print_crawl_status(crawl: &CrawlSummary) {
@@ -878,6 +894,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn vectors_line_reads_like_the_other_status_lines() {
+        let v = VectorStatus {
+            model: "m".into(),
+            docs: 1234,
+            bytes: 4_382_720,
+            backlog: 7,
+            state: "idle".into(),
+        };
+        assert_eq!(
+            vectors_line(&v),
+            "vectors: 1234 docs, 4.4 MB, backlog 7, idle"
+        );
+    }
+
+    #[test]
     fn since_units() {
         assert_eq!(parse_since("30m").unwrap(), 1_800);
         assert_eq!(parse_since("24h").unwrap(), 86_400);
@@ -906,7 +937,7 @@ mod tests {
 
     #[test]
     fn clean_strips_control_characters() {
-        assert_eq!(clean("a\u{1b}[31mb\nc"), "a [31mb c");
+        assert_eq!(clean("a\u{1b}[31mb\nc"), "a[31mb c");
     }
 
     #[test]

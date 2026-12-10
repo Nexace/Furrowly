@@ -1,8 +1,11 @@
 name: Release macOS
 
-# Tag pushes (v*) build a signed, notarized DMG and attach it to a draft release.
-# Everything else (workflow_dispatch, pull requests, forks, or a tag without the
-# secrets) is a dry run: ad-hoc signed, not notarized, uploaded as an artifact only.
+# macOS ships UNSIGNED by default (ledger R32): no paid Apple Developer ID is needed.
+#   - Tag pushes (v*) build an ad-hoc signed (`codesign --sign -`) DMG and attach it to a draft
+#     release. Users do the documented first-run override (docs/install.md).
+#   - OPTIONAL: if the six Apple secrets exist in the `release` environment, a tag push instead
+#     signs with the Developer ID, notarizes and staples the DMG (mode `developer-id`).
+#   - workflow_dispatch and pull requests build the same ad-hoc DMG as a workflow artifact only.
 on:
   push:
     tags: ["v*"]
@@ -49,6 +52,8 @@ jobs:
             exit 1
           fi
 
+      # Default is `adhoc`, which needs no secrets. `developer-id` is the optional paid path and is
+      # chosen only when every Apple secret is present on a tag push.
       - name: Choose signing mode
         id: mode
         env:
@@ -61,11 +66,19 @@ jobs:
         run: |
           set -euo pipefail
           mode=adhoc
+          set_count=0
+          for v in "$P12" "$P12_PASSWORD" "$TEAM_ID" "$ASC_KEY" "$ASC_KEY_ID" "$ASC_ISSUER"; do
+            [ -n "$v" ] && set_count=$((set_count + 1))
+          done
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$set_count" -gt 0 ] && [ "$set_count" -lt 6 ]; then
+            echo "::error::Only $set_count of the 6 Apple signing secrets are set; set all six or remove them all"
+            exit 1
+          fi
           if [ "$GITHUB_EVENT_NAME" = push ] && [ -n "$P12" ] && [ -n "$P12_PASSWORD" ] && [ -n "$TEAM_ID" ] \
             && [ -n "$ASC_KEY" ] && [ -n "$ASC_KEY_ID" ] && [ -n "$ASC_ISSUER" ]; then
             mode=developer-id
           elif [ "$GITHUB_EVENT_NAME" = push ]; then
-            echo "::warning::signing secrets missing from the release environment; building an ad-hoc dry run, no release"
+            echo "::notice::Apple signing secrets are absent; building the unsigned (ad-hoc) DMG for the draft release"
           fi
           echo "mode=$mode" >>"$GITHUB_OUTPUT"
           echo "signing mode: $mode"
@@ -129,6 +142,7 @@ jobs:
           DMG: ${{ steps.name.outputs.dmg }}
         run: scripts/macos/make-dmg.sh target/macos/export/Furrowly.app "target/macos/$DMG"
 
+      # Optional: runs only in developer-id mode. The unsigned path skips it.
       - name: Notarize, staple and verify
         if: steps.mode.outputs.mode == 'developer-id'
         env:
@@ -168,7 +182,8 @@ jobs:
 
   release:
     needs: build
-    if: needs.build.outputs.mode == 'developer-id' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    # Both modes (adhoc and developer-id) are released; only tag pushes get here.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     # Separate job: the write token never shares a runner with the signing secrets.
     permissions:
@@ -178,9 +193,13 @@ jobs:
       group: draft-release-${{ github.ref_name }}
       cancel-in-progress: false
     steps:
+      # The scripts come from the tagged commit, which the build job already required to be on main.
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: furrowly-macos-developer-id
+          name: furrowly-macos-${{ needs.build.outputs.mode }}
           path: dist
       - name: Create the draft if missing, then upload
         env:
@@ -199,3 +218,7 @@ jobs:
               --title "Furrowly $TAG" --generate-notes
           fi
           gh release upload "$TAG" --clobber "dist/$DMG" "dist/$DMG.sha256"
+          # SHA256SUMS covers every asset of the draft (Windows and Linux too); the last job to run wins.
+          scripts/release-checksums.sh fetch "$TAG" all
+          scripts/release-checksums.sh sums all
+          gh release upload "$TAG" --clobber all/SHA256SUMS

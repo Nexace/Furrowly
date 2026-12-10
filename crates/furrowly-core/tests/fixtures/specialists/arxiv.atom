@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/" xmlns:arxiv="http://arxiv.org/schemas/atom">
+  <title type="html">ArXiv Query: search_query=all:rust</title>
+  <id>http://arxiv.org/api/query</id>
+  <updated>2026-01-15T00:00:00-05:00</updated>
+  <opensearch:totalResults>2</opensearch:totalResults>
+  <entry>
+    <id>http://arxiv.org/abs/2401.01234v2</id>
+    <updated>2024-01-05T12:00:00Z</updated>
+    <published>2024-01-02T09:30:00Z</published>
+    <title>Ownership Types
+  for Safe   Systems Programming</title>
+    <summary>  We study ownership types in Rust and show that
+ they prevent data races.  </summary>
+    <author><name>Ada Lovelace</name></author>
+    <author><name>Grace Hopper</name></author>
+    <author><name>Alan Turing</name></author>
+    <author><name>Edsger Dijkstra</name></author>
+    <link href="http://arxiv.org/abs/2401.01234v2" rel="alternate" type="text/html"/>
+    <link title="pdf" href="http://arxiv.org/pdf/2401.01234v2" rel="related" type="application/pdf"/>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2312.00001v1</id>
+    <updated>2023-12-01T00:00:00Z</updated>
+    <published>2023-12-01T00:00:00Z</published>
+    <title>A Second Paper</title>
+    <summary>Short summary.</summary>
+    <author><name>Barbara Liskov</name></author>
+    <link href="http://arxiv.org/abs/2312.00001v1" rel="alternate" type="text/html"/>
+  </entry>
+</feed>

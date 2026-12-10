@@ -125,9 +125,65 @@ CREATE TABLE links (
 CREATE INDEX links_dst ON links(dst_url);
 ";
 
+/// Phase 7 tables: monitors, vectors, team keys and the audit log; jobs gain the `dataset` kind
+/// and an owner. `DROP TABLE` on a parent would cascade-delete `job_items` (foreign_keys is ON
+/// and cannot change inside the step's transaction), so both tables are rebuilt children-first
+/// and renamed (SQLite 3.26 and later rewrite the foreign key target).
+const V8: &str = "\
+CREATE TABLE jobs_m (id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL CHECK (kind IN ('crawl','batch_scrape','extract','dataset')),
+  status TEXT NOT NULL CHECK (status IN ('queued','running','completed','failed','cancelled')),
+  request TEXT NOT NULL, webhook TEXT, max_items INTEGER NOT NULL, error TEXT,
+  webhook_seq INTEGER NOT NULL DEFAULT -1, result_bytes INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, finished_at INTEGER, expires_at INTEGER,
+  owner TEXT);
+INSERT INTO jobs_m (id, kind, status, request, webhook, max_items, error, webhook_seq, result_bytes,
+  created_at, updated_at, finished_at, expires_at)
+  SELECT id, kind, status, request, webhook, max_items, error, webhook_seq, result_bytes,
+  created_at, updated_at, finished_at, expires_at FROM jobs;
+CREATE TABLE job_items_m (job_id TEXT NOT NULL REFERENCES jobs_m(id) ON DELETE CASCADE, seq INTEGER NOT NULL,
+  url TEXT NOT NULL, depth INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL CHECK (status IN ('pending','running','done','failed','skipped')),
+  result TEXT, error TEXT, bytes INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (job_id, seq), UNIQUE (job_id, url));
+INSERT INTO job_items_m SELECT job_id, seq, url, depth, status, result, error, bytes FROM job_items;
+DROP TABLE job_items;
+DROP TABLE jobs;
+ALTER TABLE jobs_m RENAME TO jobs;
+ALTER TABLE job_items_m RENAME TO job_items;
+CREATE INDEX jobs_status ON jobs(status, created_at);
+CREATE INDEX jobs_owner ON jobs(owner);
+CREATE INDEX job_items_status ON job_items(job_id, status, seq);
+
+CREATE TABLE monitors (id TEXT PRIMARY KEY, owner TEXT,
+  kind TEXT NOT NULL CHECK (kind IN ('page','search')),
+  url TEXT, selector TEXT, query TEXT, filters TEXT,
+  render TEXT NOT NULL DEFAULT 'never', interval_secs INTEGER NOT NULL,
+  min_change_chars INTEGER NOT NULL, ignore TEXT NOT NULL DEFAULT '[]',
+  notify_desktop INTEGER NOT NULL, webhook TEXT, enabled INTEGER NOT NULL DEFAULT 1,
+  state BLOB, checks INTEGER NOT NULL DEFAULT 0, next_check_at INTEGER NOT NULL, last_check_at INTEGER,
+  fail_count INTEGER NOT NULL DEFAULT 0, last_error TEXT, muted_until INTEGER, created_at INTEGER NOT NULL);
+CREATE INDEX monitors_due ON monitors(enabled, next_check_at);
+CREATE TABLE monitor_events (id INTEGER PRIMARY KEY,
+  monitor_id TEXT NOT NULL REFERENCES monitors(id) ON DELETE CASCADE, at INTEGER NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('baseline','change','error','recovered','flapping')),
+  summary TEXT NOT NULL, added INTEGER NOT NULL DEFAULT 0, removed INTEGER NOT NULL DEFAULT 0,
+  diff TEXT, desktop_sent INTEGER NOT NULL DEFAULT 0, webhook_sent INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX monitor_events_at ON monitor_events(monitor_id, at);
+CREATE TABLE doc_vectors (doc_id INTEGER PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
+  model TEXT NOT NULL, content_hash TEXT NOT NULL, dims INTEGER NOT NULL, count INTEGER NOT NULL,
+  vecs BLOB NOT NULL);
+CREATE TABLE api_keys (id TEXT PRIMARY KEY, name TEXT NOT NULL, key_hash BLOB NOT NULL,
+  scopes TEXT NOT NULL, rate_per_min INTEGER, created_at INTEGER NOT NULL,
+  last_used_at INTEGER, revoked_at INTEGER);
+CREATE TABLE audit_log (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, key_id TEXT, peer TEXT NOT NULL,
+  method TEXT NOT NULL, route TEXT NOT NULL, tool TEXT, target_host TEXT, status INTEGER NOT NULL);
+CREATE INDEX audit_log_at ON audit_log(at);
+";
+
 type Step = fn(&Transaction) -> Result<(), StoreError>;
 
-const STEPS: [(i64, Step); 7] = [
+const STEPS: [(i64, Step); 8] = [
     (1, step_v1),
     (2, step_v2),
     (3, step_v3),
@@ -135,6 +191,7 @@ const STEPS: [(i64, Step); 7] = [
     (5, step_v5),
     (6, step_v6),
     (7, step_v7),
+    (8, step_v8),
 ];
 
 fn step_v1(tx: &Transaction) -> Result<(), StoreError> {
@@ -209,9 +266,18 @@ fn step_v7(tx: &Transaction) -> Result<(), StoreError> {
     Ok(())
 }
 
+fn step_v8(tx: &Transaction) -> Result<(), StoreError> {
+    Ok(tx.execute_batch(V8)?)
+}
+
 /// Runs every step above `user_version`, each in its own transaction.
 pub(crate) fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
-    for (version, step) in STEPS {
+    migrate_to(conn, i64::MAX)
+}
+
+/// As [`migrate`], stopping after step `max_version` (tests build older databases with it).
+pub(crate) fn migrate_to(conn: &mut Connection, max_version: i64) -> Result<(), StoreError> {
+    for (version, step) in STEPS.into_iter().filter(|(v, _)| *v <= max_version) {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Re-read under the write lock so a concurrent opener does not repeat the step.
         let current: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;

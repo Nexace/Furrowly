@@ -2,6 +2,8 @@
 
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
@@ -18,6 +20,44 @@ use crate::urlnorm::{Url, content_hash, host_key};
 const WEEK_SECS: i64 = 604_800;
 
 /// Reasons a store operation can fail.
+/// Creates `dir` (and parents) with mode 0700 and sets an existing `dir` to 0700. No-op
+/// permission change on Windows.
+pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    // An existing directory is tightened only when it already is a Furrowly data directory (not a
+    // symlink, holds the database): a `data_dir` pointing at `~` or a shared folder keeps its mode.
+    let existing = std::fs::symlink_metadata(dir).ok();
+    builder.create(dir)?;
+    match existing {
+        None => chmod_private(dir, 0o700),
+        Some(m) if m.is_dir() && dir.join("furrowly.db").exists() => chmod_private(dir, 0o700),
+        Some(_) => Ok(()),
+    }
+}
+
+fn create_private_file(path: &Path) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.append(true).create(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path).map(drop)
+}
+
+/// Sets `mode` on `path` if it exists (Unix only).
+fn chmod_private(path: &Path, mode: u32) -> std::io::Result<()> {
+    #[cfg(unix)]
+    match std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+    Ok(())
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("database error: {0}")]
@@ -32,6 +72,8 @@ pub enum StoreError {
     Json(#[from] serde_json::Error),
     #[error("invalid value in store: {0}")]
     Parse(#[from] ParseEnumError),
+    #[error("invalid input: {0}")]
+    Invalid(String),
 }
 
 /// A stored enum value that is not one of the known strings.
@@ -100,7 +142,14 @@ str_enum! {
 
 str_enum! {
     /// How the stored content was fetched and parsed.
-    ContentKind { Html => "html", Pdf => "pdf", Text => "text" }
+    ContentKind {
+        Html => "html",
+        Pdf => "pdf",
+        Text => "text",
+        Docx => "docx",
+        Xlsx => "xlsx",
+        Pptx => "pptx",
+    }
 }
 
 str_enum! {
@@ -228,18 +277,38 @@ pub struct IndexStatus {
     pub db_bytes: u64,
     /// Stored job results, which the storage budget does not govern.
     pub job_bytes: u64,
+    /// Monitor state and events, the audit log and API keys: also outside the budget.
+    pub aux_bytes: u64,
     pub budget_bytes: u64,
     /// Installed model files; the storage budget does not govern them.
     pub model_bytes: u64,
     /// Filled in by `Engine::status`; the store knows nothing about the reranker.
     pub reranker: crate::rerank::RerankerStatus,
+    /// Filled in by `Engine::status` when `semantic.enabled`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vectors: Option<VectorStatus>,
+}
+
+/// The semantic index: stored vectors, documents still to embed, and the embedding worker.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct VectorStatus {
+    pub model: String,
+    /// Documents with vectors for `model`.
+    pub docs: u64,
+    pub bytes: u64,
+    /// Documents with no vectors, or stale ones.
+    pub backlog: u64,
+    /// `idle`, `running`, `off: ...` or `unavailable: ...`.
+    pub state: String,
 }
 
 impl IndexStatus {
     /// The part of `db_bytes` the storage budget governs.
     #[must_use]
     pub fn index_bytes(&self) -> u64 {
-        self.db_bytes.saturating_sub(self.job_bytes)
+        self.db_bytes
+            .saturating_sub(self.job_bytes)
+            .saturating_sub(self.aux_bytes)
     }
 }
 
@@ -278,13 +347,38 @@ pub enum ClearScope {
     Domain(String),
 }
 
+/// How long [`Store::aux_bytes_cached`] and the event-text total are trusted. Other processes
+/// share the database, so a longer-lived running total would drift.
+pub(crate) const LEDGER_TTL_SECS: i64 = 60;
+
+/// Byte totals the store keeps between calls instead of summing a table each time. Atomics,
+/// because a `Store` sits behind a `Mutex` and is read through `&self`.
+#[derive(Default)]
+pub(crate) struct Ledgers {
+    /// Unix seconds `aux` was read; 0 when unknown.
+    aux_at: AtomicI64,
+    aux: AtomicU64,
+    /// Unix seconds `event_text` was read or last confirmed; 0 when unknown.
+    pub(crate) event_text_at: AtomicI64,
+    /// Bytes of monitor event text, kept in step by inserts and prunes.
+    pub(crate) event_text: AtomicI64,
+}
+
 /// A document index stored in a local SQLite database.
 pub struct Store {
     conn: Connection,
+    /// Bumped by every committed document write through this `Store`; see [`Store::doc_writes`].
+    doc_writes: Arc<AtomicU64>,
+    pub(crate) ledgers: Ledgers,
 }
 
 impl Store {
     pub fn open(path: &Path) -> Result<Store, StoreError> {
+        let on_disk = path != Path::new(":memory:");
+        // Create the file 0600 first: SQLite gives -wal and -shm the main file's mode.
+        if on_disk {
+            create_private_file(path)?;
+        }
         let mut conn = Connection::open(path)?;
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch(
@@ -295,7 +389,53 @@ impl Store {
              PRAGMA cache_size = -8000;",
         )?;
         schema::migrate(&mut conn)?;
-        Ok(Store { conn })
+        ensure_indexes(&conn)?;
+        if on_disk {
+            for suffix in ["", "-wal", "-shm"] {
+                let mut file = path.as_os_str().to_owned();
+                file.push(suffix);
+                chmod_private(Path::new(&file), 0o600)?;
+            }
+        }
+        Ok(Store {
+            conn,
+            doc_writes: Arc::new(AtomicU64::new(0)),
+            ledgers: Ledgers::default(),
+        })
+    }
+
+    /// A counter that grows with every document this `Store` inserts or changes (not with other
+    /// processes' writes), for callers that skip work while nothing was written. Read it before
+    /// the work it guards.
+    pub fn doc_writes(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.doc_writes)
+    }
+
+    /// The monitor, audit and key bytes, summed at most once a minute: `status`, job creation
+    /// and the crawler's budget check call this often, and the tables can hold megabytes.
+    /// Eviction reads the exact figure itself, once per run.
+    pub(crate) fn aux_bytes_cached(&self) -> Result<u64, StoreError> {
+        let (at, now) = (self.ledgers.aux_at.load(Ordering::Relaxed), now());
+        if at > 0 && (0..LEDGER_TTL_SECS).contains(&(now - at)) {
+            return Ok(self.ledgers.aux.load(Ordering::Relaxed));
+        }
+        let bytes = aux_bytes(&self.conn)?;
+        self.ledgers.aux.store(bytes, Ordering::Relaxed);
+        self.ledgers.aux_at.store(now.max(1), Ordering::Relaxed);
+        Ok(bytes)
+    }
+
+    /// Forgets the cached aux total: call after rows were pruned.
+    pub(crate) fn invalidate_aux(&self) {
+        self.ledgers.aux_at.store(0, Ordering::Relaxed);
+    }
+
+    /// [`index_bytes`] with the cached aux total, for callers on a hot path.
+    pub(crate) fn index_bytes_cached(&self) -> Result<u64, StoreError> {
+        index_bytes_with(
+            &self.conn,
+            job_bytes(&self.conn)?.saturating_add(self.aux_bytes_cached()?),
+        )
     }
 
     /// Phase 1 entry point: stores a document with the default weekly refresh. Re-storing an
@@ -306,6 +446,7 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let id = upsert_default(&tx, doc)?;
         tx.commit()?;
+        self.doc_writes.fetch_add(1, Ordering::Release);
         Ok(id)
     }
 
@@ -320,6 +461,7 @@ impl Store {
             .map(|doc| upsert_default(&tx, doc))
             .collect::<Result<Vec<_>, _>>()?;
         tx.commit()?;
+        self.doc_writes.fetch_add(1, Ordering::Release);
         Ok(ids)
     }
 
@@ -335,6 +477,9 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let outcome = upsert_in_tx(&tx, doc, meta)?;
         tx.commit()?;
+        if outcome.change != Change::Unchanged {
+            self.doc_writes.fetch_add(1, Ordering::Release);
+        }
         Ok(outcome)
     }
 
@@ -585,9 +730,11 @@ impl Store {
             passages: passages as u64,
             db_bytes: db_bytes(self.conn())?,
             job_bytes: job_bytes(self.conn())?,
+            aux_bytes: self.aux_bytes_cached()?,
             budget_bytes: budget,
             model_bytes: 0,
             reranker: crate::rerank::RerankerStatus::default(),
+            vectors: None,
         })
     }
 
@@ -603,6 +750,15 @@ impl Store {
     pub(crate) fn conn_mut(&mut self) -> &mut Connection {
         &mut self.conn
     }
+}
+
+/// Indexes added after the schema steps were fixed (history is not rewritten): idempotent.
+/// `monitor_events_by_time` serves the 180-day prune and the oldest-first cap.
+fn ensure_indexes(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS monitor_events_by_time ON monitor_events(at, id);",
+    )?;
+    Ok(())
 }
 
 pub(crate) fn now() -> i64 {
@@ -631,10 +787,46 @@ pub(crate) fn job_bytes(conn: &Connection) -> Result<u64, StoreError> {
     Ok(u64::try_from(sum).unwrap_or(0))
 }
 
-/// What the storage budget governs: the database minus job results. Job rows expire on their
-/// own and eviction cannot free them, so counting them would wipe the index for nothing.
+/// Bytes of rows eviction cannot free and that prune themselves: monitor state and events
+/// (capped at 20 MB of event text), the audit log (90 days) and API keys. Payload bytes plus a
+/// fixed 64 bytes per row, like the `jobs.result_bytes` ledger.
+pub(crate) fn aux_bytes(conn: &Connection) -> Result<u64, StoreError> {
+    let sum: i64 = conn.query_row(
+        "SELECT
+           (SELECT coalesce(sum(coalesce(length(state), 0) + 64), 0) FROM monitors)
+         + (SELECT coalesce(sum(length(CAST(summary AS BLOB)) + coalesce(length(CAST(diff AS BLOB)), 0) + 64), 0)
+              FROM monitor_events)
+         + (SELECT coalesce(sum(length(CAST(peer AS BLOB)) + length(CAST(method AS BLOB))
+              + length(CAST(route AS BLOB)) + coalesce(length(CAST(tool AS BLOB)), 0)
+              + coalesce(length(CAST(target_host AS BLOB)), 0) + coalesce(length(CAST(key_id AS BLOB)), 0)
+              + 64), 0) FROM audit_log)
+         + (SELECT coalesce(sum(length(CAST(name AS BLOB)) + length(key_hash)
+              + length(CAST(scopes AS BLOB)) + 64), 0) FROM api_keys)",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(u64::try_from(sum).unwrap_or(0))
+}
+
+/// What the storage budget governs: the database minus job results and the monitor, audit and
+/// key tables. Those rows expire on their own and eviction cannot free them, so counting them
+/// would wipe the index for nothing. Document vectors do count (they go with their document).
+/// Exact (it sums those tables): a test oracle; the code uses [`index_bytes_with`] or the
+/// cached [`Store::index_bytes_cached`].
+#[cfg(test)]
 pub(crate) fn index_bytes(conn: &Connection) -> Result<u64, StoreError> {
-    Ok(db_bytes(conn)?.saturating_sub(job_bytes(conn)?))
+    index_bytes_with(conn, fixed_bytes(conn)?)
+}
+
+/// Job, monitor, audit and key bytes: what [`index_bytes_with`] takes off the database. Eviction
+/// deletes only documents, so it can read this once instead of scanning those tables per delete.
+pub(crate) fn fixed_bytes(conn: &Connection) -> Result<u64, StoreError> {
+    Ok(job_bytes(conn)?.saturating_add(aux_bytes(conn)?))
+}
+
+/// The database minus [`fixed_bytes`], already read.
+pub(crate) fn index_bytes_with(conn: &Connection, fixed: u64) -> Result<u64, StoreError> {
+    Ok(db_bytes(conn)?.saturating_sub(fixed))
 }
 
 /// Contentless FTS5 keeps deleted rows allocated until its segments are merged.
@@ -1146,6 +1338,50 @@ fn delete_document(conn: &Connection, id: i64) -> Result<(), StoreError> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    fn mode(p: &Path) -> u32 {
+        std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(p).unwrap().permissions())
+            & 0o777
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_dir_new_existing_and_idempotent() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let fresh = root.path().join("a/b");
+        create_private_dir(&fresh).unwrap();
+        assert_eq!(mode(&fresh), 0o700);
+        let old = root.path().join("old");
+        std::fs::create_dir(&old).unwrap();
+        std::fs::write(old.join("furrowly.db"), b"").unwrap();
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755)).unwrap();
+        create_private_dir(&old).unwrap();
+        create_private_dir(&old).unwrap();
+        assert_eq!(mode(&old), 0o700);
+        // A directory that is not a Furrowly data dir (for example `~`) keeps its mode.
+        let shared = root.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+        create_private_dir(&shared).unwrap();
+        assert_eq!(mode(&shared), 0o755);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn database_files_are_0600_even_when_a_loose_one_exists() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("furrowly.db");
+        let store = Store::open(&db).unwrap();
+        drop(store);
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _store = Store::open(&db).unwrap();
+        for name in ["furrowly.db", "furrowly.db-wal", "furrowly.db-shm"] {
+            assert_eq!(mode(&dir.path().join(name)), 0o600, "{name}");
+        }
+    }
+
     use tempfile::TempDir;
 
     use crate::chunk::chunk;
@@ -1166,6 +1402,22 @@ mod tests {
             fetched_at,
             source: DocSource::AgentFetch,
         }
+    }
+
+    #[test]
+    fn doc_writes_counts_stored_documents() {
+        let (_dir, mut store) = open_store();
+        let writes = store.doc_writes();
+        assert_eq!(writes.load(Ordering::Acquire), 0);
+        store.upsert(&doc("https://a.test/", "alpha", 1)).unwrap();
+        assert_eq!(writes.load(Ordering::Acquire), 1);
+        store
+            .upsert_batch(&[doc("https://b.test/", "beta", 1)])
+            .unwrap();
+        assert_eq!(writes.load(Ordering::Acquire), 2);
+        // A failed or read-only call leaves it alone.
+        store.touch_many(&[1]).unwrap();
+        assert_eq!(writes.load(Ordering::Acquire), 2);
     }
 
     #[test]
@@ -1592,7 +1844,7 @@ mod tests {
         let path = dir.path().join("store.db");
         drop(Store::open(&path).unwrap());
         let store = Store::open(&path).unwrap();
-        assert_eq!(user_version(&store), 7);
+        assert_eq!(user_version(&store), 8);
     }
 
     #[test]
@@ -1623,7 +1875,7 @@ mod tests {
 
         let store = Store::open(&path).unwrap();
 
-        assert_eq!(user_version(&store), 7);
+        assert_eq!(user_version(&store), 8);
         let hits = crate::local::search_docs(&store, "タワー", 10).unwrap();
         assert_eq!(hits.len(), 1);
     }
@@ -1962,6 +2214,10 @@ mod tests {
         assert_eq!(DocSource::SearchResult.as_str(), "search_result");
         assert!("bogus".parse::<DocSource>().is_err());
         assert_eq!("pdf".parse::<ContentKind>().unwrap(), ContentKind::Pdf);
+        for kind in [ContentKind::Docx, ContentKind::Xlsx, ContentKind::Pptx] {
+            assert_eq!(kind.as_str().parse::<ContentKind>().unwrap(), kind);
+        }
+        assert_eq!(ContentKind::Docx.as_str(), "docx");
         assert_eq!("dead".parse::<CrawlStatus>().unwrap(), CrawlStatus::Dead);
     }
 
@@ -2008,7 +2264,7 @@ mod tests {
 
         let store = Store::open(&path).unwrap();
 
-        assert_eq!(user_version(&store), 7);
+        assert_eq!(user_version(&store), 8);
         assert_eq!(doc_count(&store), 1);
         let tables: i64 = store
             .conn()
@@ -2019,6 +2275,175 @@ mod tests {
             )
             .unwrap();
         assert_eq!(tables, 2);
+    }
+
+    fn fk_enabled_conn(path: &std::path::Path) -> Connection {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        conn
+    }
+
+    #[test]
+    fn migration_keeps_jobs_and_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db");
+        let mut conn = fk_enabled_conn(&path);
+        schema::migrate_to(&mut conn, 7).unwrap();
+        assert_eq!(
+            conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            7
+        );
+        conn.execute(
+            "INSERT INTO jobs (id, kind, status, request, webhook, max_items, error, webhook_seq,
+                               result_bytes, created_at, updated_at, finished_at, expires_at)
+             VALUES ('j1', 'crawl', 'running', '{\"a\":1}', '{\"u\":2}', 9, 'e', 4, 77, 10, 11, 12, 13)",
+            [],
+        )
+        .unwrap();
+        for (seq, url, status) in [
+            (0, "https://a.test/0", "done"),
+            (1, "https://a.test/1", "pending"),
+            (2, "https://a.test/2", "failed"),
+        ] {
+            conn.execute(
+                "INSERT INTO job_items (job_id, seq, url, depth, status, result, error, bytes)
+                 VALUES ('j1', ?1, ?2, 1, ?3, 'r', NULL, 5)",
+                params![seq, url, status],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let mut store = Store::open(&path).unwrap();
+
+        assert_eq!(user_version(&store), 8);
+        let row: (String, String, i64, i64, i64, Option<String>) = store
+            .conn()
+            .query_row(
+                "SELECT kind, request, webhook_seq, result_bytes, expires_at, owner FROM jobs WHERE id = 'j1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .unwrap();
+        assert_eq!(row, ("crawl".into(), "{\"a\":1}".into(), 4, 77, 13, None));
+        let items = |store: &Store| -> i64 {
+            store
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM job_items WHERE job_id = 'j1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(items(&store), 3);
+        // The foreign key still points at the renamed parent: deleting the job cascades.
+        store
+            .conn_mut()
+            .execute("DELETE FROM jobs WHERE id = 'j1'", [])
+            .unwrap();
+        assert_eq!(items(&store), 0);
+    }
+
+    #[test]
+    fn foreign_key_targets_renamed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("store.db")).unwrap();
+        let sql: String = store
+            .conn()
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE name = 'job_items'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            sql.contains("\"jobs\"(id)") || sql.contains("jobs(id)"),
+            "{sql}"
+        );
+        assert!(!sql.contains("jobs_m"), "{sql}");
+        let leftovers: i64 = store
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_schema WHERE name LIKE '%\\_m' ESCAPE '\\'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(leftovers, 0);
+    }
+
+    #[test]
+    fn migration_creates_indexes_and_kind_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("store.db")).unwrap();
+        for name in ["jobs_status", "jobs_owner", "job_items_status"] {
+            let n: i64 = store
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'index' AND name = ?1",
+                    [name],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "{name}");
+        }
+        let bogus = store.conn().execute(
+            "INSERT INTO jobs (id, kind, status, request, max_items, created_at, updated_at)
+             VALUES ('x', 'bogus', 'queued', '{}', 1, 1, 1)",
+            [],
+        );
+        assert!(bogus.is_err());
+    }
+
+    #[test]
+    fn deleting_document_cascades_vectors() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("store.db")).unwrap();
+        let id = store.upsert(&doc("https://a.test/", "body", 1)).unwrap();
+        store
+            .conn()
+            .execute(
+                "INSERT INTO doc_vectors (doc_id, model, content_hash, dims, count, vecs)
+                 VALUES (?1, 'm', 'h', 384, 1, X'00')",
+                [id],
+            )
+            .unwrap();
+        store
+            .conn_mut()
+            .execute("DELETE FROM documents WHERE id = ?1", [id])
+            .unwrap();
+        let n: i64 = store
+            .conn()
+            .query_row("SELECT COUNT(*) FROM doc_vectors", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn deleting_monitor_cascades_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("store.db")).unwrap();
+        let conn = store.conn();
+        conn.execute(
+            "INSERT INTO monitors (id, kind, url, interval_secs, min_change_chars, notify_desktop,
+                                   next_check_at, created_at)
+             VALUES ('m1', 'page', 'https://a.test/', 3600, 20, 1, 0, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO monitor_events (monitor_id, at, kind, summary) VALUES ('m1', 1, 'baseline', 's')",
+            [],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM monitors WHERE id = 'm1'", [])
+            .unwrap();
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM monitor_events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
     }
 
     #[test]
@@ -2046,7 +2471,7 @@ mod tests {
 
         let store = Store::open(&path).unwrap();
 
-        assert_eq!(user_version(&store), 7);
+        assert_eq!(user_version(&store), 8);
         assert_eq!(doc_count(&store), 2);
         let tables: i64 = store
             .conn()
@@ -2350,5 +2775,49 @@ mod tests {
         assert_eq!(seen, ids);
         let none = ExportFilter::default();
         assert!(store.export_page(&none, 0, 10).unwrap().is_empty());
+    }
+    #[test]
+    fn index_bytes_with_matches_index_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("t.db")).unwrap();
+        store
+            .conn()
+            .execute(
+                "INSERT INTO api_keys (id, name, key_hash, scopes, created_at)
+                 VALUES ('k', 'laptop', x'0102', 'search', 1)",
+                [],
+            )
+            .unwrap();
+        let fixed = fixed_bytes(store.conn()).unwrap();
+        assert!(fixed >= 64, "the key row is counted");
+        assert_eq!(
+            index_bytes_with(store.conn(), fixed).unwrap(),
+            index_bytes(store.conn()).unwrap()
+        );
+        assert!(index_bytes(store.conn()).unwrap() < db_bytes(store.conn()).unwrap());
+    }
+    #[test]
+    fn aux_bytes_are_read_once_a_minute() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("t.db")).unwrap();
+        let first = store.status(1_000).unwrap().aux_bytes;
+        store
+            .conn()
+            .execute(
+                "INSERT INTO api_keys (id, name, key_hash, scopes, created_at)
+                 VALUES ('k', 'laptop', x'0102', 'search', 1)",
+                [],
+            )
+            .unwrap();
+        assert_eq!(store.status(1_000).unwrap().aux_bytes, first, "cached");
+        store.invalidate_aux();
+        assert!(
+            store.status(1_000).unwrap().aux_bytes > first,
+            "after a prune"
+        );
+        assert_eq!(
+            store.index_bytes_cached().unwrap(),
+            index_bytes(store.conn()).unwrap()
+        );
     }
 }

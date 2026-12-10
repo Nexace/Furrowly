@@ -3,3 +3,7 @@ graphify-out/cache/
 .superpowers/
 apps/macos/Furrowly.xcodeproj/
 apps/macos/build/
+graphify-out/
+
+# Phase plans and ledgers are working notes, not tracked
+docs/plans/

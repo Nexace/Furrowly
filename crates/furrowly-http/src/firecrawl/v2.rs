@@ -16,9 +16,11 @@ use furrowly_core::browser::{BrowserError, PageAction, Target, WaitFor};
 use furrowly_core::engine::{Engine, EngineError};
 use furrowly_core::fetch::FetchError;
 use furrowly_core::map::{MAP_MAX_LIMIT, MapOptions, SitemapMode};
+use furrowly_core::research::sanitize;
 use furrowly_core::scrape::{Formats, RenderMode, ScrapeOptions, ScrapeOutput, ScreenshotOpts};
 use furrowly_core::structured::extract::{ExtractRequest, ExtractTargets};
 use furrowly_core::structured::jschema::ExtractSchema;
+use furrowly_core::team::{Caller, restrict_scrape};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
@@ -27,6 +29,7 @@ use super::dto::{
     ScrapeOptionsDto, ScrapeRequestDto, ScrapeResponseDto, ignored_and_rejected,
     map_ignored_and_rejected,
 };
+use crate::team::Who;
 use crate::{ApiState, Family, error_response};
 
 const MAX_URL_BYTES: usize = 4096;
@@ -116,6 +119,17 @@ pub(crate) fn untrusted(r: impl IntoResponse) -> Response {
     r.headers_mut()
         .insert("x-furrowly-content", HeaderValue::from_static("untrusted"));
     r
+}
+
+/// [`sanitize`] on every string in `v` (stored job documents, LLM extraction output): page
+/// text must not carry control, bidi or invisible characters to an agent.
+pub(crate) fn sanitize_json(v: &mut Value) {
+    match v {
+        Value::String(s) => *s = sanitize(s),
+        Value::Array(a) => a.iter_mut().for_each(sanitize_json),
+        Value::Object(o) => o.values_mut().for_each(sanitize_json),
+        _ => {}
+    }
 }
 
 pub(crate) fn join(names: &[String]) -> String {
@@ -216,26 +230,31 @@ pub(crate) fn to_document(
     // The same mapping as a job's documents.
     let (screenshot, actions) =
         out.screenshot_and_actions(has(|f| matches!(f, FormatSpec::Screenshot { .. })));
-    let non_empty = |s: &str| (!s.is_empty()).then(|| s.to_owned());
+    // Every page-derived string is sanitized; the JSON values too.
+    let non_empty = |s: &str| (!s.is_empty()).then(|| sanitize(s));
+    let clean = |mut v: Value| {
+        sanitize_json(&mut v);
+        v
+    };
     DocumentDto {
         markdown: (formats.is_empty() || has(|f| matches!(f, FormatSpec::Markdown)))
-            .then(|| out.markdown.clone()),
+            .then(|| sanitize(&out.markdown)),
         html: has(|f| matches!(f, FormatSpec::Html))
-            .then(|| out.html.clone())
+            .then(|| out.html.as_deref().map(sanitize))
             .flatten(),
         raw_html: has(|f| matches!(f, FormatSpec::RawHtml))
-            .then(|| out.raw_html.clone())
+            .then(|| out.raw_html.as_deref().map(sanitize))
             .flatten(),
         links: has(|f| matches!(f, FormatSpec::Links))
             .then(|| out.links.iter().map(ToString::to_string).collect()),
         screenshot,
-        json,
-        actions,
+        json: json.map(clean),
+        actions: actions.map(clean),
         warning,
         metadata: MetadataDto {
             title: non_empty(&out.title),
-            description: out.description.clone(),
-            language: out.language.clone(),
+            description: out.description.as_deref().map(sanitize),
+            language: out.language.as_deref().map(sanitize),
             source_url: Some(out.url.to_string()),
             url: Some(out.final_url.to_string()),
             status_code: Some(out.status),
@@ -250,22 +269,23 @@ pub(crate) async fn scrape_document(
     engine: &Engine,
     url: &str,
     dto: &ScrapeOptionsDto,
+    caller: &Caller,
 ) -> Result<DocumentDto, Fail> {
     check_url(url)?;
     let (ignored, rejected) = ignored_and_rejected(dto);
     if !rejected.is_empty() {
         return Err(bad(format!("Unsupported by Furrowly: {}", join(&rejected))));
     }
-    let opts = to_scrape_options(dto).map_err(bad)?;
+    let mut opts = to_scrape_options(dto).map_err(bad)?;
+    restrict_scrape(caller, &mut opts).map_err(bad)?;
     let json_spec = dto.formats.iter().find_map(|f| match f {
         FormatSpec::Json { schema, prompt } => Some((schema, prompt)),
         _ => None,
     });
-    // `extract_page` fetches and indexes the page itself, so it cannot honor either.
-    if json_spec.is_some() && (!dto.store_in_cache || opts.profile.is_some()) {
-        return Err(bad(
-            "Unsupported by Furrowly: json format with storeInCache false or a profile",
-        ));
+    // `extract_page` fetches the page itself (indexing only when `opts.index`), so it
+    // cannot drive a browser profile.
+    if json_spec.is_some() && opts.profile.is_some() {
+        return Err(bad("Unsupported by Furrowly: json format with a profile"));
     }
     let out = engine
         .scrape(url, &opts)
@@ -273,7 +293,7 @@ pub(crate) async fn scrape_document(
         .map_err(|e| engine_fail(&e))?;
     let json = match json_spec {
         Some((schema, prompt)) => {
-            Some(extract_json(engine, url, schema, prompt, opts.render).await?)
+            Some(extract_json(engine, url, schema, prompt, opts.render, opts.index).await?)
         }
         None => None,
     };
@@ -294,6 +314,7 @@ async fn extract_json(
     schema: &Option<Value>,
     prompt: &Option<String>,
     render: RenderMode,
+    index: bool,
 ) -> Result<Value, Fail> {
     let schema = schema
         .as_ref()
@@ -308,6 +329,8 @@ async fn extract_json(
         render,
         include_subdomains: false,
         use_sitemap: false,
+        index,
+        use_llm: true,
     };
     let page = engine.extract_page(url, schema.as_ref(), &req).await;
     match page.error {
@@ -318,10 +341,11 @@ async fn extract_json(
 
 async fn scrape(
     State(st): State<ApiState>,
+    Who(caller): Who,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, Fail> {
     let req: ScrapeRequestDto = decode(json_object(body)?)?;
-    let data = scrape_document(&st.engine, &req.url, &req.opts).await?;
+    let data = scrape_document(&st.engine, &req.url, &req.opts, &caller).await?;
     Ok(untrusted(Json(ScrapeResponseDto {
         success: true,
         data,
@@ -376,8 +400,8 @@ pub(crate) async fn map_links(st: &ApiState, v: Value) -> Result<Vec<MapLinkDto>
         .into_iter()
         .map(|l| MapLinkDto {
             url: l.url.to_string(),
-            title: l.title,
-            description: l.description,
+            title: l.title.as_deref().map(sanitize),
+            description: l.description.as_deref().map(sanitize),
         })
         .collect())
 }

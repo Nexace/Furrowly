@@ -1,4 +1,5 @@
-//! `furrowly-rerank`: scores (query, document) pairs with an ONNX cross-encoder over stdio.
+//! `furrowly-rerank`: scores (query, document) pairs with an ONNX cross-encoder over stdio, or
+//! with `--task embed` turns texts into sentence-embedding vectors.
 //!
 //! Exit codes: 0 on EOF, `Shutdown` or idle timeout; 2 on bad arguments; 3 when the model
 //! directory does not match the pinned `models.toml` entry (names, sizes, SHA-256) or the
@@ -12,9 +13,23 @@ use std::time::{Duration, Instant};
 
 use furrowly_core::rerank::proto::{MAX_DOCS, RerankRequest, RerankResponse, decode, encode};
 use furrowly_core::worker::proto::{read_msg, write_msg};
+use furrowly_rerank::embed::{DIMS, Embedder};
 use furrowly_rerank::model::{CrossEncoder, pinned_files, verify_dir};
 
+#[derive(Clone, Copy, PartialEq)]
+enum Task {
+    Rerank,
+    Embed,
+}
+
+/// What the worker serves: one model per process, chosen by `--task`.
+enum Model {
+    Rerank(CrossEncoder),
+    Embed(Embedder),
+}
+
 struct Args {
+    task: Task,
     model_dir: PathBuf,
     idle: Duration,
     max_len: usize,
@@ -23,6 +38,7 @@ struct Args {
 
 fn parse_args() -> Result<Args, String> {
     let mut model_dir = None;
+    let mut task = Task::Rerank;
     let (mut idle, mut max_len) = (60u64, 256usize);
     let mut threads = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
@@ -36,6 +52,13 @@ fn parse_args() -> Result<Args, String> {
         };
         match flag.as_str() {
             "--model-dir" => model_dir = Some(PathBuf::from(value()?)),
+            "--task" => {
+                task = match value()?.as_str() {
+                    "rerank" => Task::Rerank,
+                    "embed" => Task::Embed,
+                    other => return Err(format!("--task must be rerank or embed, not {other}")),
+                }
+            }
             "--idle-secs" => idle = num(value()?)?,
             "--max-len" => max_len = num(value()?)? as usize,
             "--threads" => threads = num(value()?)? as usize,
@@ -46,11 +69,24 @@ fn parse_args() -> Result<Args, String> {
         return Err("--max-len must be 8 to 512 and --threads at least 1".into());
     }
     Ok(Args {
+        task,
         model_dir: model_dir.ok_or("--model-dir is required")?,
         idle: Duration::from_secs(idle),
         max_len,
         threads,
     })
+}
+
+fn refused(request: &str, task: &str) -> RerankResponse {
+    RerankResponse::Error {
+        message: format!("{request} is not available in {task} mode"),
+    }
+}
+
+/// Runs `f`; a panic in a dependency must not take the worker down.
+fn guarded<T>(what: &str, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        .unwrap_or_else(|_| Err(format!("{what} panicked")))
 }
 
 fn peak_rss() -> Option<u64> {
@@ -86,7 +122,10 @@ fn main() {
     let started = Instant::now();
     let mut model = pinned_files(&args.model_dir)
         .and_then(|pinned| verify_dir(&args.model_dir, &pinned))
-        .and_then(|()| CrossEncoder::load(&args.model_dir, args.threads))
+        .and_then(|()| match args.task {
+            Task::Rerank => CrossEncoder::load(&args.model_dir, args.threads).map(Model::Rerank),
+            Task::Embed => Embedder::load(&args.model_dir, args.threads).map(Model::Embed),
+        })
         .unwrap_or_else(|e| {
             eprintln!("furrowly-rerank: {}", e.replace('\n', " "));
             exit(3)
@@ -124,25 +163,31 @@ fn main() {
                 peak_rss_bytes: peak_rss(),
                 model_load_ms,
             },
-            Ok(RerankRequest::Score { query, docs }) => {
-                if docs.len() > MAX_DOCS {
-                    RerankResponse::Error {
-                        message: format!("too many documents: {} (max {MAX_DOCS})", docs.len()),
-                    }
-                } else {
-                    // A panic in a dependency must not take the worker down.
-                    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        model.score(&query, &docs, args.max_len)
-                    }));
-                    match run {
-                        Ok(Ok(scores)) => RerankResponse::Scores { scores },
-                        Ok(Err(message)) => RerankResponse::Error { message },
-                        Err(_) => RerankResponse::Error {
-                            message: "scoring panicked".into(),
-                        },
+            Ok(RerankRequest::Score { query, docs }) => match &mut model {
+                Model::Rerank(_) if docs.len() > MAX_DOCS => RerankResponse::Error {
+                    message: format!("too many documents: {} (max {MAX_DOCS})", docs.len()),
+                },
+                Model::Rerank(m) => {
+                    match guarded("scoring", || m.score(&query, &docs, args.max_len)) {
+                        Ok(scores) => RerankResponse::Scores { scores },
+                        Err(message) => RerankResponse::Error { message },
                     }
                 }
-            }
+                Model::Embed(_) => refused("score", "embed"),
+            },
+            Ok(RerankRequest::Embed { texts }) => match &mut model {
+                Model::Embed(_) if texts.len() > MAX_DOCS => RerankResponse::Error {
+                    message: format!("too many texts: {} (max {MAX_DOCS})", texts.len()),
+                },
+                Model::Embed(m) => match guarded("embedding", || m.embed(&texts, args.max_len)) {
+                    Ok(vectors) => RerankResponse::Vectors {
+                        dims: DIMS,
+                        vectors,
+                    },
+                    Err(message) => RerankResponse::Error { message },
+                },
+                Model::Rerank(_) => refused("embed", "rerank"),
+            },
             Err(e) => RerankResponse::Error {
                 message: e.to_string(),
             },

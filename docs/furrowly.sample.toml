@@ -1,0 +1,42 @@
+# Sample furrowly.toml: the Phase 7 sections, with their defaults.
+# Put the file in the Furrowly config directory (or FURROWLY_CONFIG_DIR). Every key is optional;
+# an omitted key keeps the default shown here. The core reads the file once at start, so
+# restart `furrowly serve` after a change. The test in crates/furrowly-core/src/config.rs
+# loads this file, so it stays valid.
+
+# Page and search monitors (`furrowly monitor ...`).
+[monitors]
+desktop_notifications = true   # a notification per change, unless a monitor opts out
+max_monitors = 200             # at most 200 per data dir
+max_concurrent_checks = 2      # checks running at once, 1..=16
+
+# Semantic (meaning-based) search. Off by default.
+# To use it: `furrowly models install minilm-l6-embed-int8`, then set enabled = true.
+[semantic]
+enabled = false
+model = "minilm-l6-embed-int8"
+candidates = 50                # documents taken from the vector scan, 1..=200
+timeout_ms = 2000              # 100..=60000
+idle_unload_secs = 60          # the embedding worker unloads after this long idle
+backlog_docs_per_tick = 16     # documents embedded per background pass, 1..=256
+
+# Specialist sources, used for `category = "papers"`, "code" and "news" searches and for
+# the `sources` filter.
+[specialists]
+enabled = true
+arxiv = true
+openalex = true
+github = true
+hackernews = true
+wikipedia = true               # stays off until `contact` is set
+stackexchange = true
+# contact = "you@example.com"  # an email or URL for the User-Agent; Wikipedia needs it
+# stackexchange_key = "..."    # optional Stack Exchange API key (raises the quota)
+
+# Team mode: an HTTPS listener with API keys. Unset `bind` keeps the API on loopback.
+# See docs/team-mode.md before setting these.
+[team]
+# bind = "0.0.0.0:47616"
+# tls_cert = "/etc/furrowly/team.pem"
+# tls_key = "/etc/furrowly/team.key"
+# public_hosts = ["team.example"]

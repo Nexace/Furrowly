@@ -1,5 +1,49 @@
 # furrowly
-Furrowly Search — a lightweight, self-hosted web search engine that grows a private index of the web from what you and your AI agents read. Rust core, MCP server, offline search, and a source on every result.
+Furrowly Search is a small, self-hosted search engine that builds a private index of the web pages you and your AI agents read. It runs on your computer (macOS, Windows and Linux), works offline on what it has saved, and shows the source of every result. It has a command line, an MCP server for AI agents, and desktop apps.
+
+<!-- screenshots go here after the UI lands -->
+
+## Quickstart
+
+**1. Install.** Download a release for your system and follow [docs/install.md](docs/install.md) (macOS builds are not signed by Apple, so the first launch needs one extra step, described there). To build from source you need Rust 1.89 or newer:
+
+```sh
+cargo build --release -p furrowly-cli    # the program is target/release/furrowly
+target/release/furrowly --help
+```
+
+**2. Set up search.** Furrowly can search the pages it has saved without any setup. To also search the live web, add a search provider. The quickest is Tavily's free plan: put its key in `furrowly.toml` in your config directory ([where that is](docs/providers.md#where-the-settings-live)):
+
+```toml
+[[providers]]
+type = "tavily"
+api_key = "tvly-..."
+```
+
+SearXNG, Brave and Marginalia work the same way; see [docs/providers.md](docs/providers.md) for each one and its limits. You can skip this step and use `--mode local`.
+
+**3. Search and read.** Read a page to save it, then search what you have saved (the commands below assume `furrowly` is on your PATH; from a source build use `target/release/furrowly`):
+
+```sh
+furrowly fetch https://example.com        # prints the page as Markdown and saves it
+furrowly search "example domain"          # your saved pages, plus the web if a provider is set up
+furrowly search "example domain" --mode local
+```
+
+Each result shows its address and where it came from (your index or the web). To let an AI agent use Furrowly, add it to your agent as an MCP server: the command is `furrowly` with the argument `mcp`.
+
+Furrowly sends nothing anywhere you did not ask it to: no telemetry, no update checks. [docs/privacy.md](docs/privacy.md) lists exactly what can leave your computer and when.
+
+## Documentation
+
+- [Install](docs/install.md) and [how it works](docs/how-it-works.md)
+- [Set up search providers](docs/providers.md)
+- [Privacy](docs/privacy.md): what stays on your machine and what leaves it
+- [Troubleshooting](docs/troubleshooting.md)
+- [Configuration and features](docs/configuration.md), with a [sample `furrowly.toml`](docs/furrowly.sample.toml)
+- [Team mode](docs/team-mode.md) and the [local API](docs/local-api.md)
+- [Contributing](CONTRIBUTING.md) and [security reporting](SECURITY.md)
+- [License](#license)
 
 ## Search providers
 
@@ -22,11 +66,11 @@ api_key = "..."
 ```
 
 - **SearXNG**: self-hosted metasearch, no API key.
-- **Tavily**: needs an API key. As of 2026-12-08, tavily.com lists a free plan with 1,000 API credits a month and no card required.
+- **Tavily**: needs an API key. As of 2026-12-10, tavily.com lists a free plan with 1,000 API credits a month and no card required.
 - **Brave Search API**: needs an API key; see Brave's pricing for plans.
 - **Marginalia** (optional, supplementary): see below.
 
-The desktop apps and the settings API edit the same list.
+The desktop apps and the settings API edit the same list. A longer guide, with the free-tier facts and their dates, is in [docs/providers.md](docs/providers.md).
 
 ### Marginalia (optional)
 
@@ -40,7 +84,7 @@ type = "marginalia"
 api_key = "your-key"   # optional
 ```
 
-- A free key is available by emailing contact@marginalia-search.com.
+- A free key is available from the [Marginalia API page](https://about.marginalia-search.com/article/api/) (the page gives the email address to write to).
 - Without `api_key`, Furrowly uses Marginalia's shared `public` key. Marginalia describes it as
   a key for experiments, every Furrowly user shares its quota, and it is heavily rate limited;
   when a search fails the chain moves on to the next provider.
@@ -71,3 +115,21 @@ cargo build --release -p furrowly-rerank
 `furrowly models install` refuses to download the model while the worker is missing, and
 `furrowly models list` shows whether it is present. Results are in
 [docs/benchmarks/phase-5.md](docs/benchmarks/phase-5.md).
+
+## More features
+
+Each of these is described in [docs/configuration.md](docs/configuration.md); [docs/furrowly.sample.toml](docs/furrowly.sample.toml) is a commented `furrowly.toml` with the defaults.
+
+- **Monitors**: watch a page or a search and get a desktop notification or webhook when it changes (`furrowly monitor add|list|rm|log|check`, `[monitors]`).
+- **Datasets**: build a table of entities from searches and pages, with the source of every cell, and export it as CSV or JSON (`furrowly dataset start|status|export|cancel`).
+- **Office files**: `.docx`, `.xlsx` and `.pptx` pages are fetched, crawled and indexed, parsed in an isolated worker with size limits.
+- **Specialist sources**: `category` `papers`, `code` or `news` also asks arXiv, OpenAlex, GitHub, Stack Exchange and Hacker News; Wikipedia needs `specialists.contact` (`[specialists]`).
+- **Answers**: `furrowly search --answer` adds a cited answer from your own LLM; it needs `[llm] base_url`.
+- **Semantic search** (off by default): `furrowly models install minilm-l6-embed-int8`, `[semantic] enabled = true`, then `furrowly vectors status|build|clear` and `furrowly similar`. It was gated on an offline Natural Questions benchmark only; see [docs/benchmarks/phase-7.md](docs/benchmarks/phase-7.md).
+- **Team mode**: a shared HTTPS listener with API keys; see [docs/team-mode.md](docs/team-mode.md).
+
+## License
+
+Furrowly is licensed under either of the [Apache License, Version 2.0](LICENSE-APACHE) or the [MIT license](LICENSE-MIT), at your option. Third-party crates, models and data terms are listed in [NOTICE](NOTICE) and [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md). Search results from Marginalia are CC-BY-NC-SA 4.0; see the Marginalia section above before redistributing an index.
+
+Unless you explicitly state otherwise, any contribution you intentionally submit for inclusion in Furrowly is dual licensed as above, without additional terms or conditions.

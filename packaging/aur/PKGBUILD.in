@@ -8,7 +8,7 @@ pkgrel=1
 pkgdesc='Private, self-growing local web search'
 arch=('x86_64')
 url='https://github.com/<owner>/furrowly'
-license=('custom') # TODO: set the real license once the repo has one
+license=('MIT OR Apache-2.0')
 depends=('webkit2gtk-4.1' 'gtk3' 'libayatana-appindicator')
 optdepends=('plasma-workspace: KRunner integration')
 provides=('furrowly')
@@ -23,6 +23,7 @@ package() {
   install -Dm644 share/krunner/dbusplugins/furrowly.desktop -t "$pkgdir/usr/share/krunner/dbusplugins"
   install -Dm644 share/dbus-1/services/dev.furrowly.KRunner.service -t "$pkgdir/usr/share/dbus-1/services"
   install -Dm644 share/applications/furrowly.desktop -t "$pkgdir/usr/share/applications"
+  install -Dm644 share/licenses/furrowly/{LICENSE-MIT,LICENSE-APACHE,NOTICE,THIRD_PARTY_LICENSES.md,ONNXRUNTIME-LICENSE,ONNXRUNTIME-THIRD-PARTY-NOTICES.txt} -t "$pkgdir/usr/share/licenses/$pkgname"
   for sz in 32x32 128x128; do
     install -Dm644 "share/icons/hicolor/$sz/apps/furrowly.png" -t "$pkgdir/usr/share/icons/hicolor/$sz/apps"
   done
