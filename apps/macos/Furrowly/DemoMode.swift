@@ -1,0 +1,106 @@
+import AppKit
+import Foundation
+import FurrowlyKit
+
+/// Demo mode (`FURROWLY_DEMO=1`): the app runs against fixture data instead of a core, so every screen
+/// and state can be opened and screenshotted without an index. It never ships as a user-facing feature.
+///
+/// Optional variables: `FURROWLY_DEMO_APPEARANCE` (`light`/`dark`), `FURROWLY_DEMO_ROUTE`
+/// (`search`/`index`/`dashboard`), `FURROWLY_DEMO_QUERY`, `FURROWLY_DEMO_MODE` (`local`/`hybrid`/`live`/`offline`).
+/// Queries: `urban tree canopy` finds nothing, `slow` never answers, `fail` errors, `degraded` adds a notice.
+enum DemoMode {
+    static var isOn: Bool { ProcessInfo.processInfo.environment["FURROWLY_DEMO"] == "1" }
+
+    static var query: String? { ProcessInfo.processInfo.environment["FURROWLY_DEMO_QUERY"] }
+
+    /// `FURROWLY_DEMO_SUBMIT=0` fills the query without running it.
+    static var submits: Bool { ProcessInfo.processInfo.environment["FURROWLY_DEMO_SUBMIT"] != "0" }
+
+    static var route: Route {
+        Route(rawValue: ProcessInfo.processInfo.environment["FURROWLY_DEMO_ROUTE"] ?? "") ?? .search
+    }
+
+    static var mode: SearchMode? {
+        SearchMode(rawValue: ProcessInfo.processInfo.environment["FURROWLY_DEMO_MODE"] ?? "")
+    }
+
+    @MainActor static func applyAppearance() {
+        switch ProcessInfo.processInfo.environment["FURROWLY_DEMO_APPEARANCE"] {
+        case "dark": NSApp.appearance = NSAppearance(named: .darkAqua)
+        case "light": NSApp.appearance = NSAppearance(named: .aqua)
+        default: break
+        }
+    }
+}
+
+/// Answers the calls the screens make with fixture data.
+struct DemoCore: CoreAPI {
+    var state: AsyncStream<ConnectionState> {
+        AsyncStream { continuation in
+            continuation.yield(.connected(capabilities: ["crawl_queue"]))
+            continuation.finish()
+        }
+    }
+
+    func call<P: Encodable & Sendable, R: Decodable & Sendable>(_ method: String, _ params: P) async throws -> R {
+        let decoder = CoreCoding.decoder()
+        switch method {
+        case "search":
+            let query = (params as? SearchParams)?.query.lowercased() ?? ""
+            if query == "slow" {
+                try await Task.sleep(for: .seconds(3600))
+            }
+            if query == "fail" {
+                throw CoreError.rpc(code: -32000, message: "The index didn\u{2019}t respond. Your query is still here.")
+            }
+            if query == "urban tree canopy" {
+                return try decoder.decode(R.self, from: Data(#"{"results":[],"notices":[]}"#.utf8))
+            }
+            return try decoder.decode(R.self, from: Data(Self.searchJSON(degraded: query == "degraded").utf8))
+        case "history.list":
+            return try decoder.decode(R.self, from: Data(Self.historyJSON.utf8))
+        case "resources.get":
+            return try decoder.decode(R.self, from: Data(Self.resourcesJSON.utf8))
+        case "index.status":
+            return try decoder.decode(R.self, from: Data(#"{"documents":248,"passages":3416,"db_bytes":155189248,"budget_bytes":2147483648}"#.utf8))
+        case "crawl.queue":
+            let now = Int64(Date().timeIntervalSince1970)
+            return try decoder.decode(R.self, from: Data("""
+            [{"url":"WebKit Storage Policy","state":"running","enqueued_at":\(now - 4_000)},
+             {"url":"May bookmark import","state":"queued","enqueued_at":\(now - 4_200)}]
+            """.utf8))
+        default:
+            throw CoreError.protocolError("Demo mode has no \(method)")
+        }
+    }
+
+    private static let historyJSON = #"""
+    [{"query":"sqlite bm25 ranking","mode":"hybrid","at":1764806400},
+     {"query":"local-first architecture","mode":"hybrid","at":1764720000},
+     {"query":"WebKit storage policy","mode":"hybrid","at":1764633600}]
+    """#
+
+    private static let resourcesJSON = #"""
+    {"core_rss_bytes":15728640,"core_cpu_percent":0.4,"active_workers":2,"crawl_queue_len":2,
+     "storage_bytes":155189248,"storage_budget_bytes":2147483648,"documents":248,
+     "http":{"listening":true,"port":7000}}
+    """#
+
+    private static func searchJSON(degraded: Bool) -> String {
+        let now = Int64(Date().timeIntervalSince1970)
+        let notices = degraded ? #"["The live provider timed out. The saved matches for your query are ready to read."]"# : "[]"
+        return """
+        {"results":[
+          {"url":"https://sqlite.org/fts5.html#the_bm25_function","title":"How SQLite FTS5 ranks a full-text search",
+           "snippet":"FTS5 uses BM25 ranking to score a match. Column weights let titles count more than body text.",
+           "origin":{"kind":"local"},"fetched_at":\(now - 600)},
+          {"url":"https://nlp.stanford.edu/IR-book/","title":"An introduction to information retrieval",
+           "snippet":"BM25 ranking combines term frequency and document length to order results from a collection.",
+           "origin":{"kind":"local"},"fetched_at":\(now - 86_400 * 9)},
+          {"url":"https://inkandswitch.com/local-first/","title":"Local-first software: You own your data",
+           "snippet":"A case for keeping documents and work on the devices people already use.",
+           "origin":{"kind":"local"},"fetched_at":\(now - 86_400 * 10)}
+        ],"notices":\(notices)}
+        """
+    }
+}

@@ -17,6 +17,8 @@ public final class SearchViewModel {
     public private(set) var isSearching = false
     public private(set) var errorMessage: String?
     public private(set) var suggestions: [String] = []
+    /// The latest distinct queries from search history, for the start screen.
+    public private(set) var recent: [String] = []
 
     @ObservationIgnored private let core: any CoreAPI
     /// The query that produced `results`; votes are filed against it, not the current text field.
@@ -97,6 +99,13 @@ public final class SearchViewModel {
             found = []
         }
         if token == suggestionToken { suggestions = found }
+    }
+
+    /// Fills `recent` with the latest distinct queries. Failures leave it as it was.
+    public func loadRecent() async {
+        guard let entries: [HistoryEntryDTO] = try? await core.call("history.list", HistoryParams(prefix: "", limit: 12)) else { return }
+        var seen = Set<String>()
+        recent = entries.map(\.query).filter { seen.insert($0).inserted }.prefix(3).map { $0 }
     }
 
     private static func message(for error: Error) -> String {

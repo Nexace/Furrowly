@@ -10,6 +10,8 @@ import Observation
 public final class DashboardViewModel {
     public private(set) var resources: ResourcesDTO?
     public private(set) var queue: [QueueItemDTO] = []
+    public private(set) var status: IndexStatusDTO?
+    public private(set) var updatedAt: Date?
     public private(set) var errorMessage: String?
     public private(set) var capabilities: [String]
 
@@ -82,8 +84,12 @@ public final class DashboardViewModel {
             errorMessage = resources.http.error.map {
                 "Browser search is off: \(CoreError.clean($0))"
             }
+            updatedAt = .now
         } catch {
             errorMessage = Self.message(for: error)
+        }
+        if let fetched: IndexStatusDTO = try? await core.call("index.status", Empty()) {
+            status = fetched
         }
         guard showsQueue else { return }
         if let fetched: [QueueItemDTO] = try? await core.call("crawl.queue", QueueParams()) {

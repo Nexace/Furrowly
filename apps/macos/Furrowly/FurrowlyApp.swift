@@ -11,45 +11,70 @@ struct FurrowlyApp: App {
     @State private var index: IndexViewModel
     @State private var dashboard: DashboardViewModel
     @State private var launcher: LauncherStatus
+    @State private var route: Route
 
     init() {
-        _launcher = State(initialValue: CoreLauncher.ensureRegistered())
-        let model = AppModel(core: CoreClient(
-            clientName: CoreClient.defaultClientName,
-            starter: { await CoreLauncher.start() }
-        ))
+        Nebula.registerFonts()
+        let demo = DemoMode.isOn
+        _launcher = State(initialValue: demo ? .enabled : CoreLauncher.ensureRegistered())
+        let model = AppModel(
+            core: CoreClient(
+                clientName: CoreClient.defaultClientName,
+                starter: { await CoreLauncher.start() }
+            ),
+            demo: demo
+        )
+        let core: any CoreAPI = demo ? DemoCore() : model.core
         _model = State(initialValue: model)
-        _search = State(initialValue: SearchViewModel(core: model.core))
+        let search = SearchViewModel(core: core)
+        if demo {
+            if let mode = DemoMode.mode { search.mode = mode }
+            if let query = DemoMode.query { search.query = query }
+        }
+        _search = State(initialValue: search)
         _settings = State(initialValue: SettingsViewModel(core: model.core))
-        _index = State(initialValue: IndexViewModel(core: model.core, capabilities: []))
-        _dashboard = State(initialValue: DashboardViewModel(core: model.core, capabilities: []))
+        _index = State(initialValue: IndexViewModel(core: core, capabilities: demo ? ["crawl_queue"] : []))
+        _dashboard = State(initialValue: DashboardViewModel(core: core, capabilities: demo ? ["crawl_queue"] : []))
+        _route = State(initialValue: demo ? DemoMode.route : .search)
     }
 
     var body: some Scene {
         WindowGroup(id: "search") {
             VStack(spacing: 0) {
                 LauncherNoticeView(launcher: launcher)
-                SearchView(model: search)
+                MainWindow(route: $route, search: search, index: index, dashboard: dashboard)
             }
             .environment(model)
             .onOpenURL {
                 model.pendingSource = .url
                 model.pendingRoute = AppRouteParser.parse($0)
             }
+            .task {
+                guard DemoMode.isOn else { return }
+                DemoMode.applyAppearance()
+                if DemoMode.query != nil, DemoMode.submits, DemoMode.route == .search {
+                    try? await Task.sleep(for: .milliseconds(600))
+                    await search.submit()
+                }
+            }
         }
+        .defaultSize(width: 1080, height: 790)
         .commands {
             CommandGroup(after: .newItem) {
                 Button("Search") {
                     openWindow(id: "search")
+                    route = .search
                     NotificationCenter.default.post(name: .furrowlyFocusSearch, object: nil)
                 }
                 .keyboardShortcut("l", modifiers: .command)
                 Button("Index") {
-                    openWindow(id: "index")
+                    openWindow(id: "search")
+                    route = .index
                 }
                 .keyboardShortcut("i", modifiers: [.command, .shift])
                 Button("Dashboard") {
-                    openWindow(id: "dashboard")
+                    openWindow(id: "search")
+                    route = .dashboard
                 }
                 .keyboardShortcut("d", modifiers: [.command, .shift])
             }
@@ -64,14 +89,6 @@ struct FurrowlyApp: App {
             } else {
                 Text("No page open")
             }
-        }
-        Window("Index", id: "index") {
-            IndexView(model: index)
-                .environment(model)
-        }
-        Window("Dashboard", id: "dashboard") {
-            DashboardView(model: dashboard)
-                .environment(model)
         }
         Settings {
             SettingsView(model: settings)
