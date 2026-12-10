@@ -780,6 +780,10 @@ fn flags(headless: bool, proxy: SocketAddr, dir: &Path, start: &str) -> Vec<OsSt
         "--password-store=basic",
         "--use-mock-keychain",
         "--mute-audio",
+        // Headless needs no GPU, and a small /dev/shm (containers, CI runners) stalls Chrome's
+        // startup under load.
+        "--disable-gpu",
+        "--disable-dev-shm-usage",
         "--window-size=1280,800",
     ] {
         args.push(a.into());
