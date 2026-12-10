@@ -3,7 +3,7 @@
 # Markdown table with PASS / MISS / n/a, progress and notes on stderr.
 #
 # Measures, on release builds:
-#   - release binary sizes of `furrowly` and `furrowly-rerank` against the 15 MB target, the
+#   - release binary sizes of `furrowly` and `furrowly-rerank` against the 18 MB target, the
 #     Phase 6 size (14,744,736 B, docs/benchmarks/phase-6.md) and the Phase 5-end size;
 #   - idle RSS of `furrowly serve` after 5 s: bare, with 10 monitors, with `team.bind` set (TLS);
 #   - monitor check cost: CPU and wall time per check of a 20 KB page (`monitor_bench`);
@@ -47,7 +47,7 @@ esac
 # loose: neither is a build of a tagged phase end.
 P5_BYTES=16086576        # `furrowly`; docs/benchmarks/phase-5.md:85
 P6_BYTES=14744736        # `furrowly`; docs/benchmarks/phase-6.md:18
-TARGET_BYTES=15000000    # 15 MB
+TARGET_BYTES=18000000    # 18 MB (Phase 7 Part 2 re-baseline; was 15 MB, see docs/plans/phase-7-ledger.md R32)
 IDLE_MAX_MB=70           # spec search RAM 30-70 MB (the Phase 6 idle target)
 WORKER_MAX_MIB=512       # `resources.worker_memory_mb`
 OFFICE_MAX_MS=30000      # the worker pool's Office timeout

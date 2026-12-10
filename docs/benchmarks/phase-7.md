@@ -81,6 +81,8 @@ Measured with the Phase 7 benchmark script (`bench-phase7.md` in the final run's
 
 ### The one miss: `furrowly` binary size
 
+**Update (Part 2, Gate B, 2026-12-10):** the project owner moved the size target from 15 MB to **18 MB (18,000,000 B)** and decided team mode stays in the default build. Against the new target the final Phase 7 build (17,907,328 B) passes by about 93 KB. The text below records the miss against the original 15 MB target as measured; no size reduction was done. `scripts/bench-phase7.sh` and `scripts/eval.sh` now use the 18 MB figure.
+
 The release `furrowly` binary is 17,824,560 B against the 15,000,000 B target (2,824,560 B over). That is +1,737,984 B (+10.8%) over the 16,086,576 B Phase 5 figure and +3,079,824 B over the 14,744,736 B Phase 6 doc figure. The two baselines come from different commits, so they are not one series.
 
 What grew it, per `cargo bloat --crates` (text section): `furrowly_core` 3.9 MiB, `furrowly_http` 525 KiB, the TLS stack for the team listener (rustls 243 KiB and `aws_lc_sys` 296 KiB) and the server side of hyper-util. The CLI dependency graph has no second TLS stack.

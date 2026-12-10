@@ -250,8 +250,8 @@ section_install_size() {
   printf '\n| Artifact | Bytes | MB |\n| --- | --- | --- |\n'
   if [ -f "$bin" ]; then
     bytes=$(wc -c <"$bin" | tr -d ' ')
-    printf '| `furrowly` (target under 15,000,000) | %s | %s |\n' "$bytes" "$(mb "$bytes")"
-    if [ "$bytes" -ge 15000000 ]; then
+    printf '| `furrowly` (target under 18,000,000) | %s | %s |\n' "$bytes" "$(mb "$bytes")"
+    if [ "$bytes" -ge 18000000 ]; then
       install_verdict=FAIL
     fi
   else
