@@ -354,7 +354,7 @@ upgrade_tests! {
 /// Documents in the generated database for the timing test.
 const TIMING_DOCS: i64 = 20_000;
 /// The migration of [`TIMING_DOCS`] documents must finish within this; see the measured figures
-/// in the Phase 8 report. `Store::open` has no progress hook, so an upgrade is silent.
+/// in the Phase 8 report.
 const TIMING_LIMIT: Duration = Duration::from_secs(30);
 
 /// Fills a v1 database (the oldest, so every later step has work to do) with synthetic pages

@@ -106,6 +106,28 @@ Furrowly never deletes the previous index. Delete the `pre-restore` files yourse
 
 `restore`, `backup create` and `backup verify` exit 0 on success, 2 when they refuse (a damaged, newer or missing backup, a destination that exists, a running core or another process holding the index) and 1 on any other error (an I/O failure, for example).
 
+## Fault matrix: what is guaranteed
+
+Each row is a fault a test injects. After every one the test runs the doctor's deepest checks (`furrowly doctor --deep`) and requires them to find nothing broken. Tests live in `crates/furrowly-core/tests/`.
+
+| Fault | What is guaranteed | Proved by |
+|---|---|---|
+| Process killed (SIGKILL) while saving documents, three times in a row | Every committed document is kept; a document is whole (all its passages and search entries) or absent; the index opens, searches and takes new writes | `fault_matrix.rs`: `kill_mid_upsert_leaves_whole_documents_and_a_consistent_index` |
+| Process killed inside a schema upgrade step (steps 2, 3 and 7 tested) | The step never committed: the index stays at the last finished version with all its documents, opens again, and the upgrade reruns to the end | `fault_matrix.rs`: `kill_mid_migration_keeps_the_old_version_and_the_migration_reruns` |
+| Disk full (a file size limit stands in for it; SQLite sees the same I/O error) | The save fails with an error (`disk I/O error`), no panic; every committed document is kept; the index works again when there is room | `fault_matrix.rs`: `a_full_disk_gives_an_error_and_keeps_every_committed_document` |
+| Data folder is read-only | `Store::open` returns an error (`Permission denied`), no panic; the index and its folder are byte for byte unchanged | `fault_matrix.rs`: `a_read_only_directory_is_a_clear_error_and_leaves_the_index_alone` |
+| Another process holds the write lock | A writer waits 5 seconds, then gets a "database is locked" error; nothing is lost; readers and the doctor are not blocked; the writer works once the lock is released | `fault_matrix.rs`: `lock_contention_gives_a_bounded_wait_then_a_typed_error` |
+| Another process is upgrading an old index | The second process waits 5 seconds, then reports "index is being upgraded by another process; try again in a moment" instead of "could not open the index store" | `migration_progress.rs`: `a_second_opener_during_a_long_step_is_told_the_index_is_being_upgraded` |
+| Damaged file (bad header, or garbage pages) | `doctor` reports FAILED (exit 2 or 3) with a next step; opening the index returns an error (`file is not a database`); no file is repaired, moved or deleted | `fault_matrix.rs`: `a_corrupt_file_fails_the_doctor_errors_on_open_and_nothing_is_deleted` |
+| Restore interrupted or refused half-way | The previous index is kept (see "Restore" above) | `backup.rs` (restore tests) |
+| Power loss | Not simulated by any test. The file stays consistent; the last few seconds of commits can be lost (see the durability contract above) | none |
+
+Upgrades from every schema version (1 to 8) are tested on fixtures in `tests/upgrade.rs`: document counts, content hashes, URLs, pins, history, settings tables and the link graph are compared before and after, and the doctor must report OK.
+
+### Upgrade progress
+
+The first start after an update can upgrade the index. Most upgrades take milliseconds. Upgrading an index from before schema 3 can take a minute on a large index. In a terminal, `furrowly` prints `upgrading the index (step 7 of 8, link backfill): 40%` to stderr when a step runs longer than 2 seconds. Nothing is printed when stderr is not a terminal.
+
 ## If the index is damaged
 
 1. Do not run commands that write. Run `furrowly doctor --deep` and note the output.

@@ -204,11 +204,10 @@ pub(crate) struct Reporter<'a> {
 
 impl Reporter<'_> {
     pub(crate) fn at(&mut self, done: usize, total: usize) {
-        let percent = if total == 0 {
-            100
-        } else {
-            (done.saturating_mul(100) / total).min(100) as u8
-        };
+        let percent = done
+            .saturating_mul(100)
+            .checked_div(total)
+            .map_or(100, |p| p.min(100) as u8);
         if self.last != Some(percent) {
             self.last = Some(percent);
             (self.callback)(&MigrationProgress {
