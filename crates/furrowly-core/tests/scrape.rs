@@ -326,7 +326,8 @@ async fn named_profile_writes_nothing() {
         return;
     };
     let site = spa_site().await;
-    let (engine, dir) = engine_for(&site, |_| {}).await;
+    // A named profile needs the opt-in on Windows (DevTools there listens on a local port).
+    let (engine, dir) = engine_for(&site, |c| c.browser.allow_devtools_port = true).await;
     std::fs::create_dir_all(dir.path().join("browser/profiles/p")).unwrap();
     let before = engine.status().await.unwrap().documents;
     let out = engine

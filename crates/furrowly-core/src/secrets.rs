@@ -16,6 +16,10 @@ use serde::{Deserialize, Serialize};
 
 const FILE_NAME: &str = "credentials.toml";
 
+/// Serialises the tests that change process environment variables.
+#[cfg(test)]
+pub(crate) static TEST_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Which token a call refers to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SecretKey {
@@ -24,6 +28,10 @@ pub enum SecretKey {
     ApiToken,
     LlmApiKey,
     OpenalexApiKey,
+    Brave,
+    Tavily,
+    Marginalia,
+    StackExchange,
 }
 
 impl SecretKey {
@@ -34,6 +42,10 @@ impl SecretKey {
             SecretKey::ApiToken => "FURROWLY_API_TOKEN",
             SecretKey::LlmApiKey => "FURROWLY_LLM_API_KEY",
             SecretKey::OpenalexApiKey => "FURROWLY_OPENALEX_API_KEY",
+            SecretKey::Brave => "FURROWLY_BRAVE_API_KEY",
+            SecretKey::Tavily => "FURROWLY_TAVILY_API_KEY",
+            SecretKey::Marginalia => "FURROWLY_MARGINALIA_API_KEY",
+            SecretKey::StackExchange => "FURROWLY_STACKEXCHANGE_KEY",
         }
     }
 }
@@ -55,6 +67,14 @@ pub struct Secrets {
     pub llm_api_key: Option<String>,
     #[serde(default)]
     pub openalex_api_key: Option<String>,
+    #[serde(default)]
+    pub brave_api_key: Option<String>,
+    #[serde(default)]
+    pub tavily_api_key: Option<String>,
+    #[serde(default)]
+    pub marginalia_api_key: Option<String>,
+    #[serde(default)]
+    pub stackexchange_key: Option<String>,
 }
 
 /// On-disk form, used only by `save_secret`.
@@ -70,6 +90,14 @@ struct FileRepr<'a> {
     llm_api_key: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     openalex_api_key: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    brave_api_key: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tavily_api_key: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    marginalia_api_key: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stackexchange_key: Option<&'a str>,
 }
 
 /// Trims; blank means unset; control characters (newline, NUL, ...) are an error.
@@ -107,6 +135,22 @@ impl fmt::Debug for Secrets {
                 "openalex_api_key",
                 &format_args!("{}", show(&self.openalex_api_key)),
             )
+            .field(
+                "brave_api_key",
+                &format_args!("{}", show(&self.brave_api_key)),
+            )
+            .field(
+                "tavily_api_key",
+                &format_args!("{}", show(&self.tavily_api_key)),
+            )
+            .field(
+                "marginalia_api_key",
+                &format_args!("{}", show(&self.marginalia_api_key)),
+            )
+            .field(
+                "stackexchange_key",
+                &format_args!("{}", show(&self.stackexchange_key)),
+            )
             .finish()
     }
 }
@@ -119,6 +163,10 @@ impl Secrets {
             SecretKey::ApiToken => &mut self.api_token,
             SecretKey::LlmApiKey => &mut self.llm_api_key,
             SecretKey::OpenalexApiKey => &mut self.openalex_api_key,
+            SecretKey::Brave => &mut self.brave_api_key,
+            SecretKey::Tavily => &mut self.tavily_api_key,
+            SecretKey::Marginalia => &mut self.marginalia_api_key,
+            SecretKey::StackExchange => &mut self.stackexchange_key,
         }
     }
 
@@ -129,6 +177,10 @@ impl Secrets {
             ("api_token", &mut self.api_token),
             ("llm_api_key", &mut self.llm_api_key),
             ("openalex_api_key", &mut self.openalex_api_key),
+            ("brave_api_key", &mut self.brave_api_key),
+            ("tavily_api_key", &mut self.tavily_api_key),
+            ("marginalia_api_key", &mut self.marginalia_api_key),
+            ("stackexchange_key", &mut self.stackexchange_key),
         ] {
             if let Some(v) = t.take() {
                 *t = clean(name, &v)?;
@@ -182,6 +234,10 @@ pub fn load_secrets_with(
         SecretKey::ApiToken,
         SecretKey::LlmApiKey,
         SecretKey::OpenalexApiKey,
+        SecretKey::Brave,
+        SecretKey::Tavily,
+        SecretKey::Marginalia,
+        SecretKey::StackExchange,
     ] {
         if let Some(v) = env(key.env_name())
             .map(|v| clean(key.env_name(), &v))
@@ -260,6 +316,10 @@ pub fn save_secret(path: &Path, key: SecretKey, value: &str) -> Result<(), Secre
         api_token: secrets.api_token.as_deref(),
         llm_api_key: secrets.llm_api_key.as_deref(),
         openalex_api_key: secrets.openalex_api_key.as_deref(),
+        brave_api_key: secrets.brave_api_key.as_deref(),
+        tavily_api_key: secrets.tavily_api_key.as_deref(),
+        marginalia_api_key: secrets.marginalia_api_key.as_deref(),
+        stackexchange_key: secrets.stackexchange_key.as_deref(),
     })
     .map_err(|_| SecretsError::Parse("cannot serialize".into()))?;
 
@@ -305,6 +365,28 @@ fn create_private_dir(dir: &Path) -> Result<(), SecretsError> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn provider_keys_round_trip_and_env_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credentials.toml");
+        for key in [
+            SecretKey::Brave,
+            SecretKey::Tavily,
+            SecretKey::Marginalia,
+            SecretKey::StackExchange,
+        ] {
+            save_secret(&path, key, " file-key ").unwrap();
+        }
+        let got = load_secrets_with(&path, &|name| {
+            (name == "FURROWLY_TAVILY_API_KEY").then(|| " env-key ".into())
+        })
+        .unwrap();
+        assert_eq!(got.brave_api_key.as_deref(), Some("file-key"));
+        assert_eq!(got.tavily_api_key.as_deref(), Some("env-key"));
+        assert_eq!(got.marginalia_api_key.as_deref(), Some("file-key"));
+        assert_eq!(got.stackexchange_key.as_deref(), Some("file-key"));
+        assert!(!format!("{got:?}").contains("key\""));
+    }
     fn no_env(_: &str) -> Option<String> {
         None
     }
@@ -316,6 +398,7 @@ mod tests {
             api_token: Some(tok.into()),
             llm_api_key: Some(tok.into()),
             openalex_api_key: Some(tok.into()),
+            ..Secrets::default()
         }
     }
 

@@ -27,9 +27,11 @@ pub enum ProviderConfig {
         base_url: String,
     },
     Brave {
+        #[serde(default)]
         api_key: String,
     },
     Tavily {
+        #[serde(default)]
         api_key: String,
     },
     /// `api_key` defaults to Marginalia's shared public key; `base_url` is for tests.
@@ -267,6 +269,8 @@ impl Default for ApiConfig {
 #[serde(default)]
 pub struct BrowserConfig {
     pub enabled: bool,
+    /// Opt in to Windows named profiles despite the locally accessible DevTools port.
+    pub allow_devtools_port: bool,
     pub executable: Option<PathBuf>,
     pub idle_secs: u64,
     pub render_timeout_secs: u64,
@@ -277,6 +281,7 @@ impl Default for BrowserConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            allow_devtools_port: false,
             executable: None,
             idle_secs: 60,
             render_timeout_secs: 30,
@@ -490,6 +495,41 @@ impl Config {
             && warn_if_key_file_readable(&path, &config, &mut std::io::stderr())
         {
             WARNED.store(true, Ordering::Relaxed);
+        }
+        // An unreadable credentials file (wrong permissions, bad TOML) must not stop the whole
+        // program: say so once and carry on without stored keys.
+        let credentials = match crate::secrets::load_secrets(&crate::secrets::secrets_path(
+            path.parent().unwrap_or(Path::new(".")),
+        )) {
+            Ok(found) => found,
+            Err(e) => {
+                eprintln!("furrowly: credentials.toml ignored: {e}");
+                crate::secrets::Secrets::default()
+            }
+        };
+        // Precedence: environment, then credentials.toml, then an inline key (kept for old files).
+        for provider in &mut config.providers {
+            match provider {
+                ProviderConfig::Brave { api_key } => {
+                    if let Some(found) = &credentials.brave_api_key {
+                        api_key.clone_from(found);
+                    }
+                }
+                ProviderConfig::Tavily { api_key } => {
+                    if let Some(found) = &credentials.tavily_api_key {
+                        api_key.clone_from(found);
+                    }
+                }
+                ProviderConfig::Marginalia { api_key, .. }
+                    if credentials.marginalia_api_key.is_some() =>
+                {
+                    api_key.clone_from(&credentials.marginalia_api_key);
+                }
+                _ => {}
+            }
+        }
+        if credentials.stackexchange_key.is_some() {
+            config.specialists.stackexchange_key = credentials.stackexchange_key;
         }
         apply_data_dir_env(&mut config, std::env::var_os(DATA_DIR_ENV).as_deref());
         config.rerank.candidates = config.rerank.candidates.clamp(1, 64);
@@ -707,6 +747,8 @@ where
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
+    #[error(transparent)]
+    Secrets(#[from] crate::secrets::SecretsError),
     #[error("failed to read config file {path}: {source}")]
     Read {
         path: PathBuf,
@@ -770,7 +812,9 @@ pub(crate) fn warn_if_key_file_readable(
         use std::os::unix::fs::PermissionsExt;
         let has_key = config.specialists.stackexchange_key.is_some()
             || config.providers.iter().any(|p| match p {
-                ProviderConfig::Brave { .. } | ProviderConfig::Tavily { .. } => true,
+                ProviderConfig::Brave { api_key } | ProviderConfig::Tavily { api_key } => {
+                    !api_key.trim().is_empty()
+                }
                 ProviderConfig::Marginalia { api_key, .. } => api_key.is_some(),
                 ProviderConfig::Searxng { .. } => false,
             });
@@ -781,6 +825,10 @@ pub(crate) fn warn_if_key_file_readable(
                 "furrowly: warning: {} holds API keys and is readable by other users; run: chmod 600 {}",
                 path.display(),
                 path.display()
+            );
+            let _ = writeln!(
+                out,
+                "furrowly: use settings or furrowly secret set to store keys safely in credentials.toml"
             );
             return true;
         }
@@ -864,6 +912,59 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    #[cfg(unix)]
+    #[test]
+    fn a_loose_credentials_file_is_ignored_not_fatal() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, path) = write_toml("[[providers]]\ntype = \"brave\"\n");
+        let credentials = dir.path().join("credentials.toml");
+        crate::secrets::save_secret(&credentials, crate::secrets::SecretKey::Brave, "stored")
+            .unwrap();
+        std::fs::set_permissions(&credentials, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let c = Config::load(Some(&path)).unwrap();
+        assert_eq!(
+            c.providers,
+            vec![ProviderConfig::Brave {
+                api_key: String::new()
+            }]
+        );
+    }
+
+    #[test]
+    fn loads_provider_and_specialist_credentials() {
+        let _env = crate::secrets::TEST_ENV
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (dir, path) = write_toml(
+            "[[providers]]\ntype = \"brave\"\n[[providers]]\ntype = \"tavily\"\napi_key = \"\"\n[[providers]]\ntype = \"marginalia\"\n",
+        );
+        let credentials = dir.path().join("credentials.toml");
+        for key in [
+            crate::secrets::SecretKey::Brave,
+            crate::secrets::SecretKey::Tavily,
+            crate::secrets::SecretKey::Marginalia,
+            crate::secrets::SecretKey::StackExchange,
+        ] {
+            crate::secrets::save_secret(&credentials, key, "stored").unwrap();
+        }
+        let c = Config::load(Some(&path)).unwrap();
+        assert_eq!(
+            c.providers,
+            vec![
+                ProviderConfig::Brave {
+                    api_key: "stored".into()
+                },
+                ProviderConfig::Tavily {
+                    api_key: "stored".into()
+                },
+                ProviderConfig::Marginalia {
+                    api_key: Some("stored".into()),
+                    base_url: None
+                },
+            ]
+        );
+        assert_eq!(c.specialists.stackexchange_key.as_deref(), Some("stored"));
+    }
     #[test]
     fn parse_error_never_quotes_the_source() {
         let dir = tempfile::tempdir().unwrap();
@@ -907,6 +1008,7 @@ mod tests {
             out.contains("chmod 600") && !out.contains("FAKEKEY123"),
             "{out}"
         );
+        assert!(out.contains("furrowly secret set"));
         set(0o600);
         assert!(!warn_if_key_file_readable(&path, &config, &mut Vec::new()));
         set(0o644);
@@ -1002,8 +1104,7 @@ base_url = "http://localhost:8888"
         let err = Config::load(Some(&file)).unwrap_err().to_string();
         assert!(err.contains("bing"), "{err}");
         let (_dir, file) = write_toml("[[providers]]\ntype = \"brave\"\n");
-        let err = Config::load(Some(&file)).unwrap_err().to_string();
-        assert!(err.contains("api_key"), "{err}");
+        assert!(Config::load(Some(&file)).is_ok());
     }
 
     #[test]
@@ -1233,6 +1334,7 @@ base_url = "http://localhost:9"
         assert_eq!(c.api.max_running_jobs, 2);
         assert_eq!(c.api.job_retention_hours, 24);
         assert!(c.browser.enabled);
+        assert!(!c.browser.allow_devtools_port);
         assert!(c.browser.executable.is_none());
         assert_eq!(c.browser.idle_secs, 60);
         assert_eq!(c.browser.render_timeout_secs, 30);
@@ -1252,6 +1354,7 @@ port = 8080
 [browser]
 enabled = false
 executable = "/opt/chrome"
+allow_devtools_port = true
 
 [llm]
 base_url = "http://localhost:11434/v1"
@@ -1262,6 +1365,7 @@ model = "llama3"
         assert_eq!(c.api.port, 8080);
         assert_eq!(c.api.max_running_jobs, 2);
         assert!(!c.browser.enabled);
+        assert!(c.browser.allow_devtools_port);
         assert_eq!(
             c.browser.executable.as_deref(),
             Some(Path::new("/opt/chrome"))
