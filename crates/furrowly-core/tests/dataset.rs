@@ -10,6 +10,7 @@ use furrowly_core::engine::{Engine, EngineOptions};
 use furrowly_core::fetch::FetchLimits;
 use furrowly_core::jobs::runner::JobRunner;
 use furrowly_core::jobs::{JobRow, JobStatus, JobsError};
+use furrowly_core::schedule::ManualClock;
 use furrowly_core::structured::Layer;
 use furrowly_core::team::{Caller, Scope};
 use serde_json::{Value, json};
@@ -87,13 +88,17 @@ fn config(dir: &TempDir, delay_ms: u64) -> Config {
 }
 
 async fn engine_with(dir: &TempDir, c: Config) -> Arc<Engine> {
+    engine_with_options(dir, c, EngineOptions::default()).await
+}
+
+async fn engine_with_options(dir: &TempDir, c: Config, base: EngineOptions) -> Arc<Engine> {
     let options = EngineOptions {
         limits: FetchLimits {
             allow_private: true,
             timeout: Duration::from_secs(5),
             ..FetchLimits::default()
         },
-        ..EngineOptions::default()
+        ..base
     };
     Arc::new(
         Engine::open_with_options(c, options)
@@ -550,4 +555,48 @@ async fn start_dataset_refuses_bad_specs_and_the_active_cap() {
         "a key lists its own"
     );
     assert_eq!(jobs[0].request["max_fetches"], json!(200));
+}
+
+#[tokio::test]
+async fn max_seconds_counts_from_the_first_run() {
+    let site = MockServer::start().await;
+    serve(&site, "/list", table_page(6)).await;
+    serve_entities(&site, Duration::from_millis(300)).await;
+    let dir = TempDir::new().unwrap();
+    let clock = Arc::new(ManualClock::new(1_000_000));
+    let open = |clock: &Arc<ManualClock>| {
+        let options = EngineOptions {
+            clock: Arc::clone(clock) as _,
+            ..EngineOptions::default()
+        };
+        engine_with_options(&dir, config(&dir, 100), options)
+    };
+    let a = open(&clock).await;
+    let list = format!("{}/list", site.uri());
+    let id = a
+        .start_dataset(
+            spec(json!({"seed_urls": [list], "max_seconds": 60})),
+            &Caller::local(),
+        )
+        .await
+        .unwrap();
+    // Queued for ten minutes before any runner picks it up: that time does not count.
+    clock.advance(600);
+    let first = Running::start(&a);
+    wait_for(&a, &id, |r| r.counts.done >= 2 && r.counts.running >= 1).await;
+    first.shutdown().await;
+    let mid = a.job(&id, &Caller::local()).await.unwrap().unwrap();
+    assert!(!finished(&mid));
+    assert_eq!(mid.error, None);
+    drop(a);
+
+    // A restart keeps the first run's start: 61 s after it the job stops.
+    clock.advance(61);
+    let b = open(&clock).await;
+    let second = Running::start(&b);
+    let row = wait_for(&b, &id, finished).await;
+    second.shutdown().await;
+    assert_eq!(row.status, JobStatus::Completed);
+    assert_eq!(row.error.as_deref(), Some("stopped: max_seconds reached"));
+    assert!(row.counts.done < 7, "pending pages were skipped");
 }
