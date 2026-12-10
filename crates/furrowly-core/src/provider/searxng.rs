@@ -170,8 +170,9 @@ pub(crate) fn trusted_client() -> reqwest::Client {
         .no_proxy()
         .redirect(reqwest::redirect::Policy::limited(5))
         .build()
-        // Only fails when the TLS backend cannot initialise.
-        .unwrap_or_default()
+        // Only fails when the TLS backend cannot initialise (`Client::default()` would panic too,
+        // and would read proxy variables).
+        .expect("TLS backend initialises")
 }
 
 #[derive(Deserialize)]

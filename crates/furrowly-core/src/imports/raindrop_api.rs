@@ -23,7 +23,7 @@ struct Raw {
     created: Option<String>,
 }
 
-/// Production base is `https://api.raindrop.io`; pass the guarded `Fetcher::client()`.
+/// Production base is `https://api.raindrop.io`; pass `Fetcher::no_redirect_client()`: a redirect must not carry the token on.
 pub async fn fetch_raindrop(
     client: &reqwest::Client,
     base: &url::Url,
