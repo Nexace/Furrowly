@@ -16,7 +16,8 @@ const check = process.argv.includes("--check");
 
 const tree = execFileSync(
   "cargo",
-  ["tree", "--workspace", "-e", "normal,build", "--prefix", "none", "--target", "all", "--locked", "-f", "{p}|{l}"],
+  // `--color never`: CI sets CARGO_TERM_COLOR=always, which colours the `(*)` repeat marker.
+  ["tree", "--color", "never", "--workspace", "-e", "normal,build", "--prefix", "none", "--target", "all", "--locked", "-f", "{p}|{l}"],
   { cwd: root, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
 );
 
