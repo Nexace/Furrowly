@@ -6,8 +6,6 @@ Please report a suspected vulnerability privately, not in a public issue.
 
 Use GitHub's private vulnerability reporting for this repository: open the repository's **Security** tab and choose **Report a vulnerability**.
 
-<!-- TODO(project owner): confirm this channel before release. Check that private vulnerability reporting is switched on in the repository settings (Settings, Code security), and add a contact address or key here only if you want one. Do not publish a placeholder address. -->
-
 Please include what you found, the version (`furrowly --version`) and operating system, and steps to reproduce it. Do not include real API keys or your own index. We aim to acknowledge a report and keep you informed. This is a small project, so we cannot promise a response time, and we cannot offer a bounty.
 
 Please give us a reasonable time to fix a problem before you publish it.
