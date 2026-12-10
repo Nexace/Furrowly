@@ -27,8 +27,15 @@ pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     builder.recursive(true);
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    // An existing directory is tightened only when it already is a Furrowly data directory (not a
+    // symlink, holds the database): a `data_dir` pointing at `~` or a shared folder keeps its mode.
+    let existing = std::fs::symlink_metadata(dir).ok();
     builder.create(dir)?;
-    chmod_private(dir, 0o700)
+    match existing {
+        None => chmod_private(dir, 0o700),
+        Some(m) if m.is_dir() && dir.join("furrowly.db").exists() => chmod_private(dir, 0o700),
+        Some(_) => Ok(()),
+    }
 }
 
 fn create_private_file(path: &Path) -> std::io::Result<()> {
@@ -1347,10 +1354,17 @@ mod tests {
         assert_eq!(mode(&fresh), 0o700);
         let old = root.path().join("old");
         std::fs::create_dir(&old).unwrap();
+        std::fs::write(old.join("furrowly.db"), b"").unwrap();
         std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755)).unwrap();
         create_private_dir(&old).unwrap();
         create_private_dir(&old).unwrap();
         assert_eq!(mode(&old), 0o700);
+        // A directory that is not a Furrowly data dir (for example `~`) keeps its mode.
+        let shared = root.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+        create_private_dir(&shared).unwrap();
+        assert_eq!(mode(&shared), 0o755);
     }
 
     #[cfg(unix)]

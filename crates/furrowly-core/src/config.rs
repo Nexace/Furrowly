@@ -733,35 +733,23 @@ pub enum ConfigError {
 }
 
 /// Builds a [`ConfigError::Parse`] without toml's quoted source line (it may hold an API key);
-/// the first quoted value in the message (the offending input; later ones are expected names)
-/// is masked too.
+/// a message that could quote the offending value is cut at its first quote.
 pub(crate) fn parse_error(path: &Path, text: &str, e: &toml::de::Error) -> ConfigError {
     let start = e.span().map_or(0, |s| s.start.min(text.len()));
     let before = text.get(..start).unwrap_or("");
     let line = before.matches('\n').count() + 1;
     let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
-    let mut message = String::new();
-    // "unknown variant/field" and "missing field" names come from the config vocabulary, not from a secret.
-    let (mut close, mut masked) = (
-        None,
-        e.message().starts_with("unknown ") || e.message().starts_with("missing "),
-    );
-    for c in e.message().chars() {
-        match close {
-            Some(q) if c == q => {
-                close = None;
-                message.push_str("..");
-                message.push(c);
-            }
-            Some(_) => {}
-            None => {
-                message.push(c);
-                if !masked && (c == '`' || c == '"') {
-                    (close, masked) = (Some(c), true);
-                }
-            }
+    // "unknown variant/field" and "missing field" names come from the config vocabulary. Every
+    // other message may quote the offending value (a pasted key), so it is cut at the first quote.
+    let raw = e.message();
+    let message = if raw.starts_with("unknown ") || raw.starts_with("missing ") {
+        raw.to_owned()
+    } else {
+        match raw.find(['`', '"']) {
+            Some(i) => format!("{} (value hidden)", raw[..i].trim_end()),
+            None => raw.to_owned(),
         }
-    }
+    };
     ConfigError::Parse {
         path: path.to_path_buf(),
         line,
@@ -884,6 +872,7 @@ mod tests {
             "[[providers]]\ntype = \"brave\"\napi_key = \"FAKEKEY123 oops\n",
             "[[providers]]\ntype = \"brave\"\napi_key = FAKEKEY123\n",
             "[[providers]]\ntype = \"brave\"\napi_key = \"FAKEKEY123\"\nextra = [\n",
+            "[[providers]]\ntype = \"brave\"\napi_key = \"ab\\\"FAKEKEY123\"\nextra = [\n",
             "[specialists]\nstackexchange_key = 5\n[[providers]]\ntype = \"brave\"\napi_key = true\n",
         ] {
             std::fs::write(&path, text).unwrap();
