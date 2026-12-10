@@ -34,6 +34,10 @@ pub enum SecretName {
     Github,
     Llm,
     Openalex,
+    Brave,
+    Tavily,
+    Marginalia,
+    Stackexchange,
 }
 
 #[derive(Subcommand)]
@@ -115,6 +119,10 @@ pub fn secret(action: &SecretAction) -> Result<()> {
         SecretName::Github => (SecretKey::Github, "github"),
         SecretName::Llm => (SecretKey::LlmApiKey, "llm"),
         SecretName::Openalex => (SecretKey::OpenalexApiKey, "openalex"),
+        SecretName::Brave => (SecretKey::Brave, "brave"),
+        SecretName::Tavily => (SecretKey::Tavily, "tavily"),
+        SecretName::Marginalia => (SecretKey::Marginalia, "marginalia"),
+        SecretName::Stackexchange => (SecretKey::StackExchange, "stackexchange"),
     };
     if std::io::stdin().is_terminal() {
         return Err(UsageError(

@@ -46,7 +46,7 @@ furrowly search "rust async runtime" --mode live
 
 A working provider prints results. A failing one prints a notice that names it, for example `notice: Tavily: provider not configured` (the key was refused; see [troubleshooting.md](troubleshooting.md)).
 
-**Where the key is stored.** A key you put in `furrowly.toml` is stored there as plain text. When the app or the local API saves the file, it creates it readable by your user only on macOS and Linux (mode 600). A file you write by hand keeps whatever permissions you gave it, so run `chmod 600 furrowly.toml`. On Windows the file relies on the permissions of your user profile folder. Keys are trimmed of stray spaces and newlines, and are never written to the index or to logs. See [privacy.md](privacy.md).
+**Where the key is stored.** Settings and `furrowly secret set` store keys in `credentials.toml`, mode 0600 on macOS and Linux. Pipe keys on standard input, for example `pbpaste | furrowly secret set tavily`. Environment variables `FURROWLY_BRAVE_API_KEY`, `FURROWLY_TAVILY_API_KEY`, `FURROWLY_MARGINALIA_API_KEY` and `FURROWLY_STACKEXCHANGE_KEY` override credentials. Inline keys remain accepted, but Furrowly warns if `furrowly.toml` is readable by others. See [privacy.md](privacy.md).
 
 ## Tavily
 
@@ -55,7 +55,6 @@ A hosted search API built for AI agents. Sign up at [tavily.com](https://www.tav
 ```toml
 [[providers]]
 type = "tavily"
-api_key = "tvly-..."
 ```
 
 - **Free plan:** 1,000 API credits a month, no credit card required. Credits reset on the first day of each month. When they run out, requests stop until the reset or until you move to a paid plan. How many credits one search uses is described in Tavily's documentation, not on the pricing page, so check there before relying on a number.
@@ -84,7 +83,6 @@ A hosted web index. Create an account in the [Brave Search API dashboard](https:
 ```toml
 [[providers]]
 type = "brave"
-api_key = "..."
 ```
 
 - **Price:** $5.00 per 1,000 search requests, with capacity of 50 requests a second. The plan includes a free $5 of credit every month, which covers about 1,000 requests at that price (our arithmetic, not a Brave statement).
@@ -97,7 +95,6 @@ api_key = "..."
 ```toml
 [[providers]]
 type = "marginalia"
-api_key = "your-key"   # optional
 ```
 
 - **Without a key** Furrowly uses Marginalia's shared `public` key. Marginalia says this key cannot create custom filters and often hits a rate limit, and every user of it shares the limit. When it is limited, Furrowly moves on to the next provider.
