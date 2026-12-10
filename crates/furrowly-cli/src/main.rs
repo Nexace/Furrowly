@@ -426,7 +426,20 @@ fn main() -> ExitCode {
     let inherited = matches!(cli.command, Command::Serve { detach: false })
         .then(activation::take)
         .flatten();
-    run_main(cli, inherited)
+    // The `run` future is large (one arm per command) and `block_on` polls it on the calling
+    // thread: a debug build overflows Windows' 1 MiB main stack, so run it on a bigger one.
+    std::thread::Builder::new()
+        .stack_size(32 << 20)
+        .spawn(move || run_main(cli, inherited))
+        .and_then(|handle| {
+            handle
+                .join()
+                .map_err(|_| std::io::Error::other("main thread panicked"))
+        })
+        .unwrap_or_else(|error| {
+            eprintln!("furrowly: {error}");
+            ExitCode::from(1)
+        })
 }
 
 /// A misuse of the command line or a refused request: exit code 2.
