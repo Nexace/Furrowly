@@ -195,6 +195,9 @@ impl EngineError {
             }
             // A blocked navigation quotes the (possibly page-chosen) URL.
             EngineError::Browser(B::Blocked(_)) => redact_urls(&self.to_string()),
+            EngineError::Browser(B::NamedProfileDevToolsRefused) => {
+                B::NamedProfileDevToolsRefused.to_string()
+            }
             EngineError::Browser(_) => self.to_string(),
             EngineError::Worker(_) => "the page content could not be processed".to_owned(),
             // The I/O, store and exists variants carry local paths and OS messages.
@@ -2948,6 +2951,15 @@ fn export_page(store: &Store, after: i64) -> Result<Vec<ExportRow>, StoreError> 
 mod tests {
     #[test]
     fn public_message_hides_internals() {
+        let e = EngineError::Browser(BrowserError::NamedProfileDevToolsRefused);
+        assert_eq!(
+            e.public_message(),
+            "named browser profiles are disabled on Windows because DevTools would listen on a local port; set browser.allow_devtools_port = true to allow it (any program on this PC could then control the browser)"
+        );
+        assert_eq!(
+            BrowserError::NamedProfileDevToolsRefused.to_string(),
+            e.public_message()
+        );
         use crate::browser::BrowserError;
         let e = EngineError::Browser(BrowserError::Launch("/Users/me/chrome: denied".into()));
         assert_eq!(e.public_message(), "the browser could not be driven");

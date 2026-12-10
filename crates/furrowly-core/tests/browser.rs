@@ -515,7 +515,18 @@ async fn sweep_spares_a_live_browser_and_shutdown_stops_it() {
 #[tokio::test]
 async fn named_profile_single_use_and_bad_names() {
     let a = MockServer::start().await;
-    let e = env(&a);
+    let mut e = env(&a);
+    e.mgr = BrowserManager::new(
+        BrowserConfig {
+            allow_devtools_port: true,
+            ..BrowserConfig::default()
+        },
+        e.dir.path().to_path_buf(),
+        EgressPolicy {
+            allow: vec![*a.address()],
+            ..EgressPolicy::default()
+        },
+    );
     for bad in ["../x", "a/b", "A", "", "-x"] {
         assert_eq!(
             e.mgr.open_page(Some(bad)).await.err(),
@@ -987,7 +998,10 @@ fn dropping_a_page_without_a_runtime_frees_its_profile() {
     };
     let dir = tempfile::tempdir().unwrap();
     let mgr = BrowserManager::new(
-        BrowserConfig::default(),
+        BrowserConfig {
+            allow_devtools_port: true,
+            ..BrowserConfig::default()
+        },
         dir.path().to_path_buf(),
         EgressPolicy::default(),
     );
