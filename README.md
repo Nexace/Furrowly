@@ -71,3 +71,15 @@ cargo build --release -p furrowly-rerank
 `furrowly models install` refuses to download the model while the worker is missing, and
 `furrowly models list` shows whether it is present. Results are in
 [docs/benchmarks/phase-5.md](docs/benchmarks/phase-5.md).
+
+## More features
+
+Each of these is described in [docs/configuration.md](docs/configuration.md); [docs/furrowly.sample.toml](docs/furrowly.sample.toml) is a commented `furrowly.toml` with the defaults.
+
+- **Monitors**: watch a page or a search and get a desktop notification or webhook when it changes (`furrowly monitor add|list|rm|log|check`, `[monitors]`).
+- **Datasets**: build a table of entities from searches and pages, with the source of every cell, and export it as CSV or JSON (`furrowly dataset start|status|export|cancel`).
+- **Office files**: `.docx`, `.xlsx` and `.pptx` pages are fetched, crawled and indexed, parsed in an isolated worker with size limits.
+- **Specialist sources**: `category` `papers`, `code` or `news` also asks arXiv, OpenAlex, GitHub, Stack Exchange and Hacker News; Wikipedia needs `specialists.contact` (`[specialists]`).
+- **Answers**: `furrowly search --answer` adds a cited answer from your own LLM; it needs `[llm] base_url`.
+- **Semantic search** (off by default): `furrowly models install minilm-l6-embed-int8`, `[semantic] enabled = true`, then `furrowly vectors status|build|clear` and `furrowly similar`. It was gated on an offline Natural Questions benchmark only; see [docs/benchmarks/phase-7.md](docs/benchmarks/phase-7.md).
+- **Team mode**: a shared HTTPS listener with API keys; see [docs/team-mode.md](docs/team-mode.md).

@@ -811,6 +811,16 @@ mod tests {
     }
 
     #[test]
+    fn the_sample_config_loads_and_keeps_the_defaults() {
+        let (_dir, file) = write_toml(include_str!("../../../docs/furrowly.sample.toml"));
+        let c = Config::load(Some(&file)).unwrap();
+        assert!(!c.semantic.enabled && c.team.bind.is_none());
+        assert_eq!(c.monitors.max_monitors, 200);
+        assert_eq!(c.semantic.model, "minilm-l6-embed-int8");
+        assert!(c.specialists.arxiv && c.specialists.contact.is_none());
+    }
+
+    #[test]
     fn defaults_match_spec() {
         let c = Config::default();
         assert_eq!(c.storage_budget_bytes, 500_000_000);
