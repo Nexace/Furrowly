@@ -879,14 +879,10 @@ async fn seed_dataset(ctx: &Ctx, id: &str, spec: &DatasetSpec) -> Result<Option<
         .filter_map(|u| Url::parse(u).ok())
         .collect();
     for q in &spec.queries {
-        // switch to Engine::search_untracked once merged
-        let search = ctx.engine.search_with_discovery(
-            q,
-            Mode::Hybrid,
-            DATASET_RESULTS_PER_QUERY,
-            &spec.filters,
-            false,
-        );
+        // Seeding is not a user access: no discovery, no access counting.
+        let search =
+            ctx.engine
+                .search_untracked(q, Mode::Hybrid, DATASET_RESULTS_PER_QUERY, &spec.filters);
         tokio::pin!(search);
         let found = loop {
             tokio::select! {
