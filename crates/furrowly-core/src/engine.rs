@@ -250,6 +250,11 @@ pub struct SearchResponse {
     /// Live search ran and every provider failed with a network error.
     pub offline: bool,
     pub coverage: Coverage,
+    /// A provider failed, or the answer came from a fallback or from the index alone because
+    /// the providers failed: the results are not what a healthy search would give. Callers
+    /// that compare searches over time (monitors) must not trust a degraded one.
+    #[serde(skip)]
+    pub degraded: bool,
 }
 
 /// How much of the index backs a search. Ages and `stale_results` describe the local results
@@ -1052,6 +1057,35 @@ impl Engine {
         f: &SearchFilters,
         discover: bool,
     ) -> Result<SearchResponse, EngineError> {
+        self.search_inner(query, mode, limit, f, discover, true)
+            .await
+    }
+
+    /// [`Engine::search_filtered`] for callers that are not the user: it neither refreshes
+    /// `last_accessed` or counts an access on the local results, nor queues live results for
+    /// the crawler. A monitor or a dataset seed searching on a schedule must not look like the
+    /// user reading, or it would shape ranking and what eviction keeps.
+    pub async fn search_untracked(
+        &self,
+        query: &str,
+        mode: Mode,
+        limit: usize,
+        f: &SearchFilters,
+    ) -> Result<SearchResponse, EngineError> {
+        self.search_inner(query, mode, limit, f, false, false).await
+    }
+
+    /// `discover`: queue live results for the crawler. `touch`: count the local results as
+    /// accessed.
+    async fn search_inner(
+        &self,
+        query: &str,
+        mode: Mode,
+        limit: usize,
+        f: &SearchFilters,
+        discover: bool,
+        touch: bool,
+    ) -> Result<SearchResponse, EngineError> {
         let f = f.clone().normalized()?;
         let now = self.clock.now();
         let local_filter = LocalFilter::from_filters(&f, now);
@@ -1059,6 +1093,7 @@ impl Engine {
         let personalize = self.config.ranking.personalize;
         let prefs = Arc::new(self.prefs().await?);
         let chain = self.live_chain();
+        let primary = chain.primary();
         let live_mode = !matches!(mode, Mode::Local | Mode::Offline);
         let (specialists, disabled) = if live_mode {
             self.select_specialists(&f)
@@ -1095,14 +1130,20 @@ impl Engine {
             let pool = match query_vector {
                 None => {
                     self.with_store(move |store| {
-                        local::candidates_matching(
-                            store,
-                            &q,
-                            depth,
-                            &local_filter,
-                            &|host| prefs.is_blocked(host),
-                            personalize,
-                        )
+                        if touch {
+                            local::candidates_matching(
+                                store,
+                                &q,
+                                depth,
+                                &local_filter,
+                                &|host| prefs.is_blocked(host),
+                                personalize,
+                            )
+                        } else {
+                            local::candidates_untouched(store, &q, depth, &local_filter, &|host| {
+                                prefs.is_blocked(host)
+                            })
+                        }
                     })
                     .await?
                 }
@@ -1161,7 +1202,9 @@ impl Engine {
                             };
                             let fused = rrf_fuse_local(bm25, nearest, depth);
                             // What `candidates_matching` does for the documents it returns.
-                            local::touch_candidates(store, &fused, personalize);
+                            if touch {
+                                local::touch_candidates(store, &fused, personalize);
+                            }
                             Ok((fused, failed))
                         })
                         .await?;
@@ -1206,8 +1249,11 @@ impl Engine {
             }
         };
         let mut offline = false;
+        let mut degraded = false;
         let (web, provider) = match live {
             Some((chain, asked)) => {
+                degraded = !chain.errors.is_empty()
+                    || chain.provider.is_some_and(|name| Some(name) != primary);
                 notices.extend(chain.errors.iter().map(|(name, err)| {
                     format!("{}: {}", display_name(name), err.public_message())
                 }));
@@ -1315,6 +1361,7 @@ impl Engine {
             notices,
             offline,
             coverage,
+            degraded,
         })
     }
 

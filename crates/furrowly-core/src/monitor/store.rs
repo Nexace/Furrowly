@@ -13,9 +13,12 @@ use crate::extract::MAX_SELECTOR_BYTES;
 use crate::filters::SearchFilters;
 use crate::jobs::webhook::WebhookTarget;
 use crate::scrape::RenderMode;
-use crate::store::{ParseEnumError, Store, StoreError, str_enum};
+use crate::store::{
+    LEDGER_TTL_SECS, Ledgers, ParseEnumError, Store, StoreError, now as wall_now, str_enum,
+};
 use crate::team::KEY_MAX_MONITORS;
 use crate::urlnorm::{Url, canonicalize};
+use std::sync::atomic::Ordering;
 
 pub const DEFAULT_INTERVAL_SECS: u64 = 3_600;
 pub const MIN_INTERVAL_SECS: u64 = 900;
@@ -28,6 +31,8 @@ const EVENTS_PER_MONITOR: i64 = 500;
 const EVENT_RETENTION_SECS: i64 = 180 * 86_400;
 /// Stored event text (summaries and diffs) per data dir; the oldest events go first.
 const EVENT_TEXT_CAP: i64 = 20_000_000;
+/// A mute lasts a day; a clock that ran fast can leave times further out than this.
+const CLOCK_SLACK_SECS: i64 = 86_400;
 /// Longest state a stored blob may decompress to.
 const MAX_STATE_BYTES: usize = 64 * 1024 * 1024;
 
@@ -120,6 +125,10 @@ pub struct Monitor {
     pub last_error: Option<String>,
     pub muted_until: Option<i64>,
     pub checks: u32,
+    /// The stored state could not be decoded and a fresh one stands in (see
+    /// [`Store::monitor`]); never shown to callers.
+    #[serde(skip)]
+    pub state_lost: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -217,8 +226,22 @@ fn monitor_row(row: &Row<'_>) -> rusqlite::Result<(Monitor, Option<String>)> {
         last_error: row.get(12)?,
         muted_until: row.get(13)?,
         checks: u32::try_from(row.get::<_, i64>(14)?).unwrap_or(0),
+        state_lost: false,
     };
     Ok((monitor, url))
+}
+
+fn event_row(r: &Row<'_>) -> rusqlite::Result<MonitorEvent> {
+    Ok(MonitorEvent {
+        id: r.get(0)?,
+        monitor_id: r.get(1)?,
+        at: r.get(2)?,
+        kind: r.get(3)?,
+        summary: r.get(4)?,
+        added: u32::try_from(r.get::<_, i64>(5)?).unwrap_or(0),
+        removed: u32::try_from(r.get::<_, i64>(6)?).unwrap_or(0),
+        diff: r.get(7)?,
+    })
 }
 
 fn finish(parts: (Monitor, Option<String>)) -> Result<Monitor, StoreError> {
@@ -236,7 +259,7 @@ fn decode_state(blob: &[u8]) -> Result<MonitorState, StoreError> {
     Ok(serde_json::from_slice(&json)?)
 }
 
-/// Bytes of stored event text.
+/// Bytes of stored event text, summed from the table.
 fn event_text_bytes(conn: &Connection) -> Result<i64, StoreError> {
     Ok(conn.query_row(
         "SELECT coalesce(sum(length(CAST(summary AS BLOB)) + coalesce(length(CAST(diff AS BLOB)), 0)), 0)
@@ -246,31 +269,89 @@ fn event_text_bytes(conn: &Connection) -> Result<i64, StoreError> {
     )?)
 }
 
-/// Deletes the oldest events until the stored text fits the cap.
-fn enforce_text_cap(conn: &Connection) -> Result<(), StoreError> {
-    loop {
-        let excess = event_text_bytes(conn)? - EVENT_TEXT_CAP;
-        if excess <= 0 {
-            return Ok(());
-        }
-        let mut stmt = conn.prepare(
-            "SELECT id, length(CAST(summary AS BLOB)) + coalesce(length(CAST(diff AS BLOB)), 0)
-             FROM monitor_events ORDER BY at, id LIMIT 500",
-        )?;
-        let rows = stmt
+const EVENT_BYTES_SQL: &str =
+    "length(CAST(summary AS BLOB)) + coalesce(length(CAST(diff AS BLOB)), 0)";
+
+fn event_bytes(e: &NewEvent) -> i64 {
+    i64::try_from(e.summary.len() + e.diff.as_ref().map_or(0, String::len)).unwrap_or(i64::MAX)
+}
+
+impl Ledgers {
+    /// The running event-text total, if it was read or confirmed within the TTL.
+    fn event_text_fresh(&self) -> Option<i64> {
+        let at = self.event_text_at.load(Ordering::Relaxed);
+        (at > 0 && (0..LEDGER_TTL_SECS).contains(&(wall_now() - at)))
+            .then(|| self.event_text.load(Ordering::Relaxed))
+    }
+
+    fn set_event_text(&self, total: i64) {
+        self.event_text.store(total, Ordering::Relaxed);
+        self.event_text_at
+            .store(wall_now().max(1), Ordering::Relaxed);
+    }
+
+    /// The running total whatever its age; `None` before the first event of this process.
+    #[cfg(test)]
+    pub(crate) fn peek_event_text(&self) -> Option<i64> {
+        (self.event_text_at.load(Ordering::Relaxed) > 0)
+            .then(|| self.event_text.load(Ordering::Relaxed))
+    }
+}
+
+/// Runs `sql` (a DELETE) and returns the event bytes and rows it removed.
+fn delete_events(
+    conn: &Connection,
+    sql: &str,
+    args: impl rusqlite::Params,
+) -> Result<(i64, usize), StoreError> {
+    let mut stmt = conn.prepare(&format!("{sql} RETURNING {EVENT_BYTES_SQL}"))?;
+    let sizes = stmt
+        .query_map(args, |r| r.get::<_, i64>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((sizes.iter().sum(), sizes.len()))
+}
+
+/// Deletes the oldest events until the stored text, `total` bytes now, fits the cap. Returns
+/// the new total and how many events went.
+fn enforce_text_cap(conn: &Connection, mut total: i64) -> Result<(i64, usize), StoreError> {
+    let mut removed = 0;
+    while total > EVENT_TEXT_CAP {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id, {EVENT_BYTES_SQL} FROM monitor_events ORDER BY at, id LIMIT 16"
+        ))?;
+        let oldest = stmt
             .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
             .collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
-        if rows.is_empty() {
-            return Ok(());
+        if oldest.is_empty() {
+            return Ok((0, removed));
         }
-        let mut freed = 0;
-        for (id, size) in rows {
+        for (id, size) in oldest {
             conn.execute("DELETE FROM monitor_events WHERE id = ?1", [id])?;
-            freed += size;
-            if freed >= excess {
+            total -= size;
+            removed += 1;
+            if total <= EVENT_TEXT_CAP {
                 break;
             }
+        }
+    }
+    Ok((total, removed))
+}
+
+/// The counters of the monitor row as a check read them. A check only commits while the row
+/// still has them: another process that checked in between changed one of the two (`checks`
+/// moves on every completed check, `fail_count` on every failed one).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Snapshot {
+    pub checks: u32,
+    pub fail_count: u32,
+}
+
+impl From<&Monitor> for Snapshot {
+    fn from(m: &Monitor) -> Self {
+        Snapshot {
+            checks: m.checks,
+            fail_count: m.fail_count,
         }
     }
 }
@@ -282,6 +363,8 @@ pub enum CheckUpdate<'a> {
         state: &'a MonitorState,
         next_check_at: i64,
         muted_until: Option<i64>,
+        /// Normally `None`; says why the state was started over.
+        last_error: Option<&'a str>,
     },
     /// The check failed: the state is kept and the check is not counted.
     Failed {
@@ -291,8 +374,22 @@ pub enum CheckUpdate<'a> {
     },
 }
 
+/// What [`insert_event`] left behind.
+struct Inserted {
+    id: i64,
+    /// Event text bytes in the table now.
+    total: i64,
+    pruned: bool,
+}
+
 /// Inserts an event and prunes (500 newest per monitor, 180 days, 20 MB of text in all).
-fn insert_event(conn: &Connection, e: &NewEvent) -> Result<i64, StoreError> {
+/// `running` is the event-text total before this event when known: it is then kept by
+/// arithmetic instead of summing the table (up to 20 MB) for every event.
+fn insert_event(
+    conn: &Connection,
+    running: Option<i64>,
+    e: &NewEvent,
+) -> Result<Inserted, StoreError> {
     conn.execute(
         "INSERT INTO monitor_events (monitor_id, at, kind, summary, added, removed, diff)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -307,17 +404,27 @@ fn insert_event(conn: &Connection, e: &NewEvent) -> Result<i64, StoreError> {
         ],
     )?;
     let id = conn.last_insert_rowid();
-    conn.execute(
+    let (over, n_over) = delete_events(
+        conn,
         "DELETE FROM monitor_events WHERE monitor_id = ?1 AND id NOT IN
            (SELECT id FROM monitor_events WHERE monitor_id = ?1 ORDER BY at DESC, id DESC LIMIT ?2)",
         params![e.monitor_id, EVENTS_PER_MONITOR],
     )?;
-    conn.execute(
+    let (old, n_old) = delete_events(
+        conn,
         "DELETE FROM monitor_events WHERE at < ?1",
         [e.at.saturating_sub(EVENT_RETENTION_SECS)],
     )?;
-    enforce_text_cap(conn)?;
-    Ok(id)
+    let total = match running {
+        Some(before) => before + event_bytes(e) - over - old,
+        None => event_text_bytes(conn)?,
+    };
+    let (total, n_capped) = enforce_text_cap(conn, total)?;
+    Ok(Inserted {
+        id,
+        total,
+        pruned: n_over + n_old + n_capped > 0,
+    })
 }
 
 impl Store {
@@ -419,6 +526,7 @@ impl Store {
             last_error: None,
             muted_until: None,
             checks: 0,
+            state_lost: false,
         })
     }
 
@@ -490,8 +598,15 @@ impl Store {
             notify_desktop: notify.map(|n| n != 0),
             webhook: webhook.as_deref().map(serde_json::from_str).transpose()?,
         };
-        let state = match state {
-            Some(blob) => decode_state(&blob)?,
+        let mut monitor = monitor;
+        // A state that does not decode (a damaged row, a format from the future) must not
+        // stop the monitor for good: it restarts from a new baseline.
+        let state = match state.as_deref().map(decode_state) {
+            Some(Ok(state)) => state,
+            Some(Err(_)) => {
+                monitor.state_lost = true;
+                MonitorState::default()
+            }
             None => MonitorState::default(),
         };
         Ok(Some((monitor, spec, state)))
@@ -519,16 +634,24 @@ impl Store {
         Ok(n > 0)
     }
 
-    /// Ids of enabled, unmuted monitors due at `now`, most overdue first.
+    /// Ids of enabled, unmuted monitors due at `now`, most overdue first. A time further out
+    /// than a monitor could have scheduled (its interval plus a mute) came from a clock that
+    /// was wrong at the time: that monitor is due, not stalled.
     pub fn due_monitors(&self, now: i64, limit: usize) -> Result<Vec<String>, StoreError> {
         let mut stmt = self.conn().prepare(
             "SELECT id FROM monitors
-             WHERE enabled = 1 AND next_check_at <= ?1 AND (muted_until IS NULL OR muted_until <= ?1)
+             WHERE enabled = 1
+               AND (next_check_at <= ?1 OR next_check_at > ?1 + interval_secs + ?3)
+               AND (muted_until IS NULL OR muted_until <= ?1 OR muted_until > ?1 + ?3)
              ORDER BY next_check_at, id LIMIT ?2",
         )?;
         let ids = stmt
             .query_map(
-                params![now, i64::try_from(limit).unwrap_or(i64::MAX)],
+                params![
+                    now,
+                    i64::try_from(limit).unwrap_or(i64::MAX),
+                    CLOCK_SLACK_SECS
+                ],
                 |r| r.get(0),
             )?
             .collect::<Result<Vec<String>, _>>()?;
@@ -545,38 +668,40 @@ impl Store {
 
     /// Stores a check's events and its outcome in one transaction, so a crash leaves either
     /// all of it or none (never an event without the state that explains it). Returns the
-    /// event ids in order.
+    /// event ids in order, or `None` when the row no longer has the counters in `snap`:
+    /// another process checked this monitor meanwhile, and its result stands.
     pub fn record_check(
         &mut self,
         id: &str,
+        snap: Snapshot,
         update: CheckUpdate<'_>,
         events: &[NewEvent],
         now: i64,
-    ) -> Result<Vec<i64>, StoreError> {
+    ) -> Result<Option<Vec<i64>>, StoreError> {
         // Compress before the write lock is taken.
         let blob = match &update {
             CheckUpdate::Done { state, .. } => Some(encode_state(state)?),
             CheckUpdate::Failed { .. } => None,
         };
+        let mut running = self.ledgers.event_text_fresh();
         let tx = self
             .conn_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let ids = events
-            .iter()
-            .map(|e| insert_event(&tx, e))
-            .collect::<Result<Vec<_>, _>>()?;
-        match (&update, blob) {
+        let (checks, fails) = (snap.checks, snap.fail_count);
+        let changed = match (&update, blob) {
             (
                 CheckUpdate::Done {
                     next_check_at,
                     muted_until,
+                    last_error,
                     ..
                 },
                 Some(blob),
             ) => tx.execute(
                 "UPDATE monitors SET state = ?2, checks = checks + 1, next_check_at = ?3, last_check_at = ?4,
-                   fail_count = 0, last_error = NULL, muted_until = ?5 WHERE id = ?1",
-                params![id, blob, next_check_at, now, muted_until],
+                   fail_count = 0, last_error = ?5, muted_until = ?6
+                 WHERE id = ?1 AND checks = ?7 AND fail_count = ?8",
+                params![id, blob, next_check_at, now, last_error, muted_until, checks, fails],
             )?,
             (
                 CheckUpdate::Failed {
@@ -587,13 +712,31 @@ impl Store {
                 _,
             ) => tx.execute(
                 "UPDATE monitors SET next_check_at = ?2, last_check_at = ?3, fail_count = ?4, last_error = ?5
-                 WHERE id = ?1",
-                params![id, next_check_at, now, fail_count, last_error],
+                 WHERE id = ?1 AND checks = ?6 AND fail_count = ?7",
+                params![id, next_check_at, now, fail_count, last_error, checks, fails],
             )?,
             (CheckUpdate::Done { .. }, None) => 0,
         };
+        if changed == 0 {
+            // Dropping the transaction rolls it back: the events of a lost race are not kept.
+            return Ok(None);
+        }
+        let mut ids = Vec::with_capacity(events.len());
+        let mut pruned = false;
+        for e in events {
+            let inserted = insert_event(&tx, running, e)?;
+            running = Some(inserted.total);
+            pruned |= inserted.pruned;
+            ids.push(inserted.id);
+        }
         tx.commit()?;
-        Ok(ids)
+        if let Some(total) = running {
+            self.ledgers.set_event_text(total);
+        }
+        if pruned {
+            self.invalidate_aux();
+        }
+        Ok(Some(ids))
     }
 
     /// Moves the next check without recording one (paused, over the bandwidth allowance).
@@ -607,12 +750,17 @@ impl Store {
 
     /// Stores an event, then prunes: 500 newest per monitor, 180 days, 20 MB of text in all.
     pub fn add_event(&mut self, e: NewEvent) -> Result<i64, StoreError> {
+        let running = self.ledgers.event_text_fresh();
         let tx = self
             .conn_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let id = insert_event(&tx, &e)?;
+        let inserted = insert_event(&tx, running, &e)?;
         tx.commit()?;
-        Ok(id)
+        self.ledgers.set_event_text(inserted.total);
+        if inserted.pruned {
+            self.invalidate_aux();
+        }
+        Ok(inserted.id)
     }
 
     /// Newest first; `limit` is at most 500. `monitor` narrows to one monitor.
@@ -639,18 +787,27 @@ impl Store {
                     since.unwrap_or(i64::MIN),
                     i64::try_from(limit.min(EVENTS_PER_MONITOR as usize)).unwrap_or(500)
                 ],
-                |r| {
-                    Ok(MonitorEvent {
-                        id: r.get(0)?,
-                        monitor_id: r.get(1)?,
-                        at: r.get(2)?,
-                        kind: r.get(3)?,
-                        summary: r.get(4)?,
-                        added: u32::try_from(r.get::<_, i64>(5)?).unwrap_or(0),
-                        removed: u32::try_from(r.get::<_, i64>(6)?).unwrap_or(0),
-                        diff: r.get(7)?,
-                    })
-                },
+                event_row,
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Change and error events since `since` of monitors with a webhook that were never
+    /// delivered (both sent flags clear): what a process that died mid-delivery left. Oldest
+    /// first.
+    pub fn unsent_events(&self, since: i64, limit: usize) -> Result<Vec<MonitorEvent>, StoreError> {
+        let mut stmt = self.conn().prepare(
+            "SELECT e.id, e.monitor_id, e.at, e.kind, e.summary, e.added, e.removed, e.diff
+             FROM monitor_events e JOIN monitors m ON m.id = e.monitor_id
+             WHERE e.kind IN ('change', 'error') AND e.desktop_sent = 0 AND e.webhook_sent = 0
+               AND e.at >= ?1 AND m.webhook IS NOT NULL AND m.enabled = 1
+             ORDER BY e.at, e.id LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![since, i64::try_from(limit).unwrap_or(i64::MAX)],
+                event_row,
             )?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
@@ -823,10 +980,15 @@ mod tests {
         crate::monitor::normalize::advance(&mut state, lines.clone());
         s.record_check(
             &m.id,
+            Snapshot {
+                checks: 0,
+                fail_count: 0,
+            },
             CheckUpdate::Done {
                 state: &state,
                 next_check_at: NOW + 900,
                 muted_until: None,
+                last_error: None,
             },
             &[],
             NOW,
@@ -868,10 +1030,15 @@ mod tests {
         let st = MonitorState::default();
         s.record_check(
             &c.id,
+            Snapshot {
+                checks: 0,
+                fail_count: 0,
+            },
             CheckUpdate::Done {
                 state: &st,
                 next_check_at: NOW,
                 muted_until: Some(NOW + 500),
+                last_error: None,
             },
             &[],
             NOW,
@@ -1068,6 +1235,7 @@ mod tests {
             state: &state,
             next_check_at: NOW + 900,
             muted_until: None,
+            last_error: None,
         };
         // The second event names a monitor that does not exist: the foreign key fails, and
         // neither the first event nor the check may remain.
@@ -1075,7 +1243,11 @@ mod tests {
             event(&m.id, NOW, EventKind::Baseline, None),
             event("ghost", NOW, EventKind::Change, None),
         ];
-        assert!(s.record_check(&m.id, update, &events, NOW).is_err());
+        let snap = Snapshot {
+            checks: 0,
+            fail_count: 0,
+        };
+        assert!(s.record_check(&m.id, snap, update, &events, NOW).is_err());
         assert!(s.events(None, Owner::All, None, 10).unwrap().is_empty());
         let (mon, _, back) = s.monitor(&m.id).unwrap().unwrap();
         assert_eq!((mon.checks, mon.last_check_at), (0, None));
@@ -1085,19 +1257,23 @@ mod tests {
             state: &state,
             next_check_at: NOW + 900,
             muted_until: None,
+            last_error: None,
         };
-        let ids = s.record_check(&m.id, update, &events[..1], NOW).unwrap();
-        assert_eq!(ids.len(), 1);
+        let ids = s
+            .record_check(&m.id, snap, update, &events[..1], NOW)
+            .unwrap();
+        assert_eq!(ids.unwrap().len(), 1);
         let failed = CheckUpdate::Failed {
             next_check_at: NOW + 3_600,
             fail_count: 1,
             last_error: "boom",
         };
-        assert!(
-            s.record_check(&m.id, failed, &[], NOW + 1)
-                .unwrap()
-                .is_empty()
-        );
+        let snap = Snapshot {
+            checks: 1,
+            fail_count: 0,
+        };
+        let stored = s.record_check(&m.id, snap, failed, &[], NOW + 1).unwrap();
+        assert_eq!(stored, Some(Vec::new()));
         let (mon, _, back) = s.monitor(&m.id).unwrap().unwrap();
         assert_eq!(
             (mon.checks, mon.fail_count, mon.last_error.as_deref()),
@@ -1108,6 +1284,153 @@ mod tests {
             vec!["a line".to_string()],
             "a failure keeps the state"
         );
+    }
+
+    #[test]
+    fn a_clock_jump_cannot_stall_a_monitor() {
+        let (_d, mut s) = open();
+        let m = s
+            .add_monitor(&page("https://a.test/"), None, true, 10, NOW)
+            .unwrap();
+        let state = MonitorState::default();
+        let done = |next: i64, muted: Option<i64>| CheckUpdate::Done {
+            state: &state,
+            next_check_at: next,
+            muted_until: muted,
+            last_error: None,
+        };
+        let snap = Snapshot {
+            checks: 0,
+            fail_count: 0,
+        };
+        // Scheduled by a clock that was far ahead (a bad RTC, a VM resume): ten years out.
+        let ten_years = NOW + 10 * 365 * 86_400;
+        s.record_check(&m.id, snap, done(ten_years, None), &[], NOW)
+            .unwrap();
+        assert_eq!(s.due_monitors(NOW, 10).unwrap(), vec![m.id.clone()]);
+        // A normal future time is not due, and a real mute still holds.
+        let snap = Snapshot {
+            checks: 1,
+            fail_count: 0,
+        };
+        s.record_check(&m.id, snap, done(NOW + 900, None), &[], NOW)
+            .unwrap();
+        assert!(s.due_monitors(NOW, 10).unwrap().is_empty());
+        let snap = Snapshot {
+            checks: 2,
+            fail_count: 0,
+        };
+        s.record_check(&m.id, snap, done(NOW, Some(NOW + 86_400)), &[], NOW)
+            .unwrap();
+        assert!(s.due_monitors(NOW + 100, 10).unwrap().is_empty());
+        // A mute from the same bad clock does not hold either.
+        let snap = Snapshot {
+            checks: 3,
+            fail_count: 0,
+        };
+        s.record_check(&m.id, snap, done(NOW, Some(ten_years)), &[], NOW)
+            .unwrap();
+        assert_eq!(s.due_monitors(NOW + 100, 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_stale_snapshot_commits_nothing() {
+        let (_d, mut s) = open();
+        let m = s
+            .add_monitor(&page("https://a.test/"), None, true, 10, NOW)
+            .unwrap();
+        let state = MonitorState::default();
+        let done = || CheckUpdate::Done {
+            state: &state,
+            next_check_at: NOW + 900,
+            muted_until: None,
+            last_error: None,
+        };
+        let snap = Snapshot {
+            checks: 0,
+            fail_count: 0,
+        };
+        let first = s.record_check(
+            &m.id,
+            snap,
+            done(),
+            &[event(&m.id, NOW, EventKind::Baseline, None)],
+            NOW,
+        );
+        assert_eq!(first.unwrap().map(|ids| ids.len()), Some(1));
+        // A second check that read the row before the first one committed.
+        let late = s.record_check(
+            &m.id,
+            snap,
+            done(),
+            &[event(&m.id, NOW, EventKind::Change, None)],
+            NOW,
+        );
+        assert_eq!(late.unwrap(), None);
+        assert_eq!(s.events(None, Owner::All, None, 10).unwrap().len(), 1);
+        let failed = CheckUpdate::Failed {
+            next_check_at: NOW,
+            fail_count: 1,
+            last_error: "x",
+        };
+        assert_eq!(s.record_check(&m.id, snap, failed, &[], NOW).unwrap(), None);
+    }
+
+    #[test]
+    fn corrupt_state_loads_as_a_fresh_state_and_says_so() {
+        let (_d, mut s) = open();
+        let m = s
+            .add_monitor(&page("https://a.test/"), None, true, 10, NOW)
+            .unwrap();
+        s.conn()
+            .execute(
+                "UPDATE monitors SET state = x'deadbeef' WHERE id = ?1",
+                [&m.id],
+            )
+            .unwrap();
+        let (mon, _, state) = s.monitor(&m.id).unwrap().unwrap();
+        assert!(mon.state_lost);
+        assert!(state.text.is_empty() && state.checks == 0);
+        let second = s
+            .add_monitor(&page("https://a.test/2"), None, true, 10, NOW)
+            .unwrap();
+        let (fresh, _, _) = s.monitor(&second.id).unwrap().unwrap();
+        assert!(!fresh.state_lost, "no state yet is not a lost state");
+    }
+
+    #[test]
+    fn event_text_total_stays_in_step_with_the_table() {
+        let (_d, mut s) = open();
+        let m = s
+            .add_monitor(&page("https://a.test/"), None, true, 10, NOW)
+            .unwrap();
+        for i in 0..520 {
+            let diff = Some("d".repeat(100 + (i % 7) as usize));
+            s.add_event(event(&m.id, NOW + i, EventKind::Change, diff))
+                .unwrap();
+        }
+        // 500 kept per monitor, so the pruned bytes were taken off the running total.
+        let exact = event_text_bytes(s.conn()).unwrap();
+        assert_eq!(s.ledgers.peek_event_text(), Some(exact));
+        // A newly opened store starts from the table.
+        let path = s.db_path().unwrap();
+        let again = Store::open(&path).unwrap();
+        assert_eq!(again.ledgers.peek_event_text(), None);
+        drop(again);
+    }
+
+    #[test]
+    fn events_are_indexed_by_time() {
+        let (_d, s) = open();
+        let n: i64 = s
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM pragma_index_list('monitor_events') WHERE name = 'monitor_events_by_time'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1);
     }
 
     #[test]

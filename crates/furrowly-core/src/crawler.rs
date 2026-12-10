@@ -34,7 +34,6 @@ use crate::schedule::{
 use crate::snapshots::record_snapshot;
 use crate::store::{
     Change, ContentKind, CrawlStatus, DocSource, EvictionReport, FetchMeta, NewDocument, Store,
-    index_bytes,
 };
 use crate::urlnorm::{Url, canonicalize, content_hash, host_key};
 use crate::urlpolicy::{host_in_domain, is_crawlable};
@@ -1275,7 +1274,7 @@ async fn enforce(
         prune_snapshots: prune_due,
     };
     let eviction = blocking(&ctx.deps.store, move |s| {
-        if !wrote && !prune_due && index_bytes(s.conn())? <= budget {
+        if !wrote && !prune_due && s.index_bytes_cached()? <= budget {
             return Ok(None);
         }
         s.enforce_budget_with(budget, &policy, now).map(Some)

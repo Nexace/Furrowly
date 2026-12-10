@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
@@ -309,11 +309,29 @@ pub enum ClearScope {
     Domain(String),
 }
 
+/// How long [`Store::aux_bytes_cached`] and the event-text total are trusted. Other processes
+/// share the database, so a longer-lived running total would drift.
+pub(crate) const LEDGER_TTL_SECS: i64 = 60;
+
+/// Byte totals the store keeps between calls instead of summing a table each time. Atomics,
+/// because a `Store` sits behind a `Mutex` and is read through `&self`.
+#[derive(Default)]
+pub(crate) struct Ledgers {
+    /// Unix seconds `aux` was read; 0 when unknown.
+    aux_at: AtomicI64,
+    aux: AtomicU64,
+    /// Unix seconds `event_text` was read or last confirmed; 0 when unknown.
+    pub(crate) event_text_at: AtomicI64,
+    /// Bytes of monitor event text, kept in step by inserts and prunes.
+    pub(crate) event_text: AtomicI64,
+}
+
 /// A document index stored in a local SQLite database.
 pub struct Store {
     conn: Connection,
     /// Bumped by every committed document write through this `Store`; see [`Store::doc_writes`].
     doc_writes: Arc<AtomicU64>,
+    pub(crate) ledgers: Ledgers,
 }
 
 impl Store {
@@ -328,9 +346,11 @@ impl Store {
              PRAGMA cache_size = -8000;",
         )?;
         schema::migrate(&mut conn)?;
+        ensure_indexes(&conn)?;
         Ok(Store {
             conn,
             doc_writes: Arc::new(AtomicU64::new(0)),
+            ledgers: Ledgers::default(),
         })
     }
 
@@ -339,6 +359,33 @@ impl Store {
     /// the work it guards.
     pub fn doc_writes(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.doc_writes)
+    }
+
+    /// The monitor, audit and key bytes, summed at most once a minute: `status`, job creation
+    /// and the crawler's budget check call this often, and the tables can hold megabytes.
+    /// Eviction reads the exact figure itself, once per run.
+    pub(crate) fn aux_bytes_cached(&self) -> Result<u64, StoreError> {
+        let (at, now) = (self.ledgers.aux_at.load(Ordering::Relaxed), now());
+        if at > 0 && (0..LEDGER_TTL_SECS).contains(&(now - at)) {
+            return Ok(self.ledgers.aux.load(Ordering::Relaxed));
+        }
+        let bytes = aux_bytes(&self.conn)?;
+        self.ledgers.aux.store(bytes, Ordering::Relaxed);
+        self.ledgers.aux_at.store(now.max(1), Ordering::Relaxed);
+        Ok(bytes)
+    }
+
+    /// Forgets the cached aux total: call after rows were pruned.
+    pub(crate) fn invalidate_aux(&self) {
+        self.ledgers.aux_at.store(0, Ordering::Relaxed);
+    }
+
+    /// [`index_bytes`] with the cached aux total, for callers on a hot path.
+    pub(crate) fn index_bytes_cached(&self) -> Result<u64, StoreError> {
+        index_bytes_with(
+            &self.conn,
+            job_bytes(&self.conn)?.saturating_add(self.aux_bytes_cached()?),
+        )
     }
 
     /// Phase 1 entry point: stores a document with the default weekly refresh. Re-storing an
@@ -633,7 +680,7 @@ impl Store {
             passages: passages as u64,
             db_bytes: db_bytes(self.conn())?,
             job_bytes: job_bytes(self.conn())?,
-            aux_bytes: aux_bytes(self.conn())?,
+            aux_bytes: self.aux_bytes_cached()?,
             budget_bytes: budget,
             model_bytes: 0,
             reranker: crate::rerank::RerankerStatus::default(),
@@ -653,6 +700,15 @@ impl Store {
     pub(crate) fn conn_mut(&mut self) -> &mut Connection {
         &mut self.conn
     }
+}
+
+/// Indexes added after the schema steps were fixed (history is not rewritten): idempotent.
+/// `monitor_events_by_time` serves the 180-day prune and the oldest-first cap.
+fn ensure_indexes(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS monitor_events_by_time ON monitor_events(at, id);",
+    )?;
+    Ok(())
 }
 
 pub(crate) fn now() -> i64 {
@@ -705,6 +761,9 @@ pub(crate) fn aux_bytes(conn: &Connection) -> Result<u64, StoreError> {
 /// What the storage budget governs: the database minus job results and the monitor, audit and
 /// key tables. Those rows expire on their own and eviction cannot free them, so counting them
 /// would wipe the index for nothing. Document vectors do count (they go with their document).
+/// Exact (it sums those tables): a test oracle; the code uses [`index_bytes_with`] or the
+/// cached [`Store::index_bytes_cached`].
+#[cfg(test)]
 pub(crate) fn index_bytes(conn: &Connection) -> Result<u64, StoreError> {
     index_bytes_with(conn, fixed_bytes(conn)?)
 }
@@ -715,7 +774,7 @@ pub(crate) fn fixed_bytes(conn: &Connection) -> Result<u64, StoreError> {
     Ok(job_bytes(conn)?.saturating_add(aux_bytes(conn)?))
 }
 
-/// [`index_bytes`] with the [`fixed_bytes`] already read.
+/// The database minus [`fixed_bytes`], already read.
 pub(crate) fn index_bytes_with(conn: &Connection, fixed: u64) -> Result<u64, StoreError> {
     Ok(db_bytes(conn)?.saturating_sub(fixed))
 }
@@ -2642,5 +2701,29 @@ mod tests {
             index_bytes(store.conn()).unwrap()
         );
         assert!(index_bytes(store.conn()).unwrap() < db_bytes(store.conn()).unwrap());
+    }
+    #[test]
+    fn aux_bytes_are_read_once_a_minute() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("t.db")).unwrap();
+        let first = store.status(1_000).unwrap().aux_bytes;
+        store
+            .conn()
+            .execute(
+                "INSERT INTO api_keys (id, name, key_hash, scopes, created_at)
+                 VALUES ('k', 'laptop', x'0102', 'search', 1)",
+                [],
+            )
+            .unwrap();
+        assert_eq!(store.status(1_000).unwrap().aux_bytes, first, "cached");
+        store.invalidate_aux();
+        assert!(
+            store.status(1_000).unwrap().aux_bytes > first,
+            "after a prune"
+        );
+        assert_eq!(
+            store.index_bytes_cached().unwrap(),
+            index_bytes(store.conn()).unwrap()
+        );
     }
 }
