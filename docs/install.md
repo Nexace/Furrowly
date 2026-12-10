@@ -10,10 +10,9 @@ Furrowly for macOS is **not signed with an Apple Developer ID and is not notariz
 
 1. Download `Furrowly-<version>-macos-universal.dmg` and check it (see below).
 2. Open the DMG and drag Furrowly to Applications. The DMG also holds the licence files and a short "Open Furrowly first" note.
-3. First launch, do one of:
-   - In Applications, right-click (or Control-click) Furrowly, choose **Open**, then **Open** again.
-   - Open System Settings > Privacy & Security and click **Open Anyway** next to Furrowly.
-   - In Terminal: `xattr -dr com.apple.quarantine /Applications/Furrowly.app`. This removes the Gatekeeper check for that app, so use it only after you have verified the download.
+3. First launch: open Furrowly once from Applications. macOS blocks it and says it cannot verify the app. Then either:
+   - Open System Settings > Privacy & Security, scroll to the message about Furrowly and click **Open Anyway** (the button only appears after you have tried to open the app once). On macOS 14 you can instead right-click (or Control-click) Furrowly in Applications, choose **Open**, then **Open** again.
+   - Or, in Terminal: `xattr -dr com.apple.quarantine /Applications/Furrowly.app`. This removes the Gatekeeper check for that one app only, so use it only after you have verified the download. Nothing here turns Gatekeeper off for other apps.
 
 After that the app opens normally. The universal build runs on Apple Silicon and Intel; the reranker worker (`furrowly-rerank`) is Apple Silicon only, so on an Intel Mac it is present but cannot run and reranking stays off.
 

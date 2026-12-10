@@ -66,6 +66,14 @@ jobs:
         run: |
           set -euo pipefail
           mode=adhoc
+          set_count=0
+          for v in "$P12" "$P12_PASSWORD" "$TEAM_ID" "$ASC_KEY" "$ASC_KEY_ID" "$ASC_ISSUER"; do
+            [ -n "$v" ] && set_count=$((set_count + 1))
+          done
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$set_count" -gt 0 ] && [ "$set_count" -lt 6 ]; then
+            echo "::error::Only $set_count of the 6 Apple signing secrets are set; set all six or remove them all"
+            exit 1
+          fi
           if [ "$GITHUB_EVENT_NAME" = push ] && [ -n "$P12" ] && [ -n "$P12_PASSWORD" ] && [ -n "$TEAM_ID" ] \
             && [ -n "$ASC_KEY" ] && [ -n "$ASC_KEY_ID" ] && [ -n "$ASC_ISSUER" ]; then
             mode=developer-id

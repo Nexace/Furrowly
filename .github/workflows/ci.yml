@@ -168,3 +168,9 @@ jobs:
       - run: cargo fetch --locked
       - name: THIRD_PARTY_LICENSES.md is up to date
         run: node scripts/third-party-licenses.mjs --check
+
+  release-scripts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash scripts/release-checksums.sh --self-check

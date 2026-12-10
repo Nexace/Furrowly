@@ -31,10 +31,10 @@ Furrowly is not signed with an Apple Developer ID and is not notarized, so macOS
 the first launch.
 
 1. Drag Furrowly.app to Applications.
-2. In Applications, right-click (or Control-click) Furrowly, choose Open, then Open again.
-   If macOS only offers "Done" or "Move to Trash", open System Settings > Privacy & Security
-   and click "Open Anyway" next to Furrowly.
-3. Or remove the quarantine flag once in Terminal:
+2. Open Furrowly once. macOS blocks it. Then open System Settings > Privacy & Security and
+   click "Open Anyway" next to Furrowly (the button appears only after the first attempt).
+   On macOS 14 you can instead right-click Furrowly in Applications, choose Open, then Open again.
+3. Or remove the quarantine flag for this app only, once, in Terminal:
      xattr -dr com.apple.quarantine /Applications/Furrowly.app
 
 Compare the download with the SHA256SUMS file on the release page before you do this.

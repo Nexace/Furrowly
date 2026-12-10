@@ -24,13 +24,14 @@ cask "furrowly" do
   # so Gatekeeper still asks, and the user decides.
   caveats <<~EOS
     Furrowly is not signed with an Apple Developer ID and is not notarized, so macOS blocks the
-    first launch of the app. Open it once with either of these:
+    first launch of the app. Try to open it once, then:
 
-      - In /Applications, right-click Furrowly, choose Open, then Open again.
-      - Or open System Settings > Privacy & Security and click "Open Anyway" next to Furrowly.
+      - Open System Settings > Privacy & Security and click "Open Anyway" next to Furrowly
+        (the button appears only after the first attempt). On macOS 14 you can instead
+        right-click Furrowly in /Applications, choose Open, then Open again.
 
     If macOS also blocks the `furrowly` command in Terminal, remove the quarantine flag from the
-    app (this turns off the Gatekeeper check for it, so do it only for a download you trust):
+    app (this removes the Gatekeeper check for that app only, so do it only for a download you trust):
 
       xattr -dr com.apple.quarantine /Applications/Furrowly.app
 
