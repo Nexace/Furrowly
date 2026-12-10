@@ -115,23 +115,16 @@ const CORRUPT_STEP: &str = "Nothing was changed. Restore the newest backup with 
 pub struct Report {
     pub version: String,
     pub status: Status,
+    /// What `furrowly doctor` exits with: 0, 1, 2, or 3 when it could not inspect the file at
+    /// all (then `status` is `FAILED`, as for 2; this field tells them apart).
+    pub exit_code: u8,
     pub checks: Vec<Check>,
-    /// The doctor could not inspect the file at all (exit code 3).
-    #[serde(skip)]
-    pub could_not_run: bool,
 }
 
 impl Report {
     /// 0 all OK, 1 degraded, 2 failed, 3 could not run.
     pub fn exit_code(&self) -> u8 {
-        if self.could_not_run {
-            return 3;
-        }
-        match self.status {
-            Status::Ok | Status::Skipped => 0,
-            Status::Degraded => 1,
-            Status::Failed => 2,
-        }
+        self.exit_code
     }
 
     fn from_checks(checks: Vec<Check>, could_not_run: bool) -> Report {
@@ -141,11 +134,17 @@ impl Report {
             .filter(|s| *s != Status::Skipped)
             .max()
             .unwrap_or(Status::Ok);
+        let exit_code = match (could_not_run, status) {
+            (true, _) => 3,
+            (_, Status::Ok | Status::Skipped) => 0,
+            (_, Status::Degraded) => 1,
+            (_, Status::Failed) => 2,
+        };
         Report {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             status,
+            exit_code,
             checks,
-            could_not_run,
         }
     }
 }
@@ -425,6 +424,8 @@ fn check_fts(ctx: &Ctx) -> Check {
 /// FTS5's `integrity-check` is an `INSERT` in syntax, so it needs a writable connection. It
 /// changes nothing; a failed command leaves the file as it was.
 fn fts_integrity(path: &Path) -> rusqlite::Result<()> {
+    // `ctx.conn` (a WAL reader) is still open while this runs, so closing this connection is not
+    // the last close and cannot checkpoint, that is write to the main file.
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,

@@ -5,6 +5,7 @@ expression: "json.replace(env!(\"CARGO_PKG_VERSION\"), \"VERSION\")"
 {
   "version": "VERSION",
   "status": "OK",
+  "exit_code": 0,
   "checks": [
     {
       "name": "schema_version",

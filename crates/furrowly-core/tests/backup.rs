@@ -57,10 +57,14 @@ fn a_snapshot_taken_under_a_writer_is_consistent() {
             }
         })
     };
+    // Wait until the writer has committed something, so every snapshot below races it.
+    while committed.lock().unwrap().is_empty() {
+        std::thread::yield_now();
+    }
     // Take several snapshots while the writer keeps committing.
     let mut files = Vec::new();
     for n in 0..4 {
-        std::thread::sleep(std::time::Duration::from_millis(30));
+        std::thread::sleep(std::time::Duration::from_millis(10));
         let file = dir.path().join(format!("snap{n}.backup"));
         let manifest = backup::create(&index, &file).unwrap();
         files.push((file, manifest));
@@ -233,6 +237,8 @@ fn restore_dry_run_changes_nothing_and_a_real_restore_keeps_the_old_index() {
     std::fs::create_dir(&data).unwrap();
     let live = index_with(&data, "furrowly.db", 2);
     let before = std::fs::read(&live).unwrap();
+    let index_copy = data.join("copy.db");
+    std::fs::copy(&live, &index_copy).unwrap();
     let listing = |p: &Path| {
         let mut names: Vec<_> = std::fs::read_dir(p)
             .unwrap()
@@ -250,10 +256,11 @@ fn restore_dry_run_changes_nothing_and_a_real_restore_keeps_the_old_index() {
     let outcome = backup::restore(&file, &live, RestoreOptions::default()).unwrap();
     let previous = outcome.previous.unwrap();
     assert_eq!(
-        std::fs::read(&previous).unwrap(),
-        before,
-        "the old index is kept as it was"
+        stored(&previous),
+        stored(&index_copy),
+        "the old index is kept with all its rows"
     );
+
     assert_eq!(stored(&live).len(), 5);
     // The restored index opens and works like any other.
     let store = Store::open(&live).unwrap();
@@ -298,4 +305,38 @@ fn restore_refuses_while_another_process_holds_the_crawl_lock() {
     held.try_lock().unwrap();
     assert!(refusal(backup::restore(&file, &live, RestoreOptions::default())).contains("crawl"));
     assert_eq!(std::fs::read(&live).unwrap(), before);
+}
+
+#[test]
+fn restore_refuses_while_any_connection_has_the_index_open() {
+    let (dir, _index, file) = made();
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    let live = index_with(&data, "furrowly.db", 2);
+    // Another process (an MCP server, the API, an agent's CLI call) holds the index.
+    let mut other = Store::open(&live).unwrap();
+    other
+        .upsert(&doc("https://docs.synth.test/held", "held"))
+        .unwrap();
+    let before = stored(&live);
+    let message = refusal(backup::restore(&file, &live, RestoreOptions::default()));
+    assert!(message.contains("open"), "{message}");
+    assert_eq!(stored(&live), before);
+    let names: Vec<_> = std::fs::read_dir(&data)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        names
+            .iter()
+            .all(|n| !n.contains("pre-restore") && !n.contains(".tmp")),
+        "{names:?}"
+    );
+    // The holder is unharmed, and once it lets go the restore goes through.
+    other
+        .upsert(&doc("https://docs.synth.test/held2", "held again"))
+        .unwrap();
+    drop(other);
+    backup::restore(&file, &live, RestoreOptions::default()).unwrap();
+    assert_eq!(stored(&live).len(), 5);
 }

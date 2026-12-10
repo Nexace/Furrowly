@@ -31,15 +31,25 @@ fn child(path: PathBuf) -> ! {
         }
     }
     let conn = rusqlite::Connection::open(&path).unwrap();
-    conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; BEGIN IMMEDIATE;")
-        .unwrap();
-    conn.execute(
-        "INSERT INTO documents (url, title, markdown, content_hash, source, fetched_at, last_accessed)
-         VALUES ('https://docs.synth.test/uncommitted', 't', 'm', 'h', 'agent_fetch', 1, 1)",
-        [],
+    // A tiny page cache makes SQLite spill the open transaction's dirty pages into the WAL
+    // before it commits, so the kill leaves uncommitted frames in `-wal`.
+    conn.execute_batch(
+        "PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; PRAGMA cache_size = 10; BEGIN IMMEDIATE;",
     )
     .unwrap();
-    println!("READY");
+    let wal = format!("{}-wal", path.display());
+    let before = std::fs::metadata(&wal).map_or(0, |m| m.len());
+    let body = "x".repeat(2000);
+    for i in 0..400 {
+        conn.execute(
+            "INSERT INTO documents (url, title, markdown, content_hash, source, fetched_at, last_accessed)
+             VALUES (?1, 't', ?2, 'h', 'agent_fetch', 1, 1)",
+            rusqlite::params![format!("https://docs.synth.test/uncommitted/{i}"), body],
+        )
+        .unwrap();
+    }
+    let after = std::fs::metadata(&wal).map_or(0, |m| m.len());
+    println!("READY {before} {after}");
     loop {
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
@@ -65,7 +75,7 @@ fn sigkill_keeps_committed_rows_and_drops_the_open_transaction() {
     let mut out = child.stdout.take().unwrap();
     let mut seen = String::new();
     let mut byte = [0u8; 1];
-    while !seen.contains("READY") {
+    while !(seen.contains("READY") && seen.ends_with('\n')) {
         assert_eq!(
             out.read(&mut byte).unwrap(),
             1,
@@ -76,6 +86,17 @@ fn sigkill_keeps_committed_rows_and_drops_the_open_transaction() {
     child.kill().unwrap(); // SIGKILL on Unix: no destructors, no checkpoint, no rollback
     let status = child.wait().unwrap();
     assert!(!status.success());
+    let sizes: Vec<u64> = seen
+        .split_whitespace()
+        .skip_while(|w| *w != "READY")
+        .skip(1)
+        .take(2)
+        .map(|w| w.parse().unwrap())
+        .collect();
+    assert!(
+        sizes[1] > sizes[0],
+        "the uncommitted rows must have reached the WAL: {sizes:?}"
+    );
     {
         use std::os::unix::process::ExitStatusExt;
         assert_eq!(status.signal(), Some(9));

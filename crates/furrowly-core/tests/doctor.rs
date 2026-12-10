@@ -61,12 +61,55 @@ fn a_healthy_index_is_all_ok_in_both_modes() {
     );
 }
 
+/// An index whose newest commits are only in its `-wal`: the files of a running writer,
+/// copied (what a crash leaves behind). A checkpoint by the doctor would change both files.
+fn with_uncheckpointed_wal() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let scratch = dir.path().join("scratch");
+    std::fs::create_dir(&scratch).unwrap();
+    let source = index_with(&scratch, "furrowly.db", 3);
+    let mut store = furrowly_core::store::Store::open(&source).unwrap();
+    store
+        .upsert(&common::doc(
+            "https://docs.synth.test/wal",
+            "only in the wal",
+        ))
+        .unwrap();
+    let path = dir.path().join("furrowly.db");
+    for suffix in ["", "-wal", "-shm"] {
+        std::fs::copy(
+            format!("{}{suffix}", source.display()),
+            format!("{}{suffix}", path.display()),
+        )
+        .unwrap();
+    }
+    drop(store);
+    assert!(
+        std::fs::metadata(format!("{}-wal", path.display()))
+            .unwrap()
+            .len()
+            > 0
+    );
+    (dir, path)
+}
+
 #[test]
-fn doctor_does_not_change_the_index() {
-    let (_dir, path) = healthy();
-    let before = std::fs::read(&path).unwrap();
-    run(&path, true);
-    assert_eq!(std::fs::read(&path).unwrap(), before);
+fn doctor_does_not_change_the_main_file_or_the_wal() {
+    let (_dir, path) = with_uncheckpointed_wal();
+    let wal = format!("{}-wal", path.display());
+    let (main_before, wal_before) = (std::fs::read(&path).unwrap(), std::fs::read(&wal).unwrap());
+    for deep in [false, true] {
+        let report = run(&path, deep);
+        assert_eq!(report.exit_code(), 0, "{}", report.render());
+        assert!(
+            report
+                .checks
+                .iter()
+                .any(|c| c.reason.contains("4 documents"))
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), main_before, "deep={deep}");
+        assert_eq!(std::fs::read(&wal).unwrap(), wal_before, "deep={deep}");
+    }
 }
 
 #[test]
@@ -316,7 +359,7 @@ fn the_json_shape_is_stable() {
     let report = run(&path, false);
     let json = serde_json::to_value(&report).unwrap();
     let keys: Vec<_> = json.as_object().unwrap().keys().cloned().collect();
-    assert_eq!(keys, ["checks", "status", "version"]);
+    assert_eq!(keys, ["checks", "exit_code", "status", "version"]);
     let check_keys: Vec<_> = json["checks"][0]
         .as_object()
         .unwrap()

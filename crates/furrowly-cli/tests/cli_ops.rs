@@ -102,6 +102,7 @@ fn doctor_on_a_healthy_index_exits_0_in_text_and_json() {
         .code(0);
     let value: Value = serde_json::from_str(&out(&json)).unwrap();
     assert_eq!(value["status"], "OK");
+    assert_eq!(value["exit_code"], 0);
     assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
     let names: Vec<_> = value["checks"]
         .as_array()
@@ -226,6 +227,25 @@ fn restore_and_verify_refuse_a_damaged_backup_with_exit_2() {
     assert!(err(&verify).contains("checksum"), "{}", err(&verify));
     cmd(&dir).arg("restore").arg(&file).assert().code(2);
     assert_eq!(std::fs::read(db(&dir)).unwrap(), before);
+}
+
+#[test]
+fn restore_refuses_while_another_process_has_the_index_open() {
+    let dir = setup();
+    add_docs(&dir, 0, 2);
+    let file = dir.path().join("my.backup");
+    cmd(&dir)
+        .args(["backup", "create"])
+        .arg(&file)
+        .assert()
+        .success();
+    // An `mcp` or `api` process would hold the index like this.
+    let held = Store::open(&db(&dir)).unwrap();
+    let refused = cmd(&dir).arg("restore").arg(&file).assert().code(2);
+    assert!(err(&refused).contains("open"), "{}", err(&refused));
+    assert_eq!(doc_count(&db(&dir)), 2);
+    drop(held);
+    cmd(&dir).arg("restore").arg(&file).assert().success();
 }
 
 #[cfg(unix)]

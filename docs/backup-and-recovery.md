@@ -62,13 +62,14 @@ A damaged index file gives a `FAILED` check with guidance, never a crash. Furrow
 {
   "version": "0.1.0",
   "status": "OK",
+  "exit_code": 0,
   "checks": [
     {"name": "schema_version", "status": "OK", "reason": "schema version 8", "next_step": null}
   ]
 }
 ```
 
-`version` is the furrowly version, `status` is the worst check, and `next_step` is `null` when there is nothing to do. These field names are stable; new checks may be added to `checks`.
+`version` is the furrowly version, `status` is the worst check, `exit_code` is what the command exits with (`status` is `FAILED` for both 2 and 3; `exit_code` tells them apart), and `next_step` is `null` when there is nothing to do. These field names are stable; new checks may be added to `checks`.
 
 ## Back up: `furrowly backup`
 
@@ -92,17 +93,18 @@ furrowly restore ~/furrowly-2026-12-11.backup --dry-run   # verify and show what
 furrowly restore ~/furrowly-2026-12-11.backup
 ```
 
-`restore` refuses a backup that is damaged, truncated, has no manifest, or has a newer schema than this build. It refuses while a core is running (stop the core, a background service, `furrowly mcp` and `furrowly api` first; a core exits by itself when idle), and while a crawl or the semantic indexer holds its lock. Then it:
+`restore` refuses a backup that is damaged, truncated, has no manifest, is a WAL-mode database (Furrowly never writes one), or has a newer schema than this build. It refuses while a core is running (stop the core and any background service first; a core exits by itself when idle). It also refuses while **any other process has the index open**: `furrowly mcp`, `furrowly api` and an agent's CLI call all count, and so does another `furrowly` command. It finds out by folding the index's WAL into its main file and leaving WAL mode, which SQLite only allows to the sole connection; close those programs and retry. It also refuses while a crawl or the semantic indexer holds its lock. Then it:
 
 1. copies the backup into the data folder and verifies the copy;
-2. renames the current `furrowly.db`, `-wal` and `-shm` to `furrowly.db.pre-restore-<UTC timestamp>` (and `-wal`, `-shm` with the same suffix), then renames the copy into place;
-3. opens the restored index the way a normal start does. If that fails, it puts the previous index back and keeps the restored file as `furrowly.db.restore-failed-<timestamp>`.
+2. folds the live index into one complete file and keeps it locked, so nothing can open it or leave a `-wal` behind during the swap (a damaged index that cannot be opened is left exactly as it is, sidecars included);
+3. renames the current `furrowly.db` (and its `-wal` and `-shm`, if it has any) to `furrowly.db.pre-restore-<UTC timestamp>`, picking a different name when that one or its sidecars exist, and renames the copy into place, then syncs the folder;
+4. opens the restored index the way a normal start does. If that fails, it puts the previous index back and keeps the restored file as `furrowly.db.restore-failed-<timestamp>`.
 
-Furrowly never deletes the previous index. Delete the `pre-restore` files yourself once you are happy. A backup from an older schema is upgraded when it is first opened. If a restore is interrupted by a power cut between steps 2 and 3, the previous index is still there as `furrowly.db.pre-restore-*`: rename it back to `furrowly.db` (and its `-wal`, `-shm`).
+Furrowly never deletes the previous index. Delete the `pre-restore` files yourself once you are happy. A backup from an older schema is upgraded when it is first opened. If the computer dies between steps 3 and 4 the previous index is complete (one file) as `furrowly.db.pre-restore-*`: rename it back to `furrowly.db`. A crash during step 1 can leave a `furrowly.db.restore-*.tmp` file; delete it. The live index is left in rollback-journal mode by step 2; the next open switches it back to WAL.
 
-`--dry-run` verifies the backup and reports what it would do; it changes nothing.
+`--dry-run` verifies the backup and reports what it would do; it changes nothing and leaves no files next to the backup. It cannot tell you whether another process has the index open.
 
-Another process that had the index open (an old `furrowly mcp`, for example) keeps working on the previous file after a restore. Restart such processes.
+`restore`, `backup create` and `backup verify` exit 0 on success, 2 when they refuse (a damaged, newer or missing backup, a destination that exists, a running core or another process holding the index) and 1 on any other error (an I/O failure, for example).
 
 ## If the index is damaged
 
