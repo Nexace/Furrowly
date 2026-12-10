@@ -39,7 +39,7 @@ Furrowly sends nothing anywhere you did not ask it to: no telemetry, no update c
 - [Install](docs/install.md) and [how it works](docs/how-it-works.md)
 - [Set up search providers](docs/providers.md)
 - [Privacy](docs/privacy.md): what stays on your machine and what leaves it
-- [Troubleshooting](docs/troubleshooting.md)
+- [Troubleshooting](docs/troubleshooting.md) and [backup, recovery and `furrowly doctor`](docs/backup-and-recovery.md)
 - [Configuration and features](docs/configuration.md), with a [sample `furrowly.toml`](docs/furrowly.sample.toml)
 - [Team mode](docs/team-mode.md) and the [local API](docs/local-api.md)
 - [Contributing](CONTRIBUTING.md) and [security reporting](SECURITY.md)

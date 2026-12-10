@@ -600,7 +600,7 @@ where
 }
 
 /// True when a core answers `hello` on this user's endpoint.
-async fn answers(data_dir: &Path) -> bool {
+pub(crate) async fn answers(data_dir: &Path) -> bool {
     let Ok(mut stream) = connect(data_dir).await else {
         return false;
     };

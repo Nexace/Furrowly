@@ -9,6 +9,7 @@ mod manage;
 mod mcp;
 mod models_cmd;
 mod monitor_cmd;
+mod ops_cmd;
 mod serve;
 mod service;
 mod signal;
@@ -306,6 +307,29 @@ enum Command {
         #[command(subcommand)]
         action: ServiceAction,
     },
+    /// Check the index for damage (read-only; never repairs). Exit code 0 all OK, 1 degraded,
+    /// 2 failed, 3 could not run.
+    Doctor {
+        /// Also run integrity_check, the full-text index check and the foreign key check.
+        #[arg(long)]
+        deep: bool,
+        /// Print the report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create or verify a backup of the index.
+    Backup {
+        #[command(subcommand)]
+        action: ops_cmd::BackupAction,
+    },
+    /// Replace the index with a verified backup; the old index is kept next to it.
+    Restore {
+        /// Backup file (its .manifest.json must sit next to it).
+        file: PathBuf,
+        /// Verify the backup and show what would happen; change nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Show index counts and storage use.
     Status {
         /// Print the status as JSON.
@@ -523,7 +547,15 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
     {
         return api_cmd::token(*rotate);
     }
-    let config = Config::load(cli.config.as_deref())?;
+    let config = match Config::load(cli.config.as_deref()) {
+        Ok(config) => config,
+        // The doctor reports "could not run" (3) instead of an ordinary error.
+        Err(error) if matches!(cli.command, Command::Doctor { .. }) => {
+            eprintln!("furrowly: cannot load the configuration: {error}");
+            return Err(ExitWith(3).into());
+        }
+        Err(error) => return Err(error.into()),
+    };
     if let Command::Serve { detach } = &cli.command {
         return if *detach {
             serve::detach(&config, cli.config.as_deref()).await
@@ -539,6 +571,10 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
     }
     match &cli.command {
         Command::Service { action } => return manage::service(action, &config),
+        Command::Doctor { deep, json } => return ops_cmd::doctor(&config, *deep, *json).await,
+        Command::Restore { file, dry_run } => {
+            return ops_cmd::restore(&config, file.clone(), *dry_run).await;
+        }
         Command::Crawl {
             background: true, ..
         } if manage::crawl_lock_held(&config)? => {
@@ -554,6 +590,10 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
     // Opens the engine itself: `team status` must still answer when the store is busy.
     if let Command::Team { action } = cli.command {
         return team_cmd::run(&config, action).await;
+    }
+    // Backups read the file read-only; opening the engine would migrate and write.
+    if let Command::Backup { action } = cli.command {
+        return ops_cmd::backup(&config, action).await;
     }
     let engine = open_engine(config.clone()).await?;
     match cli.command {
@@ -752,6 +792,9 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
         Command::Mcp => mcp::serve(engine).await?,
         Command::Serve { .. } => anyhow::bail!("serve is dispatched before the engine opens"),
         Command::Secret { .. }
+        | Command::Doctor { .. }
+        | Command::Backup { .. }
+        | Command::Restore { .. }
         | Command::Service { .. }
         | Command::Models { .. }
         | Command::Team { .. } => {

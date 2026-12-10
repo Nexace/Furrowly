@@ -1,0 +1,926 @@
+//! Backup and restore of the index: `furrowly backup create|verify` and `furrowly restore`.
+//!
+//! A backup is a SQLite file written by `VACUUM INTO` (a consistent snapshot, even while a core
+//! writes to the WAL) plus `<file>.manifest.json` with its SHA-256. Restore never trusts a
+//! backup it has not verified, never deletes the previous index (it is renamed to
+//! `<index>.pre-restore-<timestamp>` together with its `-wal` and `-shm` files) and puts the
+//! previous index back if the restored one does not open.
+
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+
+use rusqlite::{Connection, ErrorCode, OpenFlags};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::doctor::{expected_schema_version, open_read_only};
+use crate::store::Store;
+
+/// Bump when the manifest or the snapshot layout changes in a way an older build cannot read.
+pub const BACKUP_FORMAT: u32 = 1;
+
+/// What a backup leaves out on purpose: nothing secret or machine-bound travels in it.
+pub const EXCLUSIONS: [&str; 4] = ["secrets", "credentials.toml", "models", "browser profiles"];
+
+/// The sidecar files a WAL-mode index may have next to it.
+const SIDECARS: [&str; 3] = ["", "-wal", "-shm"];
+
+#[derive(Debug, thiserror::Error)]
+pub enum BackupError {
+    /// The request was refused; nothing was changed.
+    #[error("{0}")]
+    Refused(String),
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
+    #[error("database error: {0}")]
+    Db(rusqlite::Error),
+}
+
+impl BackupError {
+    pub fn is_refusal(&self) -> bool {
+        matches!(self, BackupError::Refused(_))
+    }
+}
+
+fn refused<T>(message: impl Into<String>) -> Result<T, BackupError> {
+    Err(BackupError::Refused(message.into()))
+}
+
+/// A SQLite failure, with a damaged file reported as a refusal.
+fn db_error(error: rusqlite::Error) -> BackupError {
+    match error.sqlite_error_code() {
+        Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => BackupError::Refused(
+            "the database file is damaged or is not a Furrowly index (run `furrowly doctor`)"
+                .to_owned(),
+        ),
+        _ => BackupError::Db(error),
+    }
+}
+
+/// `<file>.manifest.json`; its fields are the backup format's stable interface.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Manifest {
+    pub backup_format: u32,
+    pub schema_version: i64,
+    pub furrowly_version: String,
+    /// Unix seconds.
+    pub created_at: i64,
+    pub documents: u64,
+    /// Lowercase hex SHA-256 of the snapshot file.
+    pub sha256: String,
+    pub exclusions: Vec<String>,
+}
+
+pub fn manifest_path(file: &Path) -> PathBuf {
+    let mut name = file.as_os_str().to_owned();
+    name.push(".manifest.json");
+    PathBuf::from(name)
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// `20261231T235959Z`, for file names.
+fn stamp(secs: i64) -> String {
+    chrono::DateTime::from_timestamp(secs, 0)
+        .unwrap_or_default()
+        .format("%Y%m%dT%H%M%SZ")
+        .to_string()
+}
+
+/// A new file, mode 0600 on Unix; fails if it exists.
+fn create_new_private(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
+}
+
+fn sha256_file(path: &Path) -> io::Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
+/// Refuses a file that is not a rollback-mode SQLite database. `VACUUM INTO` always writes
+/// one; a WAL-mode file would make SQLite create `-wal` and `-shm` files next to a backup
+/// that is only being read.
+fn check_header(path: &Path) -> Result<(), BackupError> {
+    let mut head = [0u8; 100];
+    let read = File::open(path)?.read_exact(&mut head);
+    if read.is_err() || &head[..16] != b"SQLite format 3\0" {
+        return refused("the backup is not a SQLite database");
+    }
+    if head[18] == 2 || head[19] == 2 {
+        return refused(
+            "the backup is a WAL-mode database; `furrowly backup create` never writes one, so this file was not made by it",
+        );
+    }
+    Ok(())
+}
+
+/// What the snapshot itself says, after `quick_check` passed: `(user_version, documents)`.
+/// `snapshot` is false for an index that was opened normally and so is in WAL mode.
+fn snapshot_facts(path: &Path, snapshot: bool) -> Result<(i64, u64), BackupError> {
+    if snapshot {
+        check_header(path)?;
+    }
+    let conn = open_read_only(path).map_err(db_error)?;
+    let problems: Vec<String> = {
+        let mut stmt = conn.prepare("PRAGMA quick_check").map_err(db_error)?;
+        let rows = stmt.query_map([], |row| row.get(0)).map_err(db_error)?;
+        rows.collect::<Result<_, _>>().map_err(db_error)?
+    };
+    if problems != ["ok"] {
+        return refused(format!(
+            "the backup is damaged: quick_check reported {}",
+            problems.into_iter().take(3).collect::<Vec<_>>().join("; ")
+        ));
+    }
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(db_error)?;
+    let has_documents = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'documents'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map_err(db_error)?
+        > 0;
+    let documents = if has_documents {
+        conn.query_row("SELECT count(*) FROM documents", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .map_err(db_error)?
+    } else {
+        0
+    };
+    Ok((version, u64::try_from(documents).unwrap_or(0)))
+}
+
+fn refuse_newer_schema(version: i64) -> Result<(), BackupError> {
+    if version > expected_schema_version() {
+        return refused(format!(
+            "the backup has schema version {version}, newer than this build understands ({}); upgrade furrowly",
+            expected_schema_version()
+        ));
+    }
+    Ok(())
+}
+
+/// Writes a verified snapshot of the index at `db` to `dest` and its manifest next to it.
+/// Neither file may exist. The index is opened read-only and is not changed.
+pub fn create(db: &Path, dest: &Path) -> Result<Manifest, BackupError> {
+    let manifest_file = manifest_path(dest);
+    if dest.exists() || manifest_file.exists() {
+        return refused(format!(
+            "{} or its manifest already exists; choose a new name (nothing is overwritten)",
+            dest.display()
+        ));
+    }
+    if !db.is_file() {
+        return refused(format!("there is no index at {}", db.display()));
+    }
+    let Some(dest_name) = dest.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+        return refused("the destination must be a file name");
+    };
+    let dir = match dest.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let token = format!("{}-{nanos:x}", std::process::id());
+    let tmp = dir.join(format!(".{dest_name}.tmp-{token}"));
+    let tmp_manifest = dir.join(format!(".{dest_name}.manifest.tmp-{token}"));
+    // A failure to create is not ours to clean up: the name may belong to someone else.
+    create_new_private(&tmp)?;
+    let manifest_handle = match create_new_private(&tmp_manifest) {
+        Ok(handle) => handle,
+        Err(error) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(error.into());
+        }
+    };
+    let mut published = Vec::new();
+    let result = create_in(
+        db,
+        (&tmp, &tmp_manifest, manifest_handle),
+        (dest, &manifest_file),
+        &mut published,
+    );
+    // Only files this call created: its temporaries and whatever it already published.
+    let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::remove_file(&tmp_manifest);
+    if result.is_err() {
+        for path in published {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    result
+}
+
+/// Gives `tmp` its final name without ever replacing an existing file.
+fn publish(tmp: &Path, to: &Path) -> Result<(), BackupError> {
+    match std::fs::hard_link(tmp, to) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => refused(format!(
+            "{} already exists; choose a new name (nothing is overwritten)",
+            to.display()
+        )),
+        // A file system without hard links: fall back to a rename, guarded as well as it can be.
+        Err(_) if !to.exists() => Ok(std::fs::rename(tmp, to)?),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn create_in(
+    db: &Path,
+    (tmp, tmp_manifest, mut manifest_handle): (&Path, &Path, File),
+    (dest, manifest_file): (&Path, &Path),
+    published: &mut Vec<PathBuf>,
+) -> Result<Manifest, BackupError> {
+    let Some(tmp_text) = tmp.to_str() else {
+        return refused("the destination path must be valid UTF-8");
+    };
+    // `VACUUM INTO` accepts an existing empty file, so the snapshot is 0600 from the start.
+    let conn = open_read_only(db).map_err(|error| match error.sqlite_error_code() {
+        Some(ErrorCode::CannotOpen) => BackupError::Refused(format!(
+            "cannot open {} for reading (a WAL index needs a writable directory)",
+            db.display()
+        )),
+        _ => db_error(error),
+    })?;
+    conn.execute("VACUUM INTO ?1", [tmp_text])
+        .map_err(db_error)?;
+    drop(conn);
+    let (schema_version, documents) = snapshot_facts(tmp, true)?;
+    let manifest = Manifest {
+        backup_format: BACKUP_FORMAT,
+        schema_version,
+        furrowly_version: env!("CARGO_PKG_VERSION").to_owned(),
+        created_at: now(),
+        documents,
+        sha256: sha256_file(tmp)?,
+        exclusions: EXCLUSIONS.iter().map(|s| (*s).to_owned()).collect(),
+    };
+    File::open(tmp)?.sync_all()?;
+    manifest_handle.write_all(&serde_json::to_vec_pretty(&manifest).map_err(io::Error::other)?)?;
+    manifest_handle.write_all(b"\n")?;
+    manifest_handle.sync_all()?;
+    drop(manifest_handle);
+    publish(tmp_manifest, manifest_file)?;
+    published.push(manifest_file.to_path_buf());
+    publish(tmp, dest)?;
+    published.push(dest.to_path_buf());
+    Ok(manifest)
+}
+
+fn read_manifest(file: &Path) -> Result<Manifest, BackupError> {
+    let path = manifest_path(file);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return refused(format!(
+                "{} is missing; a backup cannot be verified without its manifest",
+                path.display()
+            ));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let manifest: Manifest = serde_json::from_slice(&bytes)
+        .or_else(|_| refused("the manifest is damaged or is not a Furrowly manifest"))?;
+    if manifest.backup_format == 0 || manifest.backup_format > BACKUP_FORMAT {
+        return refused(format!(
+            "the backup format {} is not one this build reads (it reads up to {BACKUP_FORMAT}); upgrade furrowly",
+            manifest.backup_format
+        ));
+    }
+    refuse_newer_schema(manifest.schema_version)?;
+    Ok(manifest)
+}
+
+/// The snapshot at `path` against its manifest: checksum, schema version, `quick_check`.
+fn check_snapshot(path: &Path, manifest: &Manifest) -> Result<(), BackupError> {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return refused(format!("{} is not a file", path.display())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return refused(format!("{} does not exist", path.display()));
+        }
+        Err(error) => return Err(error.into()),
+    }
+    if sha256_file(path)? != manifest.sha256 {
+        return refused(
+            "the checksum does not match the manifest: the backup is damaged or truncated",
+        );
+    }
+    let (version, documents) = snapshot_facts(path, true)?;
+    refuse_newer_schema(version)?;
+    if version != manifest.schema_version || documents != manifest.documents {
+        return refused(
+            "the backup does not match its manifest (schema version or document count)",
+        );
+    }
+    Ok(())
+}
+
+/// Checks a backup file against its manifest. Reads only.
+pub fn verify(file: &Path) -> Result<Manifest, BackupError> {
+    let manifest = read_manifest(file)?;
+    check_snapshot(file, &manifest)?;
+    Ok(manifest)
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RestoreOptions {
+    /// Verify and report; change nothing.
+    pub dry_run: bool,
+}
+
+#[derive(Debug)]
+pub struct RestoreOutcome {
+    pub manifest: Manifest,
+    pub dry_run: bool,
+    /// Where the previous index is (or, for a dry run, would be) kept; `None` if there was none.
+    pub previous: Option<PathBuf>,
+}
+
+/// Replaces the index at `db` with the backup `file`.
+///
+/// The caller must have refused already when a core runs. This takes the crawl and vectors
+/// locks, and refuses while any other connection has the index open, for the length of the swap.
+pub fn restore(
+    file: &Path,
+    db: &Path,
+    options: RestoreOptions,
+) -> Result<RestoreOutcome, BackupError> {
+    restore_with(file, db, options, &RealFs)
+}
+
+const IN_USE: &str = "another process has the index open (`furrowly mcp`, `furrowly api`, an agent or another command); close it and retry";
+
+/// The file operations a restore performs after verification, so a test can make one fail.
+pub(crate) trait Fs {
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
+    /// Turns the live index into one complete file (WAL folded in, journal mode DELETE) and
+    /// holds an exclusive lock on it. `Err` means someone else has it open. `None`: nothing to
+    /// hold (no index, or one too damaged to open, which restore exists to replace).
+    fn quiesce(&self, db: &Path) -> Result<Option<Connection>, BackupError>;
+    /// Opens the index the way a normal start does; `Err` means it is not usable.
+    fn open_index(&self, db: &Path) -> Result<(), BackupError>;
+}
+
+struct RealFs;
+
+impl Fs for RealFs {
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        std::fs::rename(from, to)
+    }
+
+    fn quiesce(&self, db: &Path) -> Result<Option<Connection>, BackupError> {
+        if !db.exists() {
+            return Ok(None);
+        }
+        // Opening a file that is not a database can make SQLite delete its `-wal`; a damaged
+        // index is kept exactly as it is, sidecars included.
+        let mut head = [0u8; 16];
+        if File::open(db)?.read_exact(&mut head).is_err() || &head != b"SQLite format 3\0" {
+            return Ok(None);
+        }
+        let conn = Connection::open_with_flags(
+            db,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(db_error)?;
+        conn.busy_timeout(std::time::Duration::from_secs(1))
+            .map_err(db_error)?;
+        let run = || -> rusqlite::Result<bool> {
+            // Leaving WAL mode needs the only connection (SQLite answers BUSY otherwise) and
+            // checkpoints the whole WAL into the main file first; nothing changes on a refusal.
+            let mode: String = conn.query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))?;
+            conn.execute_batch("BEGIN EXCLUSIVE")?;
+            Ok(mode == "delete")
+        };
+        match run() {
+            Ok(true) => Ok(Some(conn)),
+            Ok(false) => refused(IN_USE),
+            Err(error) => match error.sqlite_error_code() {
+                Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => refused(IN_USE),
+                Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => Ok(None),
+                _ => Err(BackupError::Db(error)),
+            },
+        }
+    }
+
+    fn open_index(&self, db: &Path) -> Result<(), BackupError> {
+        match Store::open(db) {
+            Ok(store) => {
+                drop(store);
+                snapshot_facts(db, false).map(drop)
+            }
+            Err(error) => refused(format!("the restored index does not open: {error}")),
+        }
+    }
+}
+
+fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Makes the renames durable (Unix; Windows cannot open a directory).
+fn sync_dir(dir: &Path) {
+    #[cfg(unix)]
+    if let Ok(handle) = File::open(dir) {
+        let _ = handle.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
+/// `<name>.pre-restore-<stamp>`, or with `-1`, `-2`... when that, or its `-wal` or `-shm`,
+/// already exists: an earlier pre-restore index is never overwritten.
+fn fresh_previous(dir: &Path, name: &str, at: i64) -> PathBuf {
+    let base = format!("{name}.pre-restore-{}", stamp(at));
+    (0..)
+        .map(|n| match n {
+            0 => dir.join(&base),
+            n => dir.join(format!("{base}-{n}")),
+        })
+        .find(|candidate| SIDECARS.iter().all(|s| !sidecar(candidate, s).exists()))
+        .expect("an unused name exists")
+}
+
+fn try_lock(dir: &Path, name: &str, holder: &str) -> Result<File, BackupError> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(name))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => refused(format!(
+            "{holder} is running ({name} is held); try again shortly"
+        )),
+        Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+pub(crate) fn restore_with(
+    file: &Path,
+    db: &Path,
+    options: RestoreOptions,
+    fs: &dyn Fs,
+) -> Result<RestoreOutcome, BackupError> {
+    let manifest = verify(file)?;
+    let Some(dir) = db.parent() else {
+        return refused("the index path has no directory");
+    };
+    let at = now();
+    let name = db.file_name().map_or_else(
+        || "index.db".to_owned(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    if options.dry_run {
+        return Ok(RestoreOutcome {
+            manifest,
+            dry_run: true,
+            previous: db.exists().then(|| fresh_previous(dir, &name, at)),
+        });
+    }
+    std::fs::create_dir_all(dir)?;
+    let _crawl = try_lock(dir, "crawl.lock", "a crawl")?;
+    let _vectors = try_lock(dir, "vectors.lock", "the semantic indexer")?;
+    let previous_path = fresh_previous(dir, &name, at);
+    let previous = db.exists().then(|| previous_path.clone());
+
+    // Copy into the data directory (same file system, so the final rename is atomic), then
+    // verify the copy and not just the source.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let copy = dir.join(format!("{name}.restore-{}-{nanos:x}.tmp", stamp(at)));
+    // A failure to create is not ours to clean up.
+    let out = create_new_private(&copy)?;
+    if let Err(error) = stage_copy(file, out, &copy, &manifest) {
+        let _ = std::fs::remove_file(&copy);
+        return Err(error);
+    }
+    if let Err(error) = swap(db, &copy, &previous_path, fs) {
+        let _ = std::fs::remove_file(&copy);
+        return Err(error);
+    }
+    Ok(RestoreOutcome {
+        manifest,
+        dry_run: false,
+        previous,
+    })
+}
+
+fn stage_copy(
+    file: &Path,
+    mut out: File,
+    copy: &Path,
+    manifest: &Manifest,
+) -> Result<(), BackupError> {
+    io::copy(&mut File::open(file)?, &mut out)?;
+    out.sync_all()?;
+    drop(out);
+    check_snapshot(copy, manifest)
+}
+
+/// Moves the live index to `previous`, moves `copy` in, opens it, and puts everything back if
+/// any step fails. Nothing is ever deleted here.
+///
+/// The live index is first made one complete file under an exclusive lock held to the end, so
+/// no `-wal` of the old index can sit under the live name next to another database, and no
+/// other process can open the live name between the two renames. A damaged live index cannot
+/// be opened; its main file and sidecars then move together as they are.
+fn swap(db: &Path, copy: &Path, previous: &Path, fs: &dyn Fs) -> Result<(), BackupError> {
+    let held = fs.quiesce(db)?;
+    // Windows cannot rename a file that is open.
+    let _held = if cfg!(windows) { None } else { held };
+    let dir = db.parent().unwrap_or(Path::new("."));
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let rollback = |moved: &[(PathBuf, PathBuf)]| {
+        for (from, to) in moved.iter().rev() {
+            let _ = fs.rename(to, from);
+        }
+        sync_dir(dir);
+    };
+    for suffix in SIDECARS {
+        let live = sidecar(db, suffix);
+        if !live.exists() {
+            continue;
+        }
+        let kept = sidecar(previous, suffix);
+        if let Err(error) = fs.rename(&live, &kept) {
+            rollback(&moved);
+            return Err(error.into());
+        }
+        moved.push((live, kept));
+    }
+    if let Err(error) = fs.rename(copy, db) {
+        rollback(&moved);
+        return Err(error.into());
+    }
+    sync_dir(dir);
+    if let Err(error) = fs.open_index(db) {
+        // Keep the restored file for inspection under another name; never delete it.
+        let failed = sidecar(db, &format!(".restore-failed-{}", stamp(now())));
+        if fs.rename(db, &failed).is_ok() {
+            for suffix in &SIDECARS[1..] {
+                let _ = fs.rename(&sidecar(db, suffix), &sidecar(&failed, suffix));
+            }
+            rollback(&moved);
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    /// Fails the `n`th rename (1-based) or the open, so every step of the swap can be cut.
+    struct Faulty {
+        fail_rename: Option<usize>,
+        fail_open: bool,
+        /// Every rename from this one on fails too: the process "died" there.
+        crash_from: Option<usize>,
+        renames: Cell<usize>,
+    }
+
+    impl Faulty {
+        fn new(fail_rename: Option<usize>, fail_open: bool) -> Faulty {
+            Faulty {
+                fail_rename,
+                fail_open,
+                crash_from: None,
+                renames: Cell::new(0),
+            }
+        }
+
+        fn crash_from(n: usize) -> Faulty {
+            Faulty {
+                crash_from: Some(n),
+                ..Faulty::new(None, false)
+            }
+        }
+    }
+
+    impl Fs for Faulty {
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.renames.set(self.renames.get() + 1);
+            if Some(self.renames.get()) == self.fail_rename
+                || self.crash_from.is_some_and(|n| self.renames.get() >= n)
+            {
+                return Err(io::Error::other("injected rename failure"));
+            }
+            std::fs::rename(from, to)
+        }
+
+        fn quiesce(&self, db: &Path) -> Result<Option<Connection>, BackupError> {
+            RealFs.quiesce(db)
+        }
+
+        fn open_index(&self, db: &Path) -> Result<(), BackupError> {
+            if self.fail_open {
+                return refused("injected open failure");
+            }
+            RealFs.open_index(db)
+        }
+    }
+
+    fn index_with(dir: &Path, name: &str, docs: usize) -> PathBuf {
+        let path = dir.join(name);
+        let mut store = Store::open(&path).unwrap();
+        for i in 0..docs {
+            store
+                .upsert(&crate::store::NewDocument {
+                    url: crate::urlnorm::Url::parse(&format!("https://x.test/{name}/{i}")).unwrap(),
+                    title: format!("t{i}"),
+                    markdown: format!("body {i}"),
+                    text: format!("body {i}"),
+                    passages: vec![format!("body {i}")],
+                    fetched_at: 1,
+                    source: crate::store::DocSource::AgentFetch,
+                })
+                .unwrap();
+        }
+        path
+    }
+
+    /// The live index and the backup's contents, for "unchanged" assertions.
+    fn count(path: &Path) -> i64 {
+        let conn = open_read_only(path).unwrap();
+        conn.query_row("SELECT count(*) FROM documents", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn setup() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let backup_dir = dir.path().join("b");
+        std::fs::create_dir(&backup_dir).unwrap();
+        let source = index_with(&backup_dir, "source.db", 3);
+        let file = dir.path().join("backup.db");
+        create(&source, &file).unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let live = index_with(&data, "furrowly.db", 1);
+        (dir, file, live)
+    }
+
+    fn refusal<T: std::fmt::Debug>(result: Result<T, BackupError>) -> String {
+        match result {
+            Err(BackupError::Refused(message)) => message,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    fn kept(live: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(live.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                let name = p.file_name().unwrap().to_string_lossy();
+                name.contains(".pre-restore-") && !name.ends_with("-wal") && !name.ends_with("-shm")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_failing_swap_at_any_rename_leaves_the_original_intact() {
+        // Renames: the index (one complete file after quiescing), then the copy moving in.
+        for failing in 1..=2 {
+            let (_dir, file, live) = setup();
+
+            let result = restore_with(
+                &file,
+                &live,
+                RestoreOptions::default(),
+                &Faulty::new(Some(failing), false),
+            );
+            assert!(result.is_err(), "rename {failing} must fail the restore");
+            assert_eq!(count(&live), 1, "rename {failing}");
+            assert!(
+                kept(&live).is_empty(),
+                "rename {failing} leaves no stray file"
+            );
+            let leftovers: Vec<_> = std::fs::read_dir(live.parent().unwrap())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|n| n.contains(".tmp"))
+                .collect();
+            assert!(leftovers.is_empty(), "{leftovers:?}");
+        }
+    }
+
+    /// A live index whose newest commits exist only in its `-wal` (a copy of the files of a
+    /// running writer, i.e. what a crash leaves behind). Returns the live path and its rows.
+    fn live_with_frames_only_in_the_wal(data: &Path, docs: usize) -> PathBuf {
+        let scratch = data.join("scratch");
+        std::fs::create_dir(&scratch).unwrap();
+        let writer = index_with(&scratch, "furrowly.db", docs);
+        let live = data.join("furrowly.db");
+        // `index_with` closed its store, which checkpointed; reopen and write without closing.
+        let mut store = Store::open(&writer).unwrap();
+        store
+            .upsert(&crate::store::NewDocument {
+                url: crate::urlnorm::Url::parse("https://x.test/wal-only").unwrap(),
+                title: "t".into(),
+                markdown: "wal only".into(),
+                text: "wal only".into(),
+                passages: vec!["wal only".into()],
+                fetched_at: 1,
+                source: crate::store::DocSource::AgentFetch,
+            })
+            .unwrap();
+        for suffix in SIDECARS {
+            std::fs::copy(sidecar(&writer, suffix), sidecar(&live, suffix)).unwrap();
+        }
+        drop(store);
+        assert!(std::fs::metadata(sidecar(&live, "-wal")).unwrap().len() > 0);
+        live
+    }
+
+    #[test]
+    fn a_crash_between_the_renames_keeps_the_previous_indexs_wal_rows() {
+        let (dir, file, _) = setup();
+        let data = dir.path().join("wal");
+        std::fs::create_dir(&data).unwrap();
+        let live = live_with_frames_only_in_the_wal(&data, 2);
+        // The process dies after the first rename.
+        let result = restore_with(
+            &file,
+            &live,
+            RestoreOptions::default(),
+            &Faulty::crash_from(2),
+        );
+        assert!(result.is_err());
+        // The next command to run opens the live name; it must not eat the old index's WAL.
+        drop(Store::open(&live).unwrap());
+        let previous = kept(&live);
+        assert_eq!(previous.len(), 1, "{previous:?}");
+        assert_eq!(
+            count(&previous[0]),
+            3,
+            "the rows that were only in the WAL are kept"
+        );
+    }
+
+    #[test]
+    fn restore_refuses_while_another_connection_has_the_index_open() {
+        let (dir, file, _) = setup();
+        let data = dir.path().join("busy");
+        std::fs::create_dir(&data).unwrap();
+        let live = index_with(&data, "furrowly.db", 1);
+        let held = Store::open(&live).unwrap();
+        let before = std::fs::read(&live).unwrap();
+        let message = refusal(restore(&file, &live, RestoreOptions::default()));
+        assert!(message.contains("open"), "{message}");
+        assert_eq!(std::fs::read(&live).unwrap(), before);
+        assert!(kept(&live).is_empty());
+        drop(held);
+        restore(&file, &live, RestoreOptions::default()).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_live_index_is_replaced_and_kept_with_its_sidecars() {
+        let (_dir, file, live) = setup();
+        std::fs::write(&live, b"not a database at all, ".repeat(200)).unwrap();
+        std::fs::write(sidecar(&live, "-wal"), b"junk wal").unwrap();
+        std::fs::write(sidecar(&live, "-shm"), b"junk shm").unwrap();
+        let outcome = restore(&file, &live, RestoreOptions::default()).unwrap();
+        let previous = outcome.previous.unwrap();
+        assert_eq!(count(&live), 3);
+        assert!(
+            std::fs::read(&previous)
+                .unwrap()
+                .starts_with(b"not a database")
+        );
+        assert_eq!(
+            std::fs::read(sidecar(&previous, "-wal")).unwrap(),
+            b"junk wal"
+        );
+        assert_eq!(
+            std::fs::read(sidecar(&previous, "-shm")).unwrap(),
+            b"junk shm"
+        );
+    }
+
+    #[test]
+    fn an_earlier_pre_restore_index_or_its_sidecar_is_never_overwritten() {
+        let (_dir, file, live) = setup();
+        let dir = live.parent().unwrap();
+        let first = restore(&file, &live, RestoreOptions::default())
+            .unwrap()
+            .previous
+            .unwrap();
+        // The user deleted the first pre-restore main file but left its -wal behind.
+        std::fs::remove_file(&first).unwrap();
+        std::fs::write(sidecar(&first, "-wal"), b"keep me").unwrap();
+        // Same second: the stamp repeats, so the name must change.
+        let second = restore(&file, &live, RestoreOptions::default())
+            .unwrap()
+            .previous
+            .unwrap();
+        assert_ne!(second, first);
+        assert_eq!(std::fs::read(sidecar(&first, "-wal")).unwrap(), b"keep me");
+        assert_eq!(kept(&live), [second]);
+        let _ = dir;
+    }
+
+    #[test]
+    fn publish_never_replaces_an_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tmp, to) = (dir.path().join("tmp"), dir.path().join("to"));
+        std::fs::write(&tmp, b"new").unwrap();
+        std::fs::write(&to, b"someone else's").unwrap();
+        assert!(refusal(publish(&tmp, &to)).contains("already exists"));
+        assert_eq!(std::fs::read(&to).unwrap(), b"someone else's");
+        std::fs::remove_file(&to).unwrap();
+        publish(&tmp, &to).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"new");
+    }
+
+    #[test]
+    fn verify_and_dry_run_leave_no_wal_files_next_to_a_wal_mode_backup() {
+        let (dir, file, live) = setup();
+        // A hostile backup: a WAL-mode database with a manifest that matches it.
+        let hostile = dir.path().join("hostile.backup");
+        let wal_db = index_with(dir.path(), "wal.db", 2);
+        std::fs::copy(&wal_db, &hostile).unwrap();
+        let mut manifest = read_manifest(&file).unwrap();
+        manifest.sha256 = sha256_file(&hostile).unwrap();
+        std::fs::write(
+            manifest_path(&hostile),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        assert!(refusal(verify(&hostile)).contains("WAL-mode"));
+        assert!(
+            refusal(restore(&hostile, &live, RestoreOptions { dry_run: true }))
+                .contains("WAL-mode")
+        );
+        for suffix in ["-wal", "-shm"] {
+            assert!(!sidecar(&hostile, suffix).exists(), "{suffix}");
+        }
+        assert_eq!(count(&live), 1);
+    }
+
+    #[test]
+    fn an_index_that_does_not_open_is_replaced_by_the_original() {
+        let (_dir, file, live) = setup();
+        let result = restore_with(
+            &file,
+            &live,
+            RestoreOptions::default(),
+            &Faulty::new(None, true),
+        );
+        assert!(result.is_err());
+        assert_eq!(count(&live), 1);
+        assert!(kept(&live).is_empty(), "the previous index moved back");
+        let failed = std::fs::read_dir(live.parent().unwrap()).unwrap().any(|e| {
+            e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".restore-failed-")
+        });
+        assert!(failed, "the restored file is kept, not deleted");
+    }
+
+    #[test]
+    fn a_good_restore_keeps_the_previous_index() {
+        let (_dir, file, live) = setup();
+        let outcome = restore(&file, &live, RestoreOptions::default()).unwrap();
+        assert_eq!(count(&live), 3);
+        let previous = outcome.previous.unwrap();
+        assert_eq!(count(&previous), 1);
+        assert_eq!(kept(&live), [previous]);
+    }
+}
