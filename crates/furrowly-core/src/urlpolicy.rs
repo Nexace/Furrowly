@@ -78,11 +78,11 @@ pub fn host_in_domain(host: &str, domain: &str) -> bool {
             .is_some_and(|rest| rest.ends_with('.'))
 }
 
-/// True for names that only resolve on a private network.
+/// True for names that only resolve on a private network (`*.localhost` is loopback by RFC 6761).
 pub fn is_intranet_host(host: &str) -> bool {
     let host = normalize_host(host);
     !host.contains('.')
-        || ["local", "internal", "lan", "home.arpa", "corp"]
+        || ["local", "internal", "lan", "home.arpa", "corp", "localhost"]
             .iter()
             .any(|suffix| host_in_domain(&host, suffix))
 }
@@ -224,10 +224,18 @@ mod tests {
             "x.home.arpa",
             "a.internal",
             "b.lan",
+            "app.localhost",
+            "A.B.LOCALHOST.",
         ] {
             assert!(is_intranet_host(h), "{h}");
         }
-        for h in ["example.com", "local.example.com", "corp.example.com"] {
+        for h in [
+            "example.com",
+            "local.example.com",
+            "corp.example.com",
+            "localhost.example.com",
+            "notlocalhost.com",
+        ] {
             assert!(!is_intranet_host(h), "{h}");
         }
     }
@@ -254,6 +262,7 @@ mod tests {
             "https://example.com/?token=x",
             "http://localhost/",
             "http://printer/",
+            "http://app.localhost/",
             "mailto:a@example.com",
         ] {
             assert!(!is_crawlable(&u(s)), "{s}");

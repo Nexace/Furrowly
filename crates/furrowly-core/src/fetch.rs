@@ -809,17 +809,26 @@ impl Resolve for GuardedResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str().to_owned();
         Box::pin(async move {
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
-                .await?
-                .filter(|addr| !is_blocked_ip(addr.ip()))
-                .collect();
-            if addrs.is_empty() {
-                let blocked = Blocked("the host resolves only to blocked addresses".into());
-                return Err(Box::new(blocked) as Box<dyn StdError + Send + Sync>);
-            }
+            let found = tokio::net::lookup_host((host.as_str(), 0)).await?;
+            let addrs = guard_addrs(found, |ip| !is_blocked_ip(ip))?;
             Ok(Box::new(addrs.into_iter()) as Addrs)
         })
     }
+}
+
+/// The answers of one lookup that `allowed` accepts (a mixed answer keeps only those), or
+/// `Blocked` when none is left. The connector dials exactly what this returns.
+fn guard_addrs(
+    found: impl Iterator<Item = SocketAddr>,
+    allowed: impl Fn(IpAddr) -> bool,
+) -> Result<Vec<SocketAddr>, Box<dyn StdError + Send + Sync>> {
+    let addrs: Vec<SocketAddr> = found.filter(|addr| allowed(addr.ip())).collect();
+    if addrs.is_empty() {
+        return Err(Box::new(Blocked(
+            "the host resolves only to blocked addresses".into(),
+        )));
+    }
+    Ok(addrs)
 }
 
 /// Lowercased MIME essence and the optional `charset` parameter.
@@ -1031,6 +1040,21 @@ mod tests {
             "::ffff:0:7f00:1",
             "100::1",
             "192.88.99.1",
+            // H3-A: range edges, cloud metadata, compatible and NAT64 wrappers of private v4
+            "10.255.255.255",
+            "172.31.255.255",
+            "192.168.255.255",
+            "169.254.0.1",
+            "100.127.255.255",
+            "fd00:ec2::254",
+            "fdff::1",
+            "fec0::1",
+            "::10.0.0.1",
+            "::127.0.0.1",
+            "::169.254.169.254",
+            "::ffff:100.64.0.1",
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b::c0a8:1",
         ] {
             assert!(is_blocked_ip(ip.parse().unwrap()), "{ip}");
         }
@@ -1039,6 +1063,15 @@ mod tests {
             "1.1.1.1",
             "2606:4700::1111",
             "64:ff9b::808:808",
+            "100.63.255.255",
+            "100.128.0.1",
+            "172.15.255.255",
+            "172.32.0.1",
+            "169.253.255.255",
+            "169.255.0.1",
+            "11.0.0.1",
+            "9.255.255.255",
+            "::ffff:8.8.8.8",
         ] {
             assert!(!is_blocked_ip(ip.parse().unwrap()), "{ip}");
         }
@@ -1067,9 +1100,289 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn the_parsed_host_decides_not_the_userinfo_text() {
+        let allowed = |s: &str| is_allowed_target(&Url::parse(s).unwrap());
+        assert!(!allowed("http://example.com:80@127.0.0.1/"));
+        assert!(!allowed("http://example.com@169.254.169.254/"));
+        assert!(!allowed("http://127.0.0.1\\@example.com:80/"));
+        assert!(!allowed("http://１２７.０.０.１/"));
+        assert!(allowed("http://127.0.0.1@example.com/"));
+        assert!(allowed("http://example.com:80/@127.0.0.1"));
+        assert!(allowed("http://example.com/?u=http://127.0.0.1/"));
+    }
+
     #[tokio::test]
     async fn blocks_hostname_resolving_to_loopback() {
         let name = Name::from_str("localhost").unwrap();
         assert!(GuardedResolver.resolve(name).await.is_err());
+    }
+
+    // ---- outbound policy: fake DNS, so mixed answers, rebinding and redirect hops can be
+    // exercised end to end. The test servers live on loopback, which the guard refuses, so the
+    // names in `exempt` may reach 127.0.0.1 (standing in for a public address) and nothing else.
+
+    struct Fake {
+        /// name -> one answer set per lookup (the last repeats)
+        answers: std::collections::HashMap<&'static str, Vec<Vec<IpAddr>>>,
+        exempt: Vec<&'static str>,
+        calls: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+    }
+
+    impl Resolve for Fake {
+        fn resolve(&self, name: Name) -> Resolving {
+            let n = {
+                let mut calls = self.calls.lock().unwrap();
+                let n = calls.entry(name.as_str().to_owned()).or_default();
+                *n += 1;
+                *n - 1
+            };
+            let sets = self.answers.get(name.as_str());
+            let ips = sets.map(|s| s[n.min(s.len() - 1)].clone());
+            let exempt = self.exempt.contains(&name.as_str());
+            Box::pin(async move {
+                let ips = ips.ok_or("no such host")?;
+                let found = ips.into_iter().map(|ip| SocketAddr::new(ip, 0));
+                let addrs = guard_addrs(found, |a| {
+                    (exempt && a == ip("127.0.0.1")) || !is_blocked_ip(a)
+                })?;
+                Ok(Box::new(addrs.into_iter()) as Addrs)
+            })
+        }
+    }
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    fn fake_fetcher(answers: &[(&'static str, &[&[&str]])], exempt: &[&'static str]) -> Fetcher {
+        let resolver = Arc::new(Fake {
+            answers: answers
+                .iter()
+                .map(|(name, sets)| {
+                    let sets = sets.iter().map(|s| s.iter().map(|a| ip(a)).collect());
+                    (*name, sets.collect())
+                })
+                .collect(),
+            exempt: exempt.to_vec(),
+            calls: Default::default(),
+        });
+        let limits = FetchLimits::default();
+        let build = |b: reqwest::ClientBuilder| {
+            b.dns_resolver(resolver.clone())
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap()
+        };
+        Fetcher {
+            client: build(guarded_builder(&limits)),
+            bytes_client: build(guarded_builder(&limits)),
+            no_redirect_client: build(guarded_builder(&limits).redirect(redirect::Policy::none())),
+            limits,
+        }
+    }
+
+    #[test]
+    fn mixed_answer_keeps_only_allowed_addresses() {
+        let found = |ips: &[&str]| {
+            ips.iter()
+                .map(|a| SocketAddr::new(ip(a), 0))
+                .collect::<Vec<_>>()
+                .into_iter()
+        };
+        let kept = guard_addrs(
+            found(&[
+                "10.0.0.1",
+                "93.184.216.34",
+                "127.0.0.1",
+                "::ffff:10.0.0.1",
+                "169.254.169.254",
+                "fd00:ec2::254",
+                "2606:4700::1111",
+                "64:ff9b::7f00:1",
+            ]),
+            |ip| !is_blocked_ip(ip),
+        )
+        .unwrap();
+        let kept: Vec<IpAddr> = kept.iter().map(SocketAddr::ip).collect();
+        assert_eq!(kept, [ip("93.184.216.34"), ip("2606:4700::1111")]);
+        let err = guard_addrs(found(&["10.0.0.1", "::1"]), |ip| !is_blocked_ip(ip)).unwrap_err();
+        assert!(err.downcast_ref::<Blocked>().is_some());
+    }
+
+    async fn page_server() -> wiremock::MockServer {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw("<html>ok</html>", "text/html")
+                    // a fresh connection (so a fresh lookup) for every request
+                    .insert_header("connection", "close"),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn mixed_dns_answer_is_fetched_from_the_allowed_address() {
+        let server = page_server().await;
+        let port = server.address().port();
+        let f = fake_fetcher(
+            &[(
+                "mixed.test",
+                &[&["10.0.0.1", "127.0.0.1", "169.254.169.254"]],
+            )],
+            &["mixed.test"],
+        );
+        let page = f
+            .fetch(&Url::parse(&format!("http://mixed.test:{port}/")).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(page.status, 200);
+    }
+
+    #[tokio::test]
+    async fn names_with_only_blocked_answers_never_connect() {
+        let server = page_server().await;
+        let port = server.address().port();
+        let f = fake_fetcher(
+            &[
+                ("loop.test", &[&["127.0.0.1"]]),
+                ("loop6.test", &[&["::1"]]),
+                ("mapped.test", &[&["::ffff:127.0.0.1"]]),
+                ("compat.test", &[&["::127.0.0.1"]]),
+                ("nat64.test", &[&["64:ff9b::7f00:1"]]),
+                ("meta.test", &[&["169.254.169.254"]]),
+                ("ecs.test", &[&["fd00:ec2::254"]]),
+                ("cgnat.test", &[&["100.64.0.1"]]),
+                (
+                    "rfc1918.test",
+                    &[&["10.1.2.3", "192.168.0.1", "172.16.0.9"]],
+                ),
+                ("both.test", &[&["127.0.0.1", "10.0.0.1"]]),
+                ("nxdomain.test", &[]),
+            ],
+            &[],
+        );
+        for name in [
+            "loop", "loop6", "mapped", "compat", "nat64", "meta", "ecs", "cgnat", "rfc1918", "both",
+        ] {
+            let url = Url::parse(&format!("http://{name}.test:{port}/")).unwrap();
+            let err = f.fetch(&url).await.unwrap_err();
+            assert!(matches!(err, FetchError::Blocked(_)), "{name}: {err:?}");
+            let err = f.fetch_bytes(&url, 1024).await.unwrap_err();
+            assert!(matches!(err, FetchError::Blocked(_)), "{name}: {err:?}");
+            let err = f.no_redirect_client().get(url).send().await.unwrap_err();
+            assert!(find_blocked(&err).is_some(), "{name}: {err:?}");
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    fn find_blocked(err: &reqwest::Error) -> Option<&Blocked> {
+        let mut source = err.source();
+        while let Some(e) = source {
+            if let Some(b) = e.downcast_ref::<Blocked>() {
+                return Some(b);
+            }
+            source = e.source();
+        }
+        None
+    }
+
+    #[tokio::test]
+    async fn rebinding_to_a_private_address_is_refused_at_the_next_connect() {
+        let server = page_server().await;
+        let url = Url::parse(&format!("http://rebind.test:{}/", server.address().port())).unwrap();
+        // public (here: exempt loopback) first, private on every later lookup
+        let f = fake_fetcher(
+            &[("rebind.test", &[&["127.0.0.1"], &["10.0.0.1"]])],
+            &["rebind.test"],
+        );
+        assert_eq!(f.fetch(&url).await.unwrap().status, 200);
+        let err = f.fetch(&url).await.unwrap_err();
+        assert!(matches!(err, FetchError::Blocked(_)), "{err:?}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn redirects_to_forbidden_targets_are_refused_at_every_hop() {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let port = server.address().port();
+        let targets = [
+            format!("http://127.0.0.1:{port}/secret"),
+            format!("http://2130706433:{port}/secret"),
+            format!("http://0x7f.1:{port}/secret"),
+            format!("http://017700000001:{port}/secret"),
+            format!("http://[::ffff:7f00:1]:{port}/secret"),
+            format!("http://[::127.0.0.1]:{port}/secret"),
+            format!("http://[::1]:{port}/secret"),
+            format!("http://[64:ff9b::7f00:1]:{port}/secret"),
+            format!("http://loop.test:{port}/secret"),
+            format!("http://rfc1918.test:{port}/secret"),
+            format!("http://u:pw@pub.test:{port}/secret"),
+            format!("http://pub.test:80@127.0.0.1:{port}/secret"),
+            "http://169.254.169.254/latest/meta-data/".to_owned(),
+            "http://[fd00:ec2::254]/latest/meta-data/".to_owned(),
+            "http://100.64.0.1/".to_owned(),
+            "http://10.0.0.1/".to_owned(),
+            "http://192.168.1.1/".to_owned(),
+            "http://[fe80::1]/".to_owned(),
+            "ftp://pub.test/x".to_owned(),
+            "gopher://pub.test/x".to_owned(),
+            "file:///etc/passwd".to_owned(),
+            "data:text/plain,x".to_owned(),
+            "javascript:alert(1)".to_owned(),
+        ];
+        for (i, target) in targets.iter().enumerate() {
+            // hop 1 redirects straight to the target; hop 2 goes through a clean hop first
+            Mock::given(path(format!("/h1/{i}")))
+                .respond_with(ResponseTemplate::new(302).insert_header("location", target.as_str()))
+                .mount(&server)
+                .await;
+            Mock::given(path(format!("/h2/{i}")))
+                .respond_with(
+                    ResponseTemplate::new(302).insert_header("location", format!("/h1/{i}")),
+                )
+                .mount(&server)
+                .await;
+        }
+        Mock::given(path("/secret"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw("secret", "text/html"))
+            .mount(&server)
+            .await;
+        // pub.test is the only name allowed to reach the server
+        let f = fake_fetcher(
+            &[
+                ("pub.test", &[&["127.0.0.1"]]),
+                ("loop.test", &[&["127.0.0.1"]]),
+                ("rfc1918.test", &[&["10.0.0.1", "192.168.0.1"]]),
+            ],
+            &["pub.test"],
+        );
+        for (i, target) in targets.iter().enumerate() {
+            for hop in ["h1", "h2"] {
+                let url = Url::parse(&format!("http://pub.test:{port}/{hop}/{i}")).unwrap();
+                for result in [
+                    f.fetch(&url).await.map(drop),
+                    f.fetch_bytes(&url, 1024).await.map(drop),
+                ] {
+                    // a Location the HTTP stack cannot turn into a request comes back as the 302
+                    assert!(
+                        matches!(result, Err(FetchError::Blocked(_) | FetchError::Http(302))),
+                        "{hop} {target}: {result:?}"
+                    );
+                }
+            }
+        }
+        let seen = server.received_requests().await.unwrap();
+        assert!(
+            seen.iter().all(|r| r.url.path() != "/secret"),
+            "a forbidden redirect target was requested"
+        );
     }
 }
