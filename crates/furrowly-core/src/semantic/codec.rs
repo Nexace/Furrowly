@@ -282,8 +282,11 @@ fn open_reader(path: &std::path::Path) -> Result<rusqlite::Connection, rusqlite:
 }
 
 impl Store {
-    /// Store (replace) a document's packed vectors. Refuses a blob that is not whole records or
-    /// holds more than `MAX_PASSAGES_PER_DOC`; the dimension is fixed at `DIMS` by the record size.
+    /// Store (replace) a document's packed vectors, if the document still exists with
+    /// `content_hash`: one statement, so a document deleted or edited since its text was read (its
+    /// id may even belong to another page by now) gets nothing. Returns whether a row was
+    /// written. Refuses a blob that is not whole records or holds more than
+    /// `MAX_PASSAGES_PER_DOC`; the dimension is fixed at `DIMS` by the record size.
     /// Bump the `model` name whenever the codec or its scaling changes: scans match on it, so old
     /// vectors are then re-embedded through [`Store::embed_backlog`].
     pub fn put_doc_vectors(
@@ -292,7 +295,7 @@ impl Store {
         model: &str,
         content_hash: &str,
         packed: &[u8],
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         let count = vector_count(packed).ok_or_else(|| {
             StoreError::Invalid(format!(
                 "vector blob of {} bytes is not a multiple of {BYTES_PER_VECTOR}",
@@ -304,9 +307,10 @@ impl Store {
                 "{count} passage vectors exceed the limit of {MAX_PASSAGES_PER_DOC}"
             )));
         }
-        self.conn().execute(
+        let written = self.conn().execute(
             "INSERT INTO doc_vectors (doc_id, model, content_hash, dims, count, vecs)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6
+             WHERE EXISTS (SELECT 1 FROM documents WHERE id = ?1 AND content_hash = ?3)
              ON CONFLICT (doc_id) DO UPDATE SET model = excluded.model,
                content_hash = excluded.content_hash, dims = excluded.dims,
                count = excluded.count, vecs = excluded.vecs",
@@ -319,7 +323,19 @@ impl Store {
                 packed
             ],
         )?;
-        Ok(())
+        Ok(written > 0)
+    }
+
+    /// The stored content hash of a document (tests: vectors need the real one).
+    #[cfg(test)]
+    pub(crate) fn test_hash(&self, doc_id: i64) -> String {
+        self.conn()
+            .query_row(
+                "SELECT content_hash FROM documents WHERE id = ?1",
+                [doc_id],
+                |row| row.get(0),
+            )
+            .unwrap()
     }
 
     /// A document's packed vectors for `model`, only while they belong to its current content.
@@ -475,7 +491,7 @@ mod tests {
     use super::*;
 
     use crate::chunk::chunk;
-    use crate::store::{DocSource, NewDocument};
+    use crate::store::{ClearScope, DocSource, NewDocument};
 
     struct Lcg(u64);
     impl Lcg {
@@ -567,11 +583,14 @@ mod tests {
         let mut s = store();
         let id = s.upsert(&doc("https://a.test/", "alpha")).unwrap();
         let v = pack(&[vec![1.0; DIMS]]);
-        assert!(s.put_doc_vectors(id, "m", "h", &v[..v.len() - 1]).is_err());
+        assert!(
+            s.put_doc_vectors(id, "m", &s.test_hash(id), &v[..v.len() - 1])
+                .is_err()
+        );
         let many = pack(&vec![vec![1.0; DIMS]; MAX_PASSAGES_PER_DOC + 1]);
-        assert!(s.put_doc_vectors(id, "m", "h", &many).is_err());
+        assert!(s.put_doc_vectors(id, "m", &s.test_hash(id), &many).is_err());
         let max = pack(&vec![vec![1.0; DIMS]; MAX_PASSAGES_PER_DOC]);
-        s.put_doc_vectors(id, "m", "h", &max).unwrap();
+        s.put_doc_vectors(id, "m", &s.test_hash(id), &max).unwrap();
         assert_eq!(s.vector_stats("m").unwrap(), (1, max.len() as u64));
     }
 
@@ -607,14 +626,14 @@ mod tests {
             let id = s
                 .upsert(&doc(&format!("https://a.test/{i}"), &format!("doc {i}")))
                 .unwrap();
-            s.put_doc_vectors(id, "m", "h", &pack(std::slice::from_ref(v)))
+            s.put_doc_vectors(id, "m", &s.test_hash(id), &pack(std::slice::from_ref(v)))
                 .unwrap();
             ids.push(id);
         }
         let other = s
             .upsert(&doc("https://a.test/x", "other model doc"))
             .unwrap();
-        s.put_doc_vectors(other, "n", "h", &pack(&[vs[2].clone()]))
+        s.put_doc_vectors(other, "n", &s.test_hash(other), &pack(&[vs[2].clone()]))
             .unwrap();
         let top = s.vector_search("m", &vs[2], 3, None).unwrap();
         assert_eq!(top.len(), 3);
@@ -645,7 +664,8 @@ mod tests {
             } else {
                 vec![rng.unit(), rng.unit()]
             };
-            s.put_doc_vectors(id, "m", "h", &pack(&vs)).unwrap();
+            s.put_doc_vectors(id, "m", &s.test_hash(id), &pack(&vs))
+                .unwrap();
         }
         let q = rng.unit();
         for (k, skip) in [(1, None), (10, None), (50, Some(3)), (1000, None)] {
@@ -669,8 +689,13 @@ mod tests {
         // An in-memory store has no file to reopen: same answer on the single-thread path.
         let mut mem = store();
         let id = mem.upsert(&doc("https://m.test/", "m")).unwrap();
-        mem.put_doc_vectors(id, "m", "h", &pack(std::slice::from_ref(&shared)))
-            .unwrap();
+        mem.put_doc_vectors(
+            id,
+            "m",
+            &mem.test_hash(id),
+            &pack(std::slice::from_ref(&shared)),
+        )
+        .unwrap();
         assert_eq!(
             mem.vector_search_with("m", &shared, 5, None, &cfg(4))
                 .unwrap()
@@ -692,7 +717,7 @@ mod tests {
             let id = s
                 .upsert(&doc(&format!("https://a.test/{i}"), &format!("d {i}")))
                 .unwrap();
-            s.put_doc_vectors(id, "m", "h", &pack(std::slice::from_ref(v)))
+            s.put_doc_vectors(id, "m", &s.test_hash(id), &pack(std::slice::from_ref(v)))
                 .unwrap();
         }
         for (k, skip) in [(1, None), (5, None), (5, Some(3)), (100, None)] {
@@ -708,14 +733,41 @@ mod tests {
     fn huge_k_does_not_allocate_or_panic() {
         let mut s = store();
         let id = s.upsert(&doc("https://a.test/", "alpha")).unwrap();
-        s.put_doc_vectors(id, "m", "h", &pack(&[vec![1.0; DIMS]]))
+        s.put_doc_vectors(id, "m", &s.test_hash(id), &pack(&[vec![1.0; DIMS]]))
             .unwrap();
         let top = s
             .vector_search("m", &vec![1.0; DIMS], usize::MAX, None)
             .unwrap();
         assert_eq!(top.len(), 1);
-        // The stored hash "h" is not the document's, so it is still in the backlog.
-        assert_eq!(s.embed_backlog("m", usize::MAX).unwrap().len(), 1);
+        assert!(s.embed_backlog("m", usize::MAX).unwrap().is_empty());
+    }
+
+    #[test]
+    fn put_writes_only_for_the_document_it_was_computed_from() {
+        let mut s = store();
+        let v = pack(&[vec![1.0; DIMS]]);
+        let id = s.upsert(&doc("https://a.test/", "alpha text")).unwrap();
+        let old = s.test_hash(id);
+        // Right document, right hash.
+        assert!(s.put_doc_vectors(id, "m", &old, &v).unwrap());
+        // Edited since: the old hash writes nothing and the stored row stays as it was.
+        s.upsert(&doc("https://a.test/", "completely different"))
+            .unwrap();
+        assert!(!s.put_doc_vectors(id, "n", &old, &v).unwrap());
+        assert_eq!(s.vector_stats("n").unwrap().0, 0);
+        assert_eq!(s.vector_stats("m").unwrap().0, 1);
+        assert!(s.put_doc_vectors(id, "m", &s.test_hash(id), &v).unwrap());
+        // Deleted: nothing to attach to (and no foreign-key error).
+        let gone = s.upsert(&doc("https://b.test/", "beta text")).unwrap();
+        let gone_hash = s.test_hash(gone);
+        s.delete_documents(&ClearScope::Domain("b.test".into()))
+            .unwrap();
+        assert!(!s.put_doc_vectors(gone, "m", &gone_hash, &v).unwrap());
+        // The freed id now belongs to another page: the old text's vectors do not follow it.
+        let reused = s.upsert(&doc("https://c.test/", "gamma text")).unwrap();
+        assert_eq!(reused, gone);
+        assert!(!s.put_doc_vectors(reused, "m", &gone_hash, &v).unwrap());
+        assert_eq!(s.vector_stats("m").unwrap().0, 1);
     }
 
     #[test]
@@ -727,7 +779,7 @@ mod tests {
             let id = s
                 .upsert(&doc(&format!("https://a.test/{i}"), &format!("d {i}")))
                 .unwrap();
-            s.put_doc_vectors(id, "m", "h", &pack(&[rng.unit()]))
+            s.put_doc_vectors(id, "m", &s.test_hash(id), &pack(&[rng.unit()]))
                 .unwrap();
         }
         let q = rng.unit();
@@ -810,7 +862,7 @@ mod tests {
         let mut s = store();
         let id = s.upsert(&doc("https://a.test/", "alpha")).unwrap();
         let zero = pack(&[vec![0.0; DIMS]]);
-        s.put_doc_vectors(id, "m", "h", &zero).unwrap();
+        s.put_doc_vectors(id, "m", &s.test_hash(id), &zero).unwrap();
         assert_eq!(score_packed(&zero, &vec![1.0; DIMS]), Some((0, 0.0)));
         let top = s.vector_search("m", &vec![1.0; DIMS], 5, None).unwrap();
         assert_eq!(top, vec![(id, 0.0)]);
