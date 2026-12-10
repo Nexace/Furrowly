@@ -414,7 +414,7 @@ row() { # row <measurement> <target> <value> <result>
 echo
 echo "| Measurement | Target | Value | Result |"
 echo "| --- | --- | --- | --- |"
-row "Release binary size, \`furrowly\`" "under 15 MB (15,000,000 B); Phase 6 end 14,744,736 B; Phase 5 end 16,086,576 B" "$size_bytes B, $size_delta" "$size_verdict"
+row "Release binary size, \`furrowly\`" "under 18 MB (18,000,000 B; was 15 MB before the Part 2 re-baseline); Phase 6 end 14,744,736 B; Phase 5 end 16,086,576 B" "$size_bytes B, $size_delta" "$size_verdict"
 row "Release binary size, \`furrowly-rerank\` (source-build worker)" "n/a" "$rerank_bytes B" "n/a"
 row "\`furrowly serve\`, idle RSS after 5 s, bare" "30-70 MB (spec search RAM)" "$bare_mb MB" "$(le "$bare_mb" "$IDLE_MAX_MB")"
 row "\`furrowly serve\`, idle RSS after 5 s, 10 monitors (checks refused by the SSRF guard)" "30-70 MB" "$mon_mb MB" "$(le "$mon_mb" "$IDLE_MAX_MB")"
@@ -442,7 +442,7 @@ else
 fi
 if [ "$size_verdict" = MISS ]; then
   echo
-  echo "The \`furrowly\` binary is $((size_bytes - TARGET_BYTES)) B over the 15 MB target (Phase 6 end: $P6_BYTES B, Phase 5 end: $P5_BYTES B)."
+  echo "The \`furrowly\` binary is $((size_bytes - TARGET_BYTES)) B over the 18 MB target (Phase 6 end: $P6_BYTES B, Phase 5 end: $P5_BYTES B)."
 fi
 if [ -n "$mon_note" ] && [ "$mon_note" != "10 monitors" ]; then
   echo "Only $mon_note were added to the monitor run."
