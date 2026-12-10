@@ -37,3 +37,24 @@ Phase 7 final review (security, untrusted input, data and concurrency, conforman
 - **Monitors** skip robots.txt (R16). **Specialist base URLs**, the SearXNG URL and the LLM URL are trusted user config and are not checked against private addresses (R26). A source host's own subdomains pass the answer link filter.
 - **The browser egress proxy** listens on 127.0.0.1 without authentication; other local processes can use it to reach public addresses from your IP.
 - **Release builds are not code-signed** (macOS is ad-hoc signed, not notarized). Verify downloads against `SHA256SUMS`.
+
+## Outbound fetch policy
+
+What is enforced where, for every request to a URL that a page, a query, a feed or an agent supplied. Each rule has a test (`crates/furrowly-core/src/fetch.rs`, `src/urlpolicy.rs`, `tests/fetch.rs`, `tests/outbound_policy.rs`, `tests/proxy.rs`, `tests/browser.rs`).
+
+- **One fetcher** (from reading the code; the tests cover the fetcher itself). Fetch, crawl, feeds, sitemaps, robots.txt, monitors, docs download, model download and the fixed-host imports use `Fetcher`. Webhooks use its no-redirect client.
+- **Scheme:** `http` and `https` only, on the first URL and on every redirect hop. `file`, `ftp`, `gopher`, `data`, `javascript` and the like are refused. A `Location` that carries userinfo is refused; userinfo on the first URL is dropped, never sent.
+- **Literal addresses:** the URL parser folds decimal, octal, hex, short and full-width IPv4 spellings first, then the address is checked: loopback, RFC 1918, link-local (including 169.254.169.254), CGNAT, multicast, reserved, documentation, IPv6 loopback, ULA (including fd00:ec2::254), link-local and site-local, IPv4-mapped, IPv4-compatible and IPv4-translated forms, NAT64 and 6to4 and Teredo forms. The host the parser reports decides, not the text before an `@`.
+- **Names:** the guarded resolver drops every blocked address from a lookup and the connector dials only what is left. A mixed answer connects to the allowed addresses only; an answer with none is refused. Each new connection looks the name up again, so a name that turns private later is refused at that connect. A pooled connection keeps the address it was checked with. `*.localhost` and `*.local` style names are also refused by name where a URL is judged before fetching (crawl, webhook targets).
+- **Redirects:** every hop gets the scheme, userinfo and address checks and the hop limit. Webhook delivery and the other secret-carrying calls follow none.
+- **Proxy variables:** every HTTP client in the shipped crates is built with `.no_proxy()`, because a proxy would resolve names itself. A test scans the source for builders without it.
+- **Browser:** all traffic goes through the egress proxy, which applies the same address check to the addresses it dials (loopback is not exempt from the proxy). Forbidden schemes and blocked literal IPs also fail in the page. Subresources, iframes, WebSockets and redirects are covered by tests that need an installed browser.
+- **Local exceptions** are user config and narrow: the SearXNG base URL, the LLM base URL, `[specialists].bases` and `api.webhook_allow_local` (one exact scheme, host and port per entry). Each has its own client and is never consulted for a URL from a page, query or agent. A test shows the same hosts and ports stay refused for scraping.
+
+Residual risks:
+
+- `Fetcher::client()`, used for provider and import APIs at fixed or configured hosts, checks names and redirects but not a literal-IP first URL. No page, query or agent URL reaches it. Ignored test `raw_client_refuses_a_literal_private_first_url` documents the gap; closing it needs a connector layer, which means a new dependency.
+- `is_crawlable` lets a literal private IP through; the fetcher refuses it at connect time, so such a URL costs a failed fetch, not a request.
+- The SearXNG client follows up to five redirects unguarded, and specialist clients use the system resolver without the guard (no redirects). Both reach only configured or fixed hosts.
+- No port allow-list: a public host may be fetched on any port.
+- These tests ran on macOS. CI runs the same tests on Linux and Windows.
