@@ -16,7 +16,7 @@ pub use tls::load_tls;
 use std::convert::Infallible;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
@@ -27,13 +27,13 @@ use axum::http::header::{HOST, RETRY_AFTER};
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, Method, StatusCode};
 use axum::middleware::{Next, from_fn_with_state};
-use axum::response::Response;
+use axum::response::{IntoResponse, Json, Response};
 use axum::{RequestExt, Router};
 use furrowly_core::config::TeamConfig;
 use furrowly_core::engine::Engine;
 use furrowly_core::team::{AuditEntry, Caller, Scope, tool_decision, tool_scope};
 use furrowly_core::urlnorm::Url;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
@@ -47,8 +47,17 @@ const AUDIT_KEEP_SECS: i64 = 90 * 24 * 3600;
 const DAY: Duration = Duration::from_secs(24 * 3600);
 /// The `route` of an audit entry for a path no route matched.
 const UNMATCHED: &str = "(unmatched)";
-pub const LOCAL_TOKEN_REFUSED: &str = "use a team key (furrowly team key add)";
 const BAD_KEY: &str = "missing or invalid API key";
+/// Added to the audit row's route when the local API token was presented: the caller gets
+/// the same answer as for any bad key.
+const LOCAL_TOKEN_NOTE: &str = " (local API token)";
+/// A Tavily body read before any key is known (for its `api_key`) is at most this long.
+const PRE_AUTH_BODY_LIMIT: usize = 16 * 1024;
+/// The audit log keeps the newest this many rows: trimmed daily, and on the insert path at
+/// most once a minute once it holds more than [`AUDIT_TRIM_AT`].
+const AUDIT_KEEP_ROWS: u64 = 200_000;
+const AUDIT_TRIM_AT: u64 = 250_000;
+const AUDIT_TRIM_EVERY: Duration = Duration::from_secs(60);
 /// Longest the guard waits for a Tavily body read for its `api_key`, before any key is known.
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(2);
 /// How often refusals the audit budget skipped are summarized in one row.
@@ -64,6 +73,8 @@ pub struct TeamCtx {
     in_flight: Arc<Semaphore>,
     /// The listener speaks TLS (links to jobs say `https`).
     https: bool,
+    /// When the audit log's size was last checked on the insert path.
+    last_trim: Mutex<Option<Instant>>,
 }
 
 impl TeamCtx {
@@ -77,7 +88,21 @@ impl TeamCtx {
             audit_gate: auth::AuditGate::default(),
             in_flight: Arc::new(Semaphore::new(crate::MAX_IN_FLIGHT)),
             https: false,
+            last_trim: Mutex::new(None),
         }
+    }
+
+    /// True at most once per [`AUDIT_TRIM_EVERY`]: time to check the audit log's size.
+    fn trim_due(&self, now: Instant) -> bool {
+        let mut last = self
+            .last_trim
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let due = last.is_none_or(|t| now.saturating_duration_since(t) >= AUDIT_TRIM_EVERY);
+        if due {
+            *last = Some(now);
+        }
+        due
     }
 
     /// Marks the listener as serving TLS.
@@ -234,6 +259,16 @@ impl Guard {
         if self.st.engine.audit(entry).await.is_err() {
             eprintln!("furrowly: could not write a team audit entry");
         }
+        if self.team.trim_due(Instant::now())
+            && self
+                .st
+                .engine
+                .cap_audit(AUDIT_TRIM_AT, AUDIT_KEEP_ROWS)
+                .await
+                .is_err()
+        {
+            eprintln!("furrowly: could not trim the team audit log");
+        }
     }
 
     /// An audit row for a request without a verified key, within the global budget.
@@ -291,17 +326,22 @@ fn costly_body(template: Option<&str>, v: &Value) -> bool {
     }
 }
 
-/// Reads `req`'s body within the outer body limit (as the loopback guard does) and puts it
-/// back for the handler. The error is the status and text to answer with.
-async fn read_body(req: &mut Request) -> Result<Bytes, (StatusCode, String)> {
+/// Reads `req`'s body within `limit`, else the outer body limit (as the loopback guard
+/// does), and puts it back for the handler. The error is the status and text to answer with.
+async fn read_body(req: &mut Request, limit: Option<usize>) -> Result<Bytes, (StatusCode, String)> {
     let (parts, body) = std::mem::take(req).into_parts();
-    match Bytes::from_request(Request::from_parts(parts.clone(), body), &()).await {
-        Ok(bytes) => {
-            *req = Request::from_parts(parts, Body::from(bytes.clone()));
-            Ok(bytes)
-        }
-        Err(rej) => Err((rej.status(), rej.body_text())),
-    }
+    let read = match limit {
+        Some(limit) => axum::body::to_bytes(body, limit).await.map_err(|_| {
+            let msg = "request body too large".to_owned();
+            (StatusCode::PAYLOAD_TOO_LARGE, msg)
+        }),
+        None => Bytes::from_request(Request::from_parts(parts.clone(), body), &())
+            .await
+            .map_err(|rej| (rej.status(), rej.body_text())),
+    };
+    let bytes = read?;
+    *req = Request::from_parts(parts, Body::from(bytes.clone()));
+    Ok(bytes)
 }
 
 /// The team guard. Host (421) → Origin (403) → OPTIONS (405) → key (401, or 429 while the
@@ -350,7 +390,8 @@ async fn team_guard(State(g): State<Guard>, mut req: Request, next: Next) -> Res
         return error_response(fam, StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
     }
     if method == Method::GET && template.as_deref() == Some("/api/v1/ping") {
-        return next.run(req).await;
+        // No version to strangers: only that the listener is up.
+        return Json(json!({"status": "ok"})).into_response();
     }
     let need = route_need(template.as_deref());
     let tool = match need {
@@ -371,7 +412,8 @@ async fn team_guard(State(g): State<Guard>, mut req: Request, next: Next) -> Res
     let presented = match guard::bearer(req.headers()).map(<[u8]>::to_vec) {
         Some(key) => Some(key),
         None if tavily_post => {
-            match tokio::time::timeout(BODY_READ_TIMEOUT, read_body(&mut req)).await {
+            let read = read_body(&mut req, Some(PRE_AUTH_BODY_LIMIT));
+            match tokio::time::timeout(BODY_READ_TIMEOUT, read).await {
                 Ok(Ok(bytes)) => {
                     let key = serde_json::from_slice::<Value>(&bytes)
                         .ok()
@@ -400,7 +442,8 @@ async fn team_guard(State(g): State<Guard>, mut req: Request, next: Next) -> Res
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
     if guard::token_eq(&presented, local.as_bytes()) {
-        return g.auth_failed(entry, fam, LOCAL_TOKEN_REFUSED).await;
+        entry.route.push_str(LOCAL_TOKEN_NOTE);
+        return g.auth_failed(entry, fam, BAD_KEY).await;
     }
     let verified = match String::from_utf8(presented) {
         Ok(key) => g.st.engine.verify_api_key(key).await,
@@ -424,7 +467,7 @@ async fn team_guard(State(g): State<Guard>, mut req: Request, next: Next) -> Res
             Some("/search" | "/v2/scrape" | "/v1/scrape")
         ) || tool.as_deref() == Some("web_search"));
     if body_decides && body.is_none() {
-        match read_body(&mut req).await {
+        match read_body(&mut req, None).await {
             Ok(bytes) => body = Some(bytes),
             Err((status, msg)) => return error_response(fam, status, &msg),
         }
@@ -490,8 +533,15 @@ async fn team_guard(State(g): State<Guard>, mut req: Request, next: Next) -> Res
     };
     drop((slot, flight));
     let status = resp.status();
-    let refused = matches!(status.as_u16(), 401 | 403 | 404 | 429);
-    if index_write || refused || (poll && !status.is_success()) {
+    let refused = match status.as_u16() {
+        401 | 403 | 429 => true,
+        404 => g
+            .team
+            .limiter
+            .audit_404(entry.key_id.as_deref().unwrap_or_default(), Instant::now()),
+        _ => false,
+    };
+    if index_write || refused || (poll && !status.is_success() && status != StatusCode::NOT_FOUND) {
         entry.target_host = resp.extensions().get::<TargetHost>().map(|t| t.0.clone());
         g.audit(entry, status).await;
     }
@@ -572,7 +622,9 @@ async fn summarize_suppressed(engine: Arc<Engine>, team: Arc<TeamCtx>, stop: Can
 
 async fn prune_daily(engine: Arc<Engine>, stop: CancellationToken) {
     loop {
-        if engine.prune_audit(AUDIT_KEEP_SECS).await.is_err() {
+        let pruned = engine.prune_audit(AUDIT_KEEP_SECS).await;
+        let capped = engine.cap_audit(AUDIT_KEEP_ROWS, AUDIT_KEEP_ROWS).await;
+        if pruned.is_err() || capped.is_err() {
             eprintln!("furrowly: could not prune the team audit log");
         }
         if stop

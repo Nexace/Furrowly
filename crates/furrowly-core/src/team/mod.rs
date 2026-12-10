@@ -136,6 +136,20 @@ impl Engine {
     }
 
     /// Deletes audit entries older than `max_age_secs`.
+    /// The newest audit entries at or after `since`, oldest first.
+    pub async fn audit_latest(
+        &self,
+        since: i64,
+        limit: usize,
+    ) -> Result<Vec<AuditEntry>, EngineError> {
+        self.with_store(move |s| s.audit_latest(since, limit)).await
+    }
+
+    /// Keeps the newest `keep` audit entries once there are more than `over`.
+    pub async fn cap_audit(&self, over: u64, keep: u64) -> Result<u64, EngineError> {
+        self.with_store(move |s| s.cap_audit(over, keep)).await
+    }
+
     pub async fn prune_audit(&self, max_age_secs: i64) -> Result<u64, EngineError> {
         let before = self.clock.now().saturating_sub(max_age_secs);
         self.with_store(move |s| s.prune_audit(before)).await

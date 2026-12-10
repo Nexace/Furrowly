@@ -14,7 +14,7 @@ const SEARCH_BURST: u32 = 20;
 const INDEX_PER_MIN: u32 = 20;
 const INDEX_BURST: u32 = 5;
 const MAX_IN_FLIGHT_PER_KEY: usize = 4;
-/// A limited key's 429s are audited at most this often.
+/// A key's 429s, and separately its 404s, are audited at most this often.
 const AUDIT_429_EVERY: Duration = Duration::from_secs(10);
 /// Keys tracked at once before idle ones are forgotten (only verified keys get here).
 const MAX_KEYS: usize = 10_000;
@@ -55,6 +55,7 @@ struct Key {
     in_flight: Arc<Semaphore>,
     seen: Instant,
     last_429_audit: Option<Instant>,
+    last_404_audit: Option<Instant>,
 }
 
 /// The outcome of [`KeyLimiter::admit`].
@@ -98,6 +99,7 @@ impl KeyLimiter {
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_PER_KEY)),
             seen: now,
             last_429_audit: None,
+            last_404_audit: None,
         });
         key.seen = now;
         let retry_after = match Arc::clone(&key.in_flight).try_acquire_owned() {
@@ -121,6 +123,22 @@ impl KeyLimiter {
             key.last_429_audit = Some(now);
         }
         Admit::Limited { retry_after, audit }
+    }
+
+    /// Whether to audit a 404 for `key_id` now: at most one every 10 s per key, so probing
+    /// unmounted paths cannot fill the log.
+    pub(crate) fn audit_404(&self, key_id: &str, now: Instant) -> bool {
+        let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(key) = keys.get_mut(key_id) else {
+            return true;
+        };
+        let audit = key
+            .last_404_audit
+            .is_none_or(|t| now.saturating_duration_since(t) >= AUDIT_429_EVERY);
+        if audit {
+            key.last_404_audit = Some(now);
+        }
+        audit
     }
 }
 

@@ -707,3 +707,24 @@ fn remote_monitors_capped_across_keys() {
     // The local user's monitors do not count toward the remote cap.
     store.add_monitor(&spec, None, false, 1000, NOW).unwrap();
 }
+
+#[test]
+fn audit_cap_keeps_the_newest_and_latest_reads_the_end_of_a_window() {
+    let (mut store, _db, _dir) = store();
+    for i in 0..30 {
+        store.audit(&entry(NOW + i, None)).unwrap();
+    }
+    assert_eq!(store.cap_audit(30, 20).unwrap(), 0, "not over the trigger");
+    assert_eq!(store.cap_audit(25, 20).unwrap(), 10);
+    let left = store.audit_since(0, 1000).unwrap();
+    assert_eq!(left.len(), 20);
+    assert_eq!(left[0].at, NOW + 10, "the oldest went");
+    let latest = store.audit_latest(NOW + 12, 5).unwrap();
+    let ats: Vec<i64> = latest.iter().map(|e| e.at).collect();
+    assert_eq!(
+        ats,
+        (25..30).map(|i| NOW + i).collect::<Vec<_>>(),
+        "newest five, oldest first"
+    );
+    assert_eq!(store.audit_since(NOW + 12, 5).unwrap()[0].at, NOW + 12);
+}

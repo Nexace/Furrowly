@@ -320,7 +320,11 @@ async fn admin_routes_absent_on_team_listener() {
     assert_eq!(r.status(), 404);
     let rows = t.audit().await;
     assert!(rows.iter().all(|r| r.status == 404), "{rows:?}");
-    assert_eq!(rows.len(), 3, "each unmounted call is audited: {rows:?}");
+    assert_eq!(
+        rows.len(),
+        1,
+        "a key's 404s are audited once per 10 s: {rows:?}"
+    );
     assert!(
         rows.iter()
             .all(|r| !r.route.contains("admin") && r.key_id.as_deref() == Some(id)),
@@ -416,10 +420,13 @@ async fn local_token_refused_on_team_listener() {
     let r = t.get(TOK, "/api/v1/tools").await;
     assert_eq!(r.status(), 401);
     let body = r.text().await.unwrap();
-    assert!(
-        body.contains("use a team key (furrowly team key add)"),
-        "{body}"
-    );
+    let wrong = t
+        .get(WRONG_KEY, "/api/v1/tools")
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(body, wrong, "the same answer as any bad key");
     // Tavily body key too.
     let r = t
         .client
@@ -431,12 +438,15 @@ async fn local_token_refused_on_team_listener() {
         .unwrap();
     assert_eq!(r.status(), 401);
     let rows = t.audit().await;
-    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows.len(), 3, "{rows:?}");
     assert!(
         rows.iter()
             .all(|r| r.status == 401 && r.key_id.is_none() && r.peer.is_loopback())
     );
-    assert_eq!(rows[0].route, "/api/v1/tools");
+    // Only the audit row tells the local token from another bad key.
+    assert_eq!(rows[0].route, "/api/v1/tools (local API token)");
+    assert_eq!(rows[1].route, "/api/v1/tools");
+    assert_eq!(rows[2].route, "/search (local API token)");
     assert_eq!(rows[0].method, "GET");
 }
 
@@ -1974,5 +1984,61 @@ mod final_review {
         .await
         .unwrap();
         assert_ne!(signals(&t, &page).await.1, before.1);
+    }
+
+    /// The team listener's ping says only that it is up; the loopback one keeps its version.
+    #[tokio::test]
+    async fn team_ping_has_no_version() {
+        let t = team().await;
+        let r = t.client.get(t.url("/api/v1/ping")).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        let body: Value = serde_json::from_str(&r.text().await.unwrap()).unwrap();
+        assert_eq!(body, json!({"status": "ok"}));
+        let local = router(t.st.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/ping")
+                    .header("host", format!("127.0.0.1:{LOCAL_PORT}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body: Value =
+            serde_json::from_slice(&to_bytes(local.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert!(body["server"].as_str().unwrap().starts_with("furrowly/"));
+    }
+
+    /// Before a key is known, a Tavily body is read only up to 16 KiB; more is a refusal,
+    /// counted and audited like a bad key.
+    #[tokio::test]
+    async fn pre_auth_tavily_body_capped_at_16_kib() {
+        let t = team().await;
+        let big = json!({"query": "x".repeat(17 * 1024)}).to_string();
+        let r = t
+            .client
+            .post(t.url("/search"))
+            .header("content-type", "application/json")
+            .body(big.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 413);
+        let rows = t.audit().await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].status, rows[0].key_id.clone()), (413, None));
+        // With a key in the header the full body limit applies.
+        let key = t.key(Scope::Search).await;
+        let r = t
+            .client
+            .post(t.url("/search"))
+            .bearer_auth(&key)
+            .header("content-type", "application/json")
+            .body(big)
+            .send()
+            .await
+            .unwrap();
+        assert_ne!(r.status(), 413);
     }
 }

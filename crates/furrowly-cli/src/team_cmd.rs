@@ -197,12 +197,15 @@ async fn list(engine: &Engine) -> Result<()> {
 
 async fn audit(engine: &Engine, since: Option<String>, json: bool) -> Result<()> {
     let secs = parse_since(since.as_deref().unwrap_or(DEFAULT_SINCE))?;
+    let start = unix_now().saturating_sub(secs);
     let rows = engine
-        .audit_since(unix_now().saturating_sub(secs), AUDIT_LIMIT)
+        .audit_latest(start, AUDIT_LIMIT)
         .await
         .map_err(readable)?;
     if rows.len() >= AUDIT_LIMIT {
-        eprintln!("showing the first {AUDIT_LIMIT} entries; use a shorter --since for the rest");
+        eprintln!(
+            "showing the newest {AUDIT_LIMIT} entries; older ones in the window are not shown"
+        );
     }
     if json {
         println!("{}", serde_json::to_string_pretty(&rows)?);
@@ -210,7 +213,12 @@ async fn audit(engine: &Engine, since: Option<String>, json: bool) -> Result<()>
     }
     if rows.is_empty() {
         println!("No audit entries");
+        return Ok(());
     }
+    println!(
+        "Audit entries since {}: the newest {AUDIT_LIMIT} at most, oldest first",
+        utc(start)
+    );
     rows.iter().for_each(print_row);
     Ok(())
 }

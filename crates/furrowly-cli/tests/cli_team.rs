@@ -314,3 +314,29 @@ fn add_in(dir: &TempDir, cfg: &str) {
         .assert()
         .success();
 }
+
+#[test]
+fn audit_shows_the_newest_1000_oldest_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = now() - 2000;
+    {
+        let mut s = store(&dir);
+        for i in 0..1003 {
+            s.audit(&row(start + i, None, None, 401)).unwrap();
+        }
+    }
+    let rows: Vec<Value> = serde_json::from_str(&out(&cmd(&dir)
+        .args(["team", "audit", "--json"])
+        .assert()
+        .success()))
+    .unwrap();
+    assert_eq!(rows.len(), 1000);
+    let ats: Vec<i64> = rows.iter().map(|r| r["at"].as_i64().unwrap()).collect();
+    assert!(ats.windows(2).all(|w| w[0] < w[1]), "oldest first");
+    assert_eq!(ats[0], start + 3, "the three oldest are left out");
+    let text = out(&cmd(&dir).args(["team", "audit"]).assert().success());
+    assert!(
+        text.lines().next().unwrap().contains("oldest first"),
+        "{text}"
+    );
+}
