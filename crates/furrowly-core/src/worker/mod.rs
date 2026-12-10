@@ -461,6 +461,13 @@ fn debug_hook(command: &str) -> Result<JobOutput, String> {
             std::thread::sleep(Duration::from_secs(5));
             Err(format!("allocated {}", held.len()))
         }
+        "env" => {
+            let mut names: Vec<String> = std::env::vars_os()
+                .map(|(k, _)| k.to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            Err(format!("env {}", names.join(",")))
+        }
         _ => Err(format!("unknown debug job {command:?}")),
     }
 }

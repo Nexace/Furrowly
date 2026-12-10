@@ -306,3 +306,43 @@ async fn cancelled_job_does_not_leak_its_answer() {
         Ok(JobOutput::Html { .. })
     ));
 }
+
+/// The child parses untrusted files: it gets none of the parent's variables (no `PATH`, `HOME`,
+/// provider keys), only what the pool passes on purpose.
+#[tokio::test]
+async fn worker_environment_holds_only_what_the_pool_passes() {
+    let pool = pool(true);
+    let Err(WorkerError::Failed(listing)) = pool.run(debug("env")).await else {
+        panic!("the env hook reports through an error");
+    };
+    let names: Vec<&str> = listing.strip_prefix("env ").unwrap().split(',').collect();
+    let allowed = [
+        "FURROWLY_WORKER_TEST_HOOKS",
+        "MALLOC_ARENA_MAX",
+        "SystemRoot",
+    ];
+    for name in &names {
+        // macOS adds `__CF_USER_TEXT_ENCODING` to every process at exec.
+        assert!(
+            name.starts_with("__CF") || allowed.contains(name),
+            "unexpected variable {name} in {names:?}"
+        );
+    }
+}
+
+/// Dropping the pool (the parent going away) must not leave the child running.
+#[tokio::test]
+async fn dropping_the_pool_ends_the_worker() {
+    let pid = {
+        let pool = pool(false);
+        pool.run(html_job()).await.unwrap();
+        pool.child_pid().unwrap()
+    };
+    for _ in 0..50 {
+        if !running(pid) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("worker {pid} outlived its pool");
+}
