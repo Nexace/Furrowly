@@ -575,7 +575,7 @@ impl Engine {
         let db_path = config.db_path();
         let store = join(tokio::task::spawn_blocking(move || {
             if let Some(dir) = db_path.parent() {
-                std::fs::create_dir_all(dir)?;
+                crate::store::create_private_dir(dir)?;
             }
             Ok::<_, EngineError>(Store::open(&db_path)?)
         }))

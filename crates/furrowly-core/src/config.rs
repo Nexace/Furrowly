@@ -481,13 +481,16 @@ impl Config {
     pub fn load(path: Option<&Path>) -> Result<Config, ConfigError> {
         let path = path.map_or_else(|| config_dir().join(CONFIG_FILE), Path::to_path_buf);
         let mut config = match std::fs::read_to_string(&path) {
-            Ok(text) => toml::from_str(&text).map_err(|source| ConfigError::Parse {
-                path: path.clone(),
-                source,
-            })?,
+            Ok(text) => toml::from_str(&text).map_err(|e| parse_error(&path, &text, &e))?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Config::default(),
             Err(source) => return Err(ConfigError::Read { path, source }),
         };
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if !WARNED.load(Ordering::Relaxed)
+            && warn_if_key_file_readable(&path, &config, &mut std::io::stderr())
+        {
+            WARNED.store(true, Ordering::Relaxed);
+        }
         apply_data_dir_env(&mut config, std::env::var_os(DATA_DIR_ENV).as_deref());
         config.rerank.candidates = config.rerank.candidates.clamp(1, 64);
         // The worker refuses --max-len outside 8..=512, and an idle limit of 0 would unload it
@@ -710,11 +713,12 @@ pub enum ConfigError {
         #[source]
         source: std::io::Error,
     },
-    #[error("failed to parse config file {path}: {source}")]
+    #[error("failed to parse config file {path} at line {line}, column {column}: {message}")]
     Parse {
         path: PathBuf,
-        #[source]
-        source: toml::de::Error,
+        line: usize,
+        column: usize,
+        message: String,
     },
     #[error("failed to write config file {path}: {source}")]
     Write {
@@ -726,6 +730,76 @@ pub enum ConfigError {
     InvalidSize(String),
     #[error("invalid configuration: {0}")]
     Invalid(String),
+}
+
+/// Builds a [`ConfigError::Parse`] without toml's quoted source line (it may hold an API key);
+/// the first quoted value in the message (the offending input; later ones are expected names)
+/// is masked too.
+pub(crate) fn parse_error(path: &Path, text: &str, e: &toml::de::Error) -> ConfigError {
+    let start = e.span().map_or(0, |s| s.start.min(text.len()));
+    let before = text.get(..start).unwrap_or("");
+    let line = before.matches('\n').count() + 1;
+    let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+    let mut message = String::new();
+    // "unknown variant/field" and "missing field" names come from the config vocabulary, not from a secret.
+    let (mut close, mut masked) = (
+        None,
+        e.message().starts_with("unknown ") || e.message().starts_with("missing "),
+    );
+    for c in e.message().chars() {
+        match close {
+            Some(q) if c == q => {
+                close = None;
+                message.push_str("..");
+                message.push(c);
+            }
+            Some(_) => {}
+            None => {
+                message.push(c);
+                if !masked && (c == '`' || c == '"') {
+                    (close, masked) = (Some(c), true);
+                }
+            }
+        }
+    }
+    ConfigError::Parse {
+        path: path.to_path_buf(),
+        line,
+        column,
+        message,
+    }
+}
+
+/// On Unix, warns (never printing a key) when a config file that holds a provider or
+/// StackExchange key can be read by group or others. Returns whether it warned.
+pub(crate) fn warn_if_key_file_readable(
+    path: &Path,
+    config: &Config,
+    out: &mut dyn std::io::Write,
+) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let has_key = config.specialists.stackexchange_key.is_some()
+            || config.providers.iter().any(|p| match p {
+                ProviderConfig::Brave { .. } | ProviderConfig::Tavily { .. } => true,
+                ProviderConfig::Marginalia { api_key, .. } => api_key.is_some(),
+                ProviderConfig::Searxng { .. } => false,
+            });
+        let mode = std::fs::metadata(path).map(|m| m.permissions().mode() & 0o777);
+        if has_key && mode.is_ok_and(|m| m & 0o077 != 0) {
+            let _ = writeln!(
+                out,
+                "furrowly: warning: {} holds API keys and is readable by other users; run: chmod 600 {}",
+                path.display(),
+                path.display()
+            );
+            return true;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (path, config, out);
+    false
 }
 
 /// Parse `"500"`, `"500MB"`, `"1GB"` or `"10 gb"` into bytes (decimal units).
@@ -801,6 +875,55 @@ fn apply_data_dir_env(config: &mut Config, value: Option<&OsStr>) {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn parse_error_never_quotes_the_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("furrowly.toml");
+        for text in [
+            "[[providers]]\ntype = \"brave\"\napi_key = \"FAKEKEY123 oops\n",
+            "[[providers]]\ntype = \"brave\"\napi_key = FAKEKEY123\n",
+            "[[providers]]\ntype = \"brave\"\napi_key = \"FAKEKEY123\"\nextra = [\n",
+            "[specialists]\nstackexchange_key = 5\n[[providers]]\ntype = \"brave\"\napi_key = true\n",
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let err = Config::load(Some(&path)).unwrap_err();
+            let shown = format!("{err} {err:?}");
+            assert!(!shown.contains("FAKEKEY123"), "{shown}");
+            assert!(
+                matches!(err, ConfigError::Parse { line, .. } if line >= 2),
+                "{shown}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn warns_once_for_readable_key_file_without_the_key() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("furrowly.toml");
+        std::fs::write(
+            &path,
+            "[[providers]]\ntype = \"brave\"\napi_key = \"FAKEKEY123\"\n",
+        )
+        .unwrap();
+        let config: Config = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let set = |m| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(m)).unwrap();
+        set(0o644);
+        let mut out = Vec::new();
+        assert!(warn_if_key_file_readable(&path, &config, &mut out));
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.contains("chmod 600") && !out.contains("FAKEKEY123"),
+            "{out}"
+        );
+        set(0o600);
+        assert!(!warn_if_key_file_readable(&path, &config, &mut Vec::new()));
+        set(0o644);
+        let keyless: Config = toml::from_str("").unwrap();
+        assert!(!warn_if_key_file_readable(&path, &keyless, &mut Vec::new()));
+    }
 
     fn write_toml(contents: &str) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
