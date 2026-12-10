@@ -202,6 +202,16 @@ if (check) {
   const current = existsSync(out) ? readFileSync(out, "utf8") : "";
   if (current !== body) {
     console.error("THIRD_PARTY_LICENSES.md is out of date: run `node scripts/third-party-licenses.mjs`");
+    // Show where it differs, so a CI-only difference can be diagnosed from the log.
+    const a = current.split("\n");
+    const b = body.split("\n");
+    const at = a.findIndex((line, i) => line !== b[i]);
+    const first = at < 0 ? Math.min(a.length, b.length) : at;
+    console.error(`first difference at line ${first + 1} (committed ${a.length} lines, generated ${b.length} lines):`);
+    for (let i = first; i < first + 6; i++) {
+      console.error(`  committed: ${JSON.stringify((a[i] ?? "").slice(0, 160))}`);
+      console.error(`  generated: ${JSON.stringify((b[i] ?? "").slice(0, 160))}`);
+    }
     process.exit(1);
   }
   console.log("THIRD_PARTY_LICENSES.md is up to date");
