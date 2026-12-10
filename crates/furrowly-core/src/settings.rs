@@ -245,14 +245,21 @@ impl Config {
             }
         };
         let credentials = secrets_path(path.parent().unwrap_or(Path::new(".")));
+        // A key already stored wins over an inline one (it is the newer, deliberate choice).
+        let stored = load_secrets(&credentials)?;
         if let Some(providers) = table.get("providers").and_then(toml::Value::as_array) {
             for provider in providers {
-                let key = match provider.get("type").and_then(toml::Value::as_str) {
-                    Some("brave") => SecretKey::Brave,
-                    Some("tavily") => SecretKey::Tavily,
-                    Some("marginalia") => SecretKey::Marginalia,
+                let (key, has_stored) = match provider.get("type").and_then(toml::Value::as_str) {
+                    Some("brave") => (SecretKey::Brave, stored.brave_api_key.is_some()),
+                    Some("tavily") => (SecretKey::Tavily, stored.tavily_api_key.is_some()),
+                    Some("marginalia") => {
+                        (SecretKey::Marginalia, stored.marginalia_api_key.is_some())
+                    }
                     _ => continue,
                 };
+                if has_stored {
+                    continue;
+                }
                 if let Some(value) = provider
                     .get("api_key")
                     .and_then(toml::Value::as_str)
@@ -269,6 +276,7 @@ impl Config {
                 .remove("stackexchange_key")
                 .and_then(|v| v.as_str().map(str::to_owned))
             && !value.trim().is_empty()
+            && stored.stackexchange_key.is_none()
         {
             save_secret(&credentials, SecretKey::StackExchange, &value)?;
         }
@@ -448,6 +456,9 @@ mod tests {
 
     #[test]
     fn save_does_not_persist_environment_provider_key() {
+        let _env = crate::secrets::TEST_ENV
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("furrowly.toml");
         write_config(&path, "[[providers]]\ntype = \"brave\"\n");
@@ -463,6 +474,33 @@ mod tests {
                 .unwrap();
         assert!(secrets.brave_api_key.is_none());
         assert!(!std::fs::read_to_string(&path).unwrap().contains(sentinel));
+    }
+
+    #[test]
+    fn a_stored_key_is_not_overwritten_by_a_stale_inline_one() {
+        let _env = crate::secrets::TEST_ENV
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("furrowly.toml");
+        write_config(
+            &path,
+            "[[providers]]\ntype = \"brave\"\napi_key = \"stale\"\n",
+        );
+        let credentials = dir.path().join("credentials.toml");
+        crate::secrets::save_secret(&credentials, crate::secrets::SecretKey::Brave, "newer")
+            .unwrap();
+        // The stored key wins at load, and a save keeps it.
+        let config = Config::load(Some(&path)).unwrap();
+        assert_eq!(
+            config.providers,
+            vec![ProviderConfig::Brave {
+                api_key: "newer".into()
+            }]
+        );
+        config.save(&path).unwrap();
+        let stored = crate::secrets::load_secrets_with(&credentials, &|_| None).unwrap();
+        assert_eq!(stored.brave_api_key.as_deref(), Some("newer"));
     }
 
     #[test]

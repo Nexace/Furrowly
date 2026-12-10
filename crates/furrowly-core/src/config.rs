@@ -507,28 +507,28 @@ impl Config {
                 crate::secrets::Secrets::default()
             }
         };
+        // Precedence: environment, then credentials.toml, then an inline key (kept for old files).
         for provider in &mut config.providers {
             match provider {
-                ProviderConfig::Brave { api_key } if api_key.trim().is_empty() => {
-                    *api_key = credentials.brave_api_key.clone().unwrap_or_default();
+                ProviderConfig::Brave { api_key } => {
+                    if let Some(found) = &credentials.brave_api_key {
+                        api_key.clone_from(found);
+                    }
                 }
-                ProviderConfig::Tavily { api_key } if api_key.trim().is_empty() => {
-                    *api_key = credentials.tavily_api_key.clone().unwrap_or_default();
+                ProviderConfig::Tavily { api_key } => {
+                    if let Some(found) = &credentials.tavily_api_key {
+                        api_key.clone_from(found);
+                    }
                 }
                 ProviderConfig::Marginalia { api_key, .. }
-                    if api_key.as_deref().is_none_or(|v| v.trim().is_empty()) =>
+                    if credentials.marginalia_api_key.is_some() =>
                 {
-                    *api_key = credentials.marginalia_api_key.clone();
+                    api_key.clone_from(&credentials.marginalia_api_key);
                 }
                 _ => {}
             }
         }
-        if config
-            .specialists
-            .stackexchange_key
-            .as_deref()
-            .is_none_or(|v| v.trim().is_empty())
-        {
+        if credentials.stackexchange_key.is_some() {
             config.specialists.stackexchange_key = credentials.stackexchange_key;
         }
         apply_data_dir_env(&mut config, std::env::var_os(DATA_DIR_ENV).as_deref());
@@ -932,6 +932,9 @@ mod tests {
 
     #[test]
     fn loads_provider_and_specialist_credentials() {
+        let _env = crate::secrets::TEST_ENV
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let (dir, path) = write_toml(
             "[[providers]]\ntype = \"brave\"\n[[providers]]\ntype = \"tavily\"\napi_key = \"\"\n[[providers]]\ntype = \"marginalia\"\n",
         );

@@ -16,6 +16,10 @@ use serde::{Deserialize, Serialize};
 
 const FILE_NAME: &str = "credentials.toml";
 
+/// Serialises the tests that change process environment variables.
+#[cfg(test)]
+pub(crate) static TEST_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Which token a call refers to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SecretKey {
