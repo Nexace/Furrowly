@@ -26,6 +26,7 @@ use super::normalize::{
 };
 use super::store::{
     CheckUpdate, EventKind, Monitor, MonitorEvent, MonitorKind, MonitorSpec, NewEvent, Owner,
+    Snapshot,
 };
 use crate::budget::{fetch_allowance, utc_day};
 use crate::engine::{Engine, EngineError, Mode};
@@ -56,7 +57,13 @@ const FLAP_WINDOW_SECS: i64 = 86_400;
 const MUTE_SECS: i64 = 86_400;
 const MAX_DIFF_BYTES: usize = 16_384;
 const QUERY_SUMMARY_CHARS: usize = 80;
-const SEARCH_RESULTS: usize = 20;
+/// A search monitor watches the top ten results: ranks below that churn without news.
+const SEARCH_RESULTS: usize = 10;
+/// Events this recent and still undelivered are sent when a runner starts, at most this many.
+const REPLAY_WINDOW_SECS: i64 = 86_400;
+const REPLAY_MAX: usize = 50;
+/// A remote key may check a monitor on demand at most this often.
+const REMOTE_CHECK_GAP_SECS: i64 = 900;
 /// Hosts remembered for pacing before idle ones are dropped.
 const MAX_HOSTS: usize = 1_024;
 const WEBHOOK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -163,6 +170,11 @@ fn jittered(interval: u64) -> i64 {
     interval - i64::try_from(span).unwrap_or(0) + offset
 }
 
+/// A muted monitor still stores its events but tells nobody.
+fn is_muted(monitor: &Monitor, now: i64) -> bool {
+    monitor.muted_until.is_some_and(|until| until > now)
+}
+
 fn host_of(monitor: &Monitor) -> Option<String> {
     monitor
         .url
@@ -175,6 +187,29 @@ fn host_of(monitor: &Monitor) -> Option<String> {
 /// so it is sanitized and cut before it goes into a summary.
 fn label(text: &str, max: usize) -> String {
     sanitize(text).chars().take(max).collect()
+}
+
+/// Said when a monitor's stored state could not be read and it starts over.
+const STATE_LOST: &str = "the stored state could not be read; starting a new baseline";
+
+/// Who asked for a check.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    /// The runner or `check --due`.
+    Scheduled,
+    /// The local user or an operator.
+    Manual,
+    /// A team key.
+    Remote,
+}
+
+fn conflict(monitor: &Monitor) -> CheckReport {
+    CheckReport {
+        monitor_id: monitor.id.clone(),
+        verdict: "skipped",
+        event_id: None,
+        reason: Some("concurrent check".to_owned()),
+    }
 }
 
 /// What one fetch saw.
@@ -235,11 +270,14 @@ impl Engine {
 
     /// `check_monitor` for the monitors `owner` may see: another owner's id fails exactly as an
     /// unknown one does (before the claim, so "already checking" cannot tell them apart).
+    /// A key's check is rate limited ([`REMOTE_CHECK_GAP_SECS`]): on-demand checks skip
+    /// robots.txt, so a remote key must not be able to drive fetches of public URLs.
     pub async fn check_monitor_for(
         &self,
         id: &str,
         owner: Owner<'_>,
     ) -> Result<CheckReport, EngineError> {
+        let remote = matches!(owner, Owner::Key(_));
         let (lookup, owner) = (id.to_owned(), OwnedOwner::from(owner));
         if !self
             .with_store(move |s| s.monitor_visible(&lookup, owner.as_owner()))
@@ -247,12 +285,26 @@ impl Engine {
         {
             return Err(EngineError::InvalidInput("monitor not found".into()));
         }
-        self.check_monitor(id).await
+        let origin = if remote {
+            Origin::Remote
+        } else {
+            Origin::Manual
+        };
+        self.check_with(id, origin).await
     }
 
     /// Runs one check now, whatever `next_check_at` and a mute say. It still obeys the power
     /// governor, the daily bandwidth allowance and the per-host delay.
     pub async fn check_monitor(&self, id: &str) -> Result<CheckReport, EngineError> {
+        self.check_with(id, Origin::Manual).await
+    }
+
+    /// A check the schedule asked for (the runner, `furrowly monitor check --due`).
+    pub(crate) async fn check_scheduled(&self, id: &str) -> Result<CheckReport, EngineError> {
+        self.check_with(id, Origin::Scheduled).await
+    }
+
+    async fn check_with(&self, id: &str, origin: Origin) -> Result<CheckReport, EngineError> {
         let Some(_claim) = self.monitor.claim(id) else {
             return Ok(CheckReport {
                 monitor_id: id.to_owned(),
@@ -267,6 +319,20 @@ impl Engine {
             return Err(EngineError::InvalidInput("monitor not found".into()));
         };
         let now = self.clock.now();
+        if origin == Origin::Remote
+            && monitor.last_check_at.is_some_and(|last| {
+                let gap = i64::try_from(monitor.interval_secs).unwrap_or(i64::MAX);
+                now < last.saturating_add(gap.min(REMOTE_CHECK_GAP_SECS))
+            })
+        {
+            // Not a skipped check: nothing about the schedule changes.
+            return Ok(CheckReport {
+                monitor_id: monitor.id.clone(),
+                verdict: "skipped",
+                event_id: None,
+                reason: Some("checked recently".to_owned()),
+            });
+        }
         if let Some(reason) = self.skip_reason(now).await? {
             return self.skipped(&monitor, now, reason).await;
         }
@@ -361,26 +427,34 @@ impl Engine {
                 if monitor.selector.is_some() && page.markdown.trim().is_empty() {
                     return Err(EngineError::Extract("selector matched nothing".into()));
                 }
+                let bytes = page.markdown.len() as u64;
+                // The ignore patterns run over the whole page: off the async workers.
+                let (markdown, ignore) = (page.markdown, ignore.to_vec());
+                let lines = tokio::task::spawn_blocking(move || normalize(&markdown, &ignore))
+                    .await
+                    .map_err(|e| EngineError::Join(e.to_string()))?;
                 Ok(Observed::Page {
-                    lines: normalize(&page.markdown, ignore),
+                    lines,
                     // shortcut: the extracted text stands in for the bytes transferred,
                     // which a scrape does not report; charge the real size if it does.
-                    bytes: page.markdown.len() as u64,
+                    bytes,
                 })
             }
             (None, Some(query)) => {
+                // Untracked: a scheduled search is no reading, and must not queue crawls.
                 let found = self
-                    .search_filtered(query, Mode::Hybrid, SEARCH_RESULTS, &spec.filters)
+                    .search_untracked(query, Mode::Hybrid, SEARCH_RESULTS, &spec.filters)
                     .await?;
-                if found.offline && found.results.is_empty() {
-                    return Err(EngineError::Unsupported(
-                        "search providers unreachable".into(),
-                    ));
+                // A fallback's results or the index alone are not this search's results:
+                // comparing them would report them as new when the provider comes back.
+                if found.degraded {
+                    return Err(EngineError::Unsupported("search providers degraded".into()));
                 }
                 Ok(Observed::Results {
                     urls: found
                         .results
                         .iter()
+                        .take(SEARCH_RESULTS)
                         .map(|r| r.url.as_str().to_owned())
                         .collect(),
                 })
@@ -413,19 +487,25 @@ impl Engine {
             removed: 0,
             diff: None,
         });
-        let (id, text) = (monitor.id.clone(), message.clone());
+        let (id, text, snap) = (monitor.id.clone(), message.clone(), Snapshot::from(monitor));
         let stored: Vec<NewEvent> = event.iter().cloned().collect();
-        let event_id = self
+        let Some(ids) = self
             .with_store(move |s| {
                 let update = CheckUpdate::Failed {
                     next_check_at: next,
                     fail_count: failures,
                     last_error: &text,
                 };
-                Ok(s.record_check(&id, update, &stored, now)?.first().copied())
+                s.record_check(&id, snap, update, &stored, now)
             })
-            .await?;
-        if let (Some(event), Some(event_id)) = (event, event_id) {
+            .await?
+        else {
+            return Ok(conflict(monitor));
+        };
+        let event_id = ids.first().copied();
+        if let (Some(event), Some(event_id)) = (event, event_id)
+            && !is_muted(monitor, now)
+        {
             self.deliver(monitor, spec, event_id, &event).await;
         }
         Ok(CheckReport {
@@ -454,6 +534,9 @@ impl Engine {
             removed: u32::try_from(removed).unwrap_or(u32::MAX),
             diff,
         };
+        if monitor.state_lost {
+            events.push(event(EventKind::Error, STATE_LOST.to_owned(), 0, 0, None));
+        }
         if monitor.fail_count >= FAILURES_BEFORE_ERROR {
             events.push(event(
                 EventKind::Recovered,
@@ -543,6 +626,13 @@ impl Engine {
                         Some(diff.chars().take(MAX_DIFF_BYTES).collect()),
                     ));
                 } else {
+                    // The diff is quadratic in the worst case: off the async workers.
+                    let (old, new) = (old_text, new_lines);
+                    let diff = tokio::task::spawn_blocking(move || {
+                        unified_diff(&old, &new, MAX_DIFF_BYTES)
+                    })
+                    .await
+                    .map_err(|e| EngineError::Join(e.to_string()))?;
                     events.push(event(
                         EventKind::Change,
                         format!(
@@ -553,7 +643,7 @@ impl Engine {
                         ),
                         added.len(),
                         removed.len(),
-                        Some(unified_diff(&old_text, &new_lines, MAX_DIFF_BYTES)),
+                        Some(diff),
                     ));
                 }
                 "change"
@@ -570,23 +660,30 @@ impl Engine {
             next = next.max(until);
         }
         let (id, day, stored) = (monitor.id.clone(), utc_day(now), events.clone());
-        let ids = self
+        let (snap, lost) = (Snapshot::from(monitor), monitor.state_lost);
+        let Some(ids) = self
             .with_store(move |s| {
                 let update = CheckUpdate::Done {
                     state: &state,
                     next_check_at: next,
                     muted_until,
+                    last_error: lost.then_some(STATE_LOST),
                 };
-                let ids = s.record_check(&id, update, &stored, now)?;
-                if bytes > 0 {
+                let ids = s.record_check(&id, snap, update, &stored, now)?;
+                if ids.is_some() && bytes > 0 {
                     s.add_bandwidth(&day, bytes)?;
                 }
                 Ok(ids)
             })
-            .await?;
-        for (event_id, event) in ids.iter().zip(&events) {
-            if event.kind != EventKind::Baseline {
-                self.deliver(monitor, spec, *event_id, event).await;
+            .await?
+        else {
+            return Ok(conflict(monitor));
+        };
+        if !is_muted(monitor, now) {
+            for (event_id, event) in ids.iter().zip(&events) {
+                if event.kind != EventKind::Baseline {
+                    self.deliver(monitor, spec, *event_id, event).await;
+                }
             }
         }
         Ok(CheckReport {
@@ -598,6 +695,42 @@ impl Engine {
                 .find(|e| e.kind == EventKind::Flapping)
                 .map(|_| "flapping".to_owned()),
         })
+    }
+
+    /// Sends the change and error events of the last day that never went out (the process
+    /// died, or the target was down) once, when a runner starts. Muted monitors keep quiet.
+    async fn replay_unsent(&self, shutdown: &CancellationToken) {
+        let now = self.clock.now();
+        let since = now - REPLAY_WINDOW_SECS;
+        let Ok(unsent) = self
+            .with_store(move |s| s.unsent_events(since, REPLAY_MAX))
+            .await
+        else {
+            return;
+        };
+        for sent in unsent {
+            if shutdown.is_cancelled() {
+                return;
+            }
+            let id = sent.monitor_id.clone();
+            let Ok(Some((monitor, spec, _))) = self.with_store(move |s| s.monitor(&id)).await
+            else {
+                continue;
+            };
+            if spec.webhook.is_none() || is_muted(&monitor, now) {
+                continue;
+            }
+            let event = NewEvent {
+                monitor_id: sent.monitor_id,
+                at: sent.at,
+                kind: sent.kind,
+                summary: sent.summary,
+                added: sent.added,
+                removed: sent.removed,
+                diff: sent.diff,
+            };
+            self.deliver(&monitor, &spec, sent.id, &event).await;
+        }
     }
 
     fn host_label(&self, monitor: &Monitor) -> String {
@@ -735,7 +868,7 @@ pub async fn check_due_once(engine: &Engine) -> Result<Vec<CheckReport>, Monitor
         })?;
     let mut reports = Vec::new();
     for id in due {
-        match engine.check_monitor(&id).await {
+        match engine.check_scheduled(&id).await {
             Ok(report) => reports.push(report),
             Err(_) => {
                 let retry = engine.clock.now() + SKIP_RETRY_SECS;
@@ -782,6 +915,7 @@ async fn main_loop(
     let slots = Arc::new(Semaphore::new(
         engine.config.monitors.max_concurrent_checks.max(1),
     ));
+    engine.replay_unsent(&shutdown).await;
     while !shutdown.is_cancelled() {
         let now = engine.clock.now();
         if let Ok(any) = engine.with_store(|s| s.has_enabled_monitor()).await {
@@ -799,7 +933,7 @@ async fn main_loop(
                 let Ok(_slot) = slots.acquire_owned().await else {
                     return;
                 };
-                if engine.check_monitor(&id).await.is_err() {
+                if engine.check_scheduled(&id).await.is_err() {
                     // A store or setup error: look again later instead of every pass.
                     let retry = engine.clock.now() + SKIP_RETRY_SECS;
                     let _ = engine

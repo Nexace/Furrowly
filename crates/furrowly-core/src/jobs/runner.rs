@@ -78,6 +78,8 @@ const MAX_LINKS_PER_PAGE: usize = 2_000;
 const RUNNABLE_PEEK: usize = 32;
 /// Host entries kept before idle ones are dropped.
 const MAX_HOSTS: usize = 1_024;
+/// Key in a dataset's stored request holding when it first ran.
+const STARTED_AT: &str = "started_at";
 /// Search results a dataset takes per query.
 const DATASET_RESULTS_PER_QUERY: usize = 20;
 /// Items one dataset job queues for a single host.
@@ -647,6 +649,8 @@ struct Progress {
     rows_full: bool,
     /// Dataset jobs: out of time or fetches; every pending page is skipped with this reason.
     halt: Option<&'static str>,
+    /// Dataset jobs: when the job first ran (Unix seconds); `max_seconds` counts from here.
+    started_at: i64,
 }
 
 async fn run_job(ctx: Arc<Ctx>, row: JobRow) -> Result<(), JobsError> {
@@ -669,6 +673,11 @@ async fn run_job(ctx: Arc<Ctx>, row: JobRow) -> Result<(), JobsError> {
     }
     // A dataset's first stop reason; it is also written to the job's `error` while it runs.
     let mut stopped = row.error.as_deref().and_then(stop_reason);
+    let started_at = if plan.is_dataset() {
+        dataset_started_at(&ctx, &row).await?
+    } else {
+        0
+    };
     if let Plan::Dataset(d) = &*plan
         && fresh
     {
@@ -692,6 +701,7 @@ async fn run_job(ctx: Arc<Ctx>, row: JobRow) -> Result<(), JobsError> {
         stopped: if plan.is_dataset() { stopped } else { None },
         rows_full: false,
         halt: None,
+        started_at,
         cap_hit: row.result_bytes >= RESULT_CAP
             || ctx.engine.job_bytes_used().await? >= ctx.engine.job_bytes_cap(),
     };
@@ -729,7 +739,8 @@ async fn run_job(ctx: Arc<Ctx>, row: JobRow) -> Result<(), JobsError> {
             Some(now) => now,
         };
         if let Plan::Dataset(d) = &*plan {
-            let (full, hard) = dataset_limits(&d.spec, &current, progress.keys.len(), &ctx);
+            let elapsed = ctx.engine.clock.now().saturating_sub(progress.started_at);
+            let (full, hard) = dataset_limits(&d.spec, &current, progress.keys.len(), elapsed);
             if progress.cap_hit {
                 note_stop(&ctx, &id, &mut progress.stopped, CAP_ERROR).await?;
             }
@@ -868,9 +879,10 @@ async fn seed_dataset(ctx: &Ctx, id: &str, spec: &DatasetSpec) -> Result<Option<
         .filter_map(|u| Url::parse(u).ok())
         .collect();
     for q in &spec.queries {
+        // Seeding is not a user access: no discovery, no access counting.
         let search =
             ctx.engine
-                .search_filtered(q, Mode::Hybrid, DATASET_RESULTS_PER_QUERY, &spec.filters);
+                .search_untracked(q, Mode::Hybrid, DATASET_RESULTS_PER_QUERY, &spec.filters);
         tokio::pin!(search);
         let found = loop {
             tokio::select! {
@@ -1020,6 +1032,29 @@ async fn skip_pending_depth0(ctx: &Ctx, id: &str, emitter: &mut Emitter) -> Resu
     Ok(())
 }
 
+/// When a dataset job first ran: the `started_at` its stored request carries, else now, which
+/// is then written there. Time queued before the first run does not count toward `max_seconds`.
+/// shortcut: downtime between a stop and a restart still counts (wall time since the first
+/// run); track run time per job if that matters. The key rides in `jobs.request` to avoid a
+/// schema change; `DatasetSpec` ignores it when the request is read back.
+async fn dataset_started_at(ctx: &Ctx, row: &JobRow) -> Result<i64, JobsError> {
+    if let Some(at) = row.request.get(STARTED_AT).and_then(Value::as_i64) {
+        return Ok(at);
+    }
+    let (id, now) = (row.id.clone(), ctx.engine.clock.now());
+    ctx.engine
+        .with_store(move |s| {
+            s.conn().execute(
+                "UPDATE jobs SET request = json_set(request, '$.started_at', ?2)
+                 WHERE id = ?1 AND json_extract(request, '$.started_at') IS NULL",
+                rusqlite::params![id, now],
+            )?;
+            Ok(())
+        })
+        .await?;
+    Ok(now)
+}
+
 /// A dataset's limits now: whether `max_rows` keys are found, and the hard stop (time, or
 /// fetches used up with pages still pending) that skips every pending page. Derived from
 /// stored state, so a restarted job sees the same limits.
@@ -1027,14 +1062,11 @@ fn dataset_limits(
     spec: &DatasetSpec,
     row: &JobRow,
     keys: usize,
-    ctx: &Ctx,
+    elapsed: i64,
 ) -> (bool, Option<&'static str>) {
     let max_rows = spec.max_rows.unwrap_or(DEFAULT_MAX_ROWS) as usize;
     let max_seconds = spec.max_seconds.unwrap_or(DEFAULT_MAX_SECONDS);
     let max_fetches = spec.max_fetches.unwrap_or(DEFAULT_MAX_FETCHES);
-    // shortcut: time counts from job creation (stored), so time queued and any downtime
-    // between a stop and a restart count too; track run time per job if that matters.
-    let elapsed = ctx.engine.clock.now().saturating_sub(row.created_at);
     let hard = if u64::try_from(elapsed).unwrap_or(0) >= max_seconds {
         Some(STOP_MAX_SECONDS)
     } else if row.counts.done + row.counts.failed >= max_fetches && row.counts.pending > 0 {

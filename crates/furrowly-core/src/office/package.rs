@@ -9,6 +9,7 @@ use std::io::{Cursor, ErrorKind, Read};
 
 use quick_xml::XmlVersion;
 use quick_xml::escape::resolve_predefined_entity;
+use quick_xml::events::attributes::Attribute;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::reader::Reader;
 use zip::ZipArchive;
@@ -304,26 +305,35 @@ pub fn resolve(base_dir: &str, target: &str) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("/"))
 }
 
-/// Value of the attribute whose local name is `local` (prefix ignored). Only the five
-/// predefined entities and char refs resolve; anything else makes the attribute absent.
-pub fn attr(e: &BytesStart, local: &str) -> Option<String> {
-    e.attributes()
-        .flatten()
-        .find(|a| a.key.local_name().as_ref() == local)?
-        .normalized_value_with(XmlVersion::Implicit1_0, 1, resolve_predefined_entity)
+/// Attributes scanned per element. Real Office elements carry a handful; the cap bounds the
+/// work a hostile start tag can cause.
+const MAX_ATTRS: usize = 64;
+
+/// The first `MAX_ATTRS` attributes of `e`, malformed ones dropped. quick-xml's duplicate
+/// check is quadratic in the number of attributes, so it is off.
+fn attrs<'a>(e: &'a BytesStart) -> impl Iterator<Item = Attribute<'a>> {
+    let mut it = e.attributes();
+    it.with_checks(false);
+    it.take(MAX_ATTRS).flatten()
+}
+
+fn value(a: &Attribute) -> Option<String> {
+    a.normalized_value_with(XmlVersion::Implicit1_0, 1, resolve_predefined_entity)
         .ok()
         .map(|v| v.into_owned())
+}
+
+/// Value of the attribute whose local name is `local` (prefix ignored), among the first 64.
+/// Only the five predefined entities and char refs resolve; anything else makes the
+/// attribute absent.
+pub fn attr(e: &BytesStart, local: &str) -> Option<String> {
+    value(&attrs(e).find(|a| a.key.local_name().as_ref() == local)?)
 }
 
 /// Like [`attr`], but only for a namespaced attribute such as `r:id`, so it is not
 /// confused with a plain `id` on the same element (`p:sldId` has both).
 pub fn attr_ns(e: &BytesStart, local: &str) -> Option<String> {
-    e.attributes()
-        .flatten()
-        .find(|a| a.key.local_name().as_ref() == local && a.key.prefix().is_some())?
-        .normalized_value_with(XmlVersion::Implicit1_0, 1, resolve_predefined_entity)
-        .ok()
-        .map(|v| v.into_owned())
+    value(&attrs(e).find(|a| a.key.local_name().as_ref() == local && a.key.prefix().is_some())?)
 }
 
 /// Appends the text of a text, CDATA or entity-reference event; false for other events.
@@ -552,6 +562,29 @@ mod tests {
             Package::open(&sig.repeat(MAX_ENTRIES)),
             Err(OfficeError::Zip(_))
         ));
+    }
+
+    #[test]
+    fn attribute_flood_is_bounded() {
+        // 2,000 distinct attributes, then 20,000 duplicates of the last one: quick-xml's
+        // duplicate check alone is quadratic in that shape.
+        let distinct: String = (0..2_000).map(|i| format!(r#" a{i}="1""#)).collect();
+        let dups = r#" a1999="x""#.repeat(20_000);
+        let xml = format!(r#"<w:x xmlns:w="urn:w" w:val="v"{distinct}{dups}/>"#);
+        let started = std::time::Instant::now();
+        let mut r = xml_reader(xml.as_bytes()).expect("reader");
+        let Event::Start(e) = next_event(&mut r).expect("start") else {
+            panic!("not a start tag");
+        };
+        assert_eq!(attr(&e, "val").as_deref(), Some("v"));
+        assert_eq!(attr_ns(&e, "val").as_deref(), Some("v"));
+        assert_eq!(attr(&e, "missing"), None);
+        // Only the first 64 attributes are scanned: a61 is the 64th, a62 the 65th.
+        assert_eq!(attr(&e, "a61").as_deref(), Some("1"));
+        assert_eq!(attr(&e, "a62"), None);
+        let took = started.elapsed();
+        eprintln!("attribute flood took {took:?}");
+        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
     }
 
     #[test]
