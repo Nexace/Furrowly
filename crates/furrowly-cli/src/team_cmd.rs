@@ -7,6 +7,7 @@ use chrono::DateTime;
 use clap::{Subcommand, ValueEnum};
 use furrowly_core::config::Config;
 use furrowly_core::engine::{Engine, EngineError};
+use furrowly_core::store::StoreError;
 use furrowly_core::team::{AUDIT_LIMIT, ApiKeyInfo, AuditEntry, Scope};
 
 use crate::manage::{clean, parse_since};
@@ -81,6 +82,7 @@ const STORE_BUSY: &str = "could not open the index store (is another process hol
 /// An engine error as the user should read it: a store failure names its likely cause.
 fn readable(error: EngineError) -> anyhow::Error {
     match error {
+        EngineError::Store(StoreError::Upgrading) => anyhow!("{error}"),
         EngineError::Store(_) | EngineError::Poisoned => anyhow!(STORE_BUSY),
         other => other.into(),
     }
@@ -280,7 +282,6 @@ async fn status(config: &Config) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use furrowly_core::store::StoreError;
 
     #[test]
     fn store_failures_name_a_cause() {

@@ -44,6 +44,7 @@ pub mod research;
 pub mod robots;
 pub mod schedule;
 mod schema;
+pub use schema::MigrationProgress;
 pub mod scrape;
 pub mod secrets;
 pub mod semantic;
