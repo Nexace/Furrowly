@@ -70,7 +70,7 @@ The HTTP API listens on `127.0.0.1` only (port 47615 by default) and needs the l
 
 **Size.** The index is limited by `storage_budget_bytes` (500 MB by default, at least 50 MB). When it is over, Furrowly deletes the least useful pages first. Pinned pages are never deleted.
 
-**Deleting your data.** `furrowly forget <url>` removes a page, `furrowly forget --domain example.com` a site, `furrowly forget --history` everything that came from browser history. To remove everything, delete the data folder (and the config folder if you also want your settings and keys gone).
+**Deleting your data.** `furrowly forget <url>` removes a page, `furrowly forget --domain example.com` a site, `furrowly forget --history` everything that came from browser history. `forget` does not remove monitors on that site or the change text they have stored; remove those with `furrowly monitor rm`. To remove everything, delete the data folder (and the config folder if you also want your settings and keys gone).
 
 ## Keys
 

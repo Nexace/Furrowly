@@ -11,10 +11,14 @@ use std::io::{self, Write};
 
 use tokio::process::{Child, Command};
 
+/// Child environment variable holding the parent's pid, for [`exit_when_parent_dies`].
+const PARENT_ENV: &str = "FURROWLY_WORKER_PARENT";
+
 /// Prepare the child command: clean environment, lower priority, memory limit.
 pub(crate) fn configure(cmd: &mut Command, memory_mb: u32) {
     // The child parses untrusted content: give it none of the parent's secrets.
     cmd.env_clear();
+    cmd.env(PARENT_ENV, std::process::id().to_string());
     #[cfg(windows)]
     if let Some(root) = std::env::var_os("SystemRoot") {
         cmd.env("SystemRoot", root);
@@ -60,10 +64,46 @@ fn unix_child_limits(memory_bytes: u64) -> io::Result<()> {
         if unsafe { libc::setrlimit(libc::RLIMIT_AS, &limit) } != 0 {
             return Err(io::Error::last_os_error());
         }
+        // The parent's death kills the child at once (the pid watcher covers the race and the
+        // other Unixes).
+        // SAFETY: prctl with PR_SET_PDEATHSIG only reads its integer arguments.
+        unsafe {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong);
+        }
     }
     #[cfg(not(target_os = "linux"))]
     let _ = memory_bytes;
     Ok(())
+}
+
+/// Child side: exit promptly when the parent dies, even in the middle of a job (stdin EOF is
+/// only noticed between jobs). The parent passes its pid in [`PARENT_ENV`] (the child may start
+/// after the parent is already gone, so its own `getppid` at start is not enough); a thread
+/// polls `getppid`, which changes when the child is reparented; Linux also gets `PR_SET_PDEATHSIG` from [`unix_child_limits`]. Windows relies on
+/// the Job Object.
+pub(crate) fn exit_when_parent_dies() {
+    #[cfg(unix)]
+    {
+        // SAFETY: getppid has no preconditions.
+        let started_with = unsafe { libc::getppid() };
+        let parent = std::env::var(PARENT_ENV)
+            .ok()
+            .and_then(|v| v.parse::<libc::pid_t>().ok())
+            .unwrap_or(started_with);
+        let _ = std::thread::Builder::new()
+            .name("furrowly-parent-watch".into())
+            .spawn(move || {
+                loop {
+                    // SAFETY: as above.
+                    if unsafe { libc::getppid() } != parent {
+                        // SAFETY: _exit ends the process at once, with no handlers that
+                        // could wait on a thread that is mid-job.
+                        unsafe { libc::_exit(1) };
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+            });
+    }
 }
 
 /// OS resources tied to one child's lifetime (the Windows Job Object).

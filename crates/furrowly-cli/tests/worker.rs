@@ -103,12 +103,13 @@ fn running(pid: u32) -> bool {
             .unwrap();
         String::from_utf8_lossy(&out.stdout).contains(&pid.to_string())
     } else {
-        std::process::Command::new("ps")
-            .args(["-p", &pid.to_string()])
+        // A zombie (exited, not yet reaped) is gone for this purpose.
+        let out = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
             .output()
-            .unwrap()
-            .status
-            .success()
+            .unwrap();
+        let stat = String::from_utf8_lossy(&out.stdout);
+        out.status.success() && !stat.trim().is_empty() && !stat.trim().starts_with('Z')
     }
 }
 
@@ -317,6 +318,7 @@ async fn worker_environment_holds_only_what_the_pool_passes() {
     };
     let names: Vec<&str> = listing.strip_prefix("env ").unwrap().split(',').collect();
     let allowed = [
+        "FURROWLY_WORKER_PARENT",
         "FURROWLY_WORKER_TEST_HOOKS",
         "MALLOC_ARENA_MAX",
         "SystemRoot",
@@ -345,4 +347,68 @@ async fn dropping_the_pool_ends_the_worker() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     panic!("worker {pid} outlived its pool");
+}
+
+/// Re-run by the test below as the "parent": starts a long job in a worker, reports the
+/// worker's pid, then waits to be killed. Does nothing in a normal run.
+#[tokio::test]
+async fn parent_helper_for_crash_test() {
+    if std::env::var_os("FURROWLY_TEST_PARENT_HELPER").is_none() {
+        return;
+    }
+    let pool = std::sync::Arc::new(pool(true));
+    let job = {
+        let pool = pool.clone();
+        tokio::spawn(async move { pool.run(debug("sleep:30")).await })
+    };
+    let pid = loop {
+        if let Some(pid) = pool.child_pid() {
+            break pid;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    // Let the child pick the job up.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    println!("WORKER_PID {pid}");
+    let _ = job.await;
+}
+
+/// SIGKILL of the parent (OOM kill, crash) while the worker is busy: the worker must not keep
+/// running on its own.
+#[cfg(unix)]
+#[test]
+fn a_busy_worker_exits_when_its_parent_is_killed() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    let mut parent = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "parent_helper_for_crash_test",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("FURROWLY_TEST_PARENT_HELPER", "1")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(parent.stdout.take().unwrap()).lines();
+    let pid: u32 = loop {
+        let line = lines.next().expect("helper ended early").unwrap();
+        // libtest prints "test name ... " on the same line before the output.
+        if let Some((_, pid)) = line.split_once("WORKER_PID ") {
+            break pid.trim().parse().unwrap();
+        }
+    };
+    assert!(running(pid), "the worker should be busy before the kill");
+    parent.kill().unwrap(); // SIGKILL
+    parent.wait().unwrap();
+    let start = Instant::now();
+    while running(pid) {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "worker {pid} outlived its killed parent"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
