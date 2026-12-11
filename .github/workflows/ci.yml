@@ -8,6 +8,18 @@ permissions:
   contents: read
 
 jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit,cargo-deny
+      # rmcp's affected OAuth and HTTP clients are not enabled; see deny.toml.
+      - run: cargo audit --ignore RUSTSEC-2026-0457 --ignore RUSTSEC-2026-0462
+      - run: cargo deny check
+
   changes:
     runs-on: ubuntu-latest
     permissions:
