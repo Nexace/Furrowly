@@ -23,8 +23,8 @@ fn every_step_reports_and_the_slow_ones_report_percentages() {
     let (_dir, path) = fixture(1);
     let mut seen: Vec<MigrationProgress> = Vec::new();
     Store::open_with_progress(&path, &mut |p| seen.push(*p)).unwrap();
-    // Each of the steps 2 to 8 starts at 0 % and ends at 100 %, in order.
-    for version in 2..=8 {
+    // Each of the steps 2 to 9 starts at 0 % and ends at 100 %, in order.
+    for version in 2..=9 {
         let steps: Vec<u8> = seen
             .iter()
             .filter(|p| p.version == version)
@@ -34,7 +34,7 @@ fn every_step_reports_and_the_slow_ones_report_percentages() {
         assert_eq!(steps.last(), Some(&100), "step {version}: {steps:?}");
         assert!(steps.windows(2).all(|w| w[0] < w[1]), "{steps:?}");
     }
-    assert!(seen.iter().all(|p| p.target == 8));
+    assert!(seen.iter().all(|p| p.target == 9));
     // The three loops report in between (5 fixture documents give 20 % steps).
     for (version, what) in [
         (2, "host backfill"),
