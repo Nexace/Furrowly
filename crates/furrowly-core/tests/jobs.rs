@@ -1519,7 +1519,7 @@ async fn a_rate_limited_item_waits_outside_its_slot_and_then_succeeds() {
     let dir = TempDir::new().unwrap();
     let mut c = config(&dir, 0);
     c.crawl.concurrency = 2;
-    let engine = engine_with(&dir, c).await;
+    let (engine, clock) = engine_with_clock(&dir, c).await;
     let id = engine
         .start_batch(
             batch(vec![url(&site, "/limited"), url(&site, "/b")]),
@@ -1533,8 +1533,10 @@ async fn a_rate_limited_item_waits_outside_its_slot_and_then_succeeds() {
     let row = wait_for(&engine, &id, finished).await;
     assert_eq!(row.status, JobStatus::Completed);
     assert_eq!(row.counts.done, 2);
-    // Both items share one host: /b only gets the host turn while /limited waits out its
-    // Retry-After, so the waiting item holds neither the turn nor a slot.
+    // Both items share one host: /limited waits out its Retry-After outside its slot, so
+    // /b runs while it waits. Assert that property, not the arrival order of the first two
+    // concurrent requests (which flips under load): the retry comes after /b ran, and the
+    // wait was taken on the manual clock.
     let order: Vec<String> = site
         .received_requests()
         .await
@@ -1543,7 +1545,24 @@ async fn a_rate_limited_item_waits_outside_its_slot_and_then_succeeds() {
         .map(|r| r.url.path().to_owned())
         .filter(|p| p != "/robots.txt")
         .collect();
-    assert_eq!(order, ["/limited", "/b", "/limited"]);
+    assert_eq!(
+        order.iter().filter(|p| *p == "/limited").count(),
+        2,
+        "{order:?}"
+    );
+    assert_eq!(order.iter().filter(|p| *p == "/b").count(), 1, "{order:?}");
+    let first_limited = order.iter().position(|p| p == "/limited").unwrap();
+    let retried = order.iter().rposition(|p| p == "/limited").unwrap();
+    let b = order.iter().position(|p| p == "/b").unwrap();
+    assert!(first_limited < retried, "retried after the 429: {order:?}");
+    assert!(
+        b < retried,
+        "the other item ran before the retry: {order:?}"
+    );
+    assert!(
+        clock.now_ms() >= 1_800_000_000_000 + 1_000,
+        "the wait was taken on the manual clock"
+    );
     running.shutdown().await;
 }
 

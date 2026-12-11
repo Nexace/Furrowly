@@ -6,6 +6,7 @@ pub mod searxng;
 pub mod specialist;
 pub mod tavily;
 
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime};
@@ -14,6 +15,8 @@ use url::Url;
 
 use crate::config::ProviderConfig;
 use crate::filters::{FilterKind, SearchFilters};
+use crate::retry::jitter;
+use crate::schedule::{Clock, SystemClock};
 
 pub use brave::Brave;
 pub use marginalia::Marginalia;
@@ -45,6 +48,12 @@ pub struct ProviderSearch {
 pub enum ProviderError {
     #[error("rate limited, retry after {retry_after:?}")]
     RateLimited { retry_after: Duration },
+    /// A 401 or 403: the key was refused. Never retried; the breaker latches open.
+    #[error("auth failed")]
+    AuthFailed,
+    /// The provider was not called: its breaker is open (or a probe is already out).
+    #[error("temporarily unavailable")]
+    CircuitOpen,
     #[error("HTTP status {0}")]
     Http(u16),
     #[error("failed to parse results: {0}")]
@@ -55,6 +64,36 @@ pub enum ProviderError {
     NotConfigured,
 }
 
+/// The class of one provider call, for breaker decisions and degraded notices. Carries no
+/// URL and no key: a notice built from it cannot leak either. `Success` and `Empty` (zero
+/// legitimate results) are healthy answers; only the rest count against the breaker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderOutcome {
+    Success,
+    Empty,
+    RateLimited {
+        retry_after: Duration,
+    },
+    AuthFailed,
+    /// A 5xx, a timeout, a connection failure or an unparsable answer: worth a retry later.
+    Outage,
+    /// Not usable as configured, or a non-transient refusal. Not counted by the breaker.
+    Unavailable,
+}
+
+impl ProviderOutcome {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ProviderOutcome::Success => "success",
+            ProviderOutcome::Empty => "empty",
+            ProviderOutcome::RateLimited { .. } => "rate_limited",
+            ProviderOutcome::AuthFailed => "auth_failed",
+            ProviderOutcome::Outage => "outage",
+            ProviderOutcome::Unavailable => "unavailable",
+        }
+    }
+}
+
 impl ProviderError {
     /// The text that may leave the process: `Display` without the reqwest text (which carries
     /// the request URL) and without whatever the provider's page said.
@@ -63,6 +102,21 @@ impl ProviderError {
             ProviderError::Parse(_) => "failed to parse results".to_owned(),
             ProviderError::Network(_) => "network error".to_owned(),
             other => other.to_string(),
+        }
+    }
+
+    /// The typed class of this failure (see [`ProviderOutcome`]).
+    pub fn outcome(&self) -> ProviderOutcome {
+        match self {
+            ProviderError::RateLimited { retry_after } => ProviderOutcome::RateLimited {
+                retry_after: *retry_after,
+            },
+            ProviderError::AuthFailed => ProviderOutcome::AuthFailed,
+            ProviderError::Network(_) | ProviderError::Parse(_) => ProviderOutcome::Outage,
+            ProviderError::Http(408 | 500..=599) => ProviderOutcome::Outage,
+            ProviderError::Http(_) | ProviderError::NotConfigured | ProviderError::CircuitOpen => {
+                ProviderOutcome::Unavailable
+            }
         }
     }
 }
@@ -140,19 +194,77 @@ pub struct ChainResult {
     pub results: Vec<WebResult>,
     pub provider: Option<&'static str>,
     pub errors: Vec<(&'static str, ProviderError)>,
+    /// Every provider that did not answer with results (failed or was skipped by its
+    /// breaker; an empty answer is excluded), with its class, in the order tried.
+    pub failures: Vec<(&'static str, ProviderOutcome)>,
     /// Filters the answering provider could not apply.
     pub unapplied: Vec<FilterKind>,
     /// Extra notes from the answering provider.
     pub notes: Vec<String>,
 }
 
+/// Consecutive outages that open a breaker, and the cooldown bounds. The cooldown doubles
+/// per successive opening, is capped, and is jittered to between half and all of itself.
+const BREAKER_FAILURES: u32 = 3;
+const BREAKER_BASE_COOLDOWN: Duration = Duration::from_secs(30);
+const BREAKER_MAX_COOLDOWN: Duration = Duration::from_secs(30 * 60);
+
+/// One provider's breaker. `open_until` is in clock seconds; `auth_failed` latches until
+/// the chain is rebuilt (a settings update). In memory only, per chain.
+#[derive(Debug)]
+struct Breaker {
+    consecutive_outages: u32,
+    openings: u32,
+    open_until: Option<i64>,
+    auth_failed: bool,
+    probe_until: Option<i64>,
+    /// The class that opened the breaker, reported for searches it skips.
+    open_outcome: ProviderOutcome,
+}
+
+impl Default for Breaker {
+    fn default() -> Self {
+        Breaker {
+            consecutive_outages: 0,
+            openings: 0,
+            open_until: None,
+            auth_failed: false,
+            probe_until: None,
+            open_outcome: ProviderOutcome::Unavailable,
+        }
+    }
+}
+
+/// Whether a provider may be called now. `Probe` claims the single half-open slot.
+enum Admission {
+    Go,
+    Probe,
+    Skip(ProviderOutcome),
+}
+
 pub struct ProviderChain {
     providers: Vec<Provider>,
+    breakers: Vec<Mutex<Breaker>>,
+    clock: Arc<dyn Clock>,
 }
 
 impl ProviderChain {
     pub fn new(providers: Vec<Provider>) -> Self {
-        ProviderChain { providers }
+        Self::with_clock(providers, Arc::new(SystemClock))
+    }
+
+    /// A chain whose breakers read `clock` (the engine's clock seam). Rebuilding the chain
+    /// (a settings update) resets every breaker.
+    pub fn with_clock(providers: Vec<Provider>, clock: Arc<dyn Clock>) -> Self {
+        let breakers = providers
+            .iter()
+            .map(|_| Mutex::new(Breaker::default()))
+            .collect();
+        ProviderChain {
+            providers,
+            breakers,
+            clock,
+        }
     }
 
     /// No provider is configured: live search has nothing to ask.
@@ -171,31 +283,139 @@ impl ProviderChain {
             .await
     }
 
-    /// Like [`ProviderChain::search`], passing `f` to each provider.
+    /// Like [`ProviderChain::search`], passing `f` to each provider. Providers are tried
+    /// in configured order; an open breaker is skipped without a network call, and an
+    /// empty success is not a failure (it resets that provider's breaker).
     pub async fn search_with(&self, query: &str, limit: usize, f: &SearchFilters) -> ChainResult {
         let mut errors = Vec::new();
-        for provider in &self.providers {
+        let mut failures = Vec::new();
+        for (index, provider) in self.providers.iter().enumerate() {
+            let probe = match self.admit(index) {
+                Admission::Go => false,
+                Admission::Probe => true,
+                Admission::Skip(outcome) => {
+                    errors.push((provider.name(), skipped_error(outcome)));
+                    failures.push((provider.name(), outcome));
+                    continue;
+                }
+            };
             match provider.search_with(query, limit, f).await {
                 Ok(found) if !found.results.is_empty() => {
+                    self.record(index, ProviderOutcome::Success, probe);
                     return ChainResult {
                         results: found.results,
                         provider: Some(provider.name()),
                         errors,
+                        failures,
                         unapplied: found.unapplied,
                         notes: found.notes,
                     };
                 }
-                Ok(_) => {}
-                Err(error) => errors.push((provider.name(), error)),
+                Ok(_) => self.record(index, ProviderOutcome::Empty, probe),
+                Err(error) => {
+                    let outcome = error.outcome();
+                    self.record(index, outcome, probe);
+                    failures.push((provider.name(), outcome));
+                    errors.push((provider.name(), error));
+                }
             }
         }
         ChainResult {
             results: Vec::new(),
             provider: None,
             errors,
+            failures,
             unapplied: Vec::new(),
             notes: Vec::new(),
         }
+    }
+
+    fn admit(&self, index: usize) -> Admission {
+        let mut breaker = lock(&self.breakers[index]);
+        if breaker.auth_failed {
+            return Admission::Skip(ProviderOutcome::AuthFailed);
+        }
+        let Some(until) = breaker.open_until else {
+            return Admission::Go;
+        };
+        let now = self.clock.now();
+        if now < until {
+            // A rate-limit skip reports the time left, not the server's original wait.
+            let remaining = match breaker.open_outcome {
+                ProviderOutcome::RateLimited { .. } => ProviderOutcome::RateLimited {
+                    retry_after: Duration::from_secs((until - now).max(0) as u64),
+                },
+                other => other,
+            };
+            return Admission::Skip(remaining);
+        }
+        if breaker.probe_until.is_some_and(|until| now < until) {
+            return Admission::Skip(breaker.open_outcome);
+        }
+        breaker.probe_until = Some(now + 60);
+        Admission::Probe
+    }
+
+    fn record(&self, index: usize, outcome: ProviderOutcome, probe: bool) {
+        let mut breaker = lock(&self.breakers[index]);
+        breaker.probe_until = None;
+        match outcome {
+            ProviderOutcome::Success | ProviderOutcome::Empty => {
+                breaker.consecutive_outages = 0;
+                breaker.openings = 0;
+                breaker.open_until = None;
+            }
+            ProviderOutcome::AuthFailed => {
+                breaker.auth_failed = true;
+                breaker.open_outcome = outcome;
+            }
+            ProviderOutcome::RateLimited { retry_after } => {
+                // The server named the wait: cool down for it, clamped. Not a counted outage.
+                let cooldown = retry_after.min(BREAKER_MAX_COOLDOWN);
+                breaker.consecutive_outages = 0;
+                breaker.open_until = Some(self.clock.now() + cooldown.as_secs() as i64);
+                breaker.open_outcome = outcome;
+            }
+            ProviderOutcome::Outage => {
+                breaker.open_outcome = outcome;
+                if probe {
+                    breaker.openings = breaker.openings.saturating_add(1);
+                    breaker.open_until =
+                        Some(self.clock.now() + cooldown(breaker.openings).as_secs() as i64);
+                } else {
+                    breaker.consecutive_outages = breaker.consecutive_outages.saturating_add(1);
+                    if breaker.consecutive_outages >= BREAKER_FAILURES {
+                        breaker.consecutive_outages = 0;
+                        breaker.openings = breaker.openings.saturating_add(1);
+                        breaker.open_until =
+                            Some(self.clock.now() + cooldown(breaker.openings).as_secs() as i64);
+                    }
+                }
+            }
+            ProviderOutcome::Unavailable => {}
+        }
+    }
+}
+
+fn lock(breaker: &Mutex<Breaker>) -> std::sync::MutexGuard<'_, Breaker> {
+    breaker.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The cooldown after opening number `openings` (1 for the first): exponential from the
+/// base, capped, jittered to between half and all of itself.
+fn cooldown(openings: u32) -> Duration {
+    let scaled = BREAKER_BASE_COOLDOWN
+        .saturating_mul(2u32.saturating_pow(openings.saturating_sub(1)))
+        .min(BREAKER_MAX_COOLDOWN);
+    scaled.mul_f64(0.5 + 0.5 * jitter())
+}
+
+/// The error a skipped provider is reported with (no network call was made for it).
+fn skipped_error(outcome: ProviderOutcome) -> ProviderError {
+    match outcome {
+        ProviderOutcome::AuthFailed => ProviderError::AuthFailed,
+        ProviderOutcome::RateLimited { retry_after } => ProviderError::RateLimited { retry_after },
+        _ => ProviderError::CircuitOpen,
     }
 }
 
@@ -249,13 +469,12 @@ pub(crate) fn safe_domain(domain: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
 }
 
-/// Status handling shared by the API providers: auth failures mean the provider is
-/// not configured, 429 carries the server's back-off, anything else is a plain
-/// HTTP error.
+/// Status handling shared by the API providers: 401/403 refused the key (never retried),
+/// 429 carries the server's back-off, anything else is a plain HTTP error.
 pub(crate) fn api_error(status: u16, headers: &HeaderMap) -> Option<ProviderError> {
     match status {
         200..=299 => None,
-        401 | 403 => Some(ProviderError::NotConfigured),
+        401 | 403 => Some(ProviderError::AuthFailed),
         429 => Some(ProviderError::RateLimited {
             retry_after: retry_after(headers),
         }),
@@ -263,15 +482,14 @@ pub(crate) fn api_error(status: u16, headers: &HeaderMap) -> Option<ProviderErro
     }
 }
 
-/// `Retry-After` in whole seconds; a missing or HTTP-date value falls back to 60 s.
-// shortcut: HTTP-date Retry-After values are ignored, keep the 60 s fallback until a
-// provider is seen sending dates.
+/// `Retry-After` in seconds or as an HTTP-date (the fetcher's parser, K6): a date becomes
+/// the wait from now; a missing or unparsable value falls back to 60 s.
 pub(crate) fn retry_after(headers: &HeaderMap) -> Duration {
     headers
         .get(RETRY_AFTER)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .map_or(DEFAULT_RETRY_AFTER, Duration::from_secs)
+        .and_then(crate::fetch::parse_retry_after)
+        .unwrap_or(DEFAULT_RETRY_AFTER)
 }
 
 #[cfg(test)]
@@ -320,7 +538,7 @@ mod tests {
         assert_eq!(result.results.len(), 1);
         assert_eq!(result.errors.len(), 1);
         assert_eq!(result.errors[0].0, "brave");
-        assert!(matches!(result.errors[0].1, ProviderError::NotConfigured));
+        assert!(matches!(result.errors[0].1, ProviderError::AuthFailed));
         blocked.verify().await;
         ok.verify().await;
         assert!(later.received_requests().await.unwrap().is_empty());
@@ -480,6 +698,320 @@ mod tests {
         assert_eq!(found.results.len(), plain.len());
         assert!(found.unapplied.is_empty());
         assert!(found.notes.is_empty());
+    }
+
+    // ---- circuit breaker (H1-B) ----
+
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use wiremock::{Request, Respond};
+
+    use crate::schedule::ManualClock;
+
+    /// The first `fails` calls answer 500; later calls answer one result, optionally delayed.
+    struct SeqResponder {
+        calls: AtomicUsize,
+        fails: usize,
+        delay: Duration,
+    }
+
+    impl Respond for SeqResponder {
+        fn respond(&self, _: &Request) -> ResponseTemplate {
+            if self.calls.fetch_add(1, Ordering::SeqCst) < self.fails {
+                ResponseTemplate::new(500)
+            } else {
+                ResponseTemplate::new(200)
+                    .set_body_raw(SEARX_BODY, "application/json")
+                    .set_delay(self.delay)
+            }
+        }
+    }
+
+    /// 500, 500, an empty success, then 500 for every later call.
+    struct EmptyMidResponder {
+        calls: AtomicUsize,
+    }
+
+    impl Respond for EmptyMidResponder {
+        fn respond(&self, _: &Request) -> ResponseTemplate {
+            match self.calls.fetch_add(1, Ordering::SeqCst) {
+                2 => ResponseTemplate::new(200).set_body_raw("{}", "application/json"),
+                _ => ResponseTemplate::new(500),
+            }
+        }
+    }
+
+    fn manual_chain(providers: Vec<Provider>, clock: &Arc<ManualClock>) -> ProviderChain {
+        ProviderChain::with_clock(providers, clock.clone())
+    }
+
+    async fn sent(server: &MockServer) -> usize {
+        server.received_requests().await.unwrap().len()
+    }
+
+    #[tokio::test]
+    async fn breaker_opens_after_three_failures_and_stops_sending_requests() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let clock = Arc::new(ManualClock::new(1_700_000_000));
+        let chain = manual_chain(vec![searxng(&server)], &clock);
+
+        for _ in 0..3 {
+            let result = chain.search("rust", 5).await;
+            assert!(result.results.is_empty());
+            assert_eq!(
+                result.failures,
+                [("searxng", ProviderOutcome::Outage)],
+                "{:?}",
+                result.failures
+            );
+        }
+        assert_eq!(sent(&server).await, 3);
+
+        let result = chain.search("rust", 5).await;
+        assert_eq!(sent(&server).await, 3, "an open breaker sends nothing");
+        assert_eq!(result.failures, [("searxng", ProviderOutcome::Outage)]);
+        assert!(matches!(result.errors[0].1, ProviderError::CircuitOpen));
+    }
+
+    #[tokio::test]
+    async fn half_open_probe_after_the_cooldown_closes_on_success() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(SeqResponder {
+                calls: AtomicUsize::new(0),
+                fails: 3,
+                delay: Duration::ZERO,
+            })
+            .mount(&server)
+            .await;
+        let clock = Arc::new(ManualClock::new(1_700_000_000));
+        let chain = manual_chain(vec![searxng(&server)], &clock);
+
+        for _ in 0..4 {
+            chain.search("rust", 5).await;
+        }
+        assert_eq!(sent(&server).await, 3, "the fourth search was skipped");
+
+        clock.advance(3600);
+        let probe = chain.search("rust", 5).await;
+        assert_eq!(probe.provider, Some("searxng"));
+        assert_eq!(probe.results.len(), 1);
+        assert_eq!(sent(&server).await, 4);
+
+        let next = chain.search("rust", 5).await;
+        assert_eq!(next.results.len(), 1);
+        assert_eq!(sent(&server).await, 5, "a closed breaker sends normally");
+    }
+
+    #[tokio::test]
+    async fn abandoned_half_open_probe_expires() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(SeqResponder {
+                calls: AtomicUsize::new(0),
+                fails: 3,
+                delay: Duration::ZERO,
+            })
+            .mount(&server)
+            .await;
+        let clock = Arc::new(ManualClock::new(1_700_000_000));
+        let chain = manual_chain(vec![searxng(&server)], &clock);
+
+        for _ in 0..3 {
+            chain.search("rust", 5).await;
+        }
+        clock.advance(3600);
+        assert!(matches!(chain.admit(0), Admission::Probe));
+
+        clock.advance(59);
+        assert!(chain.search("rust", 5).await.results.is_empty());
+        assert_eq!(sent(&server).await, 3, "unexpired probe is exclusive");
+
+        clock.advance(1);
+        let result = chain.search("rust", 5).await;
+        assert_eq!(result.provider, Some("searxng"), "expired probe is retried");
+        assert_eq!(sent(&server).await, 4);
+    }
+
+    #[tokio::test]
+    async fn a_failed_probe_reopens_the_breaker() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(SeqResponder {
+                calls: AtomicUsize::new(0),
+                fails: usize::MAX,
+                delay: Duration::ZERO,
+            })
+            .mount(&server)
+            .await;
+        let clock = Arc::new(ManualClock::new(1_700_000_000));
+        let chain = manual_chain(vec![searxng(&server)], &clock);
+
+        for _ in 0..3 {
+            chain.search("rust", 5).await;
+        }
+        clock.advance(3600);
+        chain.search("rust", 5).await;
+        assert_eq!(sent(&server).await, 4, "one half-open probe went out");
+
+        chain.search("rust", 5).await;
+        assert_eq!(sent(&server).await, 4, "the failed probe re-opened it");
+    }
+
+    #[tokio::test]
+    async fn rate_limit_seconds_sets_the_cooldown() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "120"))
+            .mount(&server)
+            .await;
+        let clock = Arc::new(ManualClock::new(1_700_000_000));
+        let chain = manual_chain(vec![searxng(&server)], &clock);
+
+        let first = chain.search("rust", 5).await;
+        assert!(matches!(
+            first.errors[0].1,
+            ProviderError::RateLimited { retry_after }
+                if retry_after == Duration::from_secs(120)
+        ));
+        assert_eq!(
+            first.failures,
+            [(
+                "searxng",
+                ProviderOutcome::RateLimited {
+                    retry_after: Duration::from_secs(120)
+                }
+            )]
+        );
+
+        chain.search("rust", 5).await;
+        clock.advance(119);
+        chain.search("rust", 5).await;
+        assert_eq!(sent(&server).await, 1, "still cooling down");
+
+        clock.advance(2);
+        chain.search("rust", 5).await;
+        assert_eq!(sent(&server).await, 2, "the probe goes out after 120 s");
+    }
+
+    #[tokio::test]
+    async fn rate_limit_http_date_sets_the_cooldown() {
+        let start = SystemTime::now();
+        let clock = Arc::new(ManualClock::new(
+            start.duration_since(UNIX_EPOCH).unwrap().as_secs() as i64,
+        ));
+        let date = httpdate::fmt_http_date(start + Duration::from_secs(120));
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", date))
+            .mount(&server)
+            .await;
+        let chain = manual_chain(vec![searxng(&server)], &clock);
+
+        let first = chain.search("rust", 5).await;
+        match first.errors[0].1 {
+            ProviderError::RateLimited { retry_after } => {
+                assert!(
+                    (110..=120).contains(&retry_after.as_secs()),
+                    "{retry_after:?}"
+                );
+            }
+            ref other => panic!("expected RateLimited, got {other:?}"),
+        }
+
+        chain.search("rust", 5).await;
+        assert_eq!(sent(&server).await, 1, "the date set a real cooldown");
+
+        clock.advance(121);
+        chain.search("rust", 5).await;
+        assert_eq!(sent(&server).await, 2, "the probe goes out past the date");
+    }
+
+    #[tokio::test]
+    async fn auth_failure_is_never_retried_and_latches_open() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+        let clock = Arc::new(ManualClock::new(1_700_000_000));
+        let chain = manual_chain(vec![brave(&server)], &clock);
+
+        for _ in 0..3 {
+            chain.search("rust", 5).await;
+        }
+        clock.advance(86_400);
+        let result = chain.search("rust", 5).await;
+
+        assert_eq!(sent(&server).await, 1, "one attempt, then latched");
+        assert_eq!(result.failures, [("brave", ProviderOutcome::AuthFailed)]);
+        assert!(matches!(result.errors[0].1, ProviderError::AuthFailed));
+    }
+
+    #[tokio::test]
+    async fn an_empty_result_is_not_counted_as_a_failure() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(EmptyMidResponder {
+                calls: AtomicUsize::new(0),
+            })
+            .mount(&server)
+            .await;
+        let clock = Arc::new(ManualClock::new(1_700_000_000));
+        let chain = manual_chain(vec![searxng(&server)], &clock);
+
+        chain.search("rust", 5).await;
+        chain.search("rust", 5).await;
+        let empty = chain.search("rust", 5).await;
+        assert!(empty.results.is_empty());
+        assert!(empty.failures.is_empty(), "zero results is not a failure");
+        assert!(empty.errors.is_empty());
+
+        chain.search("rust", 5).await;
+        chain.search("rust", 5).await;
+        assert_eq!(
+            sent(&server).await,
+            5,
+            "the empty success broke the failure run, so the breaker stayed closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_searches_share_one_half_open_probe() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(SeqResponder {
+                calls: AtomicUsize::new(0),
+                fails: 3,
+                delay: Duration::from_secs(1),
+            })
+            .mount(&server)
+            .await;
+        let clock = Arc::new(ManualClock::new(1_700_000_000));
+        let chain = Arc::new(manual_chain(vec![searxng(&server)], &clock));
+
+        for _ in 0..3 {
+            chain.search("rust", 5).await;
+        }
+        clock.advance(3600);
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let chain = Arc::clone(&chain);
+            handles.push(tokio::spawn(async move { chain.search("rust", 5).await }));
+        }
+        let mut total = 0;
+        for handle in handles {
+            total += handle.await.unwrap().results.len();
+        }
+
+        assert_eq!(total, 1, "only the probe got results");
+        assert_eq!(sent(&server).await, 4, "only one probe was sent");
     }
 
     #[test]

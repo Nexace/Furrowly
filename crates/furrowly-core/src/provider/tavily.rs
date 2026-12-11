@@ -212,7 +212,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_401_maps_to_not_configured() {
+    async fn http_401_maps_to_auth_failed() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(401))
@@ -222,7 +222,7 @@ mod tests {
         let result = Tavily::new(client(), server.uri(), "bad".into())
             .search("rust", 5)
             .await;
-        assert!(matches!(result, Err(ProviderError::NotConfigured)));
+        assert!(matches!(result, Err(ProviderError::AuthFailed)));
     }
 
     #[tokio::test]

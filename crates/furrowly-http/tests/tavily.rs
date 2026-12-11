@@ -328,6 +328,10 @@ async fn failed_provider_is_named_in_the_notices_header() {
     assert_eq!(status, StatusCode::OK);
     let notices = resp.headers()["x-furrowly-notices"].to_str().unwrap();
     assert!(notices.contains("HTTP status 500"), "{notices}");
+    assert!(
+        notices.contains("SearXNG: outage"),
+        "the degraded class propagates: {notices}"
+    );
     assert!(notices.len() <= 512 && notices.is_ascii(), "{notices}");
     let v = body_json(resp).await;
     assert_eq!(v["results"], json!([]));
