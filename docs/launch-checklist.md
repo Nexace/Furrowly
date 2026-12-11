@@ -19,7 +19,8 @@ UI-only checks are out of scope for this phase (the user rebuilds the UI separat
 | H5 | Contracts frozen and versioned; old-client fixtures pass | NOT RUN | | |
 | H5 | Official SDK matrix (pinned versions) | NOT RUN | | Needs SDK installs (approval) |
 | H6 | Release-profile RSS, binary size <= 18,000,000 B | NOT RUN | | 92,672 B headroom at 229cb66 |
-| H6 | 24 h soak | NOT RUN | | Needs the user's approval |
+| H6 | 24 h soak | NOT RUN | | The user chose a shorter run (4 to 8 h) instead; recorded in the next row |
+| H6 | Short soak (4 to 8 h, duration recorded) | NOT RUN | | Mac must stay awake and plugged in; runs last, alone |
 | H6 | UI cold start, keystroke latency, scroll, Tauri memory | NOT RUN | | UI is out of scope |
 | H7 | Clean install, upgrade, uninstall on macOS (this Mac only) | NOT RUN | | Windows and Linux need CI or hardware |
 | H7 | Onboarding screens, three-click flow, accessibility of screens | NOT RUN | | UI is out of scope |
