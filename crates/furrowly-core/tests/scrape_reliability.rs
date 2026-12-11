@@ -812,3 +812,27 @@ async fn a_js_shell_with_no_prior_copy_is_not_created() {
     let _ = e.engine.index_url(&url).await;
     assert_eq!(docs(&e).await, 0);
 }
+
+/// A short real page on a heavy template (little text, lots of markup, a script) is stored
+/// as a success on a no-render path: the sparse-markup rule only asks for a render.
+#[tokio::test]
+async fn a_short_real_page_in_heavy_markup_is_a_success() {
+    let (site, e) = (MockServer::start().await, env().await);
+    let style = "a{color:red}".repeat(5_000);
+    let body = format!(
+        "<html><head><title>Contact</title><style>{style}</style></head><body><main>\
+         <h1>Contact us</h1><p>Write to the office at the address below, or call between nine \
+         and five on weekdays. The reception desk answers every message within two working \
+         days and keeps a record of each request. Visitors are welcome by appointment, and the building has \
+         step-free access, a lift to every floor and a small car park behind the main entrance for \
+         guests who arrive by car or taxi.</p></main>\
+         <script>window.dataLayer=[]</script></body></html>"
+    );
+    let url = serve(&site, "/contact", &body).await;
+    let out = e.engine.scrape(&url, &never()).await.unwrap();
+    assert_eq!(out.scrape_status, ScrapeStatus::Success);
+    assert_eq!(out.indexed, IndexOutcome::Indexed);
+    let page = e.engine.fetch_page(&url, true).await.unwrap();
+    assert_eq!(page.scrape_status, ScrapeStatus::Success);
+    assert_eq!(docs(&e).await, 1);
+}

@@ -214,7 +214,7 @@ async fn wait_for_selector() {
         "/late",
         "<!doctype html><title>late</title><body><div id=\"app\"></div><script>\
          setTimeout(() => { document.getElementById('app').innerHTML = \
-         '<p id=\"late\">Element that appeared after a delay of half a second.</p>'; }, 500);\
+         '<p id=\"late\">Element that appeared after a delay of half a second, once the page script had run in the browser.</p>'; }, 500);\
          </script></body>",
     )
     .await;
@@ -666,4 +666,62 @@ async fn auto_render_launch_failure_hides_internals() {
     // The launch failure's text (a local path) never reaches the caller.
     assert!(is_js_shell(&err), "{err}");
     assert!(!err.public_message().contains("secret-launch-path"));
+}
+
+/// Article first, then a shell whose script never runs (its bundle is a 404).
+struct ArticleThenBrokenShell(std::sync::atomic::AtomicUsize);
+
+impl wiremock::Respond for ArticleThenBrokenShell {
+    fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+        if self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            html(ARTICLE)
+        } else {
+            html(
+                "<html><head><title>App</title></head><body><div id=\"app\">Loading the app.</div>\
+                 <script src=\"/missing.js\"></script></body></html>",
+            )
+        }
+    }
+}
+
+/// Plan example D, validate step: the browser runs but the page still shows a shell, so it
+/// is a failed extraction and the good stored document stays.
+#[tokio::test]
+async fn a_render_that_still_shows_a_shell_does_not_replace_the_good_copy() {
+    let Some(_gate) = require_browser().await else {
+        return;
+    };
+    let site = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/app"))
+        .respond_with(ArticleThenBrokenShell(0.into()))
+        .mount(&site)
+        .await;
+    let (engine, _dir) = engine_for(&site, |_| {}).await;
+    let url = format!("{}/app", site.uri());
+    engine.scrape(&url, &opts(RenderMode::Auto)).await.unwrap();
+
+    let refresh = ScrapeOptions {
+        refresh: true,
+        ..opts(RenderMode::Auto)
+    };
+    let err = engine.scrape(&url, &refresh).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EngineError::Unusable(furrowly_core::quality::Unusable::JsRequired)
+        ),
+        "{err}"
+    );
+    let kept = engine
+        .scrape(
+            &url,
+            &ScrapeOptions {
+                max_age: Some(Duration::from_secs(3600)),
+                ..opts(RenderMode::Never)
+            },
+        )
+        .await
+        .unwrap();
+    assert!(kept.from_cache && kept.markdown.contains("borrow checker"));
 }

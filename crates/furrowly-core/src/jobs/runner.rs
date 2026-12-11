@@ -779,6 +779,14 @@ async fn run_job(ctx: Arc<Ctx>, row: JobRow) -> Result<(), JobsError> {
         };
         if let Some(reason) = stop {
             skip_pending(&ctx, &id, &mut progress.emitter, reason).await?;
+            // An item waiting to retry has nothing left to wait for: skip it too, or the job
+            // would never end.
+            let waiting: Vec<i64> = progress.delayed.drain().map(|(seq, _)| seq).collect();
+            for seq in waiting {
+                ctx.finish(&id, seq, ItemStatus::Skipped, None, Some(reason.into()))
+                    .await?;
+                progress.emitter.resolve(seq, None);
+            }
         } else {
             if progress.rows_full {
                 skip_pending_depth0(&ctx, &id, &mut progress.emitter).await?;

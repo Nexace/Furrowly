@@ -1829,19 +1829,24 @@ mod final_review {
         let t = team().await;
         mount_js(&t).await;
         let key = t.key(Scope::Index).await;
-        for (p, body) in [
-            ("/v2/scrape", json!({"url": t.page("/js")})),
-            ("/v2/scrape", json!({"url": t.page("/js"), "waitFor": 500})),
-            ("/v1/scrape", json!({"url": t.page("/js")})),
+        // The shell has no text and a remote caller never gets a render: each route reports a
+        // failed extraction (502, or a failed result on /extract), never a launched browser.
+        for (p, body, want) in [
+            ("/v2/scrape", json!({"url": t.page("/js")}), 502),
+            (
+                "/v2/scrape",
+                json!({"url": t.page("/js"), "waitFor": 500}),
+                502,
+            ),
+            ("/v1/scrape", json!({"url": t.page("/js")}), 502),
             (
                 "/extract",
                 json!({"urls": [t.page("/js")], "extract_depth": "advanced"}),
+                200,
             ),
         ] {
             let r = t.post(&key, p, body.clone()).await;
-            // The shell has no text without a browser: a failed extraction (502), never a
-            // browser launch for a remote caller.
-            assert!(matches!(r.status().as_u16(), 200 | 502), "{p} {body}");
+            assert_eq!(r.status(), want, "{p} {body}");
         }
         let r = t
             .tool(
@@ -1850,14 +1855,10 @@ mod final_review {
                 json!({"url": t.page("/js"), "render": "always"}),
             )
             .await;
-        // The shell fails extraction (a tool error) rather than rendering for a remote caller.
-        assert!(matches!(r.status().as_u16(), 200 | 502));
+        let status = r.status();
         let text = r.text().await.unwrap();
-        if let Ok(body) = serde_json::from_str::<Value>(&text)
-            && body["structured"].is_object()
-        {
-            assert_eq!(body["structured"]["rendered"], false, "{body}");
-        }
+        assert_eq!(status, 502, "{text}");
+        assert!(text.contains("JavaScript"), "{text}");
         let r = t
             .tool(
                 &key,

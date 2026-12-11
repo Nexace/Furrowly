@@ -13,7 +13,7 @@ pub const THIN_TEXT_CHARS: usize = 200;
 /// A wall, error page or bot check is short: longer text is a real document that mentions one.
 const WALL_MAX_CHARS: usize = 600;
 /// A scripted page with less text than this is a shell, not a short document.
-const SHELL_MAX_CHARS: usize = 80;
+pub const SHELL_MAX_CHARS: usize = 80;
 const HTML_SCAN_BYTES: usize = 256 * 1024;
 
 /// Phrases a bot check shows in its body. A bare "captcha" is not one: docs mention it.
@@ -175,6 +175,9 @@ pub enum Verdict {
     Thin,
     /// Short HTML whose scripts probably build the page: worth a render.
     NeedsJs,
+    /// Little text in a lot of markup, with scripts: worth a render when one is allowed, but
+    /// not a failure (a short real page on a heavy template looks the same).
+    Sparse,
     Unusable(Unusable),
 }
 
@@ -191,7 +194,7 @@ impl Verdict {
     }
 
     pub fn is_thin(self) -> bool {
-        matches!(self, Verdict::Thin | Verdict::NeedsJs)
+        matches!(self, Verdict::Thin | Verdict::NeedsJs | Verdict::Sparse)
     }
 }
 
@@ -249,7 +252,7 @@ pub fn assess(title: &str, text: &str, kind: ContentKind, signals: &HtmlSignals)
         && chars < 500
         && chars * 100 < signals.html_bytes
     {
-        return Verdict::NeedsJs;
+        return Verdict::Sparse;
     }
     Verdict::Ok
 }
@@ -500,10 +503,10 @@ mod tests {
             html_bytes: 120_000,
             ..NONE
         };
-        assert_eq!(
-            assess("App", &"word ".repeat(60), ContentKind::Html, &big),
-            Verdict::NeedsJs
-        );
+        let sparse = assess("App", &"word ".repeat(60), ContentKind::Html, &big);
+        assert_eq!(sparse, Verdict::Sparse);
+        // Advisory only: a short real page in heavy markup is not a failure.
+        assert_eq!(sparse.unusable(), None);
         // A text-rich scripted page is a document.
         assert_eq!(
             assess("Doc", &long(""), ContentKind::Html, &big),

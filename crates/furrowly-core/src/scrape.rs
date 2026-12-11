@@ -575,7 +575,8 @@ impl Engine {
             // browser would only be a way around them.
             let empty_scripted = scripted
                 && page.parsed.verdict == Verdict::Unusable(crate::quality::Unusable::Empty);
-            let wants_render = page.parsed.verdict == Verdict::NeedsJs || empty_scripted;
+            let wants_render =
+                matches!(page.parsed.verdict, Verdict::NeedsJs | Verdict::Sparse) || empty_scripted;
             if page.parsed.verdict.is_thin() && opts.render == RenderMode::Never {
                 notices.push(THIN_NOTICE.to_owned());
             } else if wants_render && opts.render == RenderMode::Auto {
@@ -708,10 +709,17 @@ impl Engine {
         let mut parsed = self
             .parse_body(Body::Html(html), Validators::default(), &r.final_url)
             .await?;
-        // The browser ran the page's scripts: what it shows is the page, and the scripts still
-        // in its DOM no longer make it a shell.
-        if parsed.verdict == Verdict::NeedsJs {
-            parsed.verdict = Verdict::Thin;
+        // The browser ran the page's scripts, and the scripts left in its DOM no longer make it
+        // a shell. But a page that still shows (almost) no text after the render is a shell
+        // the render did not fix: it stays `NeedsJs`, a failure.
+        match parsed.verdict {
+            Verdict::Sparse => parsed.verdict = Verdict::Thin,
+            Verdict::NeedsJs
+                if parsed.extracted.text.chars().count() >= crate::quality::SHELL_MAX_CHARS =>
+            {
+                parsed.verdict = Verdict::Thin;
+            }
+            _ => {}
         }
         Ok(Page {
             final_url: r.final_url.clone(),
