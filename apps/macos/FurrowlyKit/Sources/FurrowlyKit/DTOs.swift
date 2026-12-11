@@ -441,6 +441,7 @@ public enum ProviderDTO: Sendable, Equatable {
     case brave(keySet: Bool)
     case tavily(keySet: Bool)
     case marginalia(keySet: Bool)
+    case unknown(String)
 }
 
 extension ProviderDTO: Codable {
@@ -454,7 +455,8 @@ extension ProviderDTO: Codable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        switch try container.decode(Kind.self, forKey: .type) {
+        let type = try container.decode(String.self, forKey: .type)
+        switch Kind(rawValue: type) {
         case .searxng:
             self = .searxng(baseUrl: try container.decode(String.self, forKey: .baseUrl))
         case .brave:
@@ -463,6 +465,8 @@ extension ProviderDTO: Codable {
             self = .tavily(keySet: try container.decode(Bool.self, forKey: .keySet))
         case .marginalia:
             self = .marginalia(keySet: try container.decode(Bool.self, forKey: .keySet))
+        case nil:
+            self = .unknown(type)
         }
     }
 
@@ -481,6 +485,8 @@ extension ProviderDTO: Codable {
         case .marginalia(let keySet):
             try container.encode(Kind.marginalia, forKey: .type)
             try container.encode(keySet, forKey: .keySet)
+        case .unknown(let type):
+            try container.encode(type, forKey: .type)
         }
     }
 }
@@ -559,6 +565,67 @@ public struct SettingsDTO: Codable, Sendable, Equatable {
     public var httpEnabled: Bool
     /// Read-only mirror of the core `api.port`; a patch cannot change it.
     public var httpPort: UInt16
+    public var semanticEnabled: Bool?
+    public var rerankerStatus: RerankerStatusDTO?
+    public var team: TeamDTO?
+}
+
+public struct RerankerStatusDTO: Codable, Sendable, Equatable {
+    public var enabled: Bool
+    public var installed: Bool
+    public var running: Bool
+    public var disabledReason: String?
+}
+
+public struct TeamDTO: Codable, Sendable, Equatable {
+    public var bound: Bool
+    public var keyCount: UInt64?
+}
+
+public struct ProviderTestParams: Encodable, Sendable {
+    public var index: UInt32?
+    public var provider: ProviderPatch?
+
+    public init(index: UInt32? = nil, provider: ProviderPatch? = nil) {
+        self.index = index
+        self.provider = provider
+    }
+}
+
+public struct ProviderTestResultDTO: Decodable, Sendable, Equatable {
+    public var ok: Bool
+    public var errorClass: String?
+    public var message: String
+}
+
+public enum ModelKindDTO: String, Decodable, Sendable {
+    case reranker, embed, unknown
+
+    public init(from decoder: Decoder) throws {
+        self = Self(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .unknown
+    }
+}
+
+public struct InstallProgressDTO: Decodable, Sendable, Equatable {
+    public var doneBytes: UInt64
+    public var totalBytes: UInt64
+}
+
+public struct ModelDTO: Decodable, Sendable, Equatable {
+    public var name: String
+    public var displayName: String
+    public var kind: ModelKindDTO
+    public var installed: Bool
+    public var sizeBytes: UInt64
+    public var licence: String
+    public var workerPresent: Bool
+    public var installing: InstallProgressDTO?
+    public var installError: String?
+}
+
+public struct ModelNameParams: Encodable, Sendable {
+    public var name: String
+    public init(name: String) { self.name = name }
 }
 
 public struct SettingsPatch: Codable, Sendable, Equatable {
@@ -568,6 +635,7 @@ public struct SettingsPatch: Codable, Sendable, Equatable {
     public var recordHistory: Bool?
     public var browsingIntegration: Bool?
     public var httpEnabled: Bool?
+    public var semanticEnabled: Bool?
 
     public init(
         providers: [ProviderPatch]? = nil,
@@ -575,7 +643,8 @@ public struct SettingsPatch: Codable, Sendable, Equatable {
         crawlAllowlist: [String]? = nil,
         recordHistory: Bool? = nil,
         browsingIntegration: Bool? = nil,
-        httpEnabled: Bool? = nil
+        httpEnabled: Bool? = nil,
+        semanticEnabled: Bool? = nil
     ) {
         self.providers = providers
         self.storageBudgetBytes = storageBudgetBytes
@@ -583,6 +652,7 @@ public struct SettingsPatch: Codable, Sendable, Equatable {
         self.recordHistory = recordHistory
         self.browsingIntegration = browsingIntegration
         self.httpEnabled = httpEnabled
+        self.semanticEnabled = semanticEnabled
     }
 }
 
@@ -597,6 +667,7 @@ extension SettingsPatch: CustomStringConvertible, CustomDebugStringConvertible {
         if let recordHistory { parts.append("recordHistory: \(recordHistory)") }
         if let browsingIntegration { parts.append("browsingIntegration: \(browsingIntegration)") }
         if let httpEnabled { parts.append("httpEnabled: \(httpEnabled)") }
+        if let semanticEnabled { parts.append("semanticEnabled: \(semanticEnabled)") }
         return "SettingsPatch(\(parts.joined(separator: ", ")))"
     }
 

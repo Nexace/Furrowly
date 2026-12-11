@@ -25,6 +25,16 @@ public final class SettingsViewModel {
     public private(set) var token: String?
     public private(set) var errorMessage: String?
     public private(set) var httpStatus: HttpStatusDTO?
+    public private(set) var team: TeamDTO?
+    public private(set) var models: [ModelDTO] = []
+    public private(set) var isInstallingModel = false
+    public private(set) var providerTestMessage: String?
+    public private(set) var isTestingProvider = false
+
+    public var embedModel: ModelDTO? { models.first { $0.kind == .embed } }
+    public var providerConfigured: Bool {
+        braveKeySet || tavilyKeySet || !braveKey.isEmpty || !tavilyKey.isEmpty || !trimmedSearxngURL.isEmpty
+    }
 
     public static let budgetOptions: [(UInt64, String)] = [
         (500_000_000, "500 MB"),
@@ -74,6 +84,40 @@ public final class SettingsViewModel {
         await refreshResources()
     }
 
+    public func loadModels() async {
+        do {
+            models = try await core.call("models.status", Empty())
+        } catch {
+            errorMessage = Self.message(for: error)
+        }
+    }
+
+    public func installModel(_ name: String) async {
+        guard !isInstallingModel else { return }
+        isInstallingModel = true
+        defer { isInstallingModel = false }
+        do {
+            let _: Empty = try await core.call("models.install", ModelNameParams(name: name))
+            await loadModels()
+        } catch {
+            errorMessage = Self.message(for: error)
+        }
+    }
+
+    public func testBraveProvider() async {
+        guard !isTestingProvider else { return }
+        isTestingProvider = true
+        providerTestMessage = nil
+        defer { isTestingProvider = false }
+        do {
+            let params = ProviderTestParams(provider: .brave(apiKey: braveKey.isEmpty ? nil : braveKey))
+            let result: ProviderTestResultDTO = try await core.call("providers.test", params)
+            providerTestMessage = result.message
+        } catch {
+            providerTestMessage = Self.message(for: error)
+        }
+    }
+
     // MARK: - save
 
     public func save() async {
@@ -91,9 +135,12 @@ public final class SettingsViewModel {
             errorMessage = message
             return
         }
-        // shortcut: a save before a successful load does nothing, upgrade when the screen saves earlier
-        guard let baseline else { return }
+        guard let baseline else { errorMessage = "Load settings before saving."; return }
         let patch = patch(against: baseline)
+        if patch.providers != nil && baseline.providers.contains(where: { if case .unknown = $0 { true } else { false } }) {
+            errorMessage = "Cannot change providers until this app supports all configured providers."
+            return
+        }
         guard patch != SettingsPatch() else { return }
         let snapshot = editableState()
         do {
@@ -210,6 +257,7 @@ public final class SettingsViewModel {
         browsingIntegration = settings.browsingIntegration
         httpEnabled = settings.httpEnabled
         httpPort = settings.httpPort
+        team = settings.team
         braveKey = ""
         tavilyKey = ""
         baseline = settings
@@ -233,7 +281,18 @@ public final class SettingsViewModel {
 
     private func refreshSettings() async {
         if let settings: SettingsDTO = try? await core.call("settings.get", Empty()) {
+            let user = editableState()
             apply(settings, preserving: nil)
+            searxngURL = user.searxngURL
+            braveKey = user.braveKey
+            tavilyKey = user.tavilyKey
+            braveEnabled = user.braveEnabled
+            tavilyEnabled = user.tavilyEnabled
+            budget = user.budget
+            allowlistText = user.allowlistText
+            recordHistory = user.recordHistory
+            browsingIntegration = user.browsingIntegration
+            httpEnabled = user.httpEnabled
         }
     }
 
@@ -297,7 +356,7 @@ public final class SettingsViewModel {
             case .tavily(let keySet):
                 state.tavily = true
                 state.tavilyKey = keySet
-            case .marginalia:
+            case .marginalia, .unknown:
                 break
             }
         }

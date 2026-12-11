@@ -81,6 +81,52 @@ final class SettingsViewModelTests: XCTestCase {
         XCTAssertEqual(vm.searchEngineTemplate, "http://127.0.0.1:47615/search?q=%s")
     }
 
+    func testExtendedSettingsDecode() throws {
+        let json = String(decoding: settingsJSON(), as: UTF8.self).dropLast()
+            + #","semantic_enabled":false,"reranker_status":{"enabled":true,"installed":true,"running":false},"team":{"bound":false,"key_count":0}}"#
+        let settings = try CoreCoding.decoder().decode(SettingsDTO.self, from: Data(json.utf8))
+        XCTAssertEqual(settings.semanticEnabled, false)
+        XCTAssertEqual(settings.rerankerStatus?.installed, true)
+        XCTAssertEqual(settings.team?.keyCount, 0)
+    }
+
+    func testProviderTestUsesCandidateAndStoredKey() async throws {
+        let (vm, core) = await loaded(settingsJSON(brave: true, braveKeySet: true))
+        core.responses["providers.test"] = .success(Data(#"{"ok":true,"message":"answered"}"#.utf8))
+        vm.braveKey = "candidate"
+        await vm.testBraveProvider()
+        XCTAssertEqual(vm.providerTestMessage, "answered")
+        XCTAssertFalse(vm.isTestingProvider)
+        XCTAssertEqual(core.calls.last?.method, "providers.test")
+        var provider = try XCTUnwrap(try params(core)["provider"] as? [String: String])
+        XCTAssertEqual(provider["api_key"], "candidate")
+        vm.braveKey = ""
+        await vm.testBraveProvider()
+        provider = try XCTUnwrap(try params(core)["provider"] as? [String: String])
+        XCTAssertNil(provider["api_key"])
+        XCTAssertEqual(provider["type"], "brave")
+        XCTAssertTrue(vm.providerConfigured)
+    }
+
+    func testModelsLoadAndInstall() async throws {
+        let (vm, core) = await loaded()
+        core.responses["models.status"] = .success(Data(#"[{"name":"embed","display_name":"Embedding","kind":"embed","installed":false,"size_bytes":123,"licence":"Apache-2.0","worker_present":true}]"#.utf8))
+        core.responses["models.install"] = empty
+        await vm.loadModels()
+        XCTAssertEqual(vm.embedModel?.name, "embed")
+        await vm.installModel("embed")
+        XCTAssertFalse(vm.isInstallingModel)
+        let install = try XCTUnwrap(core.calls.first { $0.method == "models.install" })
+        let params = try XCTUnwrap(JSONSerialization.jsonObject(with: install.params) as? [String: String])
+        XCTAssertEqual(params["name"], "embed")
+        XCTAssertEqual(core.calls.last?.method, "models.status")
+    }
+
+    func testUnknownModelKindDecodes() throws {
+        let kind = try CoreCoding.decoder().decode(ModelKindDTO.self, from: Data(#""future""#.utf8))
+        XCTAssertEqual(kind, .unknown)
+    }
+
     // MARK: - save patches
 
     func testSaveSendsOnlyChangedFields() async throws {
@@ -238,14 +284,46 @@ final class SettingsViewModelTests: XCTestCase {
         XCTAssertEqual(updates(core).count, 1)
     }
 
-    func testFailedSaveReverts() async {
+    func testFailedSaveKeepsEditsAndKeys() async {
         let (vm, core) = await loaded(settingsJSON(budget: 500_000_000))
         let message = "storage budget must be at least 50000000 bytes, got 1"
         core.responses["settings.update"] = .failure(.rpc(code: -32602, message: message))
         vm.budget = 1
+        vm.braveEnabled = true
+        vm.tavilyEnabled = true
+        vm.braveKey = "brave"
+        vm.tavilyKey = "tavily"
         await vm.save()
-        XCTAssertEqual(vm.budget, 500_000_000)
+        XCTAssertEqual(vm.budget, 1)
+        XCTAssertEqual(vm.braveKey, "brave")
+        XCTAssertEqual(vm.tavilyKey, "tavily")
+        XCTAssertTrue(vm.braveEnabled)
+        XCTAssertTrue(vm.tavilyEnabled)
         XCTAssertEqual(vm.errorMessage, message)
+    }
+
+    func testSaveBeforeLoadReportsError() async {
+        let vm = SettingsViewModel(core: FakeCore())
+        await vm.save()
+        XCTAssertEqual(vm.errorMessage, "Load settings before saving.")
+    }
+
+    func testUnknownProviderDoesNotBlockDecodeOrAllowDestructiveProviderSave() async {
+        let json = String(decoding: settingsJSON(), as: UTF8.self)
+            .replacingOccurrences(of: #""providers":[]"#, with: #""providers":[{"type":"future"}]"#)
+        let (vm, core) = await loaded(Data(json.utf8))
+        XCTAssertNil(vm.errorMessage)
+        vm.braveEnabled = true
+        await vm.save()
+        XCTAssertNotNil(vm.errorMessage)
+        XCTAssertTrue(updates(core).isEmpty)
+    }
+
+    func testUnknownProviderRoundTripsType() throws {
+        let provider = try CoreCoding.decoder().decode(ProviderDTO.self, from: Data(#"{"type":"future"}"#.utf8))
+        XCTAssertEqual(provider, .unknown("future"))
+        let data = try CoreCoding.encoder().encode(provider)
+        XCTAssertEqual(try CoreCoding.decoder().decode(ProviderDTO.self, from: data), provider)
     }
 
     // MARK: - token

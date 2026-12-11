@@ -1,31 +1,26 @@
 import SwiftUI
 
+/// Shown over the top of the window when Login Items needs approval. The top padding keeps it below the
+/// transparent title bar and the traffic lights.
 struct LauncherNoticeView: View {
     let launcher: LauncherStatus
 
     var body: some View {
         if launcher == .requiresApproval {
-            HStack(spacing: 8) {
+            HStack(spacing: 12) {
                 Text("Allow Furrowly in System Settings › General › Login Items")
-                Button("Open Login Items") {
+                    .font(Nebula.body(13, .semibold))
+                    .foregroundStyle(Nebula.text)
+                Spacer(minLength: 8)
+                NebulaTextAction(title: "Open Login Items") {
                     CoreLauncher.openLoginItemsSettings()
                 }
             }
-            .font(.callout)
-            .padding(8)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.quaternary)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .nebulaGlass(radius: Nebula.radius12, fill: 0.85)
+            .padding(.horizontal, 12)
+            .padding(.top, 36)
         }
-    }
-}
-
-struct ReaderPlaceholderView: View {
-    let url: URL?
-
-    var body: some View {
-        Text(url?.absoluteString ?? "No page open")
-            .textSelection(.enabled)
-            .frame(minWidth: 640, minHeight: 400)
-            .padding()
     }
 }

@@ -37,7 +37,11 @@ final class IndexViewModelTests: XCTestCase {
     func testLoadFetchesStatusDomainsAndPins() async throws {
         let core = core()
         let vm = IndexViewModel(core: core, capabilities: ["pins"])
+        XCTAssertFalse(vm.isLoading)
+        XCTAssertFalse(vm.hasLoaded)
         await vm.load()
+        XCTAssertFalse(vm.isLoading)
+        XCTAssertTrue(vm.hasLoaded)
 
         XCTAssertEqual(core.calls.map(\.method), ["index.status", "index.domains", "pins.list"])
         XCTAssertEqual(vm.status?.documents, 1284)
@@ -61,6 +65,15 @@ final class IndexViewModelTests: XCTestCase {
         XCTAssertFalse(vm.showsPins)
         XCTAssertTrue(vm.pins.isEmpty)
         XCTAssertEqual(core.calls.map(\.method), ["index.status", "index.domains"])
+    }
+
+    func testLoadClearsPreviousMessage() async {
+        let core = core()
+        let vm = IndexViewModel(core: core, capabilities: [])
+        await vm.refresh(url: "bad")
+        XCTAssertNotNil(vm.message)
+        await vm.load()
+        XCTAssertNil(vm.message)
     }
 
     func testPaginationOffsets() async throws {

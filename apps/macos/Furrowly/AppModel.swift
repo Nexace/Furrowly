@@ -22,9 +22,15 @@ final class AppModel {
         return []
     }
 
-    init(core: CoreClient) {
+    init(core: CoreClient, demo: Bool = false) {
         self.core = core
         Self.current = self
+        #if DEBUG
+        if demo {
+            connection = .connected(capabilities: ["crawl_queue", "tools"])
+            return
+        }
+        #endif
         Task { [weak self] in
             guard let self else { return }
             for await state in self.core.state {

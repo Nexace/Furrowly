@@ -55,11 +55,15 @@ final class DashboardViewModelTests: XCTestCase {
         core.responses["resources.get"] = .success(resourcesJSON())
         let vm = DashboardViewModel(core: core, capabilities: [], interval: .milliseconds(10))
 
+        XCTAssertFalse(vm.isLoading)
+        XCTAssertFalse(vm.hasLoaded)
         vm.start()
-        try await waitUntil { core.calls.filter { $0.method == "resources.get" }.count >= 4 }
+        try await waitUntil { vm.hasLoaded && core.calls.filter { $0.method == "resources.get" }.count >= 4 }
 
         vm.stop()
         try await Task.sleep(for: .milliseconds(30)) // let an in-flight poll finish
+        XCTAssertFalse(vm.isLoading)
+        XCTAssertTrue(vm.hasLoaded)
         let after = core.calls.filter { $0.method == "resources.get" }.count
         try await Task.sleep(for: .milliseconds(60))
         XCTAssertEqual(core.calls.filter { $0.method == "resources.get" }.count, after)
@@ -128,5 +132,57 @@ final class DashboardViewModelTests: XCTestCase {
         vm.stop()
 
         XCTAssertEqual(vm.errorMessage, "Browser search is off: address in use")
+    }
+
+    func testStaleFlagsRequireConsecutiveFailuresAndResetOnSuccess() async throws {
+        let core = pollingCore()
+        let status = Data(#"{"documents":42,"passages":1,"db_bytes":100,"budget_bytes":500}"#.utf8)
+        core.responses["index.status"] = .success(status)
+        let vm = DashboardViewModel(core: core, capabilities: ["crawl_queue"], interval: .seconds(10))
+        func poll() async throws {
+            let count = core.calls.filter { $0.method == "crawl.queue" }.count
+            vm.start()
+            try await waitUntil { core.calls.filter { $0.method == "crawl.queue" }.count > count && !vm.isLoading }
+            vm.stop()
+        }
+        try await poll()
+        for method in ["resources.get", "index.status", "crawl.queue"] {
+            core.responses[method] = .failure(.timeout)
+        }
+        try await poll()
+        XCTAssertFalse(vm.isResourcesStale)
+        XCTAssertFalse(vm.isStatusStale)
+        XCTAssertFalse(vm.isQueueStale)
+        try await poll()
+        XCTAssertTrue(vm.isResourcesStale)
+        XCTAssertTrue(vm.isStatusStale)
+        XCTAssertTrue(vm.isQueueStale)
+        XCTAssertEqual(vm.resources?.storageBytes, 212_000_000)
+        XCTAssertEqual(vm.status?.documents, 42)
+        XCTAssertEqual(vm.queue.count, 2)
+        core.responses["resources.get"] = .success(resourcesJSON())
+        core.responses["index.status"] = .success(status)
+        core.responses["crawl.queue"] = .success(queueJSON)
+        try await poll()
+        XCTAssertFalse(vm.isResourcesStale)
+        XCTAssertFalse(vm.isStatusStale)
+        XCTAssertFalse(vm.isQueueStale)
+        for method in ["resources.get", "index.status", "crawl.queue"] {
+            core.responses[method] = .failure(.timeout)
+        }
+        try await poll()
+        XCTAssertFalse(vm.isResourcesStale)
+        XCTAssertFalse(vm.isStatusStale)
+        XCTAssertFalse(vm.isQueueStale)
+    }
+
+    func testPollingDoesNotKeepDashboardAliveBetweenRefreshes() async throws {
+        let core = pollingCore()
+        var vm: DashboardViewModel? = DashboardViewModel(core: core, capabilities: [], interval: .seconds(1))
+        weak var weakVM = vm
+        vm?.start()
+        try await waitUntil { vm?.hasLoaded == true }
+        vm = nil
+        XCTAssertNil(weakVM)
     }
 }
