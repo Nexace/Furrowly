@@ -4,7 +4,7 @@ import Observation
 import SwiftUI
 
 /// The Nebula design tokens for the macOS app: colours for light and dark, fonts, glass surfaces and
-/// the Jupiter (light) and Webb (dark) backdrops. Values come from the Figma variables.
+/// the Jupiter (light) and JupiterDark (dark) backdrops.
 enum Nebula {
     // MARK: colour
 
@@ -23,40 +23,39 @@ enum Nebula {
         })
     }
 
-    static let bg = dynamic(light: 0xE9EDF0, dark: 0x04070D)
-    static let surface = dynamic(light: 0xF9FAFB, dark: 0x0B1220)
-    static let line = dynamic(light: 0xC8D1D9, dark: 0x233048)
-    static let chrome = dynamic(light: 0xE0E5EA, dark: 0x080E1A)
-    static let text = dynamic(light: 0x172435, dark: 0xF3F5F9)
-    static let muted = dynamic(light: 0x4B5866, dark: 0xA7B3C6)
+    // Ivory and Cream in light, Slate and Panel in dark. Contrast: muted 5.5:1 on Ivory, 5.8:1 on Slate.
+    static let bg = dynamic(light: 0xF8F4EA, dark: 0x1B2127)
+    static let surface = dynamic(light: 0xF8F4EA, dark: 0x283037)
+    static let line = dynamic(light: 0xE9DBC5, dark: 0x3A4048)
+    static let chrome = dynamic(light: 0xF8F4EA, dark: 0x283037)
+    static let text = dynamic(light: 0x283037, dark: 0xF8F4EA)
+    static let muted = dynamic(light: 0x6A6157, dark: 0xB3AA9C)
     /// Muted text under 14 pt: a step darker than `muted` so small text reads at 4.5:1 on the glass.
-    static let mutedStrong = dynamic(light: 0x3A4654, dark: 0xC4CEDD)
-    static let accent = dynamic(light: 0xA33008, dark: 0xFF7440)
-    // Half way between the design's tint (F9E1D5 / 382433) and the surface: a lighter wash.
-    static let tint = dynamic(light: 0xF9EDE8, dark: 0x3A2119)
+    static let mutedStrong = dynamic(light: 0x4E473E, dark: 0xC9C1B3)
+    static let accent = dynamic(light: 0xC5522C, dark: 0xE35F33)
+    static let tint = dynamic(light: 0xF1E6D4, dark: 0x444A52)
     static let green = dynamic(light: 0x166652, dark: 0x7AD9B7)
-    static let action = dynamic(light: 0xBE3A0D, dark: 0xF04E1B)
-    static let onAction = Color.white
-    static let orange = dynamic(light: 0xA42929, dark: 0xE5484D)
-    static let dangerText = dynamic(light: 0xA6311B, dark: 0xFF9A8A)
+    static let action = dynamic(light: 0xC5522C, dark: 0xE35F33)
+    /// White on light clay (4.6:1); dark slate on the lit dark orange (4.6:1), since white fails there (3.5:1).
+    static let onAction = dynamic(light: 0xFFFFFF, dark: 0x1B2127)
+    static let orange = dynamic(light: 0xC5522C, dark: 0xE35F33)
+    static let dangerText = dynamic(light: 0x9E2B1F, dark: 0xFF9A8A)
 
     // MARK: type
 
     static func registerFonts() {
-        for name in ["BricolageGrotesque-Variable", "InstrumentSans-Variable", "IBMPlexMono-Medium"] {
+        for name in ["InstrumentSans-Variable", "IBMPlexMono-Medium"] {
             guard let url = Bundle.main.url(forResource: name, withExtension: "ttf") else { continue }
             CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
         }
     }
 
-    /// Bricolage Grotesque SemiBold (Bold above 37pt) for headings and big numbers.
-    /// Falls back to Instrument Sans, then the system font, if a face is missing.
+    /// Instrument Sans Bold above 37pt, SemiBold below, for headings and big numbers.
+    /// Falls back to the system font if the face is missing. PostScript names checked in the font file.
     static func display(_ size: CGFloat) -> Font {
-        let bold = size > 37
-        let bricolage = bold ? "BricolageGrotesque-96ptExtraBold_Bold" : "BricolageGrotesque-96ptExtraBold_SemiBold"
-        if NSFont(name: bricolage, size: size) != nil { return .custom(bricolage, size: size) }
-        let instrument = "InstrumentSans-Regular_SemiBold"
-        if NSFont(name: instrument, size: size) != nil { return .custom(instrument, size: size) }
+        let bold = size >= 37
+        let face = bold ? "InstrumentSans-Regular_Bold" : "InstrumentSans-Regular_SemiBold"
+        if NSFont(name: face, size: size) != nil { return .custom(face, size: size) }
         return .system(size: size, weight: bold ? .bold : .semibold)
     }
 
@@ -83,16 +82,42 @@ enum Nebula {
 
     static let radius12: CGFloat = 12
     static let radius16: CGFloat = 16
+    static let radius20: CGFloat = 20
     static let radius24: CGFloat = 24
+
+    // MARK: density
+
+    /// Hero (the search start) keeps the backdrop vivid; dense (results, other screens) quiets it for reading.
+    enum Density: Sendable {
+        case hero, dense
+    }
+}
+
+private struct NebulaDensityKey: EnvironmentKey {
+    static let defaultValue: Nebula.Density = .dense
+}
+
+extension EnvironmentValues {
+    /// How much the backdrop is veiled. Set per route by `MainWindow`; `NebulaBackground` reads it.
+    var nebulaDensity: Nebula.Density {
+        get { self[NebulaDensityKey.self] }
+        set { self[NebulaDensityKey.self] = newValue }
+    }
 }
 
 // MARK: - glass
 
-/// A frosted surface: the backdrop blurred, a tinted fill, a soft top highlight and a hairline edge.
+/// `flat`: a near-opaque card with a hairline edge, for reading. `frosted`: blurred glass, used only for the search hero.
+enum NebulaGlass: Sendable {
+    case flat, frosted
+}
+
+/// A Nebula card: a tinted fill (flat or frosted), a hairline edge and a soft shadow. Raised cards lift further.
 private struct GlassSurface: ViewModifier {
     let radius: CGFloat
     let fill: Double
     let raised: Bool
+    let style: NebulaGlass
     let borderColor: Color?
     /// Previews force a variant here; the live app leaves them nil and reads the system setting.
     var forceReduceTransparency: Bool?
@@ -104,29 +129,31 @@ private struct GlassSurface: ViewModifier {
 
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        let dark = scheme == .dark
         let reduceTransparency = forceReduceTransparency ?? systemReduceTransparency
         let increased = forceIncreasedContrast ?? (systemContrast == .increased)
+        // Flat cards are nearly solid; the clamp keeps the backdrop from showing through the text.
+        let flatOpacity = dark ? min(max(fill, 0.88), 0.92) : min(max(fill, 0.78), 0.92)
+        let frosted = style == .frosted && !reduceTransparency
         content
             .background {
                 if reduceTransparency {
                     shape.fill(Nebula.surface)
-                } else {
+                } else if frosted {
                     shape
-                        .fill(scheme == .dark ? .regularMaterial : .ultraThinMaterial)
-                        .overlay(shape.fill(Nebula.surface.opacity(scheme == .dark ? fill * 0.42 : fill)))
-                        .overlay(shape.fill(.white.opacity(scheme == .dark ? 0.045 : 0)))
+                        .fill(dark ? .regularMaterial : .ultraThinMaterial)
+                        .overlay(shape.fill(Nebula.surface.opacity(dark ? fill * 0.42 : fill)))
                         .overlay(
                             shape.fill(
                                 LinearGradient(
-                                    colors: [
-                                        .white.opacity(scheme == .dark ? 0.16 : 0.28),
-                                        .white.opacity(0.02),
-                                    ],
+                                    colors: [.white.opacity(dark ? 0.16 : 0.28), .white.opacity(0.02)],
                                     startPoint: .top,
                                     endPoint: .bottom
                                 )
                             )
                         )
+                } else {
+                    shape.fill(Nebula.surface.opacity(flatOpacity))
                 }
             }
             .overlay {
@@ -134,18 +161,21 @@ private struct GlassSurface: ViewModifier {
                 if let borderColor {
                     shape.strokeBorder(borderColor, lineWidth: 1)
                 } else if increased {
-                    shape.strokeBorder(Nebula.text.opacity(0.55), lineWidth: 1.5)
+                    shape.strokeBorder(Nebula.text.opacity(0.75), lineWidth: 1)
+                } else if dark {
+                    shape.strokeBorder(.white.opacity(0.08), lineWidth: 1)
                 } else {
-                    shape.strokeBorder(Nebula.line.opacity(0.82), lineWidth: 1)
+                    shape.strokeBorder(Nebula.line, lineWidth: 1)
                 }
             }
             .overlay {
-                if !reduceTransparency {
+                // The frosted card's top highlight: the light catches the upper edge.
+                if frosted {
                     shape
                         .inset(by: 1)
                         .strokeBorder(
                             LinearGradient(
-                                colors: [.white.opacity(scheme == .dark ? 0.22 : 0.9), .clear],
+                                colors: [.white.opacity(dark ? 0.18 : 0.9), .clear],
                                 startPoint: .top,
                                 endPoint: .center
                             ),
@@ -154,32 +184,46 @@ private struct GlassSurface: ViewModifier {
                         .allowsHitTesting(false)
                 }
             }
-            .shadow(color: .black.opacity(raised ? 0.10 : 0.05), radius: raised ? 16 : 2, y: raised ? 8 : 1)
-            .shadow(color: .black.opacity(raised ? 0.05 : 0.0), radius: 2, y: 2)
+            // Dark frosted glass glows faintly so it reads against the dark backdrop.
+            .shadow(color: .white.opacity(frosted && dark ? 0.06 : 0), radius: 12)
+            .shadow(color: .black.opacity(raised ? 0.12 : 0.06), radius: raised ? 16 : 2, y: raised ? 8 : 1)
+            .shadow(color: .black.opacity(raised ? 0.05 : 0), radius: 2, y: 2)
     }
 }
 
 extension View {
-    /// A Nebula glass card.
+    /// A Nebula card. `style: .frosted` is for the search hero only; everything else stays `.flat`.
     func nebulaGlass(
         radius: CGFloat = Nebula.radius16,
         fill: Double = 0.6,
         raised: Bool = false,
+        style: NebulaGlass = .flat,
         border: Color? = nil
     ) -> some View {
-        modifier(GlassSurface(radius: radius, fill: fill, raised: raised, borderColor: border))
+        modifier(GlassSurface(radius: radius, fill: fill, raised: raised, style: style, borderColor: border))
     }
 }
 
 // MARK: - backdrop
 
-/// The window backdrop: Jupiter in light mode, a darker Jupiter in dark mode, with the soft light pools from the design.
+/// The window backdrop: Jupiter in light mode, JupiterDark in dark mode, veiled by the density the route asks for.
 struct NebulaBackground: View {
     /// Previews force the variant here; the live app leaves it nil.
     var forceReduceTransparency: Bool?
 
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceTransparency) private var systemReduceTransparency
+    @Environment(\.nebulaDensity) private var density
+
+    /// How much of the palette veils the image: hero keeps it vivid, dense quiets it behind reading.
+    private var veil: Double {
+        switch (density, scheme == .dark) {
+        case (.hero, false): 0.12
+        case (.hero, true): 0.18
+        case (.dense, false): 0.38
+        case (.dense, true): 0.55
+        }
+    }
 
     var body: some View {
         let reduceTransparency = forceReduceTransparency ?? systemReduceTransparency
@@ -197,32 +241,8 @@ struct NebulaBackground: View {
                     // Keeps the backdrop image but dims it so text on top stays readable without glass.
                     Nebula.bg.opacity(0.35)
                 }
-                if scheme == .dark {
-                    // Pulls the blues toward black-blue while the orange of the nebula stays lit.
-                    Nebula.bg.opacity(0.5)
-                }
-                if scheme == .dark {
-                    // The top of the window fades into the dark.
-                    LinearGradient(
-                        colors: [Nebula.bg.opacity(0.55), Nebula.bg.opacity(0.25), Nebula.bg.opacity(0)],
-                        startPoint: .top,
-                        endPoint: UnitPoint(x: 0.5, y: 0.5)
-                    )
-                }
-                if scheme == .light {
-                    RadialGradient(
-                        colors: [.white.opacity(0.66), .white.opacity(0.20), .clear],
-                        center: UnitPoint(x: 0.06, y: 0.12),
-                        startRadius: 0,
-                        endRadius: 470
-                    )
-                    RadialGradient(
-                        colors: [Color(red: 0.77, green: 0.64, blue: 0.53).opacity(0.2), .clear],
-                        center: UnitPoint(x: 0.96, y: 0.88),
-                        startRadius: 0,
-                        endRadius: 360
-                    )
-                }
+                // Crossfades when the density changes; Reduce Motion makes the change instant.
+                Nebula.bg.opacity(veil).nebulaMotion(veil, Nebula.Motion.slow)
             }
         }
         .ignoresSafeArea()
@@ -261,11 +281,12 @@ struct NebulaPill: View {
             .foregroundStyle(color)
             .padding(.horizontal, 7)
             .padding(.vertical, 3)
-            .background(fill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .background(fill, in: RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous))
     }
 }
 
-/// The monospaced, tracked eyebrow above a heading.
+/// The monospaced, tracked eyebrow above a heading. Neutral muted; orange is reserved for
+/// selected states, primary actions and links.
 struct NebulaEyebrow: View {
     let text: String
 
@@ -273,7 +294,7 @@ struct NebulaEyebrow: View {
         Text(verbatim: text)
             .font(Nebula.mono(11))
             .tracking(1.35)
-            .foregroundStyle(Nebula.accent)
+            .foregroundStyle(Nebula.mutedStrong)
     }
 }
 
@@ -559,7 +580,7 @@ private struct NebulaVariantPreview: View {
                     .foregroundStyle(Nebula.mutedStrong)
                     .padding(16)
                     .modifier(GlassSurface(
-                        radius: Nebula.radius16, fill: 0.6, raised: false, borderColor: nil,
+                        radius: Nebula.radius16, fill: 0.6, raised: false, style: .flat, borderColor: nil,
                         forceReduceTransparency: reduceTransparency, forceIncreasedContrast: increasedContrast
                     ))
                 Button("Scope") {}
@@ -567,7 +588,7 @@ private struct NebulaVariantPreview: View {
                     .padding(.horizontal, 14)
                     .frame(height: 44)
                     .modifier(GlassSurface(
-                        radius: Nebula.radius12, fill: 0.85, raised: false, borderColor: nil,
+                        radius: Nebula.radius12, fill: 0.85, raised: false, style: .flat, borderColor: nil,
                         forceReduceTransparency: reduceTransparency, forceIncreasedContrast: increasedContrast
                     ))
                     .nebulaFocusRing()

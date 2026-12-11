@@ -169,11 +169,11 @@ struct DatasetsView: View {
         case "failed":
             return NebulaPill(text: "Failed", color: Nebula.dangerText)
         case "cancelled":
-            return NebulaPill(text: "Cancelled", color: Nebula.mutedStrong, fill: Nebula.line.opacity(0.35))
+            return NebulaPill(text: "Cancelled", color: Nebula.mutedStrong)
         case "queued":
-            return NebulaPill(text: "Queued", color: Nebula.mutedStrong, fill: Nebula.line.opacity(0.35))
+            return NebulaPill(text: "Queued", color: Nebula.mutedStrong)
         default:
-            return NebulaPill(text: job.status.capitalized, color: Nebula.mutedStrong, fill: Nebula.line.opacity(0.35))
+            return NebulaPill(text: job.status.capitalized, color: Nebula.mutedStrong)
         }
     }
 
@@ -216,7 +216,7 @@ struct DatasetsView: View {
                 if job.pending > 0 {
                     Text(verbatim: DemoMode.isOn && model.job?.id == "ds-demo" ? "One row still processing" : "\(job.pending) still processing")
                         .font(Nebula.body(12, .semibold))
-                        .foregroundStyle(Nebula.accent)
+                        .foregroundStyle(Nebula.mutedStrong)
                 }
             }
         }
@@ -229,7 +229,7 @@ struct DatasetsView: View {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Rows")
-                        .font(Nebula.body(19, .semibold))
+                        .font(Nebula.display(19))
                         .foregroundStyle(Nebula.text)
                     Text(verbatim: "Export the \(job.rowsReturned) completed rows.")
                         .font(Nebula.body(12, .medium))
@@ -290,7 +290,7 @@ struct DatasetsView: View {
                     ForEach(Array(table.columns.enumerated()), id: \.offset) { index, column in
                         Text(verbatim: index < row.count ? row[index].text : "")
                             .font(Nebula.body(13, column == (DemoMode.isOn && model.job?.id == "ds-demo" ? "URL" : table.keyColumn) ? .semibold : .medium))
-                            .foregroundStyle(column == (DemoMode.isOn && model.job?.id == "ds-demo" ? "URL" : table.keyColumn) ? Nebula.accent : Nebula.text)
+                            .foregroundStyle(Nebula.text)
                             .lineLimit(2)
                             .frame(width: 180, alignment: .leading)
                             .padding(.horizontal, 10)
@@ -409,10 +409,8 @@ private struct NewDatasetSheet: View {
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }
-                    .buttonStyle(.plain)
+                    .buttonStyle(NebulaQuietButtonStyle())
                     .nebulaFocusRing()
-                    .font(Nebula.body(14, .semibold))
-                    .foregroundStyle(Nebula.muted)
                     .keyboardShortcut(.cancelAction)
                 Button("Create", action: create)
                     .buttonStyle(NebulaPrimaryButtonStyle())

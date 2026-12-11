@@ -61,15 +61,21 @@ struct ReaderView: View {
     private var fetchConfirmation: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Fetch and save this page?")
-                .font(.title2)
+                .font(Nebula.display(24))
+                .foregroundStyle(Nebula.text)
             Text("A link asked Furrowly to open this address. It is not in your index yet.")
-                .foregroundStyle(.secondary)
+                .font(Nebula.body(14, .regular))
+                .foregroundStyle(Nebula.muted)
             Text(verbatim: model.targetAddress)
+                .font(Nebula.mono(12))
+                .foregroundStyle(Nebula.text)
                 .textSelection(.enabled)
                 .padding(8)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
+                .nebulaGlass(radius: Nebula.radius12, fill: 0.7)
             Button("Fetch and save this page") { Task { await model.confirmFetch() } }
+                .buttonStyle(NebulaPrimaryButtonStyle())
+                .nebulaFocusRing()
                 .keyboardShortcut(.defaultAction)
         }
         .padding(24)
@@ -81,10 +87,10 @@ struct ReaderView: View {
             HStack(spacing: 8) {
                 if let error = model.errorMessage {
                     Text(verbatim: error)
-                        .font(.callout)
-                        .foregroundStyle(.red)
+                        .font(Nebula.body(13, .medium))
+                        .foregroundStyle(Nebula.dangerText)
                         .textSelection(.enabled)
-                    Button("Retry") { Task { await model.load() } }
+                    NebulaTextAction(title: "Retry") { Task { await model.load() } }
                 }
                 if model.isLoading {
                     ProgressView()
@@ -101,13 +107,9 @@ struct ReaderView: View {
     /// Pin is omitted: `ReaderViewModel` has no pin API.
     private var header: some View {
         HStack(spacing: 8) {
-            Button("Back to results") {
+            NebulaTextAction(title: "Back to results") {
                 if let onBack { onBack() } else { dismiss() }
             }
-            .buttonStyle(.plain)
-            .nebulaFocusRing()
-            .font(Nebula.body(14, .semibold))
-            .foregroundStyle(Nebula.accent)
             Spacer(minLength: 0)
             if let page = model.page, let url = Self.webURL(page.url) {
                 Button("Original page") { NSWorkspace.shared.open(url) }
@@ -178,8 +180,8 @@ struct ReaderView: View {
             .help("Open this page in your browser")
         } else {
             Text(verbatim: string)
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(Nebula.mono(11))
+                .foregroundStyle(Nebula.mutedStrong)
                 .textSelection(.enabled)
         }
     }

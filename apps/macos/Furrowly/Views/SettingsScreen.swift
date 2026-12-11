@@ -94,7 +94,7 @@ struct SettingsScreen: View {
         Spacer()
         if let onRunSetup {
             Button("Run set-up again", action: onRunSetup)
-                .buttonStyle(AccentTextButtonStyle())
+                .buttonStyle(NebulaQuietButtonStyle())
                 .nebulaFocusRing()
         }
         }
@@ -123,7 +123,7 @@ struct SettingsScreen: View {
             Button(action: action) {
                 Text(verbatim: item.title)
             }
-            .buttonStyle(AccentTextButtonStyle())
+            .buttonStyle(NebulaQuietButtonStyle())
             .nebulaFocusRing()
         }
     }
@@ -167,7 +167,7 @@ struct SettingsScreen: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(verbatim: title)
-                    .font(Nebula.body(17, .semibold))
+                    .font(Nebula.display(17))
                     .foregroundStyle(Nebula.text)
                 Spacer(minLength: 8)
                 if let pill { pill }
@@ -230,7 +230,7 @@ struct SettingsScreen: View {
                 .fixedSize(horizontal: false, vertical: true)
             Text(verbatim: "Appearance follows system contrast and transparency.")
                 .font(Nebula.body(13, .semibold))
-                .foregroundStyle(Nebula.accent)
+                .foregroundStyle(Nebula.mutedStrong)
         }
     }
 
@@ -302,12 +302,12 @@ struct SettingsScreen: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .firstTextBaseline) {
                 Text("MCP setup")
-                    .font(Nebula.body(17, .semibold))
+                    .font(Nebula.display(17))
                     .foregroundStyle(Nebula.text)
                 Spacer(minLength: 8)
                 Text(verbatim: "Local \u{00B7} stdio \u{2014} furrowly mcp")
                     .font(Nebula.mono(11))
-                    .foregroundStyle(Nebula.accent)
+                    .foregroundStyle(Nebula.mutedStrong)
             }
             LazyVGrid(
                 columns: [GridItem(.flexible(), spacing: 15), GridItem(.flexible(), spacing: 15)],
@@ -325,13 +325,7 @@ struct SettingsScreen: View {
                             .padding(10)
                             .background(Nebula.bg.opacity(0.6), in: RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous))
                         HStack {
-                            Button {
-                                copy(snippet.text)
-                            } label: {
-                                Text(verbatim: "Copy")
-                            }
-                            .buttonStyle(AccentTextButtonStyle())
-                            .nebulaFocusRing()
+                            NebulaTextAction(title: "Copy") { copy(snippet.text) }
                             Spacer(minLength: 0)
                         }
                     }
@@ -391,16 +385,3 @@ struct NebulaKeyField: View {
     }
 }
 
-/// The secondary action: accent text, dimmed when disabled.
-private struct AccentTextButtonStyle: ButtonStyle {
-    @Environment(\.isEnabled) private var isEnabled
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(Nebula.body(13, .semibold))
-            .foregroundStyle(Nebula.accent)
-            .padding(.horizontal, 6)
-            .frame(minHeight: 32)
-            .opacity(isEnabled ? (configuration.isPressed ? 0.7 : 1) : 0.4)
-    }
-}

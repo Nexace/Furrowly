@@ -17,6 +17,9 @@ struct FurrowlyApp: App {
     @State private var route: Route
     @State private var toasts = ToastCenter()
 
+    /// Screenshot window size from `FURROWLY_DEMO_SIZE`; nil outside demo mode, so the default size applies.
+    private var demoSize: CGSize? { DemoMode.isOn ? DemoMode.demoSize : nil }
+
     init() {
         Nebula.registerFonts()
         let demo = DemoMode.isOn
@@ -85,7 +88,7 @@ struct FurrowlyApp: App {
                 }
             }
         }
-        .defaultSize(width: 1080, height: 790)
+        .defaultSize(width: demoSize?.width ?? 1080, height: demoSize?.height ?? 790)
         .commands {
             CommandGroup(after: .newItem) {
                 Button("Search") {
@@ -115,6 +118,7 @@ struct FurrowlyApp: App {
                     untrusted: target.untrusted
                 )
                     .environment(model)
+                    .environment(\.nebulaDensity, .dense)
             } else {
                 Text("No page open")
             }

@@ -115,7 +115,7 @@ struct IndexView: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 10) {
                 Image(systemName: "link")
-                    .foregroundStyle(Nebula.accent)
+                    .foregroundStyle(Nebula.mutedStrong)
                     .accessibilityHidden(true)
                 TextField("https://\u{2026}", text: $addURL)
                     .textFieldStyle(.plain)
@@ -165,7 +165,7 @@ struct IndexView: View {
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 3) {
                 Text(verbatim: summary)
-                    .font(Nebula.body(19, .semibold))
+                    .font(Nebula.display(19))
                     .foregroundStyle(Nebula.text)
                 if let status = model.status {
                     Text(verbatim: "\(Self.size(status.dbBytes)) of \(Self.size(status.budgetBytes)) used")
@@ -251,7 +251,7 @@ struct IndexView: View {
     private var pins: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Pins")
-                .font(Nebula.body(18, .semibold))
+                .font(Nebula.display(18))
                 .foregroundStyle(Nebula.text)
             ForEach(model.pins, id: \.url) { pin in
                 HStack {
@@ -274,10 +274,8 @@ struct IndexView: View {
                     .font(Nebula.body(13, .regular))
                     .onSubmit(addPin)
                 Button("Pin") { addPin() }
-                    .buttonStyle(.plain)
+                    .buttonStyle(NebulaQuietButtonStyle())
                     .nebulaFocusRing()
-                    .font(Nebula.body(13, .semibold))
-                    .foregroundStyle(Nebula.accent)
                     .disabled(trimmed(pinURL).isEmpty)
             }
         }

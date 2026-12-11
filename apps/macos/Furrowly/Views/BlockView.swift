@@ -43,7 +43,7 @@ struct BlockView: View {
         case .listItem(let depth, let ordinal, let text):
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(verbatim: ordinal.map { "\($0)." } ?? "•")
-                    .foregroundStyle(Nebula.accent)
+                    .foregroundStyle(Nebula.mutedStrong)
                 Text(text)
             }
             .font(Nebula.body(16, .regular))
@@ -52,7 +52,7 @@ struct BlockView: View {
         case .quote(let text):
             HStack(alignment: .top, spacing: 12) {
                 RoundedRectangle(cornerRadius: 1.5)
-                    .fill(Nebula.accent)
+                    .fill(Nebula.mutedStrong)
                     .frame(width: 3)
                 Text(text)
                     .font(Nebula.body(16, .regular))
@@ -69,9 +69,9 @@ struct BlockView: View {
     private func headingFont(_ level: Int) -> Font {
         switch level {
         case 1: Nebula.display(30)
-        case 2: Nebula.body(22, .semibold)
-        case 3: Nebula.body(18, .semibold)
-        default: Nebula.body(16, .semibold)
+        case 2: Nebula.display(22)
+        case 3: Nebula.display(18)
+        default: Nebula.display(16)
         }
     }
 }

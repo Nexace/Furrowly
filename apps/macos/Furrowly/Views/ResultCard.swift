@@ -14,45 +14,53 @@ struct ResultCard: View {
     @State private var hovering = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 12) {
-                Text(verbatim: Self.displayURL(result.url))
-                    .font(Nebula.mono(11))
-                    .foregroundStyle(Nebula.mutedStrong)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Spacer(minLength: 8)
-                badge
-                Text(verbatim: freshness)
-                    .font(Nebula.body(11, .medium))
-                    .foregroundStyle(Nebula.mutedStrong)
-                    .lineLimit(1)
-            }
-            title
-            Text(snippet)
-                .font(Nebula.body(13, .regular))
-                .foregroundStyle(Nebula.text)
-                .lineLimit(3)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            if hovering {
+        HStack(alignment: .top, spacing: 14) {
+            Image(systemName: isLive ? "globe" : "doc.text")
+                .font(.system(size: 18, weight: .medium))
+                .foregroundStyle(Nebula.accent)
+                .frame(width: 48, height: 48)
+                .background(Nebula.accent.opacity(0.14), in: RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 6) {
+                title
+                Text(snippet)
+                    .font(Nebula.body(14, .regular))
+                    .foregroundStyle(Nebula.text)
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 HStack(spacing: 8) {
-                    Spacer()
-                    if webURL != nil {
-                        Button("Read", action: onRead)
-                            .buttonStyle(.borderless)
-                            .font(Nebula.body(12, .semibold))
-                            .foregroundStyle(Nebula.accent)
-                            .help("Open in the Furrowly reader")
-                    }
-                    voteButton(.up, symbol: "hand.thumbsup", filled: "hand.thumbsup.fill", label: "Mark result helpful")
-                    voteButton(.down, symbol: "hand.thumbsdown", filled: "hand.thumbsdown.fill", label: "Mark result not helpful")
+                    badge
+                    Text(verbatim: host)
+                        .font(Nebula.mono(11))
+                        .foregroundStyle(Nebula.mutedStrong)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 8)
+                    Text(verbatim: freshness)
+                        .font(Nebula.body(11, .medium))
+                        .foregroundStyle(Nebula.mutedStrong)
+                        .lineLimit(1)
                 }
-                .padding(.top, 2)
-                .transition(.opacity)
+                if hovering {
+                    HStack(spacing: 8) {
+                        Spacer()
+                        if webURL != nil {
+                            Button("Read", action: onRead)
+                                .buttonStyle(.borderless)
+                                .font(Nebula.body(12, .semibold))
+                                .foregroundStyle(Nebula.text)
+                                .help("Open in the Furrowly reader")
+                        }
+                        voteButton(.up, symbol: "hand.thumbsup", filled: "hand.thumbsup.fill", label: "Mark result helpful")
+                        voteButton(.down, symbol: "hand.thumbsdown", filled: "hand.thumbsdown.fill", label: "Mark result not helpful")
+                    }
+                    .padding(.top, 2)
+                    .transition(.opacity)
+                }
             }
         }
-        .padding(.horizontal, 15)
-        .padding(.vertical, 12)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
         .nebulaGlass(
             radius: Nebula.radius16,
             fill: 0.6,
@@ -70,9 +78,9 @@ struct ResultCard: View {
             Button {
                 openURL(webURL)
             } label: {
-                HStack(spacing: 12) {
+                HStack(spacing: 10) {
                     Text(verbatim: result.title)
-                        .font(Nebula.body(17, .semibold))
+                        .font(Nebula.display(20))
                         .multilineTextAlignment(.leading)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     Image(systemName: "arrow.right")
@@ -86,8 +94,8 @@ struct ResultCard: View {
             .foregroundStyle(Nebula.accent)
         } else {
             Text(verbatim: result.title)
-                .font(Nebula.body(17, .semibold))
-                .foregroundStyle(Nebula.accent)
+                .font(Nebula.display(20))
+                .foregroundStyle(Nebula.text)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
@@ -101,8 +109,8 @@ struct ResultCard: View {
             while let range = lower.range(of: term.lowercased(), range: from..<lower.endIndex) {
                 if let lo = AttributedString.Index(range.lowerBound, within: text),
                    let hi = AttributedString.Index(range.upperBound, within: text) {
-                    text[lo..<hi].font = Nebula.body(13, .bold)
-                    text[lo..<hi].foregroundColor = Nebula.accent
+                    text[lo..<hi].font = Nebula.body(14, .bold)
+                    text[lo..<hi].foregroundColor = Nebula.text
                 }
                 from = range.upperBound
             }
@@ -133,21 +141,27 @@ struct ResultCard: View {
         return "Indexed \(date.formatted(style))"
     }
 
+    private var isLive: Bool { if case .live = result.origin { return true } else { return false } }
+
+    /// The host (the URL's domain), or the plain string when it has none.
+    private var host: String { webURL?.host() ?? Self.displayURL(result.url) }
+
+    /// A small orange-tinted pill: the lock or globe icon and "Local" or "Web" say what kind of result this is.
     @ViewBuilder private var badge: some View {
         let text = Labels.badge(result.origin)
         if !text.isEmpty {
-            let live: Bool = { if case .live = result.origin { return true } else { return false } }()
             HStack(spacing: 5) {
-                Image(systemName: live ? "globe" : "lock.fill")
+                Image(systemName: isLive ? "globe" : "lock.fill")
                     .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(Nebula.accent)
                     .accessibilityHidden(true)
-                Text(verbatim: live ? "Web" : "Local")
-                    .font(Nebula.body(12, .semibold))
+                Text(verbatim: isLive ? "Web" : "Local")
+                    .font(Nebula.body(11, .semibold))
             }
-            .foregroundStyle(live ? Nebula.accent : Nebula.green)
+            .foregroundStyle(Nebula.text)
             .padding(.horizontal, 8)
-            .frame(height: 24)
-            .background(Nebula.surface.opacity(0.9), in: RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous))
+            .frame(height: 22)
+            .background(Nebula.accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(badgeAccessibilityLabel)
         }

@@ -85,6 +85,7 @@ struct MainWindow: View {
             }
             .nebulaMotion(showsBanner, Nebula.Motion.standard)
         }
+        .environment(\.nebulaDensity, density)
         .overlay(alignment: .bottom) {
             if let message = toasts?.message {
                 NebulaToast(text: message)
@@ -98,6 +99,14 @@ struct MainWindow: View {
         .toolbar { toolbarItems }
         .toolbarBackground(.hidden, for: .windowToolbar)
         .background(WindowStyler())
+    }
+
+    /// The search start and the set-up flow are the hero; once a search runs, its results and every
+    /// other screen take the quieter backdrop.
+    private var density: Nebula.Density {
+        if inSetup { return .hero }
+        guard route == .search else { return .dense }
+        return search.isSearching || !search.results.isEmpty ? .dense : .hero
     }
 
     /// The core is down or its version does not match: the banner sits above every screen.
@@ -182,8 +191,8 @@ struct MainWindow: View {
                 .foregroundStyle(Nebula.mutedStrong)
                 .padding(.horizontal, 9)
                 .padding(.vertical, 5)
-                .background(Nebula.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Nebula.line))
+                .background(Nebula.surface, in: RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous).strokeBorder(Nebula.line))
         }
         .buttonStyle(.plain)
         .nebulaFocusRing()
@@ -197,11 +206,13 @@ struct MainWindow: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 10) {
                 Image("FurrowlyMark")
+                    .interpolation(.high)
                     .resizable()
                     .frame(width: 31, height: 31)
+                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                     .accessibilityHidden(true)
                 Text("Furrowly")
-                    .font(.system(size: 19, weight: .bold))
+                    .font(Nebula.display(19))
                     .foregroundStyle(Nebula.text)
             }
             .padding(.bottom, 17)
@@ -221,7 +232,7 @@ struct MainWindow: View {
         .padding(16)
         .frame(width: 192)
         .frame(maxHeight: .infinity)
-        .nebulaGlass(radius: 20, fill: 0.55)
+        .nebulaGlass(radius: Nebula.radius20, fill: 0.55)
     }
 
     private func navRow(_ item: Route) -> some View {
@@ -231,20 +242,22 @@ struct MainWindow: View {
         } label: {
             HStack(spacing: 10) {
                 Image(systemName: item.symbol)
-                    .font(.system(size: 14, weight: .regular))
+                    .font(.system(size: 14, weight: selected ? .semibold : .regular))
+                    .foregroundStyle(selected ? Nebula.accent : Nebula.mutedStrong)
                     .frame(width: 18)
                     .accessibilityHidden(true)
                 Text(verbatim: item.title)
                     .font(Nebula.body(14, selected ? .semibold : .medium))
                 Spacer(minLength: 0)
             }
-            .foregroundStyle(selected ? Nebula.accent : Nebula.text)
+            .foregroundStyle(Nebula.text)
             .padding(10)
             .frame(height: 44)
             .background {
                 if selected {
+                    // Orange-tinted pill; the label stays in Nebula.text so it keeps 4.5:1 on the tint.
                     RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous)
-                        .fill(Nebula.tint)
+                        .fill(Nebula.accent.opacity(0.16))
                         .matchedGeometryEffect(id: "nav", in: navSpace)
                 } else if hoveredRoute == item {
                     RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous)
@@ -265,17 +278,33 @@ struct MainWindow: View {
         Button {
             openWindow(id: "quick")
         } label: {
-            HStack(spacing: 10) {
-                Image(systemName: "bolt")
-                    .font(.system(size: 14, weight: .regular))
-                    .frame(width: 18)
-                    .accessibilityHidden(true)
-                Text("Quick search")
-                    .font(Nebula.body(14, .medium))
-                Spacer(minLength: 0)
-                Text(verbatim: "\u{2325}\u{2318}Space")
-                    .font(Nebula.mono(10))
-                    .foregroundStyle(Nebula.mutedStrong)
+            // The label never truncates: the hint drops out when the row is too narrow for both.
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    Image(systemName: "bolt")
+                        .font(.system(size: 14, weight: .regular))
+                        .frame(width: 18)
+                        .accessibilityHidden(true)
+                    Text("Quick search")
+                        .font(Nebula.body(14, .medium))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: 0)
+                    Text(verbatim: "\u{2325}\u{2318}Space")
+                        .font(Nebula.mono(10))
+                        .foregroundStyle(Nebula.mutedStrong)
+                }
+                HStack(spacing: 10) {
+                    Image(systemName: "bolt")
+                        .font(.system(size: 14, weight: .regular))
+                        .frame(width: 18)
+                        .accessibilityHidden(true)
+                    Text("Quick search")
+                        .font(Nebula.body(14, .medium))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: 0)
+                }
             }
             .foregroundStyle(Nebula.text)
             .padding(10)
@@ -284,7 +313,7 @@ struct MainWindow: View {
         }
         .buttonStyle(.plain)
         .nebulaFocusRing()
-        .help("Open Quick search (\u{2325}\u{2318}Space)")
+        .help("Quick search  ⌥⌘Space")
     }
 
     private var status: some View {

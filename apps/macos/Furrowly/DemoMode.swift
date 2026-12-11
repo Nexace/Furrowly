@@ -9,7 +9,8 @@ import FurrowlyKit
 ///
 /// Optional variables: `FURROWLY_DEMO_APPEARANCE` (`light`/`dark`), `FURROWLY_DEMO_ROUTE`
 /// (`search`/`index`/`dashboard`/`monitors`/`datasets`/`settings`/`setup`/`reader`/`quick`),
-/// `FURROWLY_DEMO_QUERY`, `FURROWLY_DEMO_MODE` (`local`/`hybrid`/`live`/`offline`).
+/// `FURROWLY_DEMO_QUERY`, `FURROWLY_DEMO_MODE` (`local`/`hybrid`/`live`/`offline`), `FURROWLY_DEMO_SIZE`
+/// (`WxH` in points, e.g. `1280x800`, for screenshots; default 1080x790).
 /// Queries: `urban tree canopy` finds nothing, `slow` never answers, `fail` errors, `degraded` adds a notice.
 enum DemoMode {
     static var isOn: Bool { ProcessInfo.processInfo.environment["FURROWLY_DEMO"] == "1" }
@@ -25,6 +26,14 @@ enum DemoMode {
 
     static var mode: SearchMode? {
         SearchMode(rawValue: ProcessInfo.processInfo.environment["FURROWLY_DEMO_MODE"] ?? "")
+    }
+
+    /// `FURROWLY_DEMO_SIZE=WxH`; nil when unset or not two positive numbers.
+    static var demoSize: CGSize? {
+        let parts = (ProcessInfo.processInfo.environment["FURROWLY_DEMO_SIZE"] ?? "")
+            .split(separator: "x").compactMap { Double($0) }
+        guard parts.count == 2, parts[0] > 0, parts[1] > 0 else { return nil }
+        return CGSize(width: parts[0], height: parts[1])
     }
 
     @MainActor static func applyAppearance() {
@@ -237,6 +246,7 @@ enum DemoMode {
     static var submits: Bool { true }
     static var route: Route { .search }
     static var mode: SearchMode? { nil }
+    static var demoSize: CGSize? { nil }
     @MainActor static func applyAppearance() {}
 }
 

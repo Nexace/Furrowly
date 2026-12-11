@@ -27,7 +27,7 @@ struct QuickSearchView: View {
         }
         .padding(16)
         .frame(width: 600, alignment: .topLeading)
-        .nebulaGlass(radius: Nebula.radius24, fill: 0.64, raised: true)
+        .nebulaGlass(radius: Nebula.radius24, fill: 0.64, raised: true, style: .frosted)
         .onAppear { fieldFocused = true }
         .onChange(of: model.results) { _, _ in selection = 0 }
         .onKeyPress(.upArrow) { move(-1); return .handled }
@@ -40,20 +40,19 @@ struct QuickSearchView: View {
     private var header: some View {
         HStack(spacing: 10) {
             Image("FurrowlyMark")
+                .interpolation(.high)
                 .resizable()
                 .frame(width: 22, height: 22)
+                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                 .accessibilityHidden(true)
-            Text(verbatim: "FURROWLY QUICK SEARCH")
-                .font(Nebula.mono(11))
-                .tracking(1.35)
-                .foregroundStyle(Nebula.mutedStrong)
+            NebulaEyebrow(text: "FURROWLY QUICK SEARCH")
             Spacer()
             Text(verbatim: "Esc")
                 .font(Nebula.mono(10))
                 .foregroundStyle(Nebula.mutedStrong)
                 .padding(.horizontal, 7)
                 .padding(.vertical, 3)
-                .background(Nebula.chrome, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .background(Nebula.chrome, in: RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous))
                 .accessibilityHidden(true)
         }
     }
@@ -62,7 +61,7 @@ struct QuickSearchView: View {
         HStack(spacing: 12) {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 17, weight: .medium))
-                .foregroundStyle(Nebula.accent)
+                .foregroundStyle(Nebula.mutedStrong)
                 .accessibilityHidden(true)
             TextField("Search your saved pages", text: $model.query)
                 .textFieldStyle(.plain)
@@ -89,8 +88,8 @@ struct QuickSearchView: View {
             }
         }
         .padding(.horizontal, 16)
-        .frame(height: 52)
-        .nebulaGlass(radius: Nebula.radius16, fill: 0.72)
+        .frame(height: 44)
+        .nebulaGlass(radius: Nebula.radius12, fill: 0.72, style: .frosted)
     }
 
     // MARK: caption
@@ -172,9 +171,9 @@ struct QuickSearchView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 isSelected ? Nebula.tint : Color.clear,
-                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                in: RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous)
             )
-            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous))
         }
         .buttonStyle(.plain)
         .nebulaFocusRing()

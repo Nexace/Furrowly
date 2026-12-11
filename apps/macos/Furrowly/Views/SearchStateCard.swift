@@ -44,7 +44,7 @@ struct SearchStateCard: View {
                     .font(Nebula.mono(10))
                     .tracking(0.8)
             }
-            .foregroundStyle(kind == .offline ? Nebula.mutedStrong : Nebula.accent)
+            .foregroundStyle(Nebula.text)
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
             .background(
@@ -69,7 +69,7 @@ struct SearchStateCard: View {
             }
             .padding(.horizontal, 10)
             .frame(height: 26)
-            .background(Nebula.chrome.opacity(0.7), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .background(Nebula.chrome.opacity(0.7), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
             if kind == .loading {
                 ProgressView()
                     .progressViewStyle(.linear)
@@ -83,11 +83,11 @@ struct SearchStateCard: View {
                         Image(systemName: "arrow.right")
                             .accessibilityHidden(true)
                     }
-                    .font(Nebula.body(13, .semibold))
-                    .foregroundStyle(Nebula.accent)
-                    .padding(.horizontal, 12)
-                    .frame(height: 38)
-                    .background(Nebula.tint, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .font(Nebula.body(14, .semibold))
+                    .foregroundStyle(Nebula.onAction)
+                    .padding(.horizontal, 16)
+                    .frame(height: 44)
+                    .background(Nebula.action, in: RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous))
                 }
                 .buttonStyle(.plain)
                 .nebulaFocusRing()

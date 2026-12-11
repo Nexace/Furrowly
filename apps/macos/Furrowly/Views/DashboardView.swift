@@ -135,7 +135,7 @@ struct DashboardView: View {
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Core resources")
-                        .font(Nebula.body(19, .semibold))
+                        .font(Nebula.display(19))
                         .foregroundStyle(Nebula.text)
                     Text("What the Furrowly core is using on this Mac.")
                         .font(Nebula.body(12, .medium))
@@ -189,7 +189,7 @@ struct DashboardView: View {
         VStack(alignment: .leading, spacing: 7) {
             HStack {
                 Text("Running jobs")
-                    .font(Nebula.body(18, .semibold))
+                    .font(Nebula.display(18))
                     .foregroundStyle(Nebula.text)
                 Spacer()
                 if model.showsQueue, !model.queue.isEmpty {
@@ -229,7 +229,7 @@ struct DashboardView: View {
         VStack(alignment: .leading, spacing: 7) {
             HStack {
                 Text("Health checks")
-                    .font(Nebula.body(18, .semibold))
+                    .font(Nebula.display(18))
                     .foregroundStyle(Nebula.text)
                 Spacer()
                 Image(systemName: "waveform.path.ecg")

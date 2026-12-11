@@ -130,12 +130,12 @@ struct MonitorsView: View {
         } label: {
             Text(verbatim: item.title)
                 .font(Nebula.body(13, .semibold))
-                .foregroundStyle(selected ? Nebula.text : Nebula.accent)
+                .foregroundStyle(selected ? Nebula.text : Nebula.mutedStrong)
                 .padding(.horizontal, 14)
                 .frame(height: 32)
                 .background {
                     if selected {
-                        Color.clear.nebulaGlass(radius: 10, fill: 0.9)
+                        Color.clear.nebulaGlass(radius: Nebula.radius12, fill: 0.9)
                     }
                 }
                 .contentShape(Rectangle())
@@ -182,7 +182,7 @@ struct MonitorsView: View {
         VStack(alignment: .leading, spacing: 4) {
             NebulaEyebrow(text: "WATCH LIST")
             Text(verbatim: tab == .searches ? "Searches" : "Pages")
-                .font(Nebula.body(17, .semibold))
+                .font(Nebula.display(17))
                 .foregroundStyle(Nebula.text)
                 .padding(.bottom, 6)
             if loading {
@@ -386,7 +386,7 @@ struct MonitorsView: View {
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("Alert history")
-                    .font(Nebula.body(18, .semibold))
+                    .font(Nebula.display(18))
                     .foregroundStyle(Nebula.text)
                 Spacer()
                 Text(verbatim: "\(changes) recent change\(changes == 1 ? "" : "s")")
@@ -426,7 +426,7 @@ struct MonitorsView: View {
                     } else {
                         Text(verbatim: "\(kindLabel(event.kind)) \u{00B7} \(monitor?.title ?? event.monitorID)")
                             .font(Nebula.body(13, .semibold))
-                            .foregroundStyle(Nebula.accent)
+                            .foregroundStyle(Nebula.text)
                             .lineLimit(1)
                             .truncationMode(.middle)
                         Text(verbatim: event.summary)
@@ -536,10 +536,8 @@ private struct AddMonitorSheet: View {
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }
-                    .buttonStyle(.plain)
+                    .buttonStyle(NebulaQuietButtonStyle())
                     .nebulaFocusRing()
-                    .font(Nebula.body(14, .semibold))
-                    .foregroundStyle(Nebula.muted)
                     .keyboardShortcut(.cancelAction)
                 Button("Add", action: add)
                     .buttonStyle(NebulaPrimaryButtonStyle())

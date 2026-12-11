@@ -50,8 +50,10 @@ struct SetupFlowView: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
                 Image("FurrowlyMark")
+                    .interpolation(.high)
                     .resizable()
                     .frame(width: 31, height: 31)
+                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("FURROWLY")
@@ -84,7 +86,7 @@ struct SetupFlowView: View {
         .padding(24)
         .frame(width: 232)
         .frame(maxHeight: .infinity, alignment: .topLeading)
-        .nebulaGlass(radius: Nebula.radius24, fill: 0.7, raised: true)
+        .nebulaGlass(radius: Nebula.radius24, fill: 0.7, raised: true, style: .frosted)
     }
 
     /// A furrow: a magnifier-like circle with one wavy line in the accent colour and the rest muted.
@@ -141,13 +143,13 @@ struct SetupFlowView: View {
         .frame(maxWidth: .infinity, alignment: .topLeading)
         // Takes only its content height, so the step spacers do not stretch the card to the window.
         .fixedSize(horizontal: false, vertical: true)
-        .nebulaGlass(radius: Nebula.radius24, fill: 0.7, raised: true)
+        .nebulaGlass(radius: Nebula.radius24, fill: 0.7, raised: true, style: .frosted)
     }
 
     private var progressBar: some View {
         HStack(spacing: 6) {
             ForEach(1...3, id: \.self) { index in
-                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous)
                     .fill(index == step ? Nebula.action : (index < step ? Nebula.muted.opacity(0.5) : Nebula.line))
                     .frame(height: 4)
                     .frame(maxWidth: .infinity)
@@ -175,7 +177,7 @@ struct SetupFlowView: View {
             VStack(alignment: .leading, spacing: 8) {
                 NebulaPill(text: "Default")
                 Text("Local only")
-                    .font(Nebula.body(16, .semibold))
+                    .font(Nebula.display(16))
                     .foregroundStyle(Nebula.text)
                 Text("No account. No network. Pages you save and searches you run are kept on this device.")
                     .font(Nebula.body(14, .regular))
@@ -194,10 +196,8 @@ struct SetupFlowView: View {
                     .buttonStyle(NebulaPrimaryButtonStyle())
                     .nebulaFocusRing()
                 Button("Set up optional features") { go(2) }
-                    .buttonStyle(.plain)
+                    .buttonStyle(NebulaQuietButtonStyle())
                     .nebulaFocusRing()
-                    .font(Nebula.body(14, .semibold))
-                    .foregroundStyle(Nebula.accent)
             }
         }
     }
@@ -250,16 +250,12 @@ struct SetupFlowView: View {
             Spacer(minLength: 0)
             HStack(spacing: 12) {
                 Button("Back") { go(1) }
-                    .buttonStyle(.plain)
+                    .buttonStyle(NebulaQuietButtonStyle())
                     .nebulaFocusRing()
-                    .font(Nebula.body(14, .semibold))
-                    .foregroundStyle(Nebula.muted)
                 Spacer(minLength: 0)
                 Button("Skip provider") { go(3) }
-                    .buttonStyle(.plain)
+                    .buttonStyle(NebulaQuietButtonStyle())
                     .nebulaFocusRing()
-                    .font(Nebula.body(14, .semibold))
-                    .foregroundStyle(Nebula.accent)
                 Button("Continue", action: continueFromProvider)
                 .buttonStyle(NebulaPrimaryButtonStyle())
                 .nebulaFocusRing()
@@ -301,7 +297,7 @@ struct SetupFlowView: View {
             .padding(.vertical, 6)
             .background(
                 selected ? Nebula.tint : Nebula.line.opacity(0.35),
-                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                in: RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous)
             )
             .opacity(available ? 1 : 0.4)
             .help(available ? "" : "Not supported in this build yet")
@@ -326,7 +322,7 @@ struct SetupFlowView: View {
                 .disabled(model == nil)
                 Text("Approximately \(sizeMB) MB download · Off by default")
                     .font(Nebula.body(13, .semibold))
-                    .foregroundStyle(Nebula.accent)
+                    .foregroundStyle(Nebula.mutedStrong)
                 Text("Only the model download needs a connection. Once installed, embeddings are generated on this device.")
                     .font(Nebula.body(12, .regular))
                     .foregroundStyle(Nebula.mutedStrong)
@@ -337,10 +333,8 @@ struct SetupFlowView: View {
             Spacer(minLength: 0)
             HStack(spacing: 12) {
                 Button("Back") { go(2) }
-                    .buttonStyle(.plain)
+                    .buttonStyle(NebulaQuietButtonStyle())
                     .nebulaFocusRing()
-                    .font(Nebula.body(14, .semibold))
-                    .foregroundStyle(Nebula.muted)
                 Spacer(minLength: 0)
                 Button("Open search") { openSearch() }
                     .buttonStyle(NebulaPrimaryButtonStyle())

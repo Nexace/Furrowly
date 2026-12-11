@@ -19,6 +19,7 @@ struct SearchView: View {
     @State private var selectedIndex: Int?
     @State private var hasSearched = false
     @Namespace private var scopeSpace
+    @Environment(\.colorScheme) private var scheme
 
     init(model: SearchViewModel) {
         self.model = model
@@ -129,9 +130,10 @@ struct SearchView: View {
 
     // MARK: hero
 
+    /// The title and subtitle sit straight on the backdrop; only the search field and scope are glass.
     private var hero: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            VStack(alignment: .leading, spacing: compact ? 5 : 11) {
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: compact ? 6 : 11) {
                 NebulaEyebrow(text: compact ? "LOCAL WEB INDEX" : "PRIVATE BY DEFAULT  /  ON-DEVICE INDEX")
                 if compact {
                     Text("Search")
@@ -148,18 +150,15 @@ struct SearchView: View {
                         .minimumScaleFactor(0.6)
                         .lineLimit(2)
                         .accessibilityAddTraits(.isHeader)
-                    Text("Search the pages you and your agents have read. Your local queries stay on this device.")
-                        .font(Nebula.body(16, .regular))
-                        .foregroundStyle(Nebula.muted)
-                        .transition(.opacity)
                 }
+                Text("Search the pages you and your agents have read. Your local queries stay on this device.")
+                    .font(Nebula.body(16, .regular))
+                    .foregroundStyle(Nebula.mutedStrong)
+                    .transition(.opacity)
             }
             searchField
             scope
         }
-        .padding(.horizontal, 22)
-        .padding(.top, 18)
-        .padding(.bottom, 15)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(alignment: .topTrailing) {
             Image("FurrowContour")
@@ -170,7 +169,8 @@ struct SearchView: View {
                 .opacity(0.9)
                 .accessibilityHidden(true)
         }
-        .nebulaGlass(radius: Nebula.radius24, fill: 0.64, raised: true)
+        // Lifts the search field's recent-queries popover above the content that follows the hero.
+        .zIndex(1)
     }
 
     private var searchField: some View {
@@ -215,10 +215,11 @@ struct SearchView: View {
                 .keyboardShortcut(.return, modifiers: [])
                 .disabled(model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
-        .padding(.leading, 16)
-        .padding(.trailing, 8)
+        .padding(.leading, 20)
+        .padding(.trailing, 6)
         .frame(height: 56)
-        .nebulaGlass(radius: Nebula.radius16, fill: 0.72)
+        // A pill: frosted glass with a top highlight and a faint lift, flat when Reduce Transparency is on.
+        .nebulaGlass(radius: 28, fill: 0.72, raised: true, style: .frosted)
         .overlay(alignment: .top) {
             if searchFocused, model.query.isEmpty, !model.recent.isEmpty {
                 recentMenu
@@ -261,7 +262,7 @@ struct SearchView: View {
         .nebulaGlass(radius: Nebula.radius12, fill: 0.9, raised: true)
     }
 
-    /// Local, All, Web and Saved only: the four search modes, in the design's segmented control.
+    /// Local, All, Web and Saved only: the four search modes. The selected one gets an orange outline on a tinted fill.
     private var scope: some View {
         HStack(spacing: 2) {
             ForEach(Self.scopes, id: \.mode) { item in
@@ -269,19 +270,31 @@ struct SearchView: View {
                 Button {
                     withAnimation(Nebula.Motion.standard) { model.mode = item.mode }
                 } label: {
-                    Text(verbatim: item.title)
-                        .font(Nebula.body(13, selected ? .semibold : .medium))
-                        .foregroundStyle(selected ? Nebula.accent : Nebula.mutedStrong)
-                        .padding(.horizontal, 16)
-                        .frame(height: 44)
-                        .background {
-                            if selected {
-                                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                    .fill(Nebula.tint)
-                                    .matchedGeometryEffect(id: "scope", in: scopeSpace)
-                            }
+                    HStack(spacing: 7) {
+                        Image(systemName: item.symbol)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(selected ? Nebula.accent : Nebula.mutedStrong)
+                            .accessibilityHidden(true)
+                        Text(verbatim: item.title)
+                            .font(Nebula.body(13, selected ? .semibold : .medium))
+                    }
+                    .foregroundStyle(selected ? Nebula.text : Nebula.mutedStrong)
+                    .padding(.horizontal, 14)
+                    .frame(height: 44)
+                    .background {
+                        if selected {
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(Nebula.tint)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        .strokeBorder(Nebula.accent, lineWidth: 1)
+                                )
+                                // Dark mode reads the outline as light: a faint orange glow lifts the selected segment.
+                                .shadow(color: scheme == .dark ? Nebula.accent.opacity(0.35) : .clear, radius: 6)
+                                .matchedGeometryEffect(id: "scope", in: scopeSpace)
                         }
-                        .contentShape(Rectangle())
+                    }
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .nebulaFocusRing()
@@ -290,18 +303,15 @@ struct SearchView: View {
             }
         }
         .padding(3)
-        .background(Nebula.chrome, in: RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous)
-                .strokeBorder(Nebula.line)
-        )
+        .nebulaGlass(radius: Nebula.radius12, fill: 0.85)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Search scope")
     }
 
-    private static let scopes: [(mode: SearchMode, title: String, help: String?)] = [
-        (.local, "Local", nil), (.hybrid, "All", nil), (.live, "Web", nil),
-        (.offline, "Saved only", "Search only pages already saved on this device. No network."),
+    private static let scopes: [(mode: SearchMode, title: String, symbol: String, help: String?)] = [
+        (.local, "Local", "laptopcomputer", nil), (.hybrid, "All", "square.3.layers.3d", nil),
+        (.live, "Web", "globe", nil),
+        (.offline, "Saved only", "tray", "Search only pages already saved on this device. No network."),
     ]
 
     // MARK: content
