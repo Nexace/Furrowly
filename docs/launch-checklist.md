@@ -13,7 +13,7 @@ UI-only checks are out of scope for this phase (the user rebuilds the UI separat
 | H2 | 100K scale run | NOT RUN | | Needs the user's approval; 1M skipped unless asked |
 | H3 | Threat model in docs/security.md with a regression test per boundary | NOT RUN | | |
 | H3 | URL policy: private, link-local, metadata, rebinding, redirect cases | NOT RUN | | |
-| H3 | `cargo audit` / `cargo deny` clean | NOT RUN | | Tools not installed; needs the user's approval |
+| H3 | `cargo audit` / `cargo deny` clean | PASS with documented ignores | cargo deny check: all four sections ok; cargo audit: 0 vulnerabilities after the two documented rmcp ignores, 6 unmaintained-crate warnings (see ledger) | CI audit job has not run on GitHub; OS credential store not built |
 | H3 | OS credential store | NOT RUN | | No crate added (ruling R6) |
 | H4 | Backup, restore, doctor, fault matrix, upgrade from every schema | NOT RUN | | |
 | H5 | Contracts frozen and versioned; old-client fixtures pass | NOT RUN | | |
