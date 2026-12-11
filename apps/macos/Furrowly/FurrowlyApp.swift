@@ -7,6 +7,7 @@ struct FurrowlyApp: App {
     @Environment(\.openWindow) private var openWindow
     @State private var model: AppModel
     @State private var search: SearchViewModel
+    @State private var quickSearch: SearchViewModel
     @State private var settings: SettingsViewModel
     @State private var index: IndexViewModel
     @State private var dashboard: DashboardViewModel
@@ -34,7 +35,11 @@ struct FurrowlyApp: App {
             if let query = DemoMode.query { search.query = query }
         }
         _search = State(initialValue: search)
-        _settings = State(initialValue: SettingsViewModel(core: model.core))
+        let quickSearch = SearchViewModel(core: core)
+        quickSearch.mode = .local
+        quickSearch.limit = 5
+        _quickSearch = State(initialValue: quickSearch)
+        _settings = State(initialValue: SettingsViewModel(core: core))
         _index = State(initialValue: IndexViewModel(core: core, capabilities: demo ? ["crawl_queue"] : []))
         _dashboard = State(initialValue: DashboardViewModel(core: core, capabilities: demo ? ["crawl_queue"] : []))
         _monitors = State(initialValue: MonitorsViewModel(core: core, capabilities: demo ? ["tools"] : []))
@@ -48,7 +53,7 @@ struct FurrowlyApp: App {
                 LauncherNoticeView(launcher: launcher)
                 MainWindow(
                     route: $route, search: search, index: index, dashboard: dashboard, monitors: monitors,
-                    datasets: datasets
+                    datasets: datasets, settingsVM: settings
                 )
             }
             .environment(model)
@@ -74,6 +79,8 @@ struct FurrowlyApp: App {
                     NotificationCenter.default.post(name: .furrowlyFocusSearch, object: nil)
                 }
                 .keyboardShortcut("l", modifiers: .command)
+                Button("Quick Search") { openWindow(id: "quick") }
+                    .keyboardShortcut(.space, modifiers: [.option, .command])
                 Button("Index") {
                     openWindow(id: "search")
                     route = .index
@@ -97,8 +104,8 @@ struct FurrowlyApp: App {
                 Text("No page open")
             }
         }
-        Settings {
-            SettingsView(model: settings)
-        }
+        Window("Quick search", id: "quick") { QuickSearchView(model: quickSearch) }
+            .windowResizability(.contentSize)
+        Settings { SettingsScreen(model: settings) }
     }
 }

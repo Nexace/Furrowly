@@ -22,20 +22,20 @@ enum Nebula {
         })
     }
 
-    static let bg = dynamic(light: 0xE9EDF0, dark: 0x071327)
-    static let surface = dynamic(light: 0xF9FAFB, dark: 0x102340)
-    static let line = dynamic(light: 0xC8D1D9, dark: 0x2E4767)
-    static let chrome = dynamic(light: 0xE0E5EA, dark: 0x0B1B34)
-    static let text = dynamic(light: 0x172435, dark: 0xF0F5FD)
-    static let muted = dynamic(light: 0x4B5866, dark: 0xAEBFD7)
-    static let accent = dynamic(light: 0xA33008, dark: 0xFFA071)
+    static let bg = dynamic(light: 0xE9EDF0, dark: 0x04070D)
+    static let surface = dynamic(light: 0xF9FAFB, dark: 0x0B1220)
+    static let line = dynamic(light: 0xC8D1D9, dark: 0x233048)
+    static let chrome = dynamic(light: 0xE0E5EA, dark: 0x080E1A)
+    static let text = dynamic(light: 0x172435, dark: 0xF3F5F9)
+    static let muted = dynamic(light: 0x4B5866, dark: 0xA7B3C6)
+    static let accent = dynamic(light: 0xA33008, dark: 0xFF7440)
     // Half way between the design's tint (F9E1D5 / 382433) and the surface: a lighter wash.
-    static let tint = dynamic(light: 0xF9EDE8, dark: 0x24243A)
+    static let tint = dynamic(light: 0xF9EDE8, dark: 0x3A2119)
     static let green = dynamic(light: 0x166652, dark: 0x7AD9B7)
-    static let action = dynamic(light: 0xBE3A0D, dark: 0xCF410A)
+    static let action = dynamic(light: 0xBE3A0D, dark: 0xF04E1B)
     static let onAction = Color.white
-    static let orange = dynamic(light: 0xA42929, dark: 0xA52D2D)
-    static let dangerText = dynamic(light: 0xA6311B, dark: 0xFFA890)
+    static let orange = dynamic(light: 0xA42929, dark: 0xE5484D)
+    static let dangerText = dynamic(light: 0xA6311B, dark: 0xFF9A8A)
 
     // MARK: type
 
@@ -94,12 +94,12 @@ private struct GlassSurface: ViewModifier {
             .background {
                 shape
                     .fill(.ultraThinMaterial)
-                    .overlay(shape.fill(Nebula.surface.opacity(fill)))
+                    .overlay(shape.fill(Nebula.surface.opacity(scheme == .dark ? fill * 0.72 : fill)))
                     .overlay(
                         shape.fill(
                             LinearGradient(
                                 colors: [
-                                    .white.opacity(scheme == .dark ? 0.06 : 0.28),
+                                    .white.opacity(scheme == .dark ? 0.12 : 0.28),
                                     .white.opacity(0.02),
                                 ],
                                 startPoint: .top,
@@ -116,7 +116,7 @@ private struct GlassSurface: ViewModifier {
                     .inset(by: 1)
                     .strokeBorder(
                         LinearGradient(
-                            colors: [.white.opacity(scheme == .dark ? 0.10 : 0.9), .clear],
+                            colors: [.white.opacity(scheme == .dark ? 0.22 : 0.9), .clear],
                             startPoint: .top,
                             endPoint: .center
                         ),
@@ -143,7 +143,7 @@ extension View {
 
 // MARK: - backdrop
 
-/// The window backdrop: Jupiter in light mode, Webb in dark mode, with the soft light pools from the design.
+/// The window backdrop: Jupiter in light mode, a darker Jupiter in dark mode, with the soft light pools from the design.
 struct NebulaBackground: View {
     @Environment(\.colorScheme) private var scheme
 
@@ -151,17 +151,23 @@ struct NebulaBackground: View {
         GeometryReader { proxy in
             ZStack {
                 Nebula.bg
-                Image(scheme == .dark ? "Webb" : "Jupiter")
+                Image(scheme == .dark ? "JupiterDark" : "Jupiter")
                     .resizable()
                     .scaledToFill()
                     .frame(width: proxy.size.width, height: proxy.size.height)
                     .clipped()
+                    .saturation(scheme == .dark ? 0.9 : 1)
+                    .brightness(scheme == .dark ? -0.18 : 0)
                 if scheme == .dark {
-                    // Webb sits low in the frame: the top of the window fades into the night sky.
+                    // Pulls the blues toward black-blue while the orange of the nebula stays lit.
+                    Nebula.bg.opacity(0.5)
+                }
+                if scheme == .dark {
+                    // The top of the window fades into the dark.
                     LinearGradient(
-                        colors: [Nebula.bg.opacity(0.9), Nebula.bg.opacity(0.55), Nebula.bg.opacity(0)],
+                        colors: [Nebula.bg.opacity(0.55), Nebula.bg.opacity(0.25), Nebula.bg.opacity(0)],
                         startPoint: .top,
-                        endPoint: UnitPoint(x: 0.5, y: 0.62)
+                        endPoint: UnitPoint(x: 0.5, y: 0.5)
                     )
                 }
                 if scheme == .light {

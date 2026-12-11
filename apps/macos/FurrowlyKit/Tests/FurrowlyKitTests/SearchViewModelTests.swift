@@ -31,6 +31,16 @@ final class SearchViewModelTests: XCTestCase {
         XCTAssertFalse(vm.isSearching)
     }
 
+    func testCustomLimitPassesThrough() async throws {
+        let core = FakeCore()
+        core.responses["search"] = response([])
+        let vm = SearchViewModel(core: core)
+        vm.query = "rust"
+        vm.limit = 7
+        await vm.submit()
+        XCTAssertEqual(try params(core)["limit"] as? Int, 7)
+    }
+
     func testLinkRouteFillsQueryWithoutSearching() async {
         let core = FakeCore()
         core.responses["search"] = response(["https://a.com/"])

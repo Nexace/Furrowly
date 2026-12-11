@@ -4,7 +4,7 @@ import SwiftUI
 
 /// The places the sidebar goes. Settings still waits for its screen.
 enum Route: String, CaseIterable, Identifiable {
-    case search, index, dashboard, monitors, datasets, settings
+    case search, index, dashboard, monitors, datasets, settings, setup
 
     var id: String { rawValue }
 
@@ -16,6 +16,7 @@ enum Route: String, CaseIterable, Identifiable {
         case .monitors: return "Monitors"
         case .datasets: return "Datasets"
         case .settings: return "Settings"
+        case .setup: return "Set up"
         }
     }
 
@@ -27,6 +28,7 @@ enum Route: String, CaseIterable, Identifiable {
         case .monitors: return "waveform.path.ecg"
         case .datasets: return "tablecells"
         case .settings: return "slider.horizontal.3"
+        case .setup: return "magnifyingglass"
         }
     }
 }
@@ -39,16 +41,18 @@ struct MainWindow: View {
     let dashboard: DashboardViewModel
     let monitors: MonitorsViewModel
     let datasets: DatasetsViewModel
+    let settingsVM: SettingsViewModel
 
     @Environment(AppModel.self) private var appModel: AppModel?
-    @Environment(\.openSettings) private var openSettings
     @Namespace private var navSpace
     @State private var hoveredRoute: Route?
+    @State private var showSetup = DemoMode.isOn
+        ? DemoMode.route == .setup
+        : !UserDefaults.standard.bool(forKey: "furrowly.setupDone")
 
     var body: some View {
         ZStack(alignment: .top) {
             NebulaBackground()
-            toolbarStrip
             HStack(alignment: .top, spacing: 0) {
                 sidebar
                 screen
@@ -80,13 +84,25 @@ struct MainWindow: View {
     }
 
     @ViewBuilder private var screen: some View {
-        switch route {
-        case .search: SearchView(model: search)
-        case .index: IndexView(model: index)
-        case .dashboard: DashboardView(model: dashboard)
-        case .monitors: MonitorsView(model: monitors)
-        case .datasets: DatasetsView(model: datasets)
-        case .settings: ComingSoon(title: route.title)
+        if showSetup {
+            ZStack {
+                NebulaBackground()
+                SetupFlowView(settings: settingsVM, onFinish: {
+                    showSetup = false
+                    if route == .setup { route = .search }
+                })
+            }
+            .task { await settingsVM.load() }
+        } else {
+            switch route {
+            case .search: SearchView(model: search)
+            case .index: IndexView(model: index)
+            case .dashboard: DashboardView(model: dashboard)
+            case .monitors: MonitorsView(model: monitors)
+            case .datasets: DatasetsView(model: datasets)
+            case .settings: SettingsScreen(model: settingsVM, onRunSetup: { showSetup = true })
+            case .setup: SearchView(model: search)
+            }
         }
     }
 
@@ -147,7 +163,7 @@ struct MainWindow: View {
                     .font(Nebula.mono(10))
                     .tracking(1)
                     .foregroundStyle(Nebula.muted)
-                ForEach(Route.allCases) { item in
+                ForEach(Route.allCases.filter { $0 != .setup }) { item in
                     navRow(item)
                 }
             }
@@ -163,11 +179,7 @@ struct MainWindow: View {
     private func navRow(_ item: Route) -> some View {
         let selected = route == item
         return Button {
-            if item == .settings {
-                openSettings()
-            } else {
-                route = item
-            }
+            route = item
         } label: {
             HStack(spacing: 10) {
                 Image(systemName: item.symbol)

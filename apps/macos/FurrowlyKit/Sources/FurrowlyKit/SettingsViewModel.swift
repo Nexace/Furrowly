@@ -25,6 +25,16 @@ public final class SettingsViewModel {
     public private(set) var token: String?
     public private(set) var errorMessage: String?
     public private(set) var httpStatus: HttpStatusDTO?
+    public private(set) var team: TeamDTO?
+    public private(set) var models: [ModelDTO] = []
+    public private(set) var isInstallingModel = false
+    public private(set) var providerTestMessage: String?
+    public private(set) var isTestingProvider = false
+
+    public var embedModel: ModelDTO? { models.first { $0.kind == .embed } }
+    public var providerConfigured: Bool {
+        braveKeySet || tavilyKeySet || !braveKey.isEmpty || !tavilyKey.isEmpty || !trimmedSearxngURL.isEmpty
+    }
 
     public static let budgetOptions: [(UInt64, String)] = [
         (500_000_000, "500 MB"),
@@ -72,6 +82,40 @@ public final class SettingsViewModel {
             errorMessage = Self.message(for: error)
         }
         await refreshResources()
+    }
+
+    public func loadModels() async {
+        do {
+            models = try await core.call("models.status", Empty())
+        } catch {
+            errorMessage = Self.message(for: error)
+        }
+    }
+
+    public func installModel(_ name: String) async {
+        guard !isInstallingModel else { return }
+        isInstallingModel = true
+        defer { isInstallingModel = false }
+        do {
+            let _: Empty = try await core.call("models.install", ModelNameParams(name: name))
+            await loadModels()
+        } catch {
+            errorMessage = Self.message(for: error)
+        }
+    }
+
+    public func testBraveProvider() async {
+        guard !isTestingProvider else { return }
+        isTestingProvider = true
+        providerTestMessage = nil
+        defer { isTestingProvider = false }
+        do {
+            let params = ProviderTestParams(provider: .brave(apiKey: braveKey.isEmpty ? nil : braveKey))
+            let result: ProviderTestResultDTO = try await core.call("providers.test", params)
+            providerTestMessage = result.message
+        } catch {
+            providerTestMessage = Self.message(for: error)
+        }
     }
 
     // MARK: - save
@@ -210,6 +254,7 @@ public final class SettingsViewModel {
         browsingIntegration = settings.browsingIntegration
         httpEnabled = settings.httpEnabled
         httpPort = settings.httpPort
+        team = settings.team
         braveKey = ""
         tavilyKey = ""
         baseline = settings

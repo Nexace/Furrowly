@@ -61,6 +61,14 @@ struct DemoCore: CoreAPI {
             return try decoder.decode(R.self, from: Data(Self.historyJSON.utf8))
         case "resources.get":
             return try decoder.decode(R.self, from: Data(Self.resourcesJSON.utf8))
+        case "settings.get", "settings.update":
+            return try decoder.decode(R.self, from: Data(Self.settingsJSON.utf8))
+        case "providers.test":
+            return try decoder.decode(R.self, from: Data(#"{"ok":true,"message":"Brave Search responded OK"}"#.utf8))
+        case "models.status":
+            return try decoder.decode(R.self, from: Data(Self.modelsJSON.utf8))
+        case "models.install":
+            return try decoder.decode(R.self, from: Data("{}".utf8))
         case "index.status":
             return try decoder.decode(R.self, from: Data(#"{"documents":248,"passages":3416,"db_bytes":155189248,"budget_bytes":2147483648}"#.utf8))
         case "index.domains":
@@ -167,7 +175,19 @@ struct DemoCore: CoreAPI {
     private static let resourcesJSON = #"""
     {"core_rss_bytes":15728640,"core_cpu_percent":0.4,"active_workers":2,"crawl_queue_len":2,
      "storage_bytes":155189248,"storage_budget_bytes":2147483648,"documents":248,
-     "http":{"listening":true,"port":7000}}
+     "http":{"listening":true,"port":47615}}
+    """#
+
+    private static let settingsJSON = #"""
+    {"providers":[{"type":"brave","key_set":true}],"storage_budget_bytes":2147483648,
+     "budget_options":[500000000,1000000000,5000000000,10000000000],"crawl_allowlist":[],
+     "record_history":true,"browsing_integration":false,"http_enabled":true,"http_port":47615,
+     "semantic_enabled":false,"team":{"bound":false,"key_count":0}}
+    """#
+
+    private static let modelsJSON = #"""
+    [{"name":"minilm-l6-embed-int8","display_name":"BGE Small English v1.5","kind":"embed",
+      "installed":false,"size_bytes":136314880,"licence":"Apache-2.0","worker_present":true}]
     """#
 
     private static func searchJSON(degraded: Bool) -> String {

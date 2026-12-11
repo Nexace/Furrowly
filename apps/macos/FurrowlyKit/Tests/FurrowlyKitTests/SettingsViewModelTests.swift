@@ -81,6 +81,52 @@ final class SettingsViewModelTests: XCTestCase {
         XCTAssertEqual(vm.searchEngineTemplate, "http://127.0.0.1:47615/search?q=%s")
     }
 
+    func testExtendedSettingsDecode() throws {
+        let json = String(decoding: settingsJSON(), as: UTF8.self).dropLast()
+            + #","semantic_enabled":false,"reranker_status":{"enabled":true,"installed":true,"running":false},"team":{"bound":false,"key_count":0}}"#
+        let settings = try CoreCoding.decoder().decode(SettingsDTO.self, from: Data(json.utf8))
+        XCTAssertEqual(settings.semanticEnabled, false)
+        XCTAssertEqual(settings.rerankerStatus?.installed, true)
+        XCTAssertEqual(settings.team?.keyCount, 0)
+    }
+
+    func testProviderTestUsesCandidateAndStoredKey() async throws {
+        let (vm, core) = await loaded(settingsJSON(brave: true, braveKeySet: true))
+        core.responses["providers.test"] = .success(Data(#"{"ok":true,"message":"answered"}"#.utf8))
+        vm.braveKey = "candidate"
+        await vm.testBraveProvider()
+        XCTAssertEqual(vm.providerTestMessage, "answered")
+        XCTAssertFalse(vm.isTestingProvider)
+        XCTAssertEqual(core.calls.last?.method, "providers.test")
+        var provider = try XCTUnwrap(try params(core)["provider"] as? [String: String])
+        XCTAssertEqual(provider["api_key"], "candidate")
+        vm.braveKey = ""
+        await vm.testBraveProvider()
+        provider = try XCTUnwrap(try params(core)["provider"] as? [String: String])
+        XCTAssertNil(provider["api_key"])
+        XCTAssertEqual(provider["type"], "brave")
+        XCTAssertTrue(vm.providerConfigured)
+    }
+
+    func testModelsLoadAndInstall() async throws {
+        let (vm, core) = await loaded()
+        core.responses["models.status"] = .success(Data(#"[{"name":"embed","display_name":"Embedding","kind":"embed","installed":false,"size_bytes":123,"licence":"Apache-2.0","worker_present":true}]"#.utf8))
+        core.responses["models.install"] = empty
+        await vm.loadModels()
+        XCTAssertEqual(vm.embedModel?.name, "embed")
+        await vm.installModel("embed")
+        XCTAssertFalse(vm.isInstallingModel)
+        let install = try XCTUnwrap(core.calls.first { $0.method == "models.install" })
+        let params = try XCTUnwrap(JSONSerialization.jsonObject(with: install.params) as? [String: String])
+        XCTAssertEqual(params["name"], "embed")
+        XCTAssertEqual(core.calls.last?.method, "models.status")
+    }
+
+    func testUnknownModelKindDecodes() throws {
+        let kind = try CoreCoding.decoder().decode(ModelKindDTO.self, from: Data(#""future""#.utf8))
+        XCTAssertEqual(kind, .unknown)
+    }
+
     // MARK: - save patches
 
     func testSaveSendsOnlyChangedFields() async throws {

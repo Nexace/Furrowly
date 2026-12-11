@@ -12,6 +12,7 @@ import Observation
 public final class SearchViewModel {
     public var query = ""
     public var mode: SearchMode = .hybrid
+    public var limit: UInt32 = 20
     public private(set) var results: [SearchResultDTO] = []
     public private(set) var notices: [String] = []
     public private(set) var isSearching = false
@@ -39,7 +40,7 @@ public final class SearchViewModel {
         let token = searchToken
         searchTask?.cancel()
         isSearching = true
-        let task = Task { await self.runSearch(SearchParams(query: text, mode: mode), token: token) }
+        let task = Task { await self.runSearch(SearchParams(query: text, mode: mode, limit: limit), token: token) }
         searchTask = task
         await task.value
     }
