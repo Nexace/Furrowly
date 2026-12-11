@@ -811,6 +811,7 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
 /// The production engine. CLI integration tests point `map` and `extract` at a wiremock site
 /// on loopback; debug builds only, so a release binary always uses the SSRF guard.
 async fn open_engine(config: Config) -> anyhow::Result<Engine> {
+    show_upgrade_progress(&config);
     #[cfg(debug_assertions)]
     {
         if std::env::var_os("FURROWLY_TEST_ALLOW_PRIVATE").is_some() {
@@ -830,6 +831,37 @@ async fn open_engine(config: Config) -> anyhow::Result<Engine> {
         }
     }
     Ok(Engine::open(config).await?)
+}
+
+/// Upgrades an old index here, before the engine opens it, so a terminal user sees progress.
+/// Only a step that runs longer than two seconds prints, and only on stderr and only on a TTY;
+/// an up-to-date index is opened and closed again at once. Errors are left for the engine open.
+fn show_upgrade_progress(config: &Config) {
+    use std::io::{IsTerminal, Write};
+    const SLOW: std::time::Duration = std::time::Duration::from_secs(2);
+    let path = config.db_path();
+    if !std::io::stderr().is_terminal() || !path.is_file() {
+        return;
+    }
+    let mut started = std::time::Instant::now();
+    let mut shown = false;
+    let _ = furrowly_core::store::Store::open_with_progress(&path, &mut |p| {
+        if p.percent == 0 {
+            started = std::time::Instant::now();
+        }
+        if started.elapsed() > SLOW {
+            eprint!(
+                "\rupgrading the index (step {} of {}, {}): {}%  ",
+                p.version, p.target, p.what, p.percent
+            );
+            shown = true;
+        }
+        if p.percent == 100 && shown {
+            eprintln!();
+            shown = false;
+        }
+    });
+    let _ = std::io::stderr().flush();
 }
 
 fn age(fetched_at: Option<i64>) -> String {

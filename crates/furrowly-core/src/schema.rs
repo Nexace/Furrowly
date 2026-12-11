@@ -181,27 +181,66 @@ CREATE TABLE audit_log (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, key_id TEXT
 CREATE INDEX audit_log_at ON audit_log(at);
 ";
 
-type Step = fn(&Transaction) -> Result<(), StoreError>;
+/// One report from a running migration step. `percent` is 0 when the step starts and 100 when
+/// its work is done (the step commits just after). Only the slow steps report between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MigrationProgress {
+    /// The schema version this step produces.
+    pub version: i64,
+    /// The schema version the whole migration ends at.
+    pub target: i64,
+    /// What the step does, for example `link backfill`.
+    pub what: &'static str,
+    pub percent: u8,
+}
 
-const STEPS: [(i64, Step); 8] = [
-    (1, step_v1),
-    (2, step_v2),
-    (3, step_v3),
-    (4, step_v4),
-    (5, step_v5),
-    (6, step_v6),
-    (7, step_v7),
-    (8, step_v8),
+/// Hands a step's progress to the caller, once per whole percent.
+pub(crate) struct Reporter<'a> {
+    callback: &'a mut dyn FnMut(&MigrationProgress),
+    version: i64,
+    what: &'static str,
+    last: Option<u8>,
+}
+
+impl Reporter<'_> {
+    pub(crate) fn at(&mut self, done: usize, total: usize) {
+        let percent = done
+            .saturating_mul(100)
+            .checked_div(total)
+            .map_or(100, |p| p.min(100) as u8);
+        if self.last != Some(percent) {
+            self.last = Some(percent);
+            (self.callback)(&MigrationProgress {
+                version: self.version,
+                target: LATEST,
+                what: self.what,
+                percent,
+            });
+        }
+    }
+}
+
+type Step = fn(&Transaction, &mut Reporter) -> Result<(), StoreError>;
+
+const STEPS: [(i64, &str, Step); 8] = [
+    (1, "schema", step_v1),
+    (2, "host backfill", step_v2),
+    (3, "text re-index", step_v3),
+    (4, "schema", step_v4),
+    (5, "schema", step_v5),
+    (6, "schema", step_v6),
+    (7, "link backfill", step_v7),
+    (8, "schema", step_v8),
 ];
 
 /// The `user_version` of a database this build has fully migrated.
 pub(crate) const LATEST: i64 = STEPS.len() as i64;
 
-fn step_v1(tx: &Transaction) -> Result<(), StoreError> {
+fn step_v1(tx: &Transaction, _: &mut Reporter) -> Result<(), StoreError> {
     Ok(tx.execute_batch(V1)?)
 }
 
-fn step_v2(tx: &Transaction) -> Result<(), StoreError> {
+fn step_v2(tx: &Transaction, progress: &mut Reporter) -> Result<(), StoreError> {
     tx.execute_batch(V2)?;
     let rows = {
         let mut stmt = tx.prepare("SELECT id, url FROM documents")?;
@@ -210,7 +249,9 @@ fn step_v2(tx: &Transaction) -> Result<(), StoreError> {
         })?
         .collect::<Result<Vec<_>, _>>()?
     };
-    for (id, url) in rows {
+    let total = rows.len();
+    for (done, (id, url)) in rows.into_iter().enumerate() {
+        progress.at(done, total);
         // A stored URL that no longer parses keeps a NULL host rather than blocking the upgrade.
         if let Ok(url) = Url::parse(&url) {
             tx.execute(
@@ -223,7 +264,7 @@ fn step_v2(tx: &Transaction) -> Result<(), StoreError> {
 }
 
 /// Re-indexes every passage with CJK bigram segmentation.
-fn step_v3(tx: &Transaction) -> Result<(), StoreError> {
+fn step_v3(tx: &Transaction, progress: &mut Reporter) -> Result<(), StoreError> {
     tx.execute(
         "INSERT INTO passages_fts(passages_fts) VALUES('delete-all')",
         [],
@@ -241,7 +282,9 @@ fn step_v3(tx: &Transaction) -> Result<(), StoreError> {
         })?
         .collect::<Result<Vec<_>, _>>()?
     };
-    for (id, title, text) in rows {
+    let total = rows.len();
+    for (done, (id, title, text)) in rows.into_iter().enumerate() {
+        progress.at(done, total);
         tx.execute(
             "INSERT INTO passages_fts (rowid, title, text) VALUES (?1, ?2, ?3)",
             rusqlite::params![id, segment_for_index(&title), segment_for_index(&text)],
@@ -250,46 +293,85 @@ fn step_v3(tx: &Transaction) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn step_v4(tx: &Transaction) -> Result<(), StoreError> {
+fn step_v4(tx: &Transaction, _: &mut Reporter) -> Result<(), StoreError> {
     Ok(tx.execute_batch(V4)?)
 }
 
-fn step_v5(tx: &Transaction) -> Result<(), StoreError> {
+fn step_v5(tx: &Transaction, _: &mut Reporter) -> Result<(), StoreError> {
     Ok(tx.execute_batch(V5)?)
 }
 
-fn step_v6(tx: &Transaction) -> Result<(), StoreError> {
+fn step_v6(tx: &Transaction, _: &mut Reporter) -> Result<(), StoreError> {
     Ok(tx.execute_batch(V6)?)
 }
 
 /// Creates the link table and backfills it from the documents already stored.
-fn step_v7(tx: &Transaction) -> Result<(), StoreError> {
+fn step_v7(tx: &Transaction, progress: &mut Reporter) -> Result<(), StoreError> {
     tx.execute_batch(V7)?;
-    crate::graph::rebuild_links_in(tx)?;
+    crate::graph::rebuild_links_progress(tx, &mut |done, total| progress.at(done, total))?;
     Ok(())
 }
 
-fn step_v8(tx: &Transaction) -> Result<(), StoreError> {
+fn step_v8(tx: &Transaction, _: &mut Reporter) -> Result<(), StoreError> {
     Ok(tx.execute_batch(V8)?)
 }
 
-/// Runs every step above `user_version`, each in its own transaction.
-pub(crate) fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
-    migrate_to(conn, i64::MAX)
+/// Runs every step up to `max_version`, stopping there (tests build older databases with it).
+#[cfg(test)]
+pub(crate) fn migrate_to(conn: &mut Connection, max_version: i64) -> Result<(), StoreError> {
+    migrate_with(conn, max_version, &mut |_| {})
 }
 
-/// As [`migrate`], stopping after step `max_version` (tests build older databases with it).
-pub(crate) fn migrate_to(conn: &mut Connection, max_version: i64) -> Result<(), StoreError> {
-    for (version, step) in STEPS.into_iter().filter(|(v, _)| *v <= max_version) {
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+/// Runs every step above `user_version` up to `max_version`, each in its own transaction, and
+/// tells `callback` how each is going. The callback runs inside the step's write transaction, so a slow one holds the database lock like a slow step would.
+pub(crate) fn migrate_with(
+    conn: &mut Connection,
+    max_version: i64,
+    callback: &mut dyn FnMut(&MigrationProgress),
+) -> Result<(), StoreError> {
+    for (version, what, step) in STEPS.into_iter().filter(|(v, _, _)| *v <= max_version) {
+        let old = user_version(conn).is_ok_and(|v| v < version);
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| upgrading_or(e, old))?;
         // Re-read under the write lock so a concurrent opener does not repeat the step.
         let current: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if current >= version {
             continue;
         }
-        step(&tx)?;
+        let mut reporter = Reporter {
+            callback: &mut *callback,
+            version,
+            what,
+            last: None,
+        };
+        reporter.at(0, 1);
+        step(&tx, &mut reporter)?;
+        reporter.at(1, 1);
         tx.pragma_update(None, "user_version", version)?;
         tx.commit()?;
     }
     Ok(())
+}
+
+fn user_version(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row("PRAGMA user_version", [], |row| row.get(0))
+}
+
+/// Another process holds the write lock. If this database is still old, it is most likely
+/// running a long step, which deserves a clearer message than "database is locked".
+fn upgrading_or(error: rusqlite::Error, old: bool) -> StoreError {
+    let busy = matches!(&error, rusqlite::Error::SqliteFailure(e, _)
+        if e.code == rusqlite::ErrorCode::DatabaseBusy);
+    if busy && old {
+        StoreError::Upgrading
+    } else {
+        error.into()
+    }
+}
+
+/// Maps an error from opening a connection to [`StoreError::Upgrading`] when the database is
+/// locked and still older than this build.
+pub(crate) fn upgrading_if_old(conn: &Connection, error: rusqlite::Error) -> StoreError {
+    upgrading_or(error, user_version(conn).is_ok_and(|v| v < LATEST))
 }

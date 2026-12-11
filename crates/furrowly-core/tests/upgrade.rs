@@ -52,7 +52,21 @@ struct Snapshot {
     /// Row counts of every table that exists, except the FTS index and its shadow tables.
     counts: BTreeMap<String, i64>,
     history: Vec<(String, String, i64)>,
+    /// url -> content_hash
+    hashes: BTreeMap<String, String>,
+    /// Every row of the tables that hold user settings and crawl state, which no step rewrites.
+    settings: BTreeMap<String, Vec<String>>,
 }
+
+const SETTINGS_TABLES: [&str; 7] = [
+    "domain_rules",
+    "topics",
+    "domains",
+    "feeds",
+    "bandwidth",
+    "hosts",
+    "feedback",
+];
 
 fn has_table(conn: &Connection, name: &str) -> bool {
     conn.query_row(
@@ -124,7 +138,36 @@ fn snapshot(conn: &Connection) -> Snapshot {
     } else {
         Vec::new()
     };
+    let hashes = conn
+        .prepare("SELECT url, content_hash FROM documents")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let settings = SETTINGS_TABLES
+        .into_iter()
+        .filter(|t| has_table(conn, t))
+        .map(|t| {
+            let mut stmt = conn.prepare(&format!("SELECT * FROM {t}")).unwrap();
+            let cols = stmt.column_count();
+            let mut rows: Vec<String> = stmt
+                .query_map([], |r| {
+                    Ok((0..cols)
+                        .map(|i| format!("{:?}", r.get_ref(i).unwrap()))
+                        .collect::<Vec<_>>()
+                        .join("|"))
+                })
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            rows.sort();
+            (t.to_owned(), rows)
+        })
+        .collect();
     Snapshot {
+        hashes,
+        settings,
         docs,
         passages,
         counts,
@@ -161,6 +204,10 @@ fn check_upgrade(n: i64) {
     assert_eq!(after.docs, before.docs, "documents changed (v{n})");
     assert_eq!(after.passages, before.passages, "passages changed (v{n})");
     assert_eq!(after.history, before.history, "history changed (v{n})");
+    assert_eq!(after.hashes, before.hashes, "content hashes changed (v{n})");
+    for (table, rows) in &before.settings {
+        assert_eq!(&after.settings[table], rows, "{table} changed (v{n})");
+    }
     for (table, count) in &before.counts {
         assert_eq!(
             after.counts.get(table),
@@ -208,6 +255,21 @@ fn check_upgrade(n: i64) {
         assert_eq!(parent, "jobs");
         assert!(has_table(&conn, "monitors") && has_table(&conn, "audit_log"));
     }
+
+    // The doctor agrees, in its deepest mode.
+    let report = furrowly_core::doctor::run(
+        &path,
+        furrowly_core::doctor::Options {
+            deep: true,
+            core_running: false,
+        },
+    );
+    assert_eq!(
+        report.exit_code(),
+        0,
+        "doctor after upgrade (v{n}): {}",
+        report.render()
+    );
 
     // The index answers queries, including the CJK text the version 3 step re-segments.
     let status = store.status(0).unwrap();
@@ -292,7 +354,7 @@ upgrade_tests! {
 /// Documents in the generated database for the timing test.
 const TIMING_DOCS: i64 = 20_000;
 /// The migration of [`TIMING_DOCS`] documents must finish within this; see the measured figures
-/// in the Phase 8 report. `Store::open` has no progress hook, so an upgrade is silent.
+/// in the Phase 8 report.
 const TIMING_LIMIT: Duration = Duration::from_secs(30);
 
 /// Fills a v1 database (the oldest, so every later step has work to do) with synthetic pages

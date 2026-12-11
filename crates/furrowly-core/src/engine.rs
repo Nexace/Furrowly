@@ -213,6 +213,9 @@ impl EngineError {
             }
             EngineError::Pack(PackError::Store(_)) => "index storage error".to_owned(),
             EngineError::Pack(_) => self.to_string(),
+            EngineError::Store(StoreError::Upgrading) => {
+                "the index is locked, possibly being upgraded by another process; try again in a moment".to_owned()
+            }
             EngineError::Store(_) | EngineError::Poisoned => "index storage error".to_owned(),
             EngineError::Config(_)
             | EngineError::Io(_)

@@ -13,7 +13,7 @@ use serde::Serialize;
 use crate::cjk::segment_for_index;
 use crate::docs::{Ecosystem, PackageRef};
 use crate::links::outbound_links;
-use crate::schema;
+use crate::schema::{self, MigrationProgress};
 use crate::urlnorm::{Url, content_hash, host_key};
 
 /// Default refresh interval (one week) used by the Phase 1 `upsert` wrapper.
@@ -74,6 +74,10 @@ pub enum StoreError {
     Parse(#[from] ParseEnumError),
     #[error("invalid input: {0}")]
     Invalid(String),
+    #[error(
+        "the index is locked, possibly being upgraded by another process; try again in a moment"
+    )]
+    Upgrading,
 }
 
 /// A stored enum value that is not one of the known strings.
@@ -374,6 +378,15 @@ pub struct Store {
 
 impl Store {
     pub fn open(path: &Path) -> Result<Store, StoreError> {
+        Store::open_with_progress(path, &mut |_| {})
+    }
+
+    /// As [`Store::open`], reporting each schema migration step to `progress` (see
+    /// [`crate::schema::MigrationProgress`]). An up-to-date index reports nothing.
+    pub fn open_with_progress(
+        path: &Path,
+        progress: &mut dyn FnMut(&MigrationProgress),
+    ) -> Result<Store, StoreError> {
         let on_disk = path != Path::new(":memory:");
         // Create the file 0600 first: SQLite gives -wal and -shm the main file's mode.
         if on_disk {
@@ -387,8 +400,9 @@ impl Store {
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
              PRAGMA cache_size = -8000;",
-        )?;
-        schema::migrate(&mut conn)?;
+        )
+        .map_err(|e| schema::upgrading_if_old(&conn, e))?;
+        schema::migrate_with(&mut conn, i64::MAX, progress)?;
         ensure_indexes(&conn)?;
         if on_disk {
             for suffix in ["", "-wal", "-shm"] {
