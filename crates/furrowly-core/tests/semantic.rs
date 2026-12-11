@@ -7,7 +7,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use furrowly_core::config::Config;
-use furrowly_core::engine::{Engine, EngineError, EngineOptions};
+use furrowly_core::engine::{DocVectorState, Engine, EngineError, EngineOptions};
 use furrowly_core::governor::{FixedPower, PowerState};
 use furrowly_core::rerank::RerankerState;
 use furrowly_core::semantic::codec::DIMS;
@@ -1526,5 +1526,229 @@ async fn hybrid_keeps_keyword_results_when_the_hit_lookup_fails() {
     assert_eq!(
         found.notices,
         ["semantic search unavailable (the vector lookup failed); keyword results only"]
+    );
+}
+
+// ---- Phase 8 (H2-A): vector consistency, backlog state, filters before ranking ----
+
+/// A filter that few documents pass still gets all of them: the scan applies it before ranking.
+/// 60 pages say the same as the three on `docs.example` and have lower ids, so with
+/// `semantic.candidates` = 50 a post-filtered top 50 would hold none of the three.
+#[tokio::test]
+async fn a_selective_domain_filter_returns_every_eligible_vector_hit() {
+    let e = hybrid(|_| {}, alias()).await;
+    {
+        let mut store = open_store(e.dir.path());
+        for i in 0..60 {
+            store
+                .upsert(&doc(&format!("https://other.example/{i}"), CAR.1))
+                .unwrap();
+        }
+        for i in 0..3 {
+            store
+                .upsert(&doc(&format!("https://docs.example/{i}"), CAR.1))
+                .unwrap();
+        }
+    }
+    assert_eq!(e.engine.embed_backlog_tick(200).await.unwrap(), 69);
+    let filters = SearchFilters {
+        include_domains: vec!["docs.example".into()],
+        ..SearchFilters::default()
+    };
+    let found = e
+        .engine
+        .search_filtered(PARAPHRASE, Mode::Local, 10, &filters)
+        .await
+        .unwrap();
+    let mut got = urls(&found);
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            "https://docs.example/0",
+            "https://docs.example/1",
+            "https://docs.example/2"
+        ]
+    );
+    assert!(found.notices.is_empty(), "{:?}", found.notices);
+    // Exact filtered scan == filtered vector results: brute force over the stored vectors.
+    let store = open_store(e.dir.path());
+    let query = embedder(e.dir.path(), alias())
+        .embed(&[PARAPHRASE.to_owned()])
+        .await
+        .unwrap()
+        .remove(0);
+    let only = furrowly_core::local::LocalFilter {
+        include_domains: vec!["docs.example".into()],
+        ..Default::default()
+    }
+    .scan_filter();
+    let filtered = store
+        .vector_search_filtered(MODEL, &query, 10, &only)
+        .unwrap();
+    let docs_ids: Vec<i64> = (0..3)
+        .map(|i| doc_record(&e, &format!("https://docs.example/{i}")).id)
+        .collect();
+    let mut brute: Vec<i64> = store
+        .vector_search(MODEL, &query, usize::MAX, None)
+        .unwrap()
+        .into_iter()
+        .map(|(id, _)| id)
+        .filter(|id| docs_ids.contains(id))
+        .collect();
+    brute.truncate(10);
+    assert_eq!(filtered.iter().map(|f| f.0).collect::<Vec<_>>(), brute);
+    assert_eq!(brute.len(), 3);
+}
+
+/// A new engine over the same data, as another process or a restart would see it: no cached
+/// backlog count, no skipped documents.
+async fn reopened(e: &Env) -> Engine {
+    let mut config = Config {
+        data_dir: e.dir.path().to_path_buf(),
+        ..Config::default()
+    };
+    config.semantic.enabled = true;
+    Engine::open_with_options(
+        config,
+        EngineOptions {
+            power: Arc::new(FixedPower(PowerState::default())),
+            ..EngineOptions::default()
+        },
+    )
+    .await
+    .unwrap()
+    .with_semantic_worker(FAKE.clone(), alias())
+}
+
+const API: &str = "https://api.example/reference";
+
+/// Plan example: page A changes from API v1 to v2. Its old vectors are gone with the update, so
+/// no v1 evidence ranks, the page is still found by keyword while re-embedding is pending, and
+/// the search says so.
+#[tokio::test]
+async fn a_changed_page_never_returns_old_vectors_and_keyword_search_keeps_serving_it() {
+    let e = embedded(|_| {}, alias()).await;
+    let url = Url::parse(API).unwrap();
+    {
+        let mut store = open_store(e.dir.path());
+        store
+            .upsert(&doc(API, "xmlrpc legacy endpoint reference version one"))
+            .unwrap();
+    }
+    assert_eq!(e.engine.embed_backlog_tick(64).await.unwrap(), 1);
+    assert_eq!(
+        e.engine.vector_doc_state(&url).await.unwrap(),
+        Some(DocVectorState::Ready)
+    );
+    let id = doc_record(&e, API).id;
+    let v1 = embedder(e.dir.path(), alias())
+        .embed(&["xmlrpc legacy endpoint".to_owned()])
+        .await
+        .unwrap()
+        .remove(0);
+    let store = open_store(e.dir.path());
+    assert!(
+        store
+            .vector_search(MODEL, &v1, 100, None)
+            .unwrap()
+            .iter()
+            .any(|(d, _)| *d == id)
+    );
+
+    // Version two replaces the text.
+    open_store(e.dir.path())
+        .upsert(&doc(API, "graphql modern schema reference version two"))
+        .unwrap();
+    let engine = reopened(&e).await;
+    assert_eq!(
+        engine.vector_doc_state(&url).await.unwrap(),
+        Some(DocVectorState::Pending)
+    );
+    // No vector of the page ranks, so no v1 evidence can be served for it.
+    assert!(
+        !store
+            .vector_search(MODEL, &v1, 100, None)
+            .unwrap()
+            .iter()
+            .any(|(d, _)| *d == id)
+    );
+    // Keyword search still serves the new text, and tells the user one page is pending.
+    let found = engine.search("graphql", Mode::Local, 10).await.unwrap();
+    assert_eq!(urls(&found).first().map(String::as_str), Some(API));
+    assert_eq!(
+        found.notices,
+        [
+            "semantic search: 1 document is not embedded yet and matches on keywords only (run: furrowly vectors build)"
+        ]
+    );
+    let status = engine.status().await.unwrap().vectors.unwrap();
+    assert_eq!((status.backlog, status.ready, status.failed), (1, 6, 0));
+
+    // Re-embedding is idempotent: a second tick has nothing to do, the page ranks again.
+    assert_eq!(engine.embed_backlog_tick(64).await.unwrap(), 1);
+    assert_eq!(engine.embed_backlog_tick(64).await.unwrap(), 0);
+    assert_eq!(
+        engine.vector_doc_state(&url).await.unwrap(),
+        Some(DocVectorState::Ready)
+    );
+    let v2 = embedder(e.dir.path(), alias())
+        .embed(&["graphql modern schema".to_owned()])
+        .await
+        .unwrap()
+        .remove(0);
+    let hits = store.vector_search(MODEL, &v2, 1, None).unwrap();
+    assert_eq!(hits[0].0, id);
+    let found = engine.search("graphql", Mode::Local, 10).await.unwrap();
+    assert!(found.notices.is_empty(), "{:?}", found.notices);
+    assert_eq!(
+        engine
+            .vector_doc_state(&Url::parse("https://nowhere.example/").unwrap())
+            .await
+            .unwrap(),
+        None
+    );
+}
+
+/// Vectors written by an older build (no generation recorded) stay in the table, are listed as
+/// pending and are re-embedded, not deleted and not ranked meanwhile.
+#[tokio::test]
+async fn vectors_of_an_unknown_generation_are_pending_until_re_embedded() {
+    let e = embedded(|_| {}, alias()).await;
+    break_with_sql(
+        &e,
+        "UPDATE doc_vectors SET model_version = '', chunker_version = 0",
+    );
+    let engine = reopened(&e).await;
+    let status = engine.status().await.unwrap().vectors.unwrap();
+    assert_eq!((status.docs, status.backlog), (6, 6));
+    assert_eq!(engine.embed_backlog_tick(64).await.unwrap(), 6);
+    let status = engine.status().await.unwrap().vectors.unwrap();
+    assert_eq!((status.docs, status.backlog, status.ready), (6, 0, 6));
+}
+
+/// A poison document is counted as failed, and stays pending.
+#[tokio::test]
+async fn a_poison_document_shows_as_failed() {
+    let e = env_with(
+        None,
+        true,
+        PowerState::default(),
+        None,
+        vec![("FAKE_EMBED_POISON".into(), "poison".into())],
+    )
+    .await;
+    open_store(e.dir.path())
+        .upsert(&doc("https://bad.example/p", "a poison page"))
+        .unwrap();
+    assert_eq!(e.engine.embed_backlog_tick(16).await.unwrap(), 3);
+    let status = e.engine.status().await.unwrap().vectors.unwrap();
+    assert_eq!((status.backlog, status.failed, status.ready), (1, 1, 3));
+    assert_eq!(
+        e.engine
+            .vector_doc_state(&Url::parse("https://bad.example/p").unwrap())
+            .await
+            .unwrap(),
+        Some(DocVectorState::Failed)
     );
 }

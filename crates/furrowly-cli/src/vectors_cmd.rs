@@ -58,10 +58,12 @@ pub async fn run(
 /// The stored counts. The worker state is left out: it describes this process only.
 fn counts_line(v: &VectorStatus) -> String {
     format!(
-        "vectors: {} docs, {:.1} MB, backlog {}",
+        "vectors: {} docs, {:.1} MB, ready {}, backlog {}, failed {}",
         v.docs,
         v.bytes as f64 / 1_000_000.0,
-        v.backlog
+        v.ready,
+        v.backlog,
+        v.failed
     )
 }
 

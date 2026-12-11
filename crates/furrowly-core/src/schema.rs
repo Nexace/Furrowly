@@ -129,6 +129,14 @@ CREATE INDEX links_dst ON links(dst_url);
 /// and an owner. `DROP TABLE` on a parent would cascade-delete `job_items` (foreign_keys is ON
 /// and cannot change inside the step's transaction), so both tables are rebuilt children-first
 /// and renamed (SQLite 3.26 and later rewrite the foreign key target).
+/// Phase 8: a vector also records the model revision and the chunker it was made with. Rows that
+/// exist now keep their data with unknown values (`''`, `0`), which count as stale and go back
+/// into the embedding backlog; none is deleted.
+const V9: &str = "\
+ALTER TABLE doc_vectors ADD COLUMN model_version TEXT NOT NULL DEFAULT '';
+ALTER TABLE doc_vectors ADD COLUMN chunker_version INTEGER NOT NULL DEFAULT 0;
+";
+
 const V8: &str = "\
 CREATE TABLE jobs_m (id TEXT PRIMARY KEY,
   kind TEXT NOT NULL CHECK (kind IN ('crawl','batch_scrape','extract','dataset')),
@@ -222,7 +230,7 @@ impl Reporter<'_> {
 
 type Step = fn(&Transaction, &mut Reporter) -> Result<(), StoreError>;
 
-const STEPS: [(i64, &str, Step); 8] = [
+const STEPS: [(i64, &str, Step); 9] = [
     (1, "schema", step_v1),
     (2, "host backfill", step_v2),
     (3, "text re-index", step_v3),
@@ -231,6 +239,7 @@ const STEPS: [(i64, &str, Step); 8] = [
     (6, "schema", step_v6),
     (7, "link backfill", step_v7),
     (8, "schema", step_v8),
+    (9, "schema", step_v9),
 ];
 
 /// The `user_version` of a database this build has fully migrated.
@@ -314,6 +323,10 @@ fn step_v7(tx: &Transaction, progress: &mut Reporter) -> Result<(), StoreError> 
 
 fn step_v8(tx: &Transaction, _: &mut Reporter) -> Result<(), StoreError> {
     Ok(tx.execute_batch(V8)?)
+}
+
+fn step_v9(tx: &Transaction, _: &mut Reporter) -> Result<(), StoreError> {
+    Ok(tx.execute_batch(V9)?)
 }
 
 /// Runs every step up to `max_version`, stopping there (tests build older databases with it).

@@ -11,7 +11,7 @@ use furrowly_core::store::{DocSource, NewDocument, Store};
 use furrowly_core::urlnorm::Url;
 use rusqlite::Connection;
 
-const CURRENT_VERSION: i64 = 8;
+const CURRENT_VERSION: i64 = 9;
 const ALPHA: &str = "https://docs.synth.test/alpha";
 const FIXTURE_DOCS: i64 = 5;
 const FIXTURE_PASSAGES: i64 = 11;
@@ -436,4 +436,67 @@ fn migrating_a_large_v1_database_finishes_in_time() {
         "migration took {elapsed:?}, limit {TIMING_LIMIT:?}"
     );
     assert!(!hit_urls(&store, "topic5").is_empty());
+}
+
+/// A v8 index with vectors made before the generation columns existed: the rows stay, count as
+/// stale (back in the backlog, never ranked) and a rerun of the step changes nothing.
+#[test]
+fn v8_vectors_survive_as_stale() {
+    use furrowly_core::semantic::codec::{BYTES_PER_VECTOR, DIMS};
+    let (_dir, path) = fixture(8);
+    let hashes: Vec<(i64, String)> = {
+        let conn = raw(&path);
+        conn.prepare("SELECT id, content_hash FROM documents ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    {
+        let conn = raw(&path);
+        for (id, hash) in &hashes {
+            // The v8 column set: no model version, no chunker version.
+            let mut blob = vec![0_u8; BYTES_PER_VECTOR];
+            blob[4] = 127;
+            conn.execute(
+                "INSERT INTO doc_vectors (doc_id, model, content_hash, dims, count, vecs)
+                 VALUES (?1, 'minilm-l6-embed-int8', ?2, ?3, 1, ?4)",
+                rusqlite::params![id, hash, DIMS as i64, blob],
+            )
+            .unwrap();
+        }
+    }
+    let store = Store::open(&path).unwrap();
+    let conn = raw(&path);
+    assert_eq!(user_version(&conn), 9);
+    let rows = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+    assert_eq!(rows("SELECT count(*) FROM doc_vectors"), FIXTURE_DOCS);
+    assert_eq!(
+        rows("SELECT count(*) FROM doc_vectors WHERE model_version = '' AND chunker_version = 0"),
+        FIXTURE_DOCS
+    );
+    // Same content hash, but the generation is unknown: every document is pending, none ranks.
+    let model = "minilm-l6-embed-int8";
+    assert_eq!(
+        store.embed_backlog_count(model).unwrap() as i64,
+        FIXTURE_DOCS
+    );
+    let mut query = vec![0.0_f32; DIMS];
+    query[0] = 1.0;
+    assert!(
+        store
+            .vector_search(model, &query, 10, None)
+            .unwrap()
+            .is_empty()
+    );
+    drop(store);
+    assert_eq!(
+        Store::open(&path)
+            .unwrap()
+            .embed_backlog_count(model)
+            .unwrap() as i64,
+        FIXTURE_DOCS
+    );
+    assert_eq!(rows("SELECT count(*) FROM doc_vectors"), FIXTURE_DOCS);
 }

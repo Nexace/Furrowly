@@ -374,6 +374,24 @@ pub struct IndexStatusDto {
     pub passages: u64,
     pub db_bytes: u64,
     pub budget_bytes: u64,
+    /// Present only while semantic search is switched on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vectors: Option<VectorsDto>,
+}
+
+/// The semantic index as `index.status` reports it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VectorsDto {
+    pub model: String,
+    /// Vector rows stored for the model, current or stale.
+    pub docs: u64,
+    /// Documents whose vectors are current.
+    pub ready: u64,
+    /// Documents waiting to be embedded (new, changed, or made by another model or chunker).
+    pub backlog: u64,
+    /// Documents this process gave up embedding; they stay in `backlog`.
+    pub failed: u64,
+    pub state: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

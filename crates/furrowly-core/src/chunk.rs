@@ -1,5 +1,8 @@
 //! Passage chunking for retrieval.
 
+/// Stored with every vector: bump it when [`chunk`] or the way passages are fed to the embedder
+/// changes, so vectors made from the old cut are treated as stale and re-embedded.
+pub const CHUNKER_VERSION: i64 = 1;
 /// Preferred passage length in words.
 pub const TARGET_WORDS: usize = 150;
 /// Hard cap on passage length in words.

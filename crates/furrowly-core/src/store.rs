@@ -297,13 +297,18 @@ pub struct IndexStatus {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct VectorStatus {
     pub model: String,
-    /// Documents with vectors for `model`.
+    /// Vector rows stored for `model`, current or stale (see `ready`).
     pub docs: u64,
     pub bytes: u64,
-    /// Documents with no vectors, or stale ones.
+    /// Documents with no vectors, or stale ones (pending: new, changed, or from another model
+    /// or chunker).
     pub backlog: u64,
     /// `idle`, `running`, `off: ...` or `unavailable: ...`.
     pub state: String,
+    /// Documents whose vectors are current (`documents - backlog`).
+    pub ready: u64,
+    /// Documents embedding gave up on in this process; they stay in `backlog`.
+    pub failed: u64,
 }
 
 impl IndexStatus {
@@ -1204,6 +1209,9 @@ fn upsert_in_tx(
             if changed {
                 delete_fts_rows(tx, &old_passages, &old_title)?;
                 tx.execute("DELETE FROM passages WHERE doc_id = ?1", [id])?;
+                // Vectors of the old text must never rank the new one; the document goes back
+                // into the embedding backlog, and keyword search serves it meanwhile.
+                tx.execute("DELETE FROM doc_vectors WHERE doc_id = ?1", [id])?;
             }
             let source = if doc.source.rank() > old_source.rank() {
                 doc.source
@@ -1858,7 +1866,7 @@ mod tests {
         let path = dir.path().join("store.db");
         drop(Store::open(&path).unwrap());
         let store = Store::open(&path).unwrap();
-        assert_eq!(user_version(&store), 8);
+        assert_eq!(user_version(&store), 9);
     }
 
     #[test]
@@ -1889,7 +1897,7 @@ mod tests {
 
         let store = Store::open(&path).unwrap();
 
-        assert_eq!(user_version(&store), 8);
+        assert_eq!(user_version(&store), 9);
         let hits = crate::local::search_docs(&store, "タワー", 10).unwrap();
         assert_eq!(hits.len(), 1);
     }
@@ -2307,7 +2315,7 @@ mod tests {
 
         let store = Store::open(&path).unwrap();
 
-        assert_eq!(user_version(&store), 8);
+        assert_eq!(user_version(&store), 9);
         assert_eq!(doc_count(&store), 1);
         let tables: i64 = store
             .conn()
@@ -2360,7 +2368,7 @@ mod tests {
 
         let mut store = Store::open(&path).unwrap();
 
-        assert_eq!(user_version(&store), 8);
+        assert_eq!(user_version(&store), 9);
         let row: (String, String, i64, i64, i64, Option<String>) = store
             .conn()
             .query_row(
@@ -2465,6 +2473,59 @@ mod tests {
     }
 
     #[test]
+    fn deleting_a_document_removes_every_derived_row() {
+        let (_dir, mut store) = open_store();
+        let mut new = doc("https://a.test/", "cascadeterm [b](https://b.test/)", 100);
+        new.passages = vec!["cascadeterm".to_owned()];
+        new.markdown = "cascadeterm [b](https://b.test/)".to_owned();
+        let id = store.upsert(&new).unwrap();
+        store
+            .put_doc_vectors(
+                id,
+                "m",
+                &store.test_hash(id),
+                &[0; crate::semantic::codec::BYTES_PER_VECTOR],
+            )
+            .unwrap();
+        store
+            .conn()
+            .execute(
+                "INSERT INTO snapshots (doc_id, fetched_at, content_hash, markdown_zstd)
+                 VALUES (?1, 1, 'h', x'00')",
+                [id],
+            )
+            .unwrap();
+        let count = |s: &Store, t: &str| -> i64 {
+            s.conn()
+                .query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        for t in ["passages", "doc_vectors", "links", "snapshots"] {
+            assert_eq!(count(&store, t), 1, "{t} before");
+        }
+        store.delete_doc(id).unwrap();
+        for t in ["passages", "doc_vectors", "links", "snapshots", "documents"] {
+            assert_eq!(count(&store, t), 0, "{t} after delete_doc");
+        }
+        assert!(match_rowids(&store, "cascadeterm").is_empty());
+
+        // The bulk path (clear all / eviction) removes the same rows.
+        let id = store.upsert(&new).unwrap();
+        store
+            .put_doc_vectors(
+                id,
+                "m",
+                &store.test_hash(id),
+                &[0; crate::semantic::codec::BYTES_PER_VECTOR],
+            )
+            .unwrap();
+        store.delete_documents(&ClearScope::All).unwrap();
+        for t in ["passages", "doc_vectors", "links", "documents"] {
+            assert_eq!(count(&store, t), 0, "{t} after clear");
+        }
+    }
+
+    #[test]
     fn deleting_monitor_cascades_events() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("store.db")).unwrap();
@@ -2514,7 +2575,7 @@ mod tests {
 
         let store = Store::open(&path).unwrap();
 
-        assert_eq!(user_version(&store), 8);
+        assert_eq!(user_version(&store), 9);
         assert_eq!(doc_count(&store), 2);
         let tables: i64 = store
             .conn()
