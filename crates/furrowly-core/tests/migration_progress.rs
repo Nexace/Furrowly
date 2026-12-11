@@ -75,7 +75,7 @@ fn a_second_opener_during_a_long_step_is_told_the_index_is_being_upgraded() {
     assert!(
         error
             .to_string()
-            .contains("index is being upgraded by another process"),
+            .contains("the index is locked, possibly being upgraded by another process"),
         "{error}"
     );
     first.join().unwrap().unwrap();

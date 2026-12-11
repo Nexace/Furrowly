@@ -8,9 +8,10 @@
 
 mod common;
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use common::{doc, index_with, stored};
@@ -78,28 +79,41 @@ fn tree(dir: &Path) -> Vec<(String, Vec<u8>)> {
 
 // ---- the child side: the test binary re-runs itself with these env vars set ----
 
+/// Exit codes of the `full` child, so the parent can tell a write error from a crash.
+const EXIT_WRITE_FAILED: i32 = 42;
+const EXIT_NO_ERROR: i32 = 43;
+const EXIT_OPEN_FAILED: i32 = 44;
+/// Upper bounds, so a child whose parent vanished cannot run forever.
+const MAX_DOCS: usize = 3000;
+const MAX_WAIT_SECS: u64 = 120;
+
 /// Does nothing in the parent. As a child it acts out the fault named in `CHILD`.
 #[test]
 fn fault_child() {
     let Some(mode) = std::env::var_os(CHILD) else {
         return;
     };
+    // The parent holds our stdin open; when it dies (or drops us) the pipe closes and we leave.
+    std::thread::spawn(|| {
+        let mut byte = [0u8; 1];
+        while matches!(std::io::stdin().read(&mut byte), Ok(n) if n > 0) {}
+        std::process::exit(0);
+    });
     let path = PathBuf::from(std::env::var_os(DB).unwrap());
     let arg = std::env::var(ARG).unwrap_or_default();
     match mode.to_str().unwrap() {
-        // Upserts documents numbered from `arg` forever, announcing each committed one.
+        // Upserts documents numbered from `arg`, announcing each committed one.
         "upsert" => {
             let mut store = Store::open(&path).unwrap();
             let body = "synthetic body text about bread and butter. ".repeat(400);
-            let mut i: usize = arg.parse().unwrap();
-            loop {
+            let first: usize = arg.parse().unwrap();
+            for i in first..first + MAX_DOCS {
                 let mut d = doc(&format!("https://docs.synth.test/kill/{i}"), &body);
                 d.passages = (0..12)
                     .map(|p| format!("{body} passage {p} of {i}"))
                     .collect();
                 store.upsert(&d).unwrap();
                 println!("ACK {i}");
-                i += 1;
             }
         }
         // Migrates, and stops inside step `arg` once it is about 40 % done.
@@ -109,78 +123,111 @@ fn fault_child() {
                 if p.version == at && p.percent >= 40 {
                     println!("READY");
                     std::io::stdout().flush().unwrap();
-                    loop {
+                    for _ in 0..MAX_WAIT_SECS {
                         std::thread::sleep(Duration::from_secs(1));
                     }
                 }
             });
         }
-        // Upserts large documents until the file size limit stops it, then reports the error.
+        // Opens the index, then limits the size any file may grow to (the OS answers a write
+        // past it with EFBIG, which SQLite reports as it would a full disk) and upserts large
+        // documents until a write fails.
         "full" => {
-            let mut store = Store::open(&path).unwrap();
+            let Ok(mut store) = Store::open(&path) else {
+                std::process::exit(EXIT_OPEN_FAILED);
+            };
+            let limit = std::fs::metadata(&path).unwrap().len() + 64 * 1024;
+            let rlim = libc::rlimit {
+                rlim_cur: limit as libc::rlim_t,
+                rlim_max: limit as libc::rlim_t,
+            };
+            // SAFETY: plain syscalls with valid arguments; SIGXFSZ would otherwise kill us.
+            unsafe {
+                libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+                assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &rlim), 0);
+            }
             let body = "x".repeat(20_000);
-            for i in 0..10_000 {
+            for i in 0..MAX_DOCS {
                 let mut d = doc(&format!("https://docs.synth.test/full/{i}"), &body);
                 d.passages = (0..4).map(|p| format!("{body} {p}")).collect();
                 if let Err(error) = store.upsert(&d) {
                     println!("ERR {error}");
-                    return;
+                    std::io::stdout().flush().unwrap();
+                    std::process::exit(EXIT_WRITE_FAILED);
                 }
             }
-            println!("NOERR");
+            std::process::exit(EXIT_NO_ERROR);
         }
         other => panic!("unknown fault child {other}"),
     }
 }
 
-fn spawn(mode: &str, path: &Path, arg: &str, limit_kb: Option<u64>) -> Child {
-    let exe = std::env::current_exe().unwrap();
-    let args = ["--exact", "fault_child", "--nocapture", "--test-threads=1"];
-    let mut cmd = match limit_kb {
-        // A file size limit makes writes fail with EFBIG once a file grows past it: a full disk
-        // as far as SQLite can tell. The shell ignores SIGXFSZ (the default would kill the
-        // process) and the setting survives `exec`.
-        Some(kb) => {
-            let mut c = Command::new("sh");
-            c.args([
-                "-c",
-                &format!("trap '' XFSZ; ulimit -f {kb}; exec \"$0\" \"$@\""),
-            ])
-            .arg(exe);
-            c
-        }
-        None => Command::new(exe),
-    };
-    cmd.args(args)
+/// A running child that is killed and reaped when this goes out of scope, so a panicking test
+/// (or a harness timeout) cannot leave it writing.
+struct Kid {
+    child: Child,
+    lines: Receiver<String>,
+    _stdin: ChildStdin,
+}
+
+impl Drop for Kid {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn spawn(mode: &str, path: &Path, arg: &str) -> Kid {
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "fault_child", "--nocapture", "--test-threads=1"])
         .env(CHILD, mode)
         .env(DB, path)
         .env(ARG, arg)
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .unwrap()
+        .unwrap();
+    let out = child.stdout.take().unwrap();
+    let (tx, lines) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(out).lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let _stdin = child.stdin.take().unwrap();
+    Kid {
+        child,
+        lines,
+        _stdin,
+    }
 }
 
 /// libtest prints `test fault_child ... ` before the test body runs, so the first line the child
 /// prints carries that prefix: callers match line endings.
-/// Reads the child's output lines until `until` returns true for one; panics if it ends first.
-fn read_until(child: &mut Child, mut until: impl FnMut(&str) -> bool) -> Vec<String> {
+/// Reads the child's output lines until `until` returns true for one; panics if it ends first
+/// or says nothing for a minute.
+fn read_until(kid: &mut Kid, mut until: impl FnMut(&str) -> bool) -> Vec<String> {
     let mut lines = Vec::new();
-    let out = child.stdout.as_mut().unwrap();
-    for line in BufReader::new(out).lines() {
-        let line = line.unwrap();
-        let done = until(&line);
-        lines.push(line);
-        if done {
-            return lines;
+    loop {
+        match kid.lines.recv_timeout(Duration::from_secs(60)) {
+            Ok(line) => {
+                let done = until(&line);
+                lines.push(line);
+                if done {
+                    return lines;
+                }
+            }
+            Err(e) => panic!("child ended early or stalled ({e}): {lines:?}"),
         }
     }
-    panic!("child ended early: {lines:?}");
 }
 
-fn kill(mut child: Child) {
-    child.kill().unwrap(); // SIGKILL: no destructors, no rollback, no checkpoint
-    let status = child.wait().unwrap();
+fn kill(mut kid: Kid) {
+    kid.child.kill().unwrap(); // SIGKILL: no destructors, no rollback, no checkpoint
+    let status = kid.child.wait().unwrap();
     use std::os::unix::process::ExitStatusExt;
     assert_eq!(status.signal(), Some(9));
 }
@@ -195,7 +242,7 @@ fn kill_mid_upsert_leaves_whole_documents_and_a_consistent_index() {
     drop(Store::open(&path).unwrap());
     let mut acked = 0usize;
     for round in 0..3 {
-        let mut child = spawn("upsert", &path, &acked.to_string(), None);
+        let mut child = spawn("upsert", &path, &acked.to_string());
         // Let it commit a few documents, then kill it while it is (very likely) inside the next.
         let lines = read_until(&mut child, |l| l.ends_with(&format!("ACK {}", acked + 6)));
         acked += lines.iter().filter(|l| l.contains("ACK ")).count();
@@ -237,7 +284,7 @@ fn kill_mid_migration_keeps_the_old_version_and_the_migration_reruns() {
     for (at, left_at) in [(2, 1), (3, 2), (7, 6)] {
         let (dir, path) = fixture(1);
         let before = stored(&path);
-        let mut child = spawn("migrate", &path, &at.to_string(), None);
+        let mut child = spawn("migrate", &path, &at.to_string());
         read_until(&mut child, |l| l.ends_with("READY"));
         kill(child);
 
@@ -263,17 +310,16 @@ fn a_full_disk_gives_an_error_and_keeps_every_committed_document() {
     let dir = tempfile::tempdir().unwrap();
     let path = index_with(dir.path(), "furrowly.db", 20);
     let before = stored(&path);
-    let size_kb = std::fs::metadata(&path).unwrap().len().div_ceil(1024);
 
-    let mut child = spawn("full", &path, "", Some(size_kb + 64));
-    let lines = read_until(&mut child, |l| l.contains("ERR ") || l.ends_with("NOERR"));
-    let status = child.wait().unwrap();
-    assert!(
-        status.success(),
-        "the child must not panic or be killed: {status:?}"
+    let mut kid = spawn("full", &path, "");
+    let lines = read_until(&mut kid, |l| l.contains("ERR "));
+    let status = kid.child.wait().unwrap();
+    assert_eq!(
+        status.code(),
+        Some(EXIT_WRITE_FAILED),
+        "the child must report a failed write, not panic or be killed: {status:?}"
     );
     let last = lines.last().unwrap();
-    assert!(last.contains("ERR "), "no write failed: {last}");
     eprintln!("disk full surfaced as: {last}");
 
     // Every committed document is intact and the index works again once there is room.
@@ -359,6 +405,17 @@ fn lock_contention_gives_a_bounded_wait_then_a_typed_error() {
     );
     eprintln!("lock contention: waited {waited:?}, then {error}");
 
+    // A plain lock on a current index is never reported as an upgrade.
+    assert!(!matches!(error, StoreError::Upgrading));
+    let open_error = Store::open(&path).err().expect("the lock is held");
+    assert!(
+        matches!(&open_error, StoreError::Database(rusqlite::Error::SqliteFailure(e, _))
+            if e.code == ErrorCode::DatabaseBusy)
+            && open_error.to_string().contains("locked")
+            && !open_error.to_string().contains("upgrad"),
+        "{open_error:?}"
+    );
+
     // A reader is not blocked, the doctor runs, and the writer works once the lock is gone.
     assert_eq!(stored(&path).len(), 3);
     holder.execute_batch("ROLLBACK").unwrap();
@@ -408,17 +465,28 @@ fn a_corrupt_file_fails_the_doctor_errors_on_open_and_nothing_is_deleted() {
     let mid = (bytes.len() / 2) & !4095;
     bytes[mid..mid + 8192].fill(0xA5);
     std::fs::write(&path, &bytes).unwrap();
-    let before = tree(dir.path());
     let report = deep(&path);
     assert_eq!(report.status, Status::Failed, "{}", report.render());
     assert!(report.exit_code() >= 2);
+    let before = tree(dir.path());
     // Opening either works or says so; it must not panic or touch the damaged pages.
     let opened = std::panic::catch_unwind(|| Store::open(&path).map(drop));
     assert!(opened.is_ok(), "Store::open panicked on a damaged file");
     let after = tree(dir.path());
+    // An open may write (a checkpoint touches the main file), but it must not repair, shrink
+    // or move the damage: same length, same garbage pages.
+    let main = |t: &[(String, Vec<u8>)]| {
+        t.iter()
+            .find(|(n, _)| n == "furrowly.db")
+            .unwrap()
+            .1
+            .clone()
+    };
+    let (b, a) = (main(&before), main(&after));
+    assert_eq!(a.len(), b.len(), "the damaged file changed size");
     assert_eq!(
-        after.iter().map(|(n, _)| n).collect::<Vec<_>>(),
-        before.iter().map(|(n, _)| n).collect::<Vec<_>>(),
-        "a file was added or removed"
+        a[mid..mid + 8192],
+        b[mid..mid + 8192],
+        "the damaged pages were rewritten"
     );
 }

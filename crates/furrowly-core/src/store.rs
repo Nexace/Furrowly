@@ -74,7 +74,9 @@ pub enum StoreError {
     Parse(#[from] ParseEnumError),
     #[error("invalid input: {0}")]
     Invalid(String),
-    #[error("index is being upgraded by another process; try again in a moment")]
+    #[error(
+        "the index is locked, possibly being upgraded by another process; try again in a moment"
+    )]
     Upgrading,
 }
 
