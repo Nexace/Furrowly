@@ -2042,3 +2042,65 @@ mod final_review {
         assert_ne!(r.status(), 413);
     }
 }
+
+#[tokio::test]
+async fn a_revoked_key_is_refused_on_its_next_request() {
+    let t = team().await;
+    let (key, id) = {
+        let k =
+            t.st.engine
+                .create_api_key("doomed".to_owned(), Scope::Search, None)
+                .await
+                .unwrap();
+        (k.key, k.id)
+    };
+    assert_eq!(t.get(&key, "/api/v1/tools").await.status(), 200);
+    assert!(t.st.engine.revoke_api_key(id).await.unwrap());
+    assert_eq!(t.get(&key, "/api/v1/tools").await.status(), 401);
+    let r = t.tool(&key, "index_status", json!({})).await;
+    assert_eq!(r.status(), 401);
+}
+
+#[tokio::test]
+async fn an_oversize_body_with_a_valid_key_is_refused_and_stores_nothing() {
+    let t = team().await;
+    let key = t.key(Scope::Index).await;
+    let big = json!({"url": t.page("/a"), "pad": "x".repeat(2 * 1024 * 1024)});
+    let r = t.tool(&key, "index_url", big).await;
+    assert_eq!(r.status(), 413);
+    assert_eq!(t.docs().await, 0);
+}
+
+#[tokio::test]
+async fn a_search_key_is_refused_on_every_index_scope_tool() {
+    let t = team().await;
+    for tool in [
+        "index_url",
+        "index_docs",
+        "monitor_add",
+        "monitor_remove",
+        "monitor_check",
+        "dataset_start",
+        "dataset_cancel",
+    ] {
+        // One key per call: the refusals share the index bucket's burst.
+        let key = t.key(Scope::Search).await;
+        let r = t.tool(&key, tool, json!({"url": t.page("/a")})).await;
+        assert_eq!(r.status(), 403, "{tool}");
+    }
+    assert_eq!(t.docs().await, 0);
+}
+
+#[tokio::test]
+async fn a_tool_the_listener_never_serves_looks_like_an_unknown_one() {
+    let t = team().await;
+    let key = t.key(Scope::Admin).await;
+    let browser = t.tool(&key, "browser_open", json!({})).await;
+    let unknown = t.tool(&key, "no_such_tool", json!({})).await;
+    assert_eq!(browser.status(), unknown.status());
+    let (b, u) = (browser.text().await.unwrap(), unknown.text().await.unwrap());
+    assert_eq!(
+        b.replace("browser_open", "X"),
+        u.replace("no_such_tool", "X")
+    );
+}

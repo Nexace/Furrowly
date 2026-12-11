@@ -63,7 +63,7 @@ pub enum Job {
         bytes: Vec<u8>,
         base: Url,
     },
-    /// Test hook (`panic`, `overflow`, `sleep:<secs>`, `alloc:<mb>`); refused
+    /// Test hook (`panic`, `overflow`, `sleep:<secs>`, `alloc:<mb>`, `env`); refused
     /// unless the worker's environment has `FURROWLY_WORKER_TEST_HOOKS=1`.
     #[doc(hidden)]
     Debug(String),
@@ -461,6 +461,13 @@ fn debug_hook(command: &str) -> Result<JobOutput, String> {
             std::thread::sleep(Duration::from_secs(5));
             Err(format!("allocated {}", held.len()))
         }
+        "env" => {
+            let mut names: Vec<String> = std::env::vars_os()
+                .map(|(k, _)| k.to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            Err(format!("env {}", names.join(",")))
+        }
         _ => Err(format!("unknown debug job {command:?}")),
     }
 }
@@ -481,6 +488,7 @@ fn recurse(depth: u64) -> u64 {
 /// error); the parent reports either as `Crashed`.
 pub fn serve_stdio() -> io::Result<()> {
     let hooks = hooks_enabled();
+    limits::exit_when_parent_dies();
     let output = limits::protocol_stdout()?;
     std::thread::Builder::new()
         .name("furrowly-worker".into())
