@@ -151,6 +151,8 @@ struct MainWindow: View {
     }
 
     @ToolbarContentBuilder private var toolbarItems: some ToolbarContent {
+        // sharedBackgroundVisibility needs the macOS 26 SDK (Swift 6.2); older Xcodes skip it.
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             ToolbarItem(placement: .principal) { titleLabel }
                 .sharedBackgroundVisibility(.hidden)
@@ -160,6 +162,10 @@ struct MainWindow: View {
             ToolbarItem(placement: .principal) { titleLabel }
             ToolbarItem(placement: .primaryAction) { shortcutChip }
         }
+        #else
+        ToolbarItem(placement: .principal) { titleLabel }
+        ToolbarItem(placement: .primaryAction) { shortcutChip }
+        #endif
     }
 
     private var titleLabel: some View {
