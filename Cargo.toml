@@ -30,7 +30,15 @@ strip = true
 # No panic = "abort": an unwinding panic in html5ever/htmd inside spawn_blocking surfaces as
 # EngineError::Join instead of killing the long-lived MCP server.
 
-# Dependencies are size-optimised ("z"); the workspace crates keep "s". Measured: the local search
-# benchmark is unchanged (median ratio 0.995 with SQLite at "s" versus "z").
+# Dependencies are size-optimised ("z"). Of the workspace crates, furrowly-http/-api/-cli are "z"
+# too (measured -1,225,248 B on the release binary); furrowly-core and furrowly-vecdot keep "s":
+# "z" for furrowly-core slowed keyword search by ~4-5% (see H6-size report). Measured: the local
+# search benchmark is unchanged (median ratio 0.995 with SQLite at "s" versus "z").
 [profile.release.package."*"]
+opt-level = "z"
+[profile.release.package.furrowly-http]
+opt-level = "z"
+[profile.release.package.furrowly-api]
+opt-level = "z"
+[profile.release.package.furrowly-cli]
 opt-level = "z"
