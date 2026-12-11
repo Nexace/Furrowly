@@ -78,7 +78,7 @@ public final class MonitorsViewModel {
     public private(set) var errorMessage: String?
     @ObservationIgnored private let core: any CoreAPI
 
-    public init(core: any CoreAPI, capabilities: [String], interval: Duration = .seconds(2)) {
+    public init(core: any CoreAPI, capabilities: [String]) {
         self.core = core
         self.capabilities = capabilities
     }
@@ -118,6 +118,7 @@ public final class MonitorsViewModel {
         } catch { errorMessage = toolMessage(error) }
     }
     private func perform(_ name: String, _ args: [String: JSONValue]) async {
+        errorMessage = nil
         guard hasTools else { return }
         do {
             let _: ToolResultDTO<JSONValue> = try await core.call("tools.call", ToolCallParams(name: name, args: .object(args)))

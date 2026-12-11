@@ -187,6 +187,7 @@ public actor CoreClient: CoreAPI {
         deadline: ContinuousClock.Instant,
         build: (UInt64) throws -> Data
     ) async throws -> Data {
+        // shortcut: cancellation waits for response or timeout; add cancellation-aware slot bookkeeping when safe.
         try await acquireSlot(s, deadline: deadline)
         if s.closed {
             releaseSlot(s)

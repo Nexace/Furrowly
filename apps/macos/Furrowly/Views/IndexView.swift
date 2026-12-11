@@ -17,6 +17,9 @@ struct IndexView: View {
     @State private var confirmingClearAll = false
     @State private var adding = false
     @State private var addError: String?
+    @FocusState private var addFocused: Bool
+    @FocusState private var filterFocused: Bool
+    @FocusState private var pinFocused: Bool
     @Environment(ToastCenter.self) private var toasts: ToastCenter?
 
     /// First load in flight: show placeholder rows instead of empty-state text.
@@ -37,8 +40,8 @@ struct IndexView: View {
                 table
                 if model.showsPins { pins }
             }
-            .padding(.horizontal, 32)
-            .padding(.top, 25)
+            .padding(.horizontal, 24)
+            .padding(.top, 24)
             .padding(.bottom, 20)
             .frame(maxWidth: .infinity, alignment: .leading)
             .nebulaMotion(adding, Nebula.Motion.standard)
@@ -97,7 +100,7 @@ struct IndexView: View {
                     .accessibilityAddTraits(.isHeader)
                 Text("Search and maintain the pages stored on this device.")
                     .font(Nebula.body(14, .regular))
-                    .foregroundStyle(Nebula.muted)
+                    .foregroundStyle(Nebula.mutedStrong)
             }
             Spacer(minLength: 12)
             HStack(spacing: 8) {
@@ -107,6 +110,7 @@ struct IndexView: View {
                 Button("Add URL") { withAnimation(Nebula.Motion.standard) { adding.toggle() } }
                     .buttonStyle(NebulaPrimaryButtonStyle())
                     .nebulaFocusRing()
+                    .accessibilityAddTraits(adding ? .isSelected : [])
             }
         }
     }
@@ -120,6 +124,7 @@ struct IndexView: View {
                 TextField("https://\u{2026}", text: $addURL)
                     .textFieldStyle(.plain)
                     .font(Nebula.body(14, .medium))
+                    .focused($addFocused)
                     .onSubmit(add)
                 Button("Index page") { add() }
                     .buttonStyle(NebulaPrimaryButtonStyle())
@@ -129,6 +134,7 @@ struct IndexView: View {
             .padding(.trailing, 6)
             .frame(height: 56)
             .nebulaGlass(radius: Nebula.radius16, fill: 0.72)
+            .nebulaFieldFocus(addFocused, radius: Nebula.radius16)
             if let addError {
                 Text(verbatim: addError)
                     .font(Nebula.body(12, .medium))
@@ -141,16 +147,18 @@ struct IndexView: View {
     private var filterField: some View {
         HStack(spacing: 10) {
             Image(systemName: "magnifyingglass")
-                .font(.system(size: 13))
+                .font(Nebula.body(13, .regular))
                 .foregroundStyle(Nebula.mutedStrong)
                 .accessibilityHidden(true)
             TextField("Find a site", text: $filter)
                 .textFieldStyle(.plain)
                 .font(Nebula.body(14, .regular))
+                .focused($filterFocused)
         }
         .padding(.horizontal, 14)
         .frame(height: 44)
         .nebulaGlass(radius: Nebula.radius12, fill: 0.7)
+        .nebulaFieldFocus(filterFocused)
     }
 
     // MARK: table
@@ -174,7 +182,7 @@ struct IndexView: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 15)
+            .padding(.horizontal, 16)
             .padding(.vertical, 12)
             Divider().overlay(Nebula.line)
             NebulaTableRow(isHeader: true) {
@@ -188,15 +196,16 @@ struct IndexView: View {
                 ForEach(0..<3, id: \.self) { _ in
                     Divider().overlay(Nebula.line.opacity(0.7))
                     NebulaSkeleton()
-                        .padding(.horizontal, 15)
+                        .padding(.horizontal, 16)
                         .frame(height: 46)
                 }
-            } else if shown.isEmpty {
+            } else if shown.isEmpty, !(model.domains.isEmpty && model.message != nil) {
+                // A failed load shows its error above the table, not the "nothing indexed" copy.
                 Text(model.domains.isEmpty ? "Nothing is indexed yet." : "No site matches.")
                     .font(Nebula.body(13, .medium))
                     .foregroundStyle(Nebula.mutedStrong)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(15)
+                    .padding(16)
             }
             ForEach(Array(shown.enumerated()), id: \.element.domain) { index, domain in
                 Divider().overlay(Nebula.line.opacity(0.7))
@@ -215,7 +224,7 @@ struct IndexView: View {
                         .nebulaFocusRing()
                 }
             }
-            .padding(15)
+            .padding(16)
         }
         .nebulaGlass(radius: Nebula.radius16, fill: 0.6, raised: true)
     }
@@ -224,7 +233,7 @@ struct IndexView: View {
         NebulaTableRow {
             HStack(spacing: 10) {
                 Image(systemName: "doc.text")
-                    .font(.system(size: 13))
+                    .font(Nebula.body(13, .regular))
                     .foregroundStyle(Nebula.mutedStrong)
                     .accessibilityHidden(true)
                 Text(verbatim: domain.domain)
@@ -272,14 +281,16 @@ struct IndexView: View {
                 TextField("Pin a page", text: $pinURL)
                     .textFieldStyle(.plain)
                     .font(Nebula.body(13, .regular))
+                    .focused($pinFocused)
                     .onSubmit(addPin)
                 Button("Pin") { addPin() }
                     .buttonStyle(NebulaQuietButtonStyle())
                     .nebulaFocusRing()
                     .disabled(trimmed(pinURL).isEmpty)
             }
+            .nebulaFieldFocus(pinFocused)
         }
-        .padding(15)
+        .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .nebulaGlass(radius: Nebula.radius16, fill: 0.6)
     }
@@ -332,7 +343,6 @@ struct IndexView: View {
     }
 
     private static func size(_ bytes: UInt64) -> String {
-        if bytes % 1_000_000_000 == 0 { return "\(bytes / 1_000_000_000) GB" }
-        return "\(bytes / 1_000_000) MB"
+        ByteCountFormatter.string(fromByteCount: Int64(clamping: bytes), countStyle: .file)
     }
 }

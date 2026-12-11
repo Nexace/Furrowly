@@ -9,14 +9,17 @@ import UniformTypeIdentifiers
 struct ReaderView: View {
     let model: ReaderViewModel
     var onBack: (() -> Void)? = nil
+    /// The window opened in Offline mode: only saved pages can load.
+    var offline = false
 
     @Environment(\.openURL) private var openURL
     @Environment(\.dismiss) private var dismiss
     @State private var isExporting = false
 
-    init(model: ReaderViewModel, onBack: (() -> Void)? = nil) {
+    init(model: ReaderViewModel, onBack: (() -> Void)? = nil, offline: Bool = false) {
         self.model = model
         self.onBack = onBack
+        self.offline = offline
     }
 
     var body: some View {
@@ -30,7 +33,9 @@ struct ReaderView: View {
                     article(page, now: now)
                 } else if model.needsFetchConfirmation {
                     fetchConfirmation
-                } else if model.errorMessage == nil {
+                } else if let error = model.errorMessage {
+                    errorState(error)
+                } else {
                     ProgressView("Loading…")
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
@@ -65,7 +70,7 @@ struct ReaderView: View {
                 .foregroundStyle(Nebula.text)
             Text("A link asked Furrowly to open this address. It is not in your index yet.")
                 .font(Nebula.body(14, .regular))
-                .foregroundStyle(Nebula.muted)
+                .foregroundStyle(Nebula.mutedStrong)
             Text(verbatim: model.targetAddress)
                 .font(Nebula.mono(12))
                 .foregroundStyle(Nebula.text)
@@ -82,10 +87,36 @@ struct ReaderView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
+    /// No page yet and the load failed: the message, a retry and, in Offline mode, why only saved pages open.
+    private func errorState(_ message: String) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("This page didn\u{2019}t open")
+                .font(Nebula.display(24))
+                .foregroundStyle(Nebula.text)
+                .accessibilityAddTraits(.isHeader)
+            Text(verbatim: message)
+                .font(Nebula.body(14, .medium))
+                .foregroundStyle(Nebula.dangerText)
+                .textSelection(.enabled)
+            Button("Try again") { Task { await model.load() } }
+                .buttonStyle(NebulaPrimaryButtonStyle())
+                .nebulaFocusRing()
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
     @ViewBuilder private var status: some View {
-        if model.errorMessage != nil || model.isLoading {
+        if model.page == nil, offline {
+            Text("Offline mode is on. Only pages already saved can open.")
+                .font(Nebula.body(13, .medium))
+                .foregroundStyle(Nebula.mutedStrong)
+                .padding(.horizontal, 24)
+                .padding(.top, 12)
+        }
+        if model.isLoading || (model.page != nil && model.errorMessage != nil) {
             HStack(spacing: 8) {
-                if let error = model.errorMessage {
+                if let error = model.errorMessage, model.page != nil {
                     Text(verbatim: error)
                         .font(Nebula.body(13, .medium))
                         .foregroundStyle(Nebula.dangerText)
@@ -176,7 +207,7 @@ struct ReaderView: View {
             }
             .buttonStyle(.plain)
             .nebulaFocusRing()
-            .foregroundStyle(Nebula.accent)
+            .foregroundStyle(Nebula.accentText)
             .help("Open this page in your browser")
         } else {
             Text(verbatim: string)
@@ -263,16 +294,19 @@ struct ReaderTarget: Hashable, Codable {
 @MainActor
 struct ReaderWindow: View {
     @State private var model: ReaderViewModel
+    let offline: Bool
 
     init(url: URL, core: any CoreAPI, offline: Bool, untrusted: Bool = false) {
         _model = State(initialValue: ReaderViewModel(core: core, url: url, offline: offline, untrusted: untrusted))
+        self.offline = offline
     }
 
     var body: some View {
-        ReaderView(model: model)
+        ReaderView(model: model, offline: offline)
     }
 }
 
+#if DEBUG
 /// Page-shaped sample data for previews, mirroring `crates/furrowly-api/tests/fixtures/v1/page.get.response.json`.
 enum ReaderSampleData {
     static let url = URL(string: "https://example.com/articles/bread")!
@@ -295,7 +329,9 @@ enum ReaderSampleData {
     static let jsonData = Data(json.utf8)
     static let page: PageDTO = try! CoreCoding.decoder().decode(PageDTO.self, from: jsonData)
 }
+#endif
 
+#if DEBUG
 #Preview("Reader") {
     ReaderPreview()
 }
@@ -327,3 +363,4 @@ private struct ReaderPreviewCore: CoreAPI {
         }
     }
 }
+#endif

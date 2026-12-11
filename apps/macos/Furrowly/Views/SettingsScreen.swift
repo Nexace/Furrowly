@@ -10,6 +10,7 @@ struct SettingsScreen: View {
     var onRunSetup: (() -> Void)? = nil
 
     @State private var tab: SettingsTab = .providers
+    @State private var loaded = false
     @FocusState private var braveFocused: Bool
     @Environment(ToastCenter.self) private var toasts: ToastCenter?
 
@@ -59,8 +60,8 @@ struct SettingsScreen: View {
                     .transition(.opacity)
                     .nebulaMotion(tab, Nebula.Motion.standard)
             }
-            .padding(.horizontal, 32)
-            .padding(.top, 25)
+            .padding(.horizontal, 24)
+            .padding(.top, 24)
             .padding(.bottom, 20)
             .frame(maxWidth: .infinity, alignment: .leading)
             .nebulaScrollEnd()
@@ -70,6 +71,7 @@ struct SettingsScreen: View {
         .task {
             await model.load()
             await model.loadModels()
+            loaded = true
         }
         .onChange(of: braveFocused) { old, new in
             if old && !new { saveProviders() }
@@ -89,9 +91,14 @@ struct SettingsScreen: View {
                 .accessibilityAddTraits(.isHeader)
             Text(verbatim: "Manage network access, local storage and the agents that query this index.")
                 .font(Nebula.body(14, .regular))
-                .foregroundStyle(Nebula.muted)
+                .foregroundStyle(Nebula.mutedStrong)
         }
         Spacer()
+        if !loaded {
+            ProgressView()
+                .controlSize(.small)
+                .accessibilityLabel("Loading settings")
+        }
         if let onRunSetup {
             Button("Run set-up again", action: onRunSetup)
                 .buttonStyle(NebulaQuietButtonStyle())
@@ -195,7 +202,7 @@ struct SettingsScreen: View {
                 .font(Nebula.body(13, .regular))
                 .foregroundStyle(Nebula.mutedStrong)
             HStack(spacing: 8) {
-                NebulaKeyField(placeholder: placeholder, text: $model.braveKey, focus: $braveFocused) {
+                NebulaKeyField(label: "Brave API key", placeholder: placeholder, text: $model.braveKey, focus: $braveFocused) {
                     saveProviders()
                 }
                 Button {
@@ -357,10 +364,14 @@ struct SettingsScreen: View {
 /// A key field in Nebula chrome: 44 pt, 12 pt radius, hairline edge, muted placeholder, no system bezel.
 /// Used by Settings and the setup flow. It never takes focus on its own.
 struct NebulaKeyField: View {
+    /// Read by VoiceOver in place of the placeholder, which is only visual.
+    let label: String
     let placeholder: String
     @Binding var text: String
     var focus: FocusState<Bool>.Binding
     var onSubmit: () -> Void = {}
+
+    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous)
@@ -368,7 +379,7 @@ struct NebulaKeyField: View {
             if text.isEmpty {
                 Text(verbatim: placeholder)
                     .font(Nebula.body(14, .regular))
-                    .foregroundStyle(Nebula.muted)
+                    .foregroundStyle(Nebula.mutedStrong)
                     .allowsHitTesting(false)
             }
             SecureField("", text: $text)
@@ -377,11 +388,14 @@ struct NebulaKeyField: View {
                 .foregroundStyle(Nebula.text)
                 .focused(focus)
                 .onSubmit(onSubmit)
+                .accessibilityLabel(label)
         }
         .padding(.horizontal, 12)
         .frame(maxWidth: .infinity, minHeight: 44, maxHeight: 44, alignment: .leading)
         .background(Nebula.chrome, in: shape)
-        .overlay { shape.strokeBorder(Nebula.line, lineWidth: 1) }
+        // Increase Contrast swaps the hairline for the text colour, the only edge change this field makes.
+        .overlay { shape.strokeBorder(contrast == .increased ? Nebula.text.opacity(0.75) : Nebula.line, lineWidth: 1) }
+        .nebulaFieldFocus(focus.wrappedValue)
     }
 }
 

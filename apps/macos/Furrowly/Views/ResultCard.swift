@@ -16,10 +16,10 @@ struct ResultCard: View {
     var body: some View {
         HStack(alignment: .top, spacing: 14) {
             Image(systemName: isLive ? "globe" : "doc.text")
-                .font(.system(size: 18, weight: .medium))
-                .foregroundStyle(Nebula.accent)
+                .font(Nebula.body(18, .medium))
+                .foregroundStyle(Nebula.mutedStrong)
                 .frame(width: 48, height: 48)
-                .background(Nebula.accent.opacity(0.14), in: RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous))
+                .background(Nebula.tint, in: RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous))
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 6) {
                 title
@@ -41,22 +41,21 @@ struct ResultCard: View {
                         .foregroundStyle(Nebula.mutedStrong)
                         .lineLimit(1)
                 }
-                if hovering {
-                    HStack(spacing: 8) {
-                        Spacer()
-                        if webURL != nil {
-                            Button("Read", action: onRead)
-                                .buttonStyle(.borderless)
-                                .font(Nebula.body(12, .semibold))
-                                .foregroundStyle(Nebula.text)
-                                .help("Open in the Furrowly reader")
-                        }
-                        voteButton(.up, symbol: "hand.thumbsup", filled: "hand.thumbsup.fill", label: "Mark result helpful")
-                        voteButton(.down, symbol: "hand.thumbsdown", filled: "hand.thumbsdown.fill", label: "Mark result not helpful")
+                // Always in the focus and VoiceOver order; hover only makes them more prominent.
+                HStack(spacing: 8) {
+                    Spacer()
+                    if webURL != nil {
+                        Button("Read", action: onRead)
+                            .buttonStyle(.borderless)
+                            .font(Nebula.body(12, .semibold))
+                            .foregroundStyle(Nebula.text)
+                            .nebulaFocusRing()
+                            .help("Open in the Furrowly reader")
                     }
-                    .padding(.top, 2)
-                    .transition(.opacity)
+                    voteButton(.up, symbol: "hand.thumbsup", filled: "hand.thumbsup.fill", label: "Mark result helpful")
+                    voteButton(.down, symbol: "hand.thumbsdown", filled: "hand.thumbsdown.fill", label: "Mark result not helpful")
                 }
+                .padding(.top, 2)
             }
         }
         .padding(.horizontal, 16)
@@ -82,20 +81,22 @@ struct ResultCard: View {
                     Text(verbatim: result.title)
                         .font(Nebula.display(20))
                         .multilineTextAlignment(.leading)
+                        .lineLimit(2)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     Image(systemName: "arrow.right")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(Nebula.body(13, .semibold))
                         .accessibilityHidden(true)
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .nebulaFocusRing()
-            .foregroundStyle(Nebula.accent)
+            .foregroundStyle(Nebula.accentText)
         } else {
             Text(verbatim: result.title)
                 .font(Nebula.display(20))
                 .foregroundStyle(Nebula.text)
+                .lineLimit(2)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
@@ -146,14 +147,14 @@ struct ResultCard: View {
     /// The host (the URL's domain), or the plain string when it has none.
     private var host: String { webURL?.host() ?? Self.displayURL(result.url) }
 
-    /// A small orange-tinted pill: the lock or globe icon and "Local" or "Web" say what kind of result this is.
+    /// A neutral tinted pill: the lock or globe icon and "Local" or "Web" say what kind of result this is.
     @ViewBuilder private var badge: some View {
         let text = Labels.badge(result.origin)
         if !text.isEmpty {
             HStack(spacing: 5) {
                 Image(systemName: isLive ? "globe" : "lock.fill")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(Nebula.accent)
+                    .font(Nebula.body(9, .semibold))
+                    .foregroundStyle(Nebula.mutedStrong)
                     .accessibilityHidden(true)
                 Text(verbatim: isLive ? "Web" : "Local")
                     .font(Nebula.body(11, .semibold))
@@ -161,7 +162,7 @@ struct ResultCard: View {
             .foregroundStyle(Nebula.text)
             .padding(.horizontal, 8)
             .frame(height: 22)
-            .background(Nebula.accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .background(Nebula.tint, in: RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous))
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(badgeAccessibilityLabel)
         }
@@ -183,7 +184,8 @@ struct ResultCard: View {
             Image(systemName: active ? filled : symbol)
         }
         .buttonStyle(.borderless)
-        .foregroundStyle(active ? Nebula.accent : Nebula.muted)
+        .foregroundStyle(active ? Nebula.accent : Nebula.mutedStrong)
+        .nebulaFocusRing()
         .help(label)
         .accessibilityLabel(label)
         .accessibilityAddTraits(active ? .isSelected : [])
@@ -209,6 +211,7 @@ struct ResultCard: View {
     }
 }
 
+#if DEBUG
 /// Sample data shaped like `crates/furrowly-api/tests/fixtures/v1/search.response.json`.
 enum SearchSampleData {
     static let json = """
@@ -251,15 +254,15 @@ enum SearchSampleData {
     """
 
     static let responseJSON = Data(json.utf8)
-    static let response: SearchResponseDTO = try! CoreCoding.decoder()
-        .decode(SearchResponseDTO.self, from: responseJSON)
 }
+#endif
 
+#if DEBUG
 #Preview("Result cards") {
     ZStack {
         NebulaBackground()
         VStack(spacing: 12) {
-            ForEach(SearchSampleData.response.results, id: \.url) { result in
+            ForEach((try? CoreCoding.decoder().decode(SearchResponseDTO.self, from: SearchSampleData.responseJSON))?.results ?? [], id: \.url) { result in
                 ResultCard(result: result, now: .now, highlight: ["rust"], onVote: { _ in }, onRead: {})
             }
         }
@@ -267,3 +270,4 @@ enum SearchSampleData {
     }
     .frame(width: 640, height: 420)
 }
+#endif

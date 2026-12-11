@@ -441,6 +441,7 @@ public enum ProviderDTO: Sendable, Equatable {
     case brave(keySet: Bool)
     case tavily(keySet: Bool)
     case marginalia(keySet: Bool)
+    case unknown(String)
 }
 
 extension ProviderDTO: Codable {
@@ -454,7 +455,8 @@ extension ProviderDTO: Codable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        switch try container.decode(Kind.self, forKey: .type) {
+        let type = try container.decode(String.self, forKey: .type)
+        switch Kind(rawValue: type) {
         case .searxng:
             self = .searxng(baseUrl: try container.decode(String.self, forKey: .baseUrl))
         case .brave:
@@ -463,6 +465,8 @@ extension ProviderDTO: Codable {
             self = .tavily(keySet: try container.decode(Bool.self, forKey: .keySet))
         case .marginalia:
             self = .marginalia(keySet: try container.decode(Bool.self, forKey: .keySet))
+        case nil:
+            self = .unknown(type)
         }
     }
 
@@ -481,6 +485,8 @@ extension ProviderDTO: Codable {
         case .marginalia(let keySet):
             try container.encode(Kind.marginalia, forKey: .type)
             try container.encode(keySet, forKey: .keySet)
+        case .unknown(let type):
+            try container.encode(type, forKey: .type)
         }
     }
 }

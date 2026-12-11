@@ -135,9 +135,12 @@ public final class SettingsViewModel {
             errorMessage = message
             return
         }
-        // shortcut: a save before a successful load does nothing, upgrade when the screen saves earlier
-        guard let baseline else { return }
+        guard let baseline else { errorMessage = "Load settings before saving."; return }
         let patch = patch(against: baseline)
+        if patch.providers != nil && baseline.providers.contains(where: { if case .unknown = $0 { true } else { false } }) {
+            errorMessage = "Cannot change providers until this app supports all configured providers."
+            return
+        }
         guard patch != SettingsPatch() else { return }
         let snapshot = editableState()
         do {
@@ -278,7 +281,18 @@ public final class SettingsViewModel {
 
     private func refreshSettings() async {
         if let settings: SettingsDTO = try? await core.call("settings.get", Empty()) {
+            let user = editableState()
             apply(settings, preserving: nil)
+            searxngURL = user.searxngURL
+            braveKey = user.braveKey
+            tavilyKey = user.tavilyKey
+            braveEnabled = user.braveEnabled
+            tavilyEnabled = user.tavilyEnabled
+            budget = user.budget
+            allowlistText = user.allowlistText
+            recordHistory = user.recordHistory
+            browsingIntegration = user.browsingIntegration
+            httpEnabled = user.httpEnabled
         }
     }
 
@@ -342,7 +356,7 @@ public final class SettingsViewModel {
             case .tavily(let keySet):
                 state.tavily = true
                 state.tavilyKey = keySet
-            case .marginalia:
+            case .marginalia, .unknown:
                 break
             }
         }

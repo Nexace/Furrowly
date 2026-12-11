@@ -38,7 +38,7 @@ struct SearchStateCard: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 5) {
                 Image(systemName: kind.symbol)
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(Nebula.body(10, .semibold))
                     .accessibilityHidden(true)
                 Text(verbatim: kind.badge)
                     .font(Nebula.mono(10))
@@ -49,7 +49,7 @@ struct SearchStateCard: View {
             .padding(.vertical, 3)
             .background(
                 (kind == .offline ? Nebula.chrome : Nebula.tint),
-                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                in: RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous)
             )
             Text(verbatim: title)
                 .font(Nebula.display(22))
@@ -61,15 +61,17 @@ struct SearchStateCard: View {
                 .foregroundStyle(Nebula.mutedStrong)
                 .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 7) {
-                Circle().fill(Nebula.accent).frame(width: 5, height: 5)
+                Circle().fill(Nebula.green).frame(width: 5, height: 5)
                 Text(verbatim: status)
                     .font(Nebula.body(11, .medium))
                     .foregroundStyle(Nebula.mutedStrong)
+                    .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 10)
-            .frame(height: 26)
-            .background(Nebula.chrome.opacity(0.7), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .padding(.vertical, 4)
+            .frame(minHeight: 26)
+            .background(Nebula.chrome.opacity(0.7), in: RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous))
             if kind == .loading {
                 ProgressView()
                     .progressViewStyle(.linear)

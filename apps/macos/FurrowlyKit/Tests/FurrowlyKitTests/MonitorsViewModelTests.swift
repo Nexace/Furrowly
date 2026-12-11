@@ -48,4 +48,20 @@ final class MonitorsViewModelTests: XCTestCase {
         XCTAssertEqual(remove["args"] as? NSDictionary, ["id": "p"])
         XCTAssertEqual(core.calls.count, 6)
     }
+
+    func testActionClearsPreviousErrorBeforeCompleting() async throws {
+        let core = FakeCore()
+        core.enqueue("tools.call", .failure(.rpc(code: 1, message: "bad")))
+        core.enqueue("tools.call", .success(ok), delay: .milliseconds(150))
+        core.enqueue("tools.call", .success(list))
+        core.enqueue("tools.call", .success(log))
+        let vm = MonitorsViewModel(core: core, capabilities: ["tools"])
+        await vm.remove(id: "p")
+        XCTAssertEqual(vm.errorMessage, "bad")
+        async let action: Void = vm.addPage(url: "https://example.com", intervalSecs: 900)
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertNil(vm.errorMessage)
+        await action
+        XCTAssertNil(vm.errorMessage)
+    }
 }

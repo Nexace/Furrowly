@@ -23,7 +23,23 @@ enum Nebula {
         })
     }
 
-    // Ivory and Cream in light, Slate and Panel in dark. Contrast: muted 5.5:1 on Ivory, 5.8:1 on Slate.
+    // WCAG contrast, light ivory/card F8F4EA and tint F1E6D4; dark card 283037, bg 1B2127 and tint 444A52:
+    // Old accent C5522C: 4.14:1 ivory, 3.68:1 tint; E35F33: 3.79:1 card, 2.54:1 tint (small text fails).
+    // accentText A8431F: 5.48:1 ivory/card, 4.88:1 tint; FFAB8A: 7.30:1 card, 8.85:1 bg, 4.88:1 tint.
+    // FF8A5C was considered but only reaches 3.85:1 on dark tint, the pill fill.
+    // muted 6A6157: 5.53:1 ivory, 4.92:1 tint; B3AA9C: 5.83:1 card, 7.07:1 bg, 3.90:1 tint (fails).
+    // mutedStrong 4E473E: 8.33:1 ivory, 7.41:1 tint; C9C1B3: 7.50:1 card, 5.01:1 tint (passes).
+    // green 166652: 6.26:1 ivory, 5.57:1 tint; 7AD9B7: 7.93:1 card, 5.30:1 tint (passes).
+    // dangerText 9E2B1F: 6.78:1 ivory, 6.03:1 tint; old FF9A8A: 4.36:1 tint (fails);
+    // FFA99A: 7.27:1 card, 8.81:1 bg, 4.85:1 tint.
+    // Key-field placeholder (muted on solid chrome): 5.53:1 light, 5.83:1 dark.
+    // Disabled primary: mutedStrong on line E9DBC5 6.71:1 light, on 3A4048 5.86:1 dark (label never dims below this).
+    // Scope selected outline and label: accentText 4.88:1 on tint both densities (was accent, 2.54:1 dark).
+    // Hero subtitle (mutedStrong over the Jupiter backdrop under the hero): worst sampled 3.43:1 at veil 0.12,
+    // 4.15:1 at 0.28, 4.50:1 at 0.36, so the light hero veil is 0.40.
+    // Flat cards clamp opacity to >=0.78 light, >=0.88 dark. Blends over white/tint or black/tint
+    // remain >=5.3:1 for accentText and mutedStrong in both densities. Increase Contrast strengthens
+    // only the GlassSurface border, leaving fills and text unchanged, so these ratios still apply.
     static let bg = dynamic(light: 0xF8F4EA, dark: 0x1B2127)
     static let surface = dynamic(light: 0xF8F4EA, dark: 0x283037)
     static let line = dynamic(light: 0xE9DBC5, dark: 0x3A4048)
@@ -33,13 +49,14 @@ enum Nebula {
     /// Muted text under 14 pt: a step darker than `muted` so small text reads at 4.5:1 on the glass.
     static let mutedStrong = dynamic(light: 0x4E473E, dark: 0xC9C1B3)
     static let accent = dynamic(light: 0xC5522C, dark: 0xE35F33)
+    /// Small text and text links only; use accent for fills, borders, icons and large (>=24 pt) text.
+    static let accentText = dynamic(light: 0xA8431F, dark: 0xFFAB8A)
     static let tint = dynamic(light: 0xF1E6D4, dark: 0x444A52)
     static let green = dynamic(light: 0x166652, dark: 0x7AD9B7)
     static let action = dynamic(light: 0xC5522C, dark: 0xE35F33)
     /// White on light clay (4.6:1); dark slate on the lit dark orange (4.6:1), since white fails there (3.5:1).
     static let onAction = dynamic(light: 0xFFFFFF, dark: 0x1B2127)
-    static let orange = dynamic(light: 0xC5522C, dark: 0xE35F33)
-    static let dangerText = dynamic(light: 0x9E2B1F, dark: 0xFF9A8A)
+    static let dangerText = dynamic(light: 0x9E2B1F, dark: 0xFFA99A)
 
     // MARK: type
 
@@ -218,7 +235,7 @@ struct NebulaBackground: View {
     /// How much of the palette veils the image: hero keeps it vivid, dense quiets it behind reading.
     private var veil: Double {
         switch (density, scheme == .dark) {
-        case (.hero, false): 0.12
+        case (.hero, false): 0.40
         case (.hero, true): 0.18
         case (.dense, false): 0.38
         case (.dense, true): 0.55
@@ -252,27 +269,32 @@ struct NebulaBackground: View {
 
 // MARK: - controls
 
-/// The primary orange-red button: 44 pt tall, 12 pt radius, white label.
+/// The primary orange-red button: 44 pt tall, 12 pt radius by default, white label.
+/// Pass `cornerRadius` for a concentric fit inside a pill (pill radius minus the inset).
+/// Disabled: a line-coloured fill with a muted label; the label never dims below 4.5:1.
 struct NebulaPrimaryButtonStyle: ButtonStyle {
+    var cornerRadius: CGFloat = Nebula.radius12
+    @Environment(\.isEnabled) private var isEnabled
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(Nebula.body(14, .semibold))
-            .foregroundStyle(Nebula.onAction)
+            .foregroundStyle(isEnabled ? Nebula.onAction : Nebula.mutedStrong)
             .padding(.horizontal, 16)
             .frame(minHeight: 44)
             .background(
-                Nebula.action.opacity(configuration.isPressed ? 0.85 : 1),
-                in: RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous)
+                isEnabled ? Nebula.action.opacity(configuration.isPressed ? 0.85 : 1) : Nebula.line,
+                in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
             )
             .scaleEffect(configuration.isPressed ? Self.pressScale : 1)
-            .animation(Nebula.Motion.fast, value: configuration.isPressed)
+            .nebulaMotion(configuration.isPressed, Nebula.Motion.fast)
     }
 }
 
 /// A small status pill: tinted fill, 11 pt semibold label.
 struct NebulaPill: View {
     let text: String
-    var color: Color = Nebula.accent
+    var color: Color = Nebula.accentText
     var fill: Color = Nebula.tint
 
     var body: some View {
@@ -298,7 +320,8 @@ struct NebulaEyebrow: View {
     }
 }
 
-/// The quiet action: white glass, dark text (or `foreground`), dimmed when disabled. Callers add `nebulaFocusRing()`.
+/// The quiet action: white glass, dark text (or `foreground`). Disabled keeps full opacity and switches the label
+/// to muted, so it stays readable. Callers add `nebulaFocusRing()`.
 struct NebulaQuietButtonStyle: ButtonStyle {
     var foreground: Color = Nebula.text
     @Environment(\.isEnabled) private var isEnabled
@@ -306,18 +329,18 @@ struct NebulaQuietButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(Nebula.body(14, .semibold))
-            .foregroundStyle(foreground)
+            .foregroundStyle(isEnabled ? foreground : Nebula.mutedStrong)
             .padding(.horizontal, 16)
             .frame(height: 44)
             .nebulaGlass(radius: Nebula.radius12, fill: 0.9)
-            .opacity(isEnabled ? (configuration.isPressed ? 0.7 : 1) : 0.4)
+            .opacity(configuration.isPressed ? 0.7 : 1)
     }
 }
 
 /// A small text action for table rows: underlines on hover so the target reads as clickable.
 struct NebulaTextAction: View {
     let title: String
-    var tint: Color = Nebula.accent
+    var tint: Color = Nebula.accentText
     let action: () -> Void
 
     @State private var hovering = false
@@ -344,7 +367,7 @@ struct NebulaTableRow<Content: View>: View {
         HStack(spacing: 12) { content }
             .font(isHeader ? Nebula.body(12, .semibold) : Nebula.body(13, .medium))
             .foregroundStyle(isHeader ? Nebula.mutedStrong : Nebula.text)
-            .padding(.horizontal, 15)
+            .padding(.horizontal, 16)
             .frame(height: isHeader ? 32 : 46)
             .background(isHeader ? Nebula.chrome.opacity(0.5) : Color.clear)
     }
@@ -358,7 +381,7 @@ struct NebulaSkeleton: View {
     @State private var sweep = false
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous)
         shape.fill(Nebula.line.opacity(0.45))
             .overlay {
                 if !reduceMotion {
@@ -413,7 +436,7 @@ struct NebulaToast: View {
             .lineLimit(2)
             .padding(.horizontal, 18)
             .padding(.vertical, 11)
-            .nebulaGlass(radius: 22, fill: 0.9, raised: true)
+            .nebulaGlass(radius: Nebula.radius24, fill: 0.9, raised: true)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
     }
@@ -462,7 +485,8 @@ extension View {
 
 // MARK: - keyboard focus
 
-/// A 2 pt accent ring, 2 pt outside the shape, for controls that use `.buttonStyle(.plain)` (no native ring).
+/// A 2 pt accentText ring, 2 pt outside the shape, for controls that use `.buttonStyle(.plain)` (no native ring).
+/// accentText (not accent) so the ring keeps 3:1 on tint: 4.88:1 tint light and dark, 5.48:1 ivory, 7.30:1 card dark.
 /// Buttons are already in the focus chain, so this only observes their focus; it adds no focus stop.
 private struct FocusRing: ViewModifier {
     let radius: CGFloat
@@ -473,7 +497,7 @@ private struct FocusRing: ViewModifier {
             .focused($focused)
             .overlay {
                 RoundedRectangle(cornerRadius: radius + 4, style: .continuous)
-                    .strokeBorder(Nebula.accent, lineWidth: 2)
+                    .strokeBorder(Nebula.accentText, lineWidth: 2)
                     .padding(-4)
                     .opacity(focused ? 1 : 0)
                     .nebulaMotion(focused, Nebula.Motion.fast)
@@ -487,6 +511,31 @@ extension View {
     /// Shows the Nebula focus ring while this control has keyboard focus.
     func nebulaFocusRing(radius: CGFloat = Nebula.radius12) -> some View {
         modifier(FocusRing(radius: radius))
+    }
+}
+
+/// A 2 pt accent-text outline around a text field's container while the field has keyboard focus.
+/// Callers pass their own `@FocusState` value, so the ring follows the field, not the container.
+private struct FieldFocus: ViewModifier {
+    let focused: Bool
+    let radius: CGFloat
+
+    func body(content: Content) -> some View {
+        content.overlay {
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .strokeBorder(Nebula.accentText, lineWidth: 2)
+                .opacity(focused ? 1 : 0)
+                .nebulaMotion(focused, Nebula.Motion.fast)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+    }
+}
+
+extension View {
+    /// Shows the Nebula field focus outline while the field's `@FocusState` is true.
+    func nebulaFieldFocus(_ focused: Bool, radius: CGFloat = Nebula.radius12) -> some View {
+        modifier(FieldFocus(focused: focused, radius: radius))
     }
 }
 

@@ -34,6 +34,7 @@ public final class IndexViewModel {
     }
 
     public func load() async {
+        message = nil
         isLoading = true
         defer { isLoading = false; hasLoaded = true }
         do {
@@ -67,8 +68,8 @@ public final class IndexViewModel {
         do {
             let result: ClearResultDTO = try await core.call(
                 "index.clear", ClearParams.domain(domain: domain))
-            message = "Removed \(Self.pages(result.removedDocuments)) from \(domain)."
             await load()
+            if message == nil { message = "Removed \(Self.pages(result.removedDocuments)) from \(domain)." }
         } catch {
             message = Self.message(for: error)
         }
@@ -77,8 +78,8 @@ public final class IndexViewModel {
     public func clearAll() async {
         do {
             let result: ClearResultDTO = try await core.call("index.clear", ClearParams.all)
-            message = "Removed \(Self.pages(result.removedDocuments))."
             await load()
+            if message == nil { message = "Removed \(Self.pages(result.removedDocuments))." }
         } catch {
             message = Self.message(for: error)
         }

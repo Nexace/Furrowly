@@ -14,6 +14,7 @@ struct SetupFlowView: View {
     @State private var wantsModel = false
     @FocusState private var keyFocused: Bool
     @State private var providerError: String?
+    @State private var modelError: String?
     @Environment(ToastCenter.self) private var toasts: ToastCenter?
 
     private let providers = ["Brave", "Tavily", "SearXNG", "Marginalia"]
@@ -26,9 +27,13 @@ struct SetupFlowView: View {
     }
 
     var body: some View {
-        HStack(spacing: 16) {
-            brandPanel
-            card
+        // Scrolls when the step is taller than the window, so the card never clips its own buttons.
+        ScrollView {
+            HStack(alignment: .top, spacing: 16) {
+                brandPanel
+                card
+            }
+            .frame(maxWidth: .infinity)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task { await settings.loadModels() }
@@ -53,7 +58,6 @@ struct SetupFlowView: View {
                     .interpolation(.high)
                     .resizable()
                     .frame(width: 31, height: 31)
-                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("FURROWLY")
@@ -74,8 +78,9 @@ struct SetupFlowView: View {
             Spacer(minLength: 16)
             VStack(alignment: .leading, spacing: 10) {
                 Text("Your web.\nYour index.")
-                    .font(Nebula.display(34))
+                    .font(Nebula.display(32))
                     .tracking(-0.9)
+                    .minimumScaleFactor(0.8)
                     .foregroundStyle(Nebula.text)
                     .accessibilityAddTraits(.isHeader)
                 Text("A private search engine for the pages you and your agents read.")
@@ -119,7 +124,7 @@ struct SetupFlowView: View {
                 let accent = row == 7
                 inner.stroke(
                     wave,
-                    with: .color(accent ? Nebula.action : Nebula.muted.opacity(0.45)),
+                    with: .color(accent ? Nebula.green : Nebula.muted.opacity(0.45)),
                     lineWidth: accent ? 2 : 1
                 )
             }
@@ -139,7 +144,7 @@ struct SetupFlowView: View {
             .nebulaMotion(step, Nebula.Motion.slow)
             .frame(maxWidth: .infinity, alignment: .topLeading)
         }
-        .padding(32)
+        .padding(24)
         .frame(maxWidth: .infinity, alignment: .topLeading)
         // Takes only its content height, so the step spacers do not stretch the card to the window.
         .fixedSize(horizontal: false, vertical: true)
@@ -181,22 +186,19 @@ struct SetupFlowView: View {
                     .foregroundStyle(Nebula.text)
                 Text("No account. No network. Pages you save and searches you run are kept on this device.")
                     .font(Nebula.body(14, .regular))
-                    .foregroundStyle(Nebula.muted)
+                    .foregroundStyle(Nebula.mutedStrong)
             }
             .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(Nebula.tint, in: RoundedRectangle(cornerRadius: Nebula.radius16, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: Nebula.radius16, style: .continuous)
-                    .strokeBorder(Nebula.accent.opacity(0.35), lineWidth: 1)
+                    .strokeBorder(Nebula.line, lineWidth: 1)
             }
             Spacer(minLength: 0)
             VStack(alignment: .leading, spacing: 12) {
                 Button("Continue with local search") { go(2) }
                     .buttonStyle(NebulaPrimaryButtonStyle())
-                    .nebulaFocusRing()
-                Button("Set up optional features") { go(2) }
-                    .buttonStyle(NebulaQuietButtonStyle())
                     .nebulaFocusRing()
             }
         }
@@ -217,17 +219,15 @@ struct SetupFlowView: View {
                     .font(Nebula.body(15, .semibold))
                     .foregroundStyle(Nebula.text)
                 HStack(spacing: 8) {
-                    NebulaKeyField(placeholder: "Paste your key", text: $settings.braveKey, focus: $keyFocused)
+                    NebulaKeyField(
+                        label: "\(provider) API key", placeholder: "Paste your key",
+                        text: $settings.braveKey, focus: $keyFocused
+                    )
                         .disabled(provider != "Brave")
                     Button("Test") { Task { await settings.testBraveProvider() } }
                         .buttonStyle(NebulaQuietButtonStyle())
                         .nebulaFocusRing()
                         .disabled(provider != "Brave" || settings.isTestingProvider)
-                }
-                if provider != "Brave" {
-                    Text("Only Brave can be added here yet")
-                        .font(Nebula.body(12, .regular))
-                        .foregroundStyle(Nebula.mutedStrong)
                 }
                 if let providerError {
                     Text(verbatim: providerError)
@@ -292,14 +292,13 @@ struct SetupFlowView: View {
             .nebulaFocusRing()
             .disabled(!available)
             .font(Nebula.body(13, .semibold))
-            .foregroundStyle(selected ? Nebula.accent : Nebula.mutedStrong)
+            .foregroundStyle(selected ? Nebula.accentText : Nebula.mutedStrong)
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
             .background(
                 selected ? Nebula.tint : Nebula.line.opacity(0.35),
                 in: RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous)
             )
-            .opacity(available ? 1 : 0.4)
             .help(available ? "" : "Not supported in this build yet")
             .accessibilityAddTraits(selected ? .isSelected : [])
     }
@@ -308,7 +307,7 @@ struct SetupFlowView: View {
 
     private var meaningStep: some View {
         let model = settings.embedModel
-        let sizeMB = model.map { "\($0.sizeBytes / 1_000_000)" } ?? "130"
+        let sizeMB = model.map { "\($0.sizeBytes / 1_048_576)" } ?? "130"
         return VStack(alignment: .leading, spacing: 18) {
             heading(eyebrow: "STEP 03 / 03", title: "Search by meaning", text: "Optional. An on-device model can match related ideas, not just exact words.")
             VStack(alignment: .leading, spacing: 10) {
@@ -320,12 +319,24 @@ struct SetupFlowView: View {
                 .toggleStyle(.switch)
                 .tint(Nebula.action)
                 .disabled(model == nil)
+                if model == nil, let loadError = settings.errorMessage {
+                    Text(verbatim: loadError)
+                        .font(Nebula.body(13, .regular))
+                        .foregroundStyle(Nebula.dangerText)
+                        .textSelection(.enabled)
+                }
                 Text("Approximately \(sizeMB) MB download · Off by default")
                     .font(Nebula.body(13, .semibold))
                     .foregroundStyle(Nebula.mutedStrong)
                 Text("Only the model download needs a connection. Once installed, embeddings are generated on this device.")
                     .font(Nebula.body(12, .regular))
                     .foregroundStyle(Nebula.mutedStrong)
+                if let modelError {
+                    Text(verbatim: modelError)
+                        .font(Nebula.body(13, .regular))
+                        .foregroundStyle(Nebula.dangerText)
+                        .textSelection(.enabled)
+                }
             }
             .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -350,8 +361,13 @@ struct SetupFlowView: View {
             return
         }
         Task {
+            modelError = nil
             await settings.installModel(model.name)
-            finish()
+            if settings.embedModel?.installed == true {
+                finish()
+            } else {
+                modelError = settings.errorMessage ?? "Model installation could not be confirmed."
+            }
         }
     }
 
@@ -367,7 +383,7 @@ struct SetupFlowView: View {
                 .accessibilityAddTraits(.isHeader)
             Text(verbatim: text)
                 .font(Nebula.body(15, .regular))
-                .foregroundStyle(Nebula.muted)
+                .foregroundStyle(Nebula.mutedStrong)
         }
     }
 }

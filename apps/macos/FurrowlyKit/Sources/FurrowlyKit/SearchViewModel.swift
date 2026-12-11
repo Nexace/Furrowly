@@ -34,6 +34,7 @@ public final class SearchViewModel {
 
     /// Runs a search for `query`. A newer call cancels and supersedes an older one still running.
     public func submit() async {
+        errorMessage = nil
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         searchToken += 1
@@ -76,7 +77,8 @@ public final class SearchViewModel {
         do {
             let _: Empty = try await core.call("feedback.set", VoteParams(query: query, url: result.url, vote: vote))
         } catch {
-            if resultsQuery == query, let now = results.firstIndex(where: { $0.url == result.url }) {
+            if resultsQuery == query, let now = results.firstIndex(where: { $0.url == result.url }),
+               results[now].vote == vote {
                 results[now].vote = previous
             }
             errorMessage = Self.message(for: error)

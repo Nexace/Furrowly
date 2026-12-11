@@ -118,18 +118,6 @@ struct MainWindow: View {
         }
     }
 
-    /// The design's window toolbar: a tinted chrome strip with a hairline under it.
-    private var toolbarStrip: some View {
-        Rectangle()
-            .fill(Nebula.chrome.opacity(0.55))
-            .frame(height: 52)
-            .overlay(alignment: .bottom) {
-                Rectangle().fill(Nebula.line.opacity(0.9)).frame(height: 1)
-            }
-            .ignoresSafeArea(edges: .top)
-            .accessibilityHidden(true)
-    }
-
     /// Setup takes the whole window: no sidebar, and `.setup` never shows the search screen.
     private var inSetup: Bool { showSetup || route == .setup }
 
@@ -176,7 +164,7 @@ struct MainWindow: View {
 
     private var titleLabel: some View {
         Text(verbatim: route.title)
-            .font(.system(size: 13, weight: .semibold))
+            .font(Nebula.body(13, .semibold))
             .foregroundStyle(Nebula.text)
             .contentTransition(.opacity)
             .nebulaMotion(route, Nebula.Motion.standard)
@@ -198,6 +186,7 @@ struct MainWindow: View {
         .nebulaFocusRing()
         .keyboardShortcut("k", modifiers: .command)
         .help("Quick search")
+        .accessibilityLabel("Quick search")
     }
 
     // MARK: sidebar
@@ -209,7 +198,6 @@ struct MainWindow: View {
                     .interpolation(.high)
                     .resizable()
                     .frame(width: 31, height: 31)
-                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                     .accessibilityHidden(true)
                 Text("Furrowly")
                     .font(Nebula.display(19))
@@ -242,8 +230,8 @@ struct MainWindow: View {
         } label: {
             HStack(spacing: 10) {
                 Image(systemName: item.symbol)
-                    .font(.system(size: 14, weight: selected ? .semibold : .regular))
-                    .foregroundStyle(selected ? Nebula.accent : Nebula.mutedStrong)
+                    .font(Nebula.body(14, selected ? .semibold : .regular))
+                    .foregroundStyle(selected ? Nebula.accentText : Nebula.mutedStrong)
                     .frame(width: 18)
                     .accessibilityHidden(true)
                 Text(verbatim: item.title)
@@ -282,7 +270,7 @@ struct MainWindow: View {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 10) {
                     Image(systemName: "bolt")
-                        .font(.system(size: 14, weight: .regular))
+                        .font(Nebula.body(14, .regular))
                         .frame(width: 18)
                         .accessibilityHidden(true)
                     Text("Quick search")
@@ -296,7 +284,7 @@ struct MainWindow: View {
                 }
                 HStack(spacing: 10) {
                     Image(systemName: "bolt")
-                        .font(.system(size: 14, weight: .regular))
+                        .font(Nebula.body(14, .regular))
                         .frame(width: 18)
                         .accessibilityHidden(true)
                     Text("Quick search")
@@ -321,16 +309,20 @@ struct MainWindow: View {
             if case .connected = state.connection { return true }
             return false
         } ?? false
+        let connecting = appModel.map { state in
+            if case .connecting = state.connection { return true }
+            return false
+        } ?? false
         return HStack(spacing: 8) {
             Image(systemName: ready ? "checkmark.shield" : "exclamationmark.shield")
-                .font(.system(size: 15))
+                .font(Nebula.body(15, .regular))
                 .foregroundStyle(ready ? Nebula.green : Nebula.dangerText)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text("On this device")
                     .font(Nebula.body(12, .semibold))
                     .foregroundStyle(Nebula.text)
-                Text(ready ? "Local index ready" : "Core not connected")
+                Text(ready ? "Local index ready" : connecting ? "Connecting to core…" : "Core not connected")
                     .font(Nebula.body(10, .medium))
                     .foregroundStyle(Nebula.mutedStrong)
             }
@@ -340,26 +332,6 @@ struct MainWindow: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .nebulaGlass(radius: Nebula.radius12, fill: 0.63)
         .accessibilityElement(children: .combine)
-    }
-}
-
-/// A holding screen for a section whose redesign has not landed.
-private struct ComingSoon: View {
-    let title: String
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            NebulaEyebrow(text: "NOT BUILT YET")
-            Text(verbatim: title)
-                .font(Nebula.display(37))
-                .tracking(-1.15)
-                .foregroundStyle(Nebula.text)
-            Text("This section is on the way.")
-                .font(Nebula.body(14, .regular))
-                .foregroundStyle(Nebula.muted)
-        }
-        .padding(32)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 }
 

@@ -51,7 +51,8 @@ struct BlockView: View {
             .padding(.leading, CGFloat(max(0, depth)) * 16)
         case .quote(let text):
             HStack(alignment: .top, spacing: 12) {
-                RoundedRectangle(cornerRadius: 1.5)
+                // A 3 pt rule: with a 12 pt radius it reads as a capsule.
+                RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous)
                     .fill(Nebula.mutedStrong)
                     .frame(width: 3)
                 Text(text)
@@ -59,7 +60,7 @@ struct BlockView: View {
                     .foregroundStyle(Nebula.text)
                     .textSelection(.enabled)
             }
-            .padding(14)
+            .padding(16)
             .background(Nebula.tint, in: RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous))
         case .rule:
             Divider().overlay(Nebula.line)
@@ -76,6 +77,7 @@ struct BlockView: View {
     }
 }
 
+#if DEBUG
 #Preview("Blocks") {
     ScrollView {
         LazyVStack(alignment: .leading, spacing: 12) {
@@ -89,3 +91,4 @@ struct BlockView: View {
     }
     .frame(width: 768, height: 640)
 }
+#endif

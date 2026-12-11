@@ -52,8 +52,8 @@ struct MonitorsView: View {
                         .nebulaMotion(tab, Nebula.Motion.standard)
                 }
             }
-            .padding(.horizontal, 32)
-            .padding(.top, 25)
+            .padding(.horizontal, 24)
+            .padding(.top, 24)
             .padding(.bottom, 20)
             .frame(maxWidth: .infinity, alignment: .leading)
             .nebulaScrollEnd()
@@ -104,7 +104,7 @@ struct MonitorsView: View {
                     .accessibilityAddTraits(.isHeader)
                 Text("Watch web pages and searches for changes in your index.")
                     .font(Nebula.body(14, .regular))
-                    .foregroundStyle(Nebula.muted)
+                    .foregroundStyle(Nebula.mutedStrong)
             }
             Spacer(minLength: 12)
             Button("Add monitor") { adding = true }
@@ -212,7 +212,7 @@ struct MonitorsView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(verbatim: rowTitle(item))
                     .font(Nebula.body(13, .semibold))
-                    .foregroundStyle(isSelected ? Nebula.accent : Nebula.text)
+                    .foregroundStyle(isSelected ? Nebula.accentText : Nebula.text)
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Text(verbatim: rowDetail(item))
@@ -393,7 +393,10 @@ struct MonitorsView: View {
                     .font(Nebula.body(12, .medium))
                     .foregroundStyle(Nebula.mutedStrong)
             }
-            if shown.isEmpty {
+            if shown.isEmpty, model.isLoading {
+                NebulaSkeleton()
+                    .padding(.vertical, 6)
+            } else if shown.isEmpty {
                 Text("No changes yet. Changes show here once a check finds one.")
                     .font(Nebula.body(13, .medium))
                     .foregroundStyle(Nebula.mutedStrong)
@@ -404,7 +407,7 @@ struct MonitorsView: View {
                 historyRow(event)
             }
         }
-        .padding(15)
+        .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .nebulaGlass(radius: Nebula.radius16, fill: 0.6)
     }
@@ -471,7 +474,7 @@ struct MonitorsView: View {
         Text(verbatim: text)
             .font(Nebula.body(13, .medium))
             .foregroundStyle(Nebula.mutedStrong)
-            .padding(15)
+            .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
             .nebulaGlass(radius: Nebula.radius16, fill: 0.6)
     }
@@ -503,6 +506,7 @@ private struct AddMonitorSheet: View {
     @State private var isSearch = false
     @State private var target = ""
     @State private var intervalSecs = 86_400
+    @FocusState private var targetFocused: Bool
 
     private static let intervals: [(label: String, secs: Int)] = [
         ("15m", 900), ("1h", 3_600), ("6h", 21_600), ("1d", 86_400), ("7d", 604_800),
@@ -524,9 +528,11 @@ private struct AddMonitorSheet: View {
             TextField(isSearch ? "Search query" : "https://\u{2026}", text: $target)
                 .textFieldStyle(.plain)
                 .font(Nebula.body(14, .medium))
+                .focused($targetFocused)
                 .padding(.horizontal, 14)
                 .frame(height: 44)
                 .nebulaGlass(radius: Nebula.radius12, fill: 0.7)
+                .nebulaFieldFocus(targetFocused)
                 .onSubmit(add)
             Picker("Check every", selection: $intervalSecs) {
                 ForEach(Self.intervals, id: \.secs) { option in
@@ -546,7 +552,7 @@ private struct AddMonitorSheet: View {
                     .disabled(trimmed.isEmpty)
             }
         }
-        .padding(20)
+        .padding(24)
         .frame(width: 440)
         .background(NebulaBackground())
     }

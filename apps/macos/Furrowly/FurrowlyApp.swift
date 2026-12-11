@@ -59,7 +59,6 @@ struct FurrowlyApp: App {
     var body: some Scene {
         WindowGroup(id: "search") {
             VStack(spacing: 0) {
-                LauncherNoticeView(launcher: launcher)
                 if DemoMode.isOn && route == .quick {
                     ZStack {
                         NebulaBackground()
@@ -73,6 +72,8 @@ struct FurrowlyApp: App {
                     )
                 }
             }
+            // Overlaid, not stacked, so the notice never pushes the window content down.
+            .overlay(alignment: .top) { LauncherNoticeView(launcher: launcher) }
             .environment(model)
             .environment(toasts)
             .onOpenURL {
@@ -123,7 +124,10 @@ struct FurrowlyApp: App {
                 Text("No page open")
             }
         }
-        Window("Quick search", id: "quick") { QuickSearchView(model: quickSearch) }
+        Window("Quick search", id: "quick") {
+            QuickSearchView(model: quickSearch)
+                .environment(model)
+        }
             .windowResizability(.contentSize)
         Settings { SettingsScreen(model: settings) }
     }

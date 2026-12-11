@@ -10,6 +10,8 @@ struct DashboardView: View {
 
     /// First load in flight: stat cards show placeholders instead of dashes.
     private var loading: Bool { model.isLoading && !model.hasLoaded }
+    /// Any figure the core could not refresh; the notice and the heading pill follow this.
+    private var anyStale: Bool { model.isStatusStale || model.isQueueStale || model.isResourcesStale }
 
     var body: some View {
         ScrollView {
@@ -21,6 +23,11 @@ struct DashboardView: View {
                         .foregroundStyle(Nebula.dangerText)
                         .textSelection(.enabled)
                 }
+                if anyStale {
+                    Text("Some numbers are out of date. Furrowly retries automatically.")
+                        .font(Nebula.body(13, .medium))
+                        .foregroundStyle(Nebula.mutedStrong)
+                }
                 totals
                 resources
                     .nebulaAppear(delay: 0.12)
@@ -30,8 +37,8 @@ struct DashboardView: View {
                 }
                 snapshot
             }
-            .padding(.horizontal, 32)
-            .padding(.top, 25)
+            .padding(.horizontal, 24)
+            .padding(.top, 24)
             .padding(.bottom, 20)
             .frame(maxWidth: .infinity, alignment: .leading)
             .nebulaScrollEnd()
@@ -66,10 +73,14 @@ struct DashboardView: View {
                     .accessibilityAddTraits(.isHeader)
                 Text("A live view of what your index contains and what is still processing.")
                     .font(Nebula.body(14, .regular))
-                    .foregroundStyle(Nebula.muted)
+                    .foregroundStyle(Nebula.mutedStrong)
             }
             Spacer(minLength: 12)
-            if model.resources != nil {
+            if model.resources == nil, model.errorMessage != nil {
+                NebulaPill(text: "Unavailable", color: Nebula.dangerText)
+            } else if anyStale {
+                NebulaPill(text: "Out of date", color: Nebula.dangerText)
+            } else if model.resources != nil {
                 NebulaPill(text: "Local index healthy", color: Nebula.green)
             }
         }
@@ -112,7 +123,7 @@ struct DashboardView: View {
                 .font(Nebula.body(12, .medium))
                 .foregroundStyle(Nebula.mutedStrong)
         }
-        .padding(15)
+        .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .nebulaGlass(radius: Nebula.radius16, fill: 0.6)
         .accessibilityElement(children: .combine)
@@ -143,15 +154,15 @@ struct DashboardView: View {
                 }
                 Spacer()
                 if let resources = model.resources, resources.storageBudgetBytes > 0 {
-                    NebulaPill(text: "\(Int(Double(resources.storageBytes) / Double(resources.storageBudgetBytes) * 100))% of storage budget")
+                    NebulaPill(text: "\(Int(storageFraction(resources) * 100))% of storage budget")
                 }
             }
             if let resources = model.resources {
                 GeometryReader { proxy in
-                    let used = min(1, Double(resources.storageBytes) / Double(max(resources.storageBudgetBytes, 1)))
+                    let used = storageFraction(resources)
                     ZStack(alignment: .leading) {
                         Capsule().fill(Nebula.muted.opacity(0.25))
-                        Capsule().fill(Nebula.action).frame(width: max(8, proxy.size.width * used))
+                        Capsule().fill(Nebula.green).frame(width: max(8, proxy.size.width * used))
                             .nebulaMotion(used, Nebula.Motion.slow)
                     }
                 }
@@ -160,16 +171,24 @@ struct DashboardView: View {
                 .accessibilityLabel("Storage used")
                 .accessibilityValue(model.storageText)
             }
-            HStack {
-                legend("Memory", model.memoryText, Nebula.accent)
+            LazyVGrid(
+                columns: [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)],
+                alignment: .leading, spacing: 8
+            ) {
+                legend("Memory", model.memoryText, Nebula.green)
                 legend("CPU", model.cpuText, Nebula.muted)
                 legend("Workers", model.workersText, Nebula.muted)
                 legend("Storage", model.storageText, Nebula.muted)
             }
         }
-        .padding(15)
+        .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .nebulaGlass(radius: Nebula.radius16, fill: 0.6, raised: true)
+    }
+
+    /// The used share of the storage budget, clamped so an over-budget core still reads as 0...100%.
+    private func storageFraction(_ resources: ResourcesDTO) -> Double {
+        min(1, max(0, Double(resources.storageBytes) / Double(max(resources.storageBudgetBytes, 1))))
     }
 
     private func legend(_ title: String, _ value: String, _ color: Color) -> some View {
@@ -179,6 +198,7 @@ struct DashboardView: View {
                 .font(Nebula.body(12, .semibold))
                 .foregroundStyle(Nebula.text)
                 .lineLimit(1)
+                .minimumScaleFactor(0.8)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -198,6 +218,11 @@ struct DashboardView: View {
             }
             if !model.showsQueue {
                 Text("Job details need a newer core.")
+                    .font(Nebula.body(12, .medium))
+                    .foregroundStyle(Nebula.mutedStrong)
+            } else if model.isQueueStale {
+                divider
+                Text("Job details are out of date. Furrowly retries automatically.")
                     .font(Nebula.body(12, .medium))
                     .foregroundStyle(Nebula.mutedStrong)
             } else if model.queue.isEmpty {
@@ -220,7 +245,7 @@ struct DashboardView: View {
                 }
             }
         }
-        .padding(14)
+        .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .nebulaGlass(radius: Nebula.radius16, fill: 0.6)
     }
@@ -237,8 +262,7 @@ struct DashboardView: View {
                     .accessibilityHidden(true)
             }
             divider
-            healthRow("Local search", model.resources == nil ? "Checking" : "Available",
-                      model.resources == nil ? Nebula.mutedStrong : Nebula.green)
+            healthRow("Local search", localSearchHealth.0, localSearchHealth.1)
             divider
             if let http = model.resources?.http {
                 healthRow("Browser search", http.listening ? "Listening on \(http.port)" : "Off",
@@ -249,9 +273,17 @@ struct DashboardView: View {
             divider
             healthRow("Storage budget", model.storageText, Nebula.mutedStrong)
         }
-        .padding(14)
+        .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .nebulaGlass(radius: Nebula.radius16, fill: 0.6)
+    }
+
+    /// Checking until the first snapshot, Unavailable when it failed, Out of date when a figure is stale.
+    private var localSearchHealth: (String, Color) {
+        if model.resources == nil {
+            return model.errorMessage == nil ? ("Checking", Nebula.mutedStrong) : ("Unavailable", Nebula.dangerText)
+        }
+        return model.isResourcesStale ? ("Out of date", Nebula.dangerText) : ("Available", Nebula.green)
     }
 
     private func healthRow(_ title: String, _ value: String, _ color: Color) -> some View {
@@ -273,7 +305,7 @@ struct DashboardView: View {
     private var snapshot: some View {
         HStack(spacing: 8) {
             Image(systemName: "clock")
-                .font(.system(size: 12))
+                .font(Nebula.body(12, .regular))
                 .accessibilityHidden(true)
             if let updatedAt = model.updatedAt {
                 Text("Snapshot updated \(updatedAt.formatted(date: .abbreviated, time: .shortened))")

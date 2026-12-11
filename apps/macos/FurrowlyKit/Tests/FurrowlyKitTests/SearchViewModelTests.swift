@@ -192,6 +192,32 @@ final class SearchViewModelTests: XCTestCase {
         XCTAssertEqual(vm.errorMessage, CoreError.timeout.userMessage)
     }
 
+    func testOlderVoteFailureDoesNotUndoNewVote() async throws {
+        let (vm, core) = await voting()
+        core.enqueue("feedback.set", .failure(.timeout), delay: .milliseconds(150))
+        core.enqueue("feedback.set", empty)
+        let target = try XCTUnwrap(vm.results.first)
+        async let first: Void = vm.vote(target, .up)
+        try await Task.sleep(for: .milliseconds(20))
+        await vm.vote(target, .down)
+        await first
+        XCTAssertEqual(vm.results.first?.vote, .down)
+    }
+
+    func testSubmitClearsErrorBeforeResponse() async throws {
+        let core = FakeCore()
+        core.responses["search"] = .failure(.timeout)
+        let vm = SearchViewModel(core: core)
+        vm.query = "rust"
+        await vm.submit()
+        core.enqueue("search", response([]), delay: .milliseconds(150))
+        async let search: Void = vm.submit()
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertTrue(vm.isSearching)
+        XCTAssertNil(vm.errorMessage)
+        await search
+    }
+
     func testVoteSendsQueryUrlVote() async throws {
         let (vm, core) = await voting()
         core.responses["feedback.set"] = empty

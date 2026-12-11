@@ -6,6 +6,7 @@ struct QuickSearchView: View {
     @Bindable var model: SearchViewModel
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openWindow) private var openWindow
+    @Environment(AppModel.self) private var appModel: AppModel?
     @FocusState private var fieldFocused: Bool
     @State private var selection = 0
     /// The trimmed query whose search has finished. A mismatch with the field means a search is pending.
@@ -43,7 +44,6 @@ struct QuickSearchView: View {
                 .interpolation(.high)
                 .resizable()
                 .frame(width: 22, height: 22)
-                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                 .accessibilityHidden(true)
             NebulaEyebrow(text: "FURROWLY QUICK SEARCH")
             Spacer()
@@ -60,7 +60,7 @@ struct QuickSearchView: View {
     private var searchField: some View {
         HStack(spacing: 12) {
             Image(systemName: "magnifyingglass")
-                .font(.system(size: 17, weight: .medium))
+                .font(Nebula.body(17, .medium))
                 .foregroundStyle(Nebula.mutedStrong)
                 .accessibilityHidden(true)
             TextField("Search your saved pages", text: $model.query)
@@ -90,6 +90,7 @@ struct QuickSearchView: View {
         .padding(.horizontal, 16)
         .frame(height: 44)
         .nebulaGlass(radius: Nebula.radius12, fill: 0.72, style: .frosted)
+        .nebulaFieldFocus(fieldFocused)
     }
 
     // MARK: caption
@@ -112,7 +113,9 @@ struct QuickSearchView: View {
 
     /// Results when there are any; otherwise one line of state copy. Never blank.
     @ViewBuilder private var content: some View {
-        if trimmed.isEmpty {
+        if coreDown {
+            stateLine("Furrowly isn\u{2019}t running, so search is paused. Open Furrowly to retry.", danger: true)
+        } else if trimmed.isEmpty {
             stateLine("Type to search pages saved on this device")
         } else if pending, rows.isEmpty {
             stateLine("Matching \u{201C}\(trimmed)\u{201D} against saved titles and passages.")
@@ -134,10 +137,15 @@ struct QuickSearchView: View {
         }
     }
 
-    private func stateLine(_ text: String) -> some View {
+    private var coreDown: Bool {
+        if case .unavailable? = appModel?.connection { return true }
+        return false
+    }
+
+    private func stateLine(_ text: String, danger: Bool = false) -> some View {
         Text(verbatim: text)
             .font(Nebula.body(13, .regular))
-            .foregroundStyle(Nebula.mutedStrong)
+            .foregroundStyle(danger ? Nebula.dangerText : Nebula.mutedStrong)
             .fixedSize(horizontal: false, vertical: true)
             .padding(.vertical, 6)
     }
@@ -146,13 +154,13 @@ struct QuickSearchView: View {
         Button { open(result) } label: {
             HStack(spacing: 12) {
                 Image(systemName: "magnifyingglass")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(isSelected ? Nebula.accent : Nebula.mutedStrong)
+                    .font(Nebula.body(13, .medium))
+                    .foregroundStyle(isSelected ? Nebula.accentText : Nebula.mutedStrong)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(verbatim: result.title.isEmpty ? ResultCard.displayURL(result.url) : result.title)
                         .font(Nebula.body(14, .semibold))
-                        .foregroundStyle(isSelected ? Nebula.accent : Nebula.text)
+                        .foregroundStyle(isSelected ? Nebula.accentText : Nebula.text)
                         .lineLimit(1)
                     Text(verbatim: ResultCard.displayURL(result.url))
                         .font(Nebula.mono(11))
@@ -162,7 +170,7 @@ struct QuickSearchView: View {
                 }
                 Spacer(minLength: 8)
                 Image(systemName: "arrow.up.right")
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(Nebula.body(11, .semibold))
                     .foregroundStyle(Nebula.mutedStrong)
                     .accessibilityHidden(true)
             }
@@ -177,7 +185,7 @@ struct QuickSearchView: View {
         }
         .buttonStyle(.plain)
         .nebulaFocusRing()
-        .animation(Nebula.Motion.fast, value: isSelected)
+        .nebulaMotion(isSelected, Nebula.Motion.fast)
     }
 
     // MARK: footer

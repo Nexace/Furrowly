@@ -60,6 +60,7 @@ public final class DatasetsViewModel {
     @ObservationIgnored private let core: any CoreAPI
     @ObservationIgnored private let interval: Duration
     @ObservationIgnored private var pollTask: Task<Void, Never>?
+    @ObservationIgnored private var generation = 0
 
     public init(core: any CoreAPI, capabilities: [String], interval: Duration = .seconds(2)) {
         self.core = core
@@ -70,12 +71,17 @@ public final class DatasetsViewModel {
 
     public func load(id: String) async {
         guard hasTools else { return }
+        generation += 1
+        let token = generation
+        if jobID != id { jobID = id; job = nil; table = nil }
+        errorMessage = nil
         isLoading = true
-        defer { isLoading = false; hasLoaded = true }
+        defer { if token == generation { isLoading = false; hasLoaded = true } }
         do {
             let result: ToolResultDTO<DatasetMeta> = try await core.call("tools.call",
                 ToolCallParams(name: "dataset_get", args: .object(["id": .string(id), "format": .string("json"),
                     "with_sources": .bool(true), "max_rows_returned": .number(200)])))
+            guard token == generation else { return }
             guard let text = result.content.first?.text, let body = Self.jsonBody(text) else {
                 throw CoreError.protocolError("invalid dataset")
             }
@@ -99,7 +105,10 @@ public final class DatasetsViewModel {
                 totalRows: meta.totalRows, rowsReturned: meta.rowsReturned, truncated: meta.truncated,
                 stopped: meta.stopped, notices: meta.notices)
             errorMessage = nil
-        } catch { errorMessage = toolMessage(error) }
+        } catch {
+            guard token == generation else { return }
+            errorMessage = toolMessage(error)
+        }
     }
 
     public func start(sourceURL: String, prompt: String, fields: [String], key: String) async -> Bool {
@@ -116,15 +125,19 @@ public final class DatasetsViewModel {
                                          "required": .array(fields.map(JSONValue.string))])
         var args: [String: JSONValue] = ["description": .string(prompt), "schema": schema, "key": .string(key)]
         if !sourceURL.isEmpty { args["seed_urls"] = .array([.string(sourceURL)]) }
+        generation += 1
+        let token = generation
+        isLoading = false
         do {
             let result: ToolResultDTO<StartedDataset> = try await core.call("tools.call",
                 ToolCallParams(name: "dataset_start", args: .object(args)))
+            guard token == generation else { return false }
             stop()
-            jobID = result.structured.id
             await load(id: result.structured.id)
             if job?.isRunning == true { startPolling() }
             return true
         } catch {
+            guard token == generation else { return false }
             errorMessage = toolMessage(error)
             return false
         }
@@ -135,9 +148,9 @@ public final class DatasetsViewModel {
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: interval) } catch { break }
-                guard let self, let id = self.jobID, self.job?.isRunning == true else { break }
-                await self.load(id: id)
-                if self.job?.isRunning != true { break }
+                guard let id = self?.jobID, self?.job?.isRunning == true else { break }
+                await self?.load(id: id)
+                if self?.job?.isRunning != true { break }
             }
             if !Task.isCancelled { self?.pollTask = nil }
         }
@@ -148,11 +161,18 @@ public final class DatasetsViewModel {
     }
     public func cancel() async {
         guard hasTools, let jobID else { return }
+        generation += 1
+        let token = generation
+        isLoading = false
         do {
             let _: ToolResultDTO<JSONValue> = try await core.call("tools.call",
                 ToolCallParams(name: "dataset_cancel", args: .object(["id": .string(jobID)])))
+            guard token == generation else { return }
             await load(id: jobID)
-        } catch { errorMessage = toolMessage(error) }
+        } catch {
+            guard token == generation else { return }
+            errorMessage = toolMessage(error)
+        }
     }
     public func exportCSV() async -> String? { await export(format: "csv") }
     public func exportJSON() async -> String? {

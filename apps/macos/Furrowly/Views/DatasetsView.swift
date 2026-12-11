@@ -39,8 +39,8 @@ struct DatasetsView: View {
                     notice("No dataset yet. Create one to extract a list page into a table.")
                 }
             }
-            .padding(.horizontal, 32)
-            .padding(.top, 25)
+            .padding(.horizontal, 24)
+            .padding(.top, 24)
             .padding(.bottom, 20)
             .frame(maxWidth: .infinity, alignment: .leading)
             .nebulaScrollEnd()
@@ -83,7 +83,7 @@ struct DatasetsView: View {
                     .accessibilityAddTraits(.isHeader)
                 Text("Turn a list page into a table you can review and export.")
                     .font(Nebula.body(14, .regular))
-                    .foregroundStyle(Nebula.muted)
+                    .foregroundStyle(Nebula.mutedStrong)
             }
             Spacer(minLength: 12)
             Button("New dataset") { creating = true }
@@ -264,7 +264,7 @@ struct DatasetsView: View {
                 }
             }
         }
-        .padding(15)
+        .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .nebulaGlass(radius: Nebula.radius16, fill: 0.6, raised: true)
     }
@@ -319,7 +319,7 @@ struct DatasetsView: View {
         Text(verbatim: text)
             .font(Nebula.body(13, .medium))
             .foregroundStyle(Nebula.mutedStrong)
-            .padding(15)
+            .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
             .nebulaGlass(radius: Nebula.radius16, fill: 0.6)
     }
@@ -368,6 +368,9 @@ private struct NewDatasetSheet: View {
     @State private var prompt = ""
     @State private var fieldsText = ""
     @State private var keyColumn = ""
+    @FocusState private var focusedField: Field?
+
+    private enum Field: Hashable { case source, prompt, fields, key }
 
     private var fields: [String] {
         fieldsText.split(separator: ",")
@@ -397,10 +400,10 @@ private struct NewDatasetSheet: View {
                 .font(Nebula.display(24))
                 .tracking(-0.4)
                 .foregroundStyle(Nebula.text)
-            field("Source list URL", "https://\u{2026}", $sourceURL)
-            field("What to extract", "For example: each standard with its name and link", $prompt)
-            field("Field names", "Comma-separated, for example: name, url, publisher", $fieldsText)
-            field("Key column", "One of the field names", $keyColumn)
+            field("Source list URL", "https://\u{2026}", $sourceURL, .source)
+            field("What to extract", "For example: each standard with its name and link", $prompt, .prompt)
+            field("Field names", "Comma-separated, for example: name, url, publisher", $fieldsText, .fields)
+            field("Key column", "One of the field names", $keyColumn, .key)
             if let keyError {
                 Text(verbatim: keyError)
                     .font(Nebula.body(12, .medium))
@@ -419,12 +422,12 @@ private struct NewDatasetSheet: View {
                     .disabled(!canCreate)
             }
         }
-        .padding(20)
+        .padding(24)
         .frame(width: 460)
         .background(NebulaBackground())
     }
 
-    private func field(_ label: String, _ placeholder: String, _ text: Binding<String>) -> some View {
+    private func field(_ label: String, _ placeholder: String, _ text: Binding<String>, _ id: Field) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(label)
                 .font(Nebula.body(12, .semibold))
@@ -432,9 +435,11 @@ private struct NewDatasetSheet: View {
             TextField(placeholder, text: text)
                 .textFieldStyle(.plain)
                 .font(Nebula.body(14, .medium))
+                .focused($focusedField, equals: id)
                 .padding(.horizontal, 14)
                 .frame(height: 44)
                 .nebulaGlass(radius: Nebula.radius12, fill: 0.7)
+                .nebulaFieldFocus(focusedField == id)
         }
     }
 

@@ -67,6 +67,15 @@ final class IndexViewModelTests: XCTestCase {
         XCTAssertEqual(core.calls.map(\.method), ["index.status", "index.domains"])
     }
 
+    func testLoadClearsPreviousMessage() async {
+        let core = core()
+        let vm = IndexViewModel(core: core, capabilities: [])
+        await vm.refresh(url: "bad")
+        XCTAssertNotNil(vm.message)
+        await vm.load()
+        XCTAssertNil(vm.message)
+    }
+
     func testPaginationOffsets() async throws {
         let core = FakeCore()
         core.responses["index.status"] = .success(statusJSON())

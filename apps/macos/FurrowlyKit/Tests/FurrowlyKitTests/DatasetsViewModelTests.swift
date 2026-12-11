@@ -60,4 +60,28 @@ final class DatasetsViewModelTests: XCTestCase {
         let csv = await vm.exportCSV()
         XCTAssertEqual(csv, "a,b\n1,2")
     }
+
+    func testNewLoadWinsAndFailedLoadClearsOldDataset() async throws {
+        let core = FakeCore()
+        core.enqueue("tools.call", .success(try result(body)), delay: .milliseconds(150))
+        core.enqueue("tools.call", .success(try result(body)))
+        let vm = DatasetsViewModel(core: core, capabilities: ["tools"])
+        async let old: Void = vm.load(id: "old")
+        try await Task.sleep(for: .milliseconds(20))
+        await vm.load(id: "new")
+        await old
+        XCTAssertEqual(vm.jobID, "new")
+        core.responses["tools.call"] = .failure(.timeout)
+        await vm.load(id: "missing")
+        XCTAssertEqual(vm.jobID, "missing")
+        XCTAssertNil(vm.job)
+        XCTAssertNil(vm.table)
+        XCTAssertNotNil(vm.errorMessage)
+    }
+
+    func testToolTitleEmptyAndTrailingSlash() {
+        XCTAssertEqual(toolTitle(""), "")
+        XCTAssertEqual(toolTitle("https://example.com/"), "example.com")
+        XCTAssertEqual(toolTitle("https://example.com/my-item/"), "My item")
+    }
 }
