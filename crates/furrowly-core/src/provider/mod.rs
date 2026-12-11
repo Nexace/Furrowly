@@ -217,7 +217,7 @@ struct Breaker {
     openings: u32,
     open_until: Option<i64>,
     auth_failed: bool,
-    probing: bool,
+    probe_until: Option<i64>,
     /// The class that opened the breaker, reported for searches it skips.
     open_outcome: ProviderOutcome,
 }
@@ -229,7 +229,7 @@ impl Default for Breaker {
             openings: 0,
             open_until: None,
             auth_failed: false,
-            probing: false,
+            probe_until: None,
             open_outcome: ProviderOutcome::Unavailable,
         }
     }
@@ -349,16 +349,16 @@ impl ProviderChain {
             };
             return Admission::Skip(remaining);
         }
-        if breaker.probing {
+        if breaker.probe_until.is_some_and(|until| now < until) {
             return Admission::Skip(breaker.open_outcome);
         }
-        breaker.probing = true;
+        breaker.probe_until = Some(now + 60);
         Admission::Probe
     }
 
     fn record(&self, index: usize, outcome: ProviderOutcome, probe: bool) {
         let mut breaker = lock(&self.breakers[index]);
-        breaker.probing = false;
+        breaker.probe_until = None;
         match outcome {
             ProviderOutcome::Success | ProviderOutcome::Empty => {
                 breaker.consecutive_outages = 0;
@@ -806,6 +806,36 @@ mod tests {
         let next = chain.search("rust", 5).await;
         assert_eq!(next.results.len(), 1);
         assert_eq!(sent(&server).await, 5, "a closed breaker sends normally");
+    }
+
+    #[tokio::test]
+    async fn abandoned_half_open_probe_expires() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(SeqResponder {
+                calls: AtomicUsize::new(0),
+                fails: 3,
+                delay: Duration::ZERO,
+            })
+            .mount(&server)
+            .await;
+        let clock = Arc::new(ManualClock::new(1_700_000_000));
+        let chain = manual_chain(vec![searxng(&server)], &clock);
+
+        for _ in 0..3 {
+            chain.search("rust", 5).await;
+        }
+        clock.advance(3600);
+        assert!(matches!(chain.admit(0), Admission::Probe));
+
+        clock.advance(59);
+        assert!(chain.search("rust", 5).await.results.is_empty());
+        assert_eq!(sent(&server).await, 3, "unexpired probe is exclusive");
+
+        clock.advance(1);
+        let result = chain.search("rust", 5).await;
+        assert_eq!(result.provider, Some("searxng"), "expired probe is retried");
+        assert_eq!(sent(&server).await, 4);
     }
 
     #[tokio::test]
