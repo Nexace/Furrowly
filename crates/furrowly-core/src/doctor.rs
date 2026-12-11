@@ -524,15 +524,46 @@ fn check_vectors(ctx: &Ctx) -> Check {
     } else {
         String::new()
     };
-    match ctx.count(&format!(
+    let stale = ctx.count(&format!(
         "SELECT count(*) FROM doc_vectors v JOIN documents d ON d.id = v.doc_id
          WHERE v.content_hash != d.content_hash{generation}"
-    )) {
+    ));
+    // Rows made by another model revision than the one this build pins (counted once: only
+    // those not already stale for content or chunker reasons).
+    let revision = |stale: i64| -> rusqlite::Result<i64> {
+        if !has_generation {
+            return Ok(stale);
+        }
+        let mut stmt = ctx.conn.prepare(
+            "SELECT v.model, v.model_version, count(*) FROM doc_vectors v
+             JOIN documents d ON d.id = v.doc_id
+             WHERE v.content_hash = d.content_hash AND v.chunker_version = ?1
+             GROUP BY v.model, v.model_version",
+        )?;
+        let groups = stmt
+            .query_map([crate::chunk::CHUNKER_VERSION], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(stale
+            + groups
+                .into_iter()
+                .filter(|(model, version, _)| {
+                    *version != crate::semantic::codec::model_version(model)
+                })
+                .map(|(_, _, n)| n)
+                .sum::<i64>())
+    };
+    match stale.and_then(revision) {
         Ok(0) => Check::ok(NAME, "every vector matches its document"),
         Ok(n) => Check::ok(
             NAME,
             format!(
-                "{n} vectors are pending re-embedding (their document or the model changed since); this is not damage"
+                "{n} vectors are pending re-embedding (their document, the model or the chunker changed since); this is not damage"
             ),
         ),
         Err(error) => Check::from_error(NAME, &error),

@@ -1679,7 +1679,7 @@ async fn a_changed_page_never_returns_old_vectors_and_keyword_search_keeps_servi
     assert_eq!(
         found.notices,
         [
-            "semantic search: 1 document is not embedded yet and match on keywords only (run: furrowly vectors build)"
+            "semantic search: 1 document is not embedded yet and matches on keywords only (run: furrowly vectors build)"
         ]
     );
     let status = engine.status().await.unwrap().vectors.unwrap();

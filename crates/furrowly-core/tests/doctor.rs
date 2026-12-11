@@ -368,3 +368,38 @@ fn the_json_shape_is_stable() {
         .collect();
     assert_eq!(check_keys, ["name", "next_step", "reason", "status"]);
 }
+
+#[test]
+fn vectors_of_another_model_revision_are_pending_not_corruption() {
+    let (_dir, path) = healthy();
+    {
+        let conn = raw(&path);
+        let (id, hash): (i64, String) = conn
+            .query_row(
+                "SELECT id, content_hash FROM documents ORDER BY id LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        // The current chunker and a known model, but a revision this build does not pin.
+        conn.execute(
+            "INSERT INTO doc_vectors (doc_id, model, content_hash, dims, count, vecs,
+                                      model_version, chunker_version)
+             VALUES (?1, 'minilm-l6-embed-int8', ?2, 384, 1, x'00', 'oldrevision', ?3)",
+            rusqlite::params![id, hash, furrowly_core::chunk::CHUNKER_VERSION],
+        )
+        .unwrap();
+    }
+    let report = run(&path, true);
+    assert_eq!(report.exit_code(), 0, "{}", report.render());
+    let check = report
+        .checks
+        .iter()
+        .find(|c| c.name == "vectors_have_documents")
+        .unwrap();
+    assert!(
+        check.reason.contains("1 vectors are pending"),
+        "{}",
+        check.reason
+    );
+}

@@ -159,7 +159,7 @@ async fn vectors_build_and_status_with_fake_worker() {
     );
     let out = stdout(&cmd(&dir).args(["vectors", "status"]).assert().success());
     assert!(out.contains("vectors: 3 docs"), "{out}");
-    assert!(out.contains("backlog 0"), "{out}");
+    assert!(out.contains("ready 3, backlog 0, failed 0"), "{out}");
 
     // Nothing left: a build stores nothing and succeeds.
     let built = cmd(&dir).args(["vectors", "build"]).assert().success();

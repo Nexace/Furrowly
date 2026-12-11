@@ -41,7 +41,7 @@ use crate::proto::{
     QueueParams, QueueState, RerankerStatusDto, ResourcesDto, RpcError, SEARCH_LIMIT_MAX,
     SearchParams, SearchResponseDto, SearchResultDto, SettingsDto, SettingsPatchDto,
     TOOLS_CALL_ALLOWED, TeamStatusDto, TokenDto, ToolContentDto, ToolResultDto, ToolsCallParams,
-    UrlParams, Vote, capability, code, method,
+    UrlParams, VectorsDto, Vote, capability, code, method,
 };
 use crate::session::Handler;
 use crate::transport::Activity;
@@ -1049,6 +1049,14 @@ fn index_status_dto(s: &furrowly_core::store::IndexStatus) -> IndexStatusDto {
         passages: s.passages,
         db_bytes: s.index_bytes(),
         budget_bytes: s.budget_bytes,
+        vectors: s.vectors.as_ref().map(|v| VectorsDto {
+            model: v.model.clone(),
+            docs: v.docs,
+            ready: v.ready,
+            backlog: v.backlog,
+            failed: v.failed,
+            state: v.state.clone(),
+        }),
     }
 }
 

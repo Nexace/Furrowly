@@ -17,7 +17,8 @@ pub const DIMS: usize = 384;
 pub const MAX_PASSAGES_PER_DOC: usize = 64;
 pub const BYTES_PER_VECTOR: usize = 4 + DIMS;
 
-/// The pinned revision of `model` (its `model.onnx` checksums in `models.toml`); `""` for a name
+/// The pinned revision of `model` (its `model.onnx` checksums in `models.toml`, all
+/// architectures joined, taken from the compiled manifest and not the installed file); `""` for a name
 /// that is not in the manifest. Stored with every vector, so a model file change makes the old
 /// vectors stale.
 pub fn model_version(model: &str) -> String {
@@ -201,7 +202,36 @@ fn sorted(heap: BinaryHeap<Reverse<Scored>>) -> Vec<(i64, f32)> {
         .collect()
 }
 
-/// Stream `doc_vectors` rows with `lo <= doc_id <= hi` for `model` into a top-`k` heap.
+/// The documents that pass `only`, ascending, resolved once per search (`None`: no filter).
+/// Shared by the scan threads, so a filter costs one query, not one per thread or per row.
+fn eligible_ids(
+    conn: &rusqlite::Connection,
+    only: &DocFilter,
+) -> Result<Option<Vec<i64>>, StoreError> {
+    if only.conditions.is_empty() {
+        return Ok(None);
+    }
+    // `?1` and `?2` are pinned to NULL: the shared filter SQL binds its values from `?3`.
+    let mut sql = String::from("SELECT id FROM documents WHERE ?1 IS NULL AND ?2 IS NULL");
+    for condition in &only.conditions {
+        sql.push_str(" AND ");
+        sql.push_str(condition);
+    }
+    sql.push_str(" ORDER BY id");
+    let head = [rusqlite::types::Value::Null, rusqlite::types::Value::Null];
+    let mut stmt = conn.prepare(&sql)?;
+    let ids = stmt
+        .query_map(
+            rusqlite::params_from_iter(head.iter().chain(&only.args)),
+            |row| row.get::<_, i64>(0),
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(ids))
+}
+
+/// Stream `doc_vectors` rows with `lo <= doc_id <= hi` for `model` into a top-`k` heap. With
+/// `eligible` (sorted ids), only those documents are read, by primary key: documents the filter
+/// removed never take a top-`k` slot and their vectors are never read.
 fn scan_range(
     conn: &rusqlite::Connection,
     model: &str,
@@ -209,59 +239,67 @@ fn scan_range(
     k: usize,
     skip_doc: Option<i64>,
     (lo, hi): (i64, i64),
-    only: &DocFilter,
+    eligible: Option<&[i64]>,
 ) -> Result<BinaryHeap<Reverse<Scored>>, StoreError> {
-    // Only vectors of this generation rank. `only` (a metadata filter) is applied here, before
-    // ranking, so filtered-out documents never take a top-`k` slot. The filter binds `?3...`.
-    let n = only.args.len() + 3;
-    let mut sql = format!(
-        "SELECT doc_id, vecs FROM doc_vectors
-         WHERE model = ?{} AND dims = ?{} AND model_version = ?{} AND chunker_version = ?{}
-           AND doc_id BETWEEN ?{} AND ?{}",
-        n,
-        n + 1,
-        n + 2,
-        n + 3,
-        n + 4,
-        n + 5
-    );
-    if !only.conditions.is_empty() {
-        sql.push_str(" AND doc_id IN (SELECT id FROM documents WHERE ?1 IS NULL AND ?2 IS NULL");
-        for condition in &only.conditions {
-            sql.push_str(" AND ");
-            sql.push_str(condition);
-        }
-        sql.push(')');
-    }
-    let mut stmt = conn.prepare(&sql)?;
-    let head = [rusqlite::types::Value::Null, rusqlite::types::Value::Null];
-    let tail = [
-        rusqlite::types::Value::Text(model.to_owned()),
-        rusqlite::types::Value::Integer(DIMS as i64),
-        rusqlite::types::Value::Text(model_version(model)),
-        rusqlite::types::Value::Integer(CHUNKER_VERSION),
-        rusqlite::types::Value::Integer(lo),
-        rusqlite::types::Value::Integer(hi),
-    ];
-    let mut rows = stmt.query(rusqlite::params_from_iter(
-        head.iter().chain(&only.args).chain(&tail),
-    ))?;
+    // Only vectors of this generation rank.
+    let by_range = "SELECT doc_id, vecs FROM doc_vectors
+         WHERE model = ?1 AND dims = ?2 AND model_version = ?3 AND chunker_version = ?4
+           AND doc_id BETWEEN ?5 AND ?6";
+    let by_id = "SELECT doc_id, vecs FROM doc_vectors
+         WHERE model = ?1 AND dims = ?2 AND model_version = ?3 AND chunker_version = ?4
+           AND doc_id = ?5";
+    // A selective filter reads its few documents by key; a broad one streams the range and
+    // tests membership (a key lookup per row would cost more than the scan it replaces).
+    let ids = eligible.map(|ids| {
+        let from = ids.partition_point(|id| *id < lo);
+        &ids[from..ids.partition_point(|id| *id <= hi)]
+    });
+    let span = hi.saturating_sub(lo).saturating_add(1);
+    let by_key = ids.filter(|ids| (ids.len() as i64).saturating_mul(16) < span);
+    let mut stmt = conn.prepare(if by_key.is_some() { by_id } else { by_range })?;
+    let version = model_version(model);
     let mut heap = heap_for(k);
-    while let Some(row) = rows.next()? {
+    let mut score_row = |row: &rusqlite::Row<'_>| -> Result<(), StoreError> {
         let doc_id: i64 = row.get(0)?;
         if skip_doc == Some(doc_id) {
-            continue;
+            return Ok(());
         }
-        let Some((_, score)) = row
+        if let Some((_, score)) = row
             .get_ref(1)?
             .as_blob()
             .ok()
             .and_then(|b| best_of(b, unit))
-        else {
-            continue;
-        };
-        offer(&mut heap, k, Scored(score, doc_id));
+        {
+            offer(&mut heap, k, Scored(score, doc_id));
+        }
+        Ok(())
+    };
+    if let Some(ids) = by_key {
+        for id in ids {
+            let mut rows = stmt.query(params![model, DIMS as i64, version, CHUNKER_VERSION, id])?;
+            if let Some(row) = rows.next()? {
+                score_row(row)?;
+            }
+        }
+    } else {
+        let mut rows = stmt.query(params![
+            model,
+            DIMS as i64,
+            version,
+            CHUNKER_VERSION,
+            lo,
+            hi
+        ])?;
+        while let Some(row) = rows.next()? {
+            if let Some(ids) = ids
+                && ids.binary_search(&row.get::<_, i64>(0)?).is_err()
+            {
+                continue;
+            }
+            score_row(row)?;
+        }
     }
+    drop(score_row);
     Ok(heap)
 }
 
@@ -289,6 +327,8 @@ fn scan_top(
     let Some((lo, hi)) = bounds else {
         return Ok(Vec::new());
     };
+    let eligible = eligible_ids(conn, only)?;
+    let eligible = eligible.as_deref();
     // The id span bounds the row count from above; sparse ids only unbalance the chunks.
     let span = hi.saturating_sub(lo).saturating_add(1);
     let k = k.min(usize::try_from(span).unwrap_or(usize::MAX));
@@ -304,7 +344,7 @@ fn scan_top(
                     let (path, unit) = (&path, &unit);
                     scope.spawn(move || {
                         let conn = open_reader(path)?;
-                        scan_range(&conn, model, unit, k, skip_doc, (a, b.min(hi)), only)
+                        scan_range(&conn, model, unit, k, skip_doc, (a, b.min(hi)), eligible)
                     })
                 })
                 .collect();
@@ -333,7 +373,7 @@ fn scan_top(
         k,
         skip_doc,
         (lo, hi),
-        only,
+        eligible,
     )?))
 }
 
@@ -522,7 +562,9 @@ impl Store {
     /// A large table on a file-backed store is scanned by up to four threads, each with its own
     /// read-only connection over a contiguous range of doc ids; the result is the same as the
     /// single-thread scan, which is also the fallback if a reader thread cannot open or run.
-    /// Vectors are matched on `model` and `DIMS` only, not on the document's current content hash.
+    /// Only vectors of the current generation (model revision, chunker version, `DIMS`) rank. A
+    /// content update deletes its vectors in the same transaction, and `local::hits_for_docs`
+    /// re-checks the content hash when it serves a match.
     ///
     /// Blocking and CPU-heavy (tens to hundreds of milliseconds at 300,000 vectors): async callers
     /// must run it under `spawn_blocking`.
@@ -615,13 +657,26 @@ impl Store {
         k: usize,
         only: &DocFilter,
     ) -> Result<Vec<(i64, f32)>, StoreError> {
+        self.vector_search_in(model, query, k, None, only)
+    }
+
+    /// [`Store::vector_search_filtered`] that also leaves out `skip_doc` (the page a similar
+    /// search starts from).
+    pub fn vector_search_in(
+        &self,
+        model: &str,
+        query: &[f32],
+        k: usize,
+        skip_doc: Option<i64>,
+        only: &DocFilter,
+    ) -> Result<Vec<(i64, f32)>, StoreError> {
         scan_top(
             self.conn(),
             self.db_path(),
             model,
             query,
             k,
-            (None, only),
+            (skip_doc, only),
             &default_scan(),
         )
     }
@@ -1169,5 +1224,38 @@ mod tests {
                 .unwrap(),
             unfiltered
         );
+    }
+
+    /// `find_similar` filters before ranking too: the page itself is skipped, and eligible pages
+    /// outside the unfiltered top `k` still come back.
+    #[test]
+    fn a_filtered_scan_can_skip_one_document() {
+        let mut s = store();
+        let mut rng = Lcg(9);
+        let mut ids = Vec::new();
+        for i in 0..30 {
+            let host = if i < 3 {
+                "docs.example"
+            } else {
+                "other.example"
+            };
+            let id = s
+                .upsert(&doc(&format!("https://{host}/p{i}"), &format!("page {i}")))
+                .unwrap();
+            s.put_doc_vectors(id, "m", &s.test_hash(id), &pack(&[rng.unit()]))
+                .unwrap();
+            ids.push(id);
+        }
+        let filter = crate::local::LocalFilter {
+            include_domains: vec!["docs.example".into()],
+            ..Default::default()
+        };
+        let q = rng.unit();
+        let got = s
+            .vector_search_in("m", &q, 2, Some(ids[0]), &filter.scan_filter())
+            .unwrap();
+        let mut got: Vec<i64> = got.into_iter().map(|g| g.0).collect();
+        got.sort();
+        assert_eq!(got, [ids[1], ids[2]]);
     }
 }

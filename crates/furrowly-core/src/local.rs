@@ -385,7 +385,9 @@ pub fn hits_for_docs(
                     Some((_, false)) => continue,
                     Some((blob, true)) => crate::semantic::codec::score_packed(&blob, unit)
                         .map_or(0, |(index, _)| index),
-                    None => 0,
+                    // The row was deleted since the scan (the page changed in between): the
+                    // match was for text this page no longer has.
+                    None => continue,
                 }
             }
             None => 0,
@@ -1615,7 +1617,18 @@ mod tests {
             &|_| false,
         )
         .unwrap();
-        assert_eq!(got.len(), 1);
+        // The update dropped the stale vectors, so the old match is not served for the new text.
+        assert!(got.is_empty());
+        // Without a query vector the passage choice still copes with fewer passages.
+        let got = hits_for_docs(
+            &store,
+            "m",
+            &[],
+            &[(id, 0.9)],
+            &LocalFilter::default(),
+            &|_| false,
+        )
+        .unwrap();
         assert_eq!(got[0].passage, "only passage left");
     }
 
@@ -1656,5 +1669,9 @@ mod tests {
         assert!(ask(&store).is_empty());
         // The keyword side still serves the document.
         assert_eq!(found(&store, "xml"), 1);
+        // A row deleted between the scan and the lookup (a content update in between) is not
+        // served either.
+        store.conn().execute("DELETE FROM doc_vectors", []).unwrap();
+        assert!(ask(&store).is_empty());
     }
 }

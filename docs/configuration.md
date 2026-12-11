@@ -93,13 +93,13 @@ Optional meaning-based search, off by default. It runs the `minilm-l6-embed-int8
 furrowly models install minilm-l6-embed-int8   # downloads and checksums the model
 # furrowly.toml: [semantic] enabled = true
 furrowly serve                                  # embeds documents in the background
-furrowly vectors status                         # model, vectors, backlog, whether it can run
+furrowly vectors status                         # model, vectors, ready, backlog, failed
 furrowly vectors build --max-docs 500           # embed now instead of waiting for the core
 furrowly vectors clear                          # delete this model's vectors
 furrowly similar https://example.com/page       # look-alikes; --local sends nothing to a provider
 ```
 
-`[semantic]` keys: `enabled`, `model`, `candidates` (vector hits per search, 1 to 200, default 50), `timeout_ms` (default 2000), `idle_unload_secs` (default 60) and `backlog_docs_per_tick` (default 16). `furrowly similar` also works without semantic search, from the page's distinctive terms.
+`[semantic]` keys: `enabled`, `model`, `candidates` (vector hits per search, 1 to 200, default 50), `timeout_ms` (default 2000), `idle_unload_secs` (default 60) and `backlog_docs_per_tick` (default 16). `index.status` and `vectors status` report `ready` (current vectors), `backlog` (pending: new, changed, or made by another model or chunker) and `failed` (documents the reporting process gave up embedding; each process counts its own, so `furrowly mcp` shows 0). `furrowly similar` also works without semantic search, from the page's distinctive terms.
 
 **The gate and its limits.** Semantic search was switched on only after it beat keyword search offline: on Natural Questions subsets, nDCG@10 rose by +0.057 (1,000 documents) and +0.074 (10,000 documents), with the confidence interval above zero, and the added search latency was +6.7 ms at p95 through the Engine. That is an offline benchmark of natural-language questions over Wikipedia passages. No live check was run, so the gain on your own index is unmeasured. Vectors are built by the background loop in `furrowly serve`; `furrowly mcp` alone embeds each query but searches whatever vectors already exist. Details: [docs/benchmarks/phase-7.md](benchmarks/phase-7.md).
 

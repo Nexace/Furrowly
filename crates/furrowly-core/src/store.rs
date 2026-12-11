@@ -293,7 +293,7 @@ pub struct IndexStatus {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct VectorStatus {
     pub model: String,
-    /// Documents with vectors for `model`.
+    /// Vector rows stored for `model`, current or stale (see `ready`).
     pub docs: u64,
     pub bytes: u64,
     /// Documents with no vectors, or stale ones (pending: new, changed, or from another model

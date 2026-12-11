@@ -434,9 +434,10 @@ pub struct Engine {
     embedder: Mutex<EmbedderSlot>,
     /// Documents whose embedding failed in this process; see [`Engine::embed_backlog_tick`].
     embed_skip: Mutex<HashSet<i64>>,
-    /// The embedding backlog size, when it was taken and the document writes seen then (a write
-    /// ends the count's life); see [`Engine::backlog_count`].
-    backlog_count: Mutex<Option<(Instant, u64, u64)>>,
+    /// The embedding backlog size and when it was taken (a document write does not end its
+    /// life: counting is O(documents) under the store lock, so a count is reused for
+    /// [`BACKLOG_COUNT_TTL`]); see [`Engine::backlog_count`].
+    backlog_count: Mutex<Option<(Instant, u64)>>,
     /// The store's document-write counter when a backlog scan last found nothing to embed, and
     /// when; see [`Engine::embed_backlog_tick`].
     backlog_idle: Mutex<Option<(u64, Instant)>>,
@@ -977,7 +978,7 @@ impl Engine {
         // A listing shorter than asked for was the whole backlog: its size is known without a
         // count, minus what this tick stored.
         if listed < want {
-            self.set_backlog_count(listed.saturating_sub(done) as u64, writes);
+            self.set_backlog_count(listed.saturating_sub(done) as u64);
         }
         match bad_reply {
             // Nothing got through: say why rather than report an idle tick.
@@ -986,12 +987,11 @@ impl Engine {
         }
     }
 
-    /// `writes`: [`Engine::doc_writes`] read before `n` was counted.
-    fn set_backlog_count(&self, n: u64, writes: u64) {
+    fn set_backlog_count(&self, n: u64) {
         *self
             .backlog_count
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some((Instant::now(), n, writes));
+            .unwrap_or_else(PoisonError::into_inner) = Some((Instant::now(), n));
     }
 
     /// Documents still to embed: the last count while it is under [`BACKLOG_COUNT_TTL`] old
@@ -1001,10 +1001,8 @@ impl Engine {
             .backlog_count
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let writes = self.doc_writes.load(Ordering::Acquire);
-        if let Some((at, n, at_writes)) = cached
+        if let Some((at, n)) = cached
             && at.elapsed() < BACKLOG_COUNT_TTL
-            && at_writes == writes
         {
             return Ok(n);
         }
@@ -1012,7 +1010,7 @@ impl Engine {
         let n = self
             .with_store(move |s| s.embed_backlog_count(&model))
             .await?;
-        self.set_backlog_count(n, writes);
+        self.set_backlog_count(n);
         Ok(n)
     }
 
@@ -1253,9 +1251,16 @@ impl Engine {
                         notices.push(unavailable_notice("the vector lookup failed"));
                     }
                     // Never embedded here: a search only reports the documents still waiting.
-                    if let Ok(pending @ 1..) = self.backlog_count(&self.config.semantic.model).await
-                    {
-                        notices.push(pending_notice(pending));
+                    // Documents this process gave up on are left out: a build cannot fix them.
+                    if let Ok(pending) = self.backlog_count(&self.config.semantic.model).await {
+                        let failed = self
+                            .embed_skip
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .len() as u64;
+                        if pending > failed {
+                            notices.push(pending_notice(pending - failed));
+                        }
                     }
                     fused
                 }
@@ -2653,13 +2658,13 @@ pub enum DocVectorState {
 /// Shown on a hybrid search while documents wait for their vectors (new, changed or from an
 /// older model or chunker): those match on keywords only until the backlog is embedded.
 fn pending_notice(pending: u64) -> String {
-    let noun = if pending == 1 {
-        "document is"
+    let (noun, verb) = if pending == 1 {
+        ("document is", "matches")
     } else {
-        "documents are"
+        ("documents are", "match")
     };
     format!(
-        "semantic search: {pending} {noun} not embedded yet and match on keywords only (run: furrowly vectors build)"
+        "semantic search: {pending} {noun} not embedded yet and {verb} on keywords only (run: furrowly vectors build)"
     )
 }
 

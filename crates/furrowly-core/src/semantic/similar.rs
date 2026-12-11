@@ -300,7 +300,7 @@ impl Engine {
         let (skip, prefs, filter) = (source.doc_id, Arc::clone(prefs), filter.clone());
         let found = self
             .with_store(move |s| {
-                let ids = s.vector_search(&model, &query, depth, skip)?;
+                let ids = s.vector_search_in(&model, &query, depth, skip, &filter.scan_filter())?;
                 local::hits_for_docs(s, &model, &query, &ids, &filter, &|h| prefs.is_blocked(h))
             })
             .await?;
