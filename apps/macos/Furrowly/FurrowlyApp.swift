@@ -15,6 +15,7 @@ struct FurrowlyApp: App {
     @State private var datasets: DatasetsViewModel
     @State private var launcher: LauncherStatus
     @State private var route: Route
+    @State private var toasts = ToastCenter()
 
     init() {
         Nebula.registerFonts()
@@ -27,7 +28,11 @@ struct FurrowlyApp: App {
             ),
             demo: demo
         )
+        #if DEBUG
         let core: any CoreAPI = demo ? DemoCore() : model.core
+        #else
+        let core: any CoreAPI = model.core
+        #endif
         _model = State(initialValue: model)
         let search = SearchViewModel(core: core)
         if demo {
@@ -38,6 +43,7 @@ struct FurrowlyApp: App {
         let quickSearch = SearchViewModel(core: core)
         quickSearch.mode = .local
         quickSearch.limit = 5
+        if demo && DemoMode.route == .quick { quickSearch.query = "sqlite bm25 ranking" }
         _quickSearch = State(initialValue: quickSearch)
         _settings = State(initialValue: SettingsViewModel(core: core))
         _index = State(initialValue: IndexViewModel(core: core, capabilities: demo ? ["crawl_queue"] : []))
@@ -51,12 +57,21 @@ struct FurrowlyApp: App {
         WindowGroup(id: "search") {
             VStack(spacing: 0) {
                 LauncherNoticeView(launcher: launcher)
-                MainWindow(
-                    route: $route, search: search, index: index, dashboard: dashboard, monitors: monitors,
-                    datasets: datasets, settingsVM: settings
-                )
+                if DemoMode.isOn && route == .quick {
+                    ZStack {
+                        NebulaBackground()
+                        QuickSearchView(model: quickSearch)
+                    }
+                    .frame(minWidth: 860, minHeight: 600)
+                } else {
+                    MainWindow(
+                        route: $route, search: search, index: index, dashboard: dashboard, monitors: monitors,
+                        datasets: datasets, settingsVM: settings
+                    )
+                }
             }
             .environment(model)
+            .environment(toasts)
             .onOpenURL {
                 model.pendingSource = .url
                 model.pendingRoute = AppRouteParser.parse($0)

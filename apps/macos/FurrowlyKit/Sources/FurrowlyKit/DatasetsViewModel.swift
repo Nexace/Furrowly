@@ -55,6 +55,7 @@ public final class DatasetsViewModel {
     public private(set) var jobID: String?
     public private(set) var table: DatasetTable?
     public private(set) var isLoading = false
+    public private(set) var hasLoaded = false
     public private(set) var errorMessage: String?
     @ObservationIgnored private let core: any CoreAPI
     @ObservationIgnored private let interval: Duration
@@ -70,12 +71,16 @@ public final class DatasetsViewModel {
     public func load(id: String) async {
         guard hasTools else { return }
         isLoading = true
-        defer { isLoading = false }
+        defer { isLoading = false; hasLoaded = true }
         do {
             let result: ToolResultDTO<DatasetMeta> = try await core.call("tools.call",
                 ToolCallParams(name: "dataset_get", args: .object(["id": .string(id), "format": .string("json"),
                     "with_sources": .bool(true), "max_rows_returned": .number(200)])))
-            guard let text = result.content.first?.text, let object = Self.jsonBody(text),
+            guard let text = result.content.first?.text, let body = Self.jsonBody(text) else {
+                throw CoreError.protocolError("invalid dataset")
+            }
+            let object = (body["dataset"] as? [String: Any]).flatMap { $0["columns"] == nil ? nil : $0 } ?? body
+            guard
                   let columns = object["columns"] as? [String],
                   let rows = object["rows"] as? [[String: Any]] else {
                 throw CoreError.protocolError("invalid dataset")

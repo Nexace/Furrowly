@@ -11,6 +11,7 @@ struct SettingsScreen: View {
 
     @State private var tab: SettingsTab = .providers
     @FocusState private var braveFocused: Bool
+    @Environment(ToastCenter.self) private var toasts: ToastCenter?
 
     private enum SettingsTab: String, CaseIterable, Identifiable {
         case providers, privacy, models, mcp, team
@@ -62,8 +63,9 @@ struct SettingsScreen: View {
             .padding(.top, 25)
             .padding(.bottom, 20)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .nebulaScrollEnd()
         }
-        .scrollIndicators(.hidden)
+        .nebulaScrollFade()
         .frame(minWidth: 640, minHeight: 480)
         .task {
             await model.load()
@@ -82,7 +84,7 @@ struct SettingsScreen: View {
             NebulaEyebrow(text: "PREFERENCES")
             Text("Settings")
                 .font(Nebula.display(37))
-                .tracking(-1.65)
+                .tracking(-1.15)
                 .foregroundStyle(Nebula.text)
                 .accessibilityAddTraits(.isHeader)
             Text(verbatim: "Manage network access, local storage and the agents that query this index.")
@@ -93,6 +95,7 @@ struct SettingsScreen: View {
         if let onRunSetup {
             Button("Run set-up again", action: onRunSetup)
                 .buttonStyle(AccentTextButtonStyle())
+                .nebulaFocusRing()
         }
         }
         .nebulaAppear()
@@ -114,12 +117,14 @@ struct SettingsScreen: View {
                 Text(verbatim: item.title)
             }
             .buttonStyle(NebulaPrimaryButtonStyle())
+            .nebulaFocusRing()
             .accessibilityAddTraits(.isSelected)
         } else {
             Button(action: action) {
                 Text(verbatim: item.title)
             }
             .buttonStyle(AccentTextButtonStyle())
+            .nebulaFocusRing()
         }
     }
 
@@ -182,26 +187,28 @@ struct SettingsScreen: View {
             "Web providers",
             pill: NebulaPill(
                 text: configured ? "On" : "Off by default",
-                color: configured ? Nebula.green : Nebula.muted,
+                color: configured ? Nebula.green : Nebula.mutedStrong,
                 fill: configured ? Nebula.green.opacity(0.14) : Nebula.line.opacity(0.4)
             )
         ) {
             Text(verbatim: "Brave, Tavily, SearXNG and Marginalia")
                 .font(Nebula.body(13, .regular))
-                .foregroundStyle(Nebula.muted)
-            SecureField(placeholder, text: $model.braveKey)
-                .textFieldStyle(.roundedBorder)
-                .focused($braveFocused)
-                .onSubmit { saveProviders() }
-            HStack {
+                .foregroundStyle(Nebula.mutedStrong)
+            HStack(spacing: 8) {
+                NebulaKeyField(placeholder: placeholder, text: $model.braveKey, focus: $braveFocused) {
+                    saveProviders()
+                }
                 Button {
-                    Task { await model.testBraveProvider() }
+                    Task {
+                        await model.testBraveProvider()
+                        toasts?.show(model.providerTestMessage ?? "")
+                    }
                 } label: {
                     Text(verbatim: model.isTestingProvider ? "Testing\u{2026}" : "Test")
                 }
-                .buttonStyle(QuietGlassButtonStyle())
+                .buttonStyle(NebulaQuietButtonStyle())
+                .nebulaFocusRing()
                 .disabled(model.isTestingProvider || !canTest)
-                Spacer(minLength: 0)
             }
             if let message = model.providerTestMessage {
                 Text(verbatim: message)
@@ -211,7 +218,7 @@ struct SettingsScreen: View {
             }
             Text("Keys are stored in furrowly.toml as plain text, readable only by your user.")
                 .font(Nebula.body(12, .regular))
-                .foregroundStyle(Nebula.muted)
+                .foregroundStyle(Nebula.mutedStrong)
         }
     }
 
@@ -219,7 +226,7 @@ struct SettingsScreen: View {
         card("Privacy") {
             Text(verbatim: "Stored locally: saved text, URLs, metadata, and optional embeddings. Web providers receive only the query and selected filters when used; model downloads contact the host.")
                 .font(Nebula.body(13, .regular))
-                .foregroundStyle(Nebula.muted)
+                .foregroundStyle(Nebula.mutedStrong)
                 .fixedSize(horizontal: false, vertical: true)
             Text(verbatim: "Appearance follows system contrast and transparency.")
                 .font(Nebula.body(13, .semibold))
@@ -244,16 +251,20 @@ struct SettingsScreen: View {
             } else {
                 Text(verbatim: "No model status yet")
                     .font(Nebula.body(13, .medium))
-                    .foregroundStyle(Nebula.muted)
+                    .foregroundStyle(Nebula.mutedStrong)
             }
             HStack {
                 Button {
                     guard let name = model.embedModel?.name else { return }
-                    Task { await model.installModel(name) }
+                    Task {
+                        await model.installModel(name)
+                        toasts?.show(model.embedModel?.installed == true ? "Model installed." : (model.errorMessage ?? "Couldn\u{2019}t install the model."))
+                    }
                 } label: {
                     Text(verbatim: model.isInstallingModel ? "Installing\u{2026}" : "Install model")
                 }
-                .buttonStyle(QuietGlassButtonStyle())
+                .buttonStyle(NebulaQuietButtonStyle())
+                .nebulaFocusRing()
                 .disabled(model.isInstallingModel || model.embedModel == nil || model.embedModel?.installed == true)
                 Spacer(minLength: 0)
             }
@@ -269,20 +280,21 @@ struct SettingsScreen: View {
                 .disabled(true)
             Text(verbatim: "No toggle in the core \u{2014} set [team] bind in furrowly.toml.")
                 .font(Nebula.body(12, .regular))
-                .foregroundStyle(Nebula.muted)
+                .foregroundStyle(Nebula.mutedStrong)
                 .fixedSize(horizontal: false, vertical: true)
             HStack {
                 Button {
                 } label: {
                     Text(verbatim: "Manage keys")
                 }
-                .buttonStyle(QuietGlassButtonStyle())
+                .buttonStyle(NebulaQuietButtonStyle())
+                .nebulaFocusRing()
                 .disabled(true)
                 Spacer(minLength: 0)
             }
             Text(verbatim: "Use the CLI: furrowly team key add")
                 .font(Nebula.mono(11))
-                .foregroundStyle(Nebula.muted)
+                .foregroundStyle(Nebula.mutedStrong)
         }
     }
 
@@ -319,6 +331,7 @@ struct SettingsScreen: View {
                                 Text(verbatim: "Copy")
                             }
                             .buttonStyle(AccentTextButtonStyle())
+                            .nebulaFocusRing()
                             Spacer(minLength: 0)
                         }
                     }
@@ -331,8 +344,13 @@ struct SettingsScreen: View {
 
     /// Entering a key turns Brave on, since the core stores a key only for an enabled provider.
     private func saveProviders() {
-        if !model.braveKey.isEmpty { model.braveEnabled = true }
-        Task { await model.save() }
+        let typed = !model.braveKey.isEmpty
+        if typed { model.braveEnabled = true }
+        Task {
+            await model.save()
+            guard typed else { return }
+            toasts?.show(model.errorMessage ?? "Key saved.")
+        }
     }
 
     private func copy(_ string: String) {
@@ -342,18 +360,34 @@ struct SettingsScreen: View {
     }
 }
 
-/// The quiet action: white glass with dark text, dimmed when disabled. Orange stays for the selected tab only.
-private struct QuietGlassButtonStyle: ButtonStyle {
-    @Environment(\.isEnabled) private var isEnabled
+/// A key field in Nebula chrome: 44 pt, 12 pt radius, hairline edge, muted placeholder, no system bezel.
+/// Used by Settings and the setup flow. It never takes focus on its own.
+struct NebulaKeyField: View {
+    let placeholder: String
+    @Binding var text: String
+    var focus: FocusState<Bool>.Binding
+    var onSubmit: () -> Void = {}
 
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(Nebula.body(14, .semibold))
-            .foregroundStyle(Nebula.text)
-            .padding(.horizontal, 16)
-            .frame(height: 44)
-            .nebulaGlass(radius: Nebula.radius12, fill: 0.9)
-            .opacity(isEnabled ? (configuration.isPressed ? 0.7 : 1) : 0.4)
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous)
+        ZStack(alignment: .leading) {
+            if text.isEmpty {
+                Text(verbatim: placeholder)
+                    .font(Nebula.body(14, .regular))
+                    .foregroundStyle(Nebula.muted)
+                    .allowsHitTesting(false)
+            }
+            SecureField("", text: $text)
+                .textFieldStyle(.plain)
+                .font(Nebula.body(14, .regular))
+                .foregroundStyle(Nebula.text)
+                .focused(focus)
+                .onSubmit(onSubmit)
+        }
+        .padding(.horizontal, 12)
+        .frame(maxWidth: .infinity, minHeight: 44, maxHeight: 44, alignment: .leading)
+        .background(Nebula.chrome, in: shape)
+        .overlay { shape.strokeBorder(Nebula.line, lineWidth: 1) }
     }
 }
 

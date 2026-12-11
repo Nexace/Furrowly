@@ -13,6 +13,8 @@ public final class IndexViewModel {
     public private(set) var pins: [PinDTO] = []
     public private(set) var hasMoreDomains = false
     public private(set) var message: String?
+    public private(set) var isLoading = false
+    public private(set) var hasLoaded = false
     public private(set) var capabilities: [String]
 
     public var showsPins: Bool { capabilities.contains("pins") }
@@ -32,6 +34,8 @@ public final class IndexViewModel {
     }
 
     public func load() async {
+        isLoading = true
+        defer { isLoading = false; hasLoaded = true }
         do {
             status = try await core.call("index.status", Empty())
             let page: [DomainDTO] = try await core.call(
@@ -47,6 +51,8 @@ public final class IndexViewModel {
 
     public func loadMoreDomains() async {
         guard hasMoreDomains else { return }
+        isLoading = true
+        defer { isLoading = false; hasLoaded = true }
         do {
             let page: [DomainDTO] = try await core.call(
                 "index.domains", DomainsParams(limit: Self.pageSize, offset: UInt32(domains.count)))
@@ -81,6 +87,8 @@ public final class IndexViewModel {
     public func refresh(url: String) async {
         let url = url.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !url.isEmpty else { return }
+        isLoading = true
+        defer { isLoading = false; hasLoaded = true }
         do {
             let outcome: IndexOutcomeDTO = try await core.call("index.add", UrlParams(url: url))
             switch outcome.outcome {

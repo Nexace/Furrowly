@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import FurrowlyKit
 import SwiftUI
@@ -7,12 +8,15 @@ import UniformTypeIdentifiers
 /// only for http, https and mailto.
 struct ReaderView: View {
     let model: ReaderViewModel
+    var onBack: (() -> Void)? = nil
 
     @Environment(\.openURL) private var openURL
+    @Environment(\.dismiss) private var dismiss
     @State private var isExporting = false
 
-    init(model: ReaderViewModel) {
+    init(model: ReaderViewModel, onBack: (() -> Void)? = nil) {
         self.model = model
+        self.onBack = onBack
     }
 
     var body: some View {
@@ -21,6 +25,7 @@ struct ReaderView: View {
             NebulaBackground()
             VStack(alignment: .leading, spacing: 0) {
                 status
+                header
                 if let page = model.page {
                     article(page, now: now)
                 } else if model.needsFetchConfirmation {
@@ -92,6 +97,30 @@ struct ReaderView: View {
         }
     }
 
+    /// Back to the results on the left; the original page on the right, only for http(s) pages.
+    /// Pin is omitted: `ReaderViewModel` has no pin API.
+    private var header: some View {
+        HStack(spacing: 8) {
+            Button("Back to results") {
+                if let onBack { onBack() } else { dismiss() }
+            }
+            .buttonStyle(.plain)
+            .nebulaFocusRing()
+            .font(Nebula.body(14, .semibold))
+            .foregroundStyle(Nebula.accent)
+            Spacer(minLength: 0)
+            if let page = model.page, let url = Self.webURL(page.url) {
+                Button("Original page") { NSWorkspace.shared.open(url) }
+                    .buttonStyle(NebulaQuietButtonStyle())
+                    .nebulaFocusRing()
+            }
+        }
+        .frame(maxWidth: 760)
+        .padding(.horizontal, 24)
+        .padding(.top, 12)
+        .frame(maxWidth: .infinity)
+    }
+
     /// The saved copy: eyebrow, title, source line and the page body in one glass article.
     private func article(_ page: PageDTO, now: Date) -> some View {
         ScrollView {
@@ -99,7 +128,7 @@ struct ReaderView: View {
                 NebulaEyebrow(text: "SAVED COPY  /  \(host(page.url).uppercased())")
                 Text(verbatim: page.title)
                     .font(Nebula.display(40))
-                    .tracking(-1.6)
+                    .tracking(-1.1)
                     .foregroundStyle(Nebula.text)
                     .multilineTextAlignment(.leading)
                     .textSelection(.enabled)
@@ -108,7 +137,7 @@ struct ReaderView: View {
                     urlLine(page.url)
                     Text(verbatim: "\u{00B7} \(provenance(page, now: now))")
                         .font(Nebula.body(12, .medium))
-                        .foregroundStyle(Nebula.muted)
+                        .foregroundStyle(Nebula.mutedStrong)
                     if model.isTruncated {
                         NebulaPill(text: "Truncated")
                     }
@@ -123,8 +152,9 @@ struct ReaderView: View {
             .nebulaAppear()
             .padding(24)
             .frame(maxWidth: .infinity)
+            .nebulaScrollEnd()
         }
-        .scrollIndicators(.hidden)
+        .nebulaScrollFade()
     }
 
     private func host(_ string: String) -> String {
@@ -143,6 +173,7 @@ struct ReaderView: View {
                     .truncationMode(.middle)
             }
             .buttonStyle(.plain)
+            .nebulaFocusRing()
             .foregroundStyle(Nebula.accent)
             .help("Open this page in your browser")
         } else {

@@ -37,7 +37,11 @@ final class IndexViewModelTests: XCTestCase {
     func testLoadFetchesStatusDomainsAndPins() async throws {
         let core = core()
         let vm = IndexViewModel(core: core, capabilities: ["pins"])
+        XCTAssertFalse(vm.isLoading)
+        XCTAssertFalse(vm.hasLoaded)
         await vm.load()
+        XCTAssertFalse(vm.isLoading)
+        XCTAssertTrue(vm.hasLoaded)
 
         XCTAssertEqual(core.calls.map(\.method), ["index.status", "index.domains", "pins.list"])
         XCTAssertEqual(vm.status?.documents, 1284)

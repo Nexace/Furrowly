@@ -11,6 +11,10 @@ struct MonitorsView: View {
     @State private var selectedID: String?
     @State private var adding = false
     @State private var confirmingRemove = false
+    @Environment(ToastCenter.self) private var toasts: ToastCenter?
+
+    /// First load in flight: the watch list shows placeholder rows.
+    private var loading: Bool { model.isLoading && !model.hasLoaded }
 
     private enum MonitorTab: String, CaseIterable, Identifiable {
         case pages, searches, history
@@ -52,8 +56,9 @@ struct MonitorsView: View {
             .padding(.top, 25)
             .padding(.bottom, 20)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .nebulaScrollEnd()
         }
-        .scrollIndicators(.hidden)
+        .nebulaScrollFade()
         .frame(minWidth: 640, minHeight: 480)
         .task {
             if let appModel {
@@ -76,7 +81,10 @@ struct MonitorsView: View {
         ) {
             Button("Remove", role: .destructive) {
                 guard let id = selected?.id else { return }
-                Task { await model.remove(id: id) }
+                Task {
+                    await model.remove(id: id)
+                    toasts?.show(model.errorMessage ?? "Monitor removed.")
+                }
             }
         } message: {
             Text("Furrowly stops checking this item. You can add it again later.")
@@ -91,7 +99,7 @@ struct MonitorsView: View {
                 NebulaEyebrow(text: "CHANGE TRACKING")
                 Text("Monitors")
                     .font(Nebula.display(37))
-                    .tracking(-1.65)
+                    .tracking(-1.15)
                     .foregroundStyle(Nebula.text)
                     .accessibilityAddTraits(.isHeader)
                 Text("Watch web pages and searches for changes in your index.")
@@ -101,6 +109,7 @@ struct MonitorsView: View {
             Spacer(minLength: 12)
             Button("Add monitor") { adding = true }
                 .buttonStyle(NebulaPrimaryButtonStyle())
+                .nebulaFocusRing()
                 .disabled(!model.hasTools)
         }
     }
@@ -132,6 +141,7 @@ struct MonitorsView: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .nebulaFocusRing()
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
@@ -175,10 +185,15 @@ struct MonitorsView: View {
                 .font(Nebula.body(17, .semibold))
                 .foregroundStyle(Nebula.text)
                 .padding(.bottom, 6)
-            if list.isEmpty {
+            if loading {
+                ForEach(0..<3, id: \.self) { _ in
+                    NebulaSkeleton()
+                        .padding(10)
+                }
+            } else if list.isEmpty {
                 Text(verbatim: emptyText)
                     .font(Nebula.body(13, .medium))
-                    .foregroundStyle(Nebula.muted)
+                    .foregroundStyle(Nebula.mutedStrong)
             }
             ForEach(list) { item in
                 watchRow(item)
@@ -202,7 +217,7 @@ struct MonitorsView: View {
                     .truncationMode(.middle)
                 Text(verbatim: rowDetail(item))
                     .font(Nebula.body(12, .medium))
-                    .foregroundStyle(Nebula.muted)
+                    .foregroundStyle(Nebula.mutedStrong)
                     .lineLimit(1)
             }
             .padding(10)
@@ -214,6 +229,7 @@ struct MonitorsView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .nebulaFocusRing()
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
@@ -251,12 +267,12 @@ struct MonitorsView: View {
             NebulaEyebrow(text: eyebrow(item))
             Text(verbatim: item.isSearch ? "\"\(item.query ?? item.title)\"" : item.title)
                 .font(Nebula.display(24))
-                .tracking(-0.9)
+                .tracking(-0.4)
                 .foregroundStyle(Nebula.text)
                 .lineLimit(2)
             Text(verbatim: interval(item))
                 .font(Nebula.body(13, .medium))
-                .foregroundStyle(Nebula.muted)
+                .foregroundStyle(Nebula.mutedStrong)
             if let lastError = item.lastError {
                 Text(verbatim: "Last check failed: \(lastError)")
                     .font(Nebula.body(12, .medium))
@@ -265,13 +281,17 @@ struct MonitorsView: View {
             }
             changeBody(item)
             Spacer(minLength: 0)
+            Rectangle().fill(Nebula.line.opacity(0.7)).frame(height: 1)
             HStack(spacing: 8) {
                 Button("Check now") { Task { await model.checkNow(id: item.id) } }
                     .buttonStyle(NebulaPrimaryButtonStyle())
-                    .disabled(model.isLoading)
-                quietButton("Remove") { confirmingRemove = true }
+                    .nebulaFocusRing()
                     .disabled(model.isLoading)
                 Spacer(minLength: 0)
+                Button("Remove") { confirmingRemove = true }
+                    .buttonStyle(NebulaQuietButtonStyle(foreground: Nebula.dangerText))
+                    .nebulaFocusRing()
+                    .disabled(model.isLoading)
             }
         }
         .padding(16)
@@ -314,11 +334,11 @@ struct MonitorsView: View {
             if let checked = item.lastCheckAt {
                 Text(verbatim: "Last checked \(stampText(checked))")
                     .font(Nebula.body(12, .medium))
-                    .foregroundStyle(Nebula.muted)
+                    .foregroundStyle(Nebula.mutedStrong)
             } else {
                 Text("Not checked yet")
                     .font(Nebula.body(12, .medium))
-                    .foregroundStyle(Nebula.muted)
+                    .foregroundStyle(Nebula.mutedStrong)
             }
         }
     }
@@ -328,12 +348,12 @@ struct MonitorsView: View {
             Text(verbatim: title)
                 .font(Nebula.mono(11))
                 .tracking(1.0)
-                .foregroundStyle(Nebula.muted)
+                .foregroundStyle(Nebula.mutedStrong)
                 .lineLimit(1)
             if lines.isEmpty {
                 Text("\u{2014}")
                     .font(Nebula.body(13, .medium))
-                    .foregroundStyle(Nebula.muted)
+                    .foregroundStyle(Nebula.mutedStrong)
             }
             ForEach(Array(lines.prefix(3).enumerated()), id: \.offset) { _, line in
                 Text(verbatim: marker + line)
@@ -371,12 +391,12 @@ struct MonitorsView: View {
                 Spacer()
                 Text(verbatim: "\(changes) recent change\(changes == 1 ? "" : "s")")
                     .font(Nebula.body(12, .medium))
-                    .foregroundStyle(Nebula.muted)
+                    .foregroundStyle(Nebula.mutedStrong)
             }
             if shown.isEmpty {
                 Text("No changes yet. Changes show here once a check finds one.")
                     .font(Nebula.body(13, .medium))
-                    .foregroundStyle(Nebula.muted)
+                    .foregroundStyle(Nebula.mutedStrong)
                     .padding(.vertical, 6)
             }
             ForEach(shown) { event in
@@ -411,14 +431,14 @@ struct MonitorsView: View {
                             .truncationMode(.middle)
                         Text(verbatim: event.summary)
                             .font(Nebula.body(12, .medium))
-                            .foregroundStyle(Nebula.muted)
+                            .foregroundStyle(Nebula.mutedStrong)
                             .lineLimit(1)
                     }
                 }
                 Spacer(minLength: 12)
                 Text(verbatim: stampText(event.at))
                     .font(Nebula.body(12, .medium))
-                    .foregroundStyle(Nebula.muted)
+                    .foregroundStyle(Nebula.mutedStrong)
                     .monospacedDigit()
             }
             .padding(.vertical, 4)
@@ -426,6 +446,7 @@ struct MonitorsView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .nebulaFocusRing()
         .disabled(monitor == nil)
     }
 
@@ -449,22 +470,10 @@ struct MonitorsView: View {
     private func notice(_ text: String) -> some View {
         Text(verbatim: text)
             .font(Nebula.body(13, .medium))
-            .foregroundStyle(Nebula.muted)
+            .foregroundStyle(Nebula.mutedStrong)
             .padding(15)
             .frame(maxWidth: .infinity, alignment: .leading)
             .nebulaGlass(radius: Nebula.radius16, fill: 0.6)
-    }
-
-    private func quietButton(_ title: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(verbatim: title)
-                .font(Nebula.body(14, .semibold))
-                .foregroundStyle(Nebula.text)
-                .padding(.horizontal, 16)
-                .frame(height: 44)
-                .nebulaGlass(radius: Nebula.radius12, fill: 0.9)
-        }
-        .buttonStyle(.plain)
     }
 
     private var divider: some View {
@@ -490,6 +499,7 @@ private struct AddMonitorSheet: View {
     let model: MonitorsViewModel
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(ToastCenter.self) private var toasts: ToastCenter?
     @State private var isSearch = false
     @State private var target = ""
     @State private var intervalSecs = 86_400
@@ -503,7 +513,7 @@ private struct AddMonitorSheet: View {
             NebulaEyebrow(text: "CHANGE TRACKING")
             Text("Add monitor")
                 .font(Nebula.display(24))
-                .tracking(-0.9)
+                .tracking(-0.4)
                 .foregroundStyle(Nebula.text)
             Picker("Watch", selection: $isSearch) {
                 Text("Page").tag(false)
@@ -527,11 +537,13 @@ private struct AddMonitorSheet: View {
                 Spacer()
                 Button("Cancel") { dismiss() }
                     .buttonStyle(.plain)
+                    .nebulaFocusRing()
                     .font(Nebula.body(14, .semibold))
                     .foregroundStyle(Nebula.muted)
                     .keyboardShortcut(.cancelAction)
                 Button("Add", action: add)
                     .buttonStyle(NebulaPrimaryButtonStyle())
+                    .nebulaFocusRing()
                     .keyboardShortcut(.defaultAction)
                     .disabled(trimmed.isEmpty)
             }
@@ -557,6 +569,7 @@ private struct AddMonitorSheet: View {
             } else {
                 await model.addPage(url: text, intervalSecs: secs)
             }
+            toasts?.show(model.errorMessage ?? (search ? "Search monitor added." : "Page monitor added."))
         }
     }
 }

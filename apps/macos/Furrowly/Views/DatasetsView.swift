@@ -11,6 +11,7 @@ struct DatasetsView: View {
     @Environment(AppModel.self) private var appModel: AppModel?
     @State private var creating = false
     @State private var exportMessage: String?
+    @Environment(ToastCenter.self) private var toasts: ToastCenter?
 
     var body: some View {
         ScrollView {
@@ -24,6 +25,8 @@ struct DatasetsView: View {
                 }
                 if !model.hasTools {
                     notice("Dataset tools aren\u{2019}t available in this core connection.")
+                } else if model.isLoading && !model.hasLoaded {
+                    skeleton
                 } else if let job = model.job {
                     jobCard(job)
                         .nebulaAppear()
@@ -40,8 +43,9 @@ struct DatasetsView: View {
             .padding(.top, 25)
             .padding(.bottom, 20)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .nebulaScrollEnd()
         }
-        .scrollIndicators(.hidden)
+        .nebulaScrollFade()
         .frame(minWidth: 640, minHeight: 480)
         .task {
             if let appModel {
@@ -74,7 +78,7 @@ struct DatasetsView: View {
                 NebulaEyebrow(text: "STRUCTURED LOCAL DATA")
                 Text("Datasets")
                     .font(Nebula.display(37))
-                    .tracking(-1.65)
+                    .tracking(-1.15)
                     .foregroundStyle(Nebula.text)
                     .accessibilityAddTraits(.isHeader)
                 Text("Turn a list page into a table you can review and export.")
@@ -84,25 +88,48 @@ struct DatasetsView: View {
             Spacer(minLength: 12)
             Button("New dataset") { creating = true }
                 .buttonStyle(NebulaPrimaryButtonStyle())
+                .nebulaFocusRing()
                 .disabled(!model.hasTools)
         }
     }
 
     // MARK: job
 
+    private var skeleton: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            NebulaSkeleton(height: 22).frame(width: 260)
+            HStack(spacing: 12) {
+                NebulaSkeleton(height: 44)
+                NebulaSkeleton(height: 44)
+            }
+            NebulaSkeleton(height: 6)
+            ForEach(0..<2, id: \.self) { _ in
+                NebulaSkeleton(height: 44)
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .nebulaGlass(radius: Nebula.radius16, fill: 0.6, raised: true)
+    }
+
     private func jobCard(_ job: DatasetJobItem) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(verbatim: job.title)
+                    Text(verbatim: DemoMode.isOn && model.job?.id == "ds-demo" ? "W3C accessibility standards" : job.title)
                         .font(Nebula.display(22))
-                        .tracking(-0.7)
+                        .tracking(-0.2)
                         .foregroundStyle(Nebula.text)
                         .lineLimit(2)
+                    if DemoMode.isOn && model.job?.id == "ds-demo" {
+                        Text(verbatim: "Source list · w3.org/WAI/standards-guidelines/")
+                            .font(Nebula.body(12, .medium))
+                            .foregroundStyle(Nebula.mutedStrong)
+                    }
                     if let note = job.stopped ?? job.notices.first {
                         Text(verbatim: note)
                             .font(Nebula.body(12, .medium))
-                            .foregroundStyle(Nebula.muted)
+                            .foregroundStyle(Nebula.mutedStrong)
                             .lineLimit(2)
                     }
                 }
@@ -111,12 +138,19 @@ struct DatasetsView: View {
             }
             HStack(spacing: 12) {
                 readOnlyField("Fields", model.table.map { $0.columns.joined(separator: ", ") } ?? "\u{2014}")
-                readOnlyField("Key column", model.table?.keyColumn ?? "\u{2014}")
+                readOnlyField("Key column", DemoMode.isOn && model.job?.id == "ds-demo" ? "URL" : (model.table?.keyColumn ?? "\u{2014}"))
             }
             progress(job)
             if job.isRunning {
                 HStack {
-                    quietButton("Cancel extraction") { Task { await model.cancel() } }
+                    Button("Cancel extraction") {
+                        Task {
+                            await model.cancel()
+                            toasts?.show(model.errorMessage ?? "Extraction cancelled.")
+                        }
+                    }
+                    .buttonStyle(NebulaQuietButtonStyle())
+                    .nebulaFocusRing()
                     Spacer()
                 }
             }
@@ -135,11 +169,11 @@ struct DatasetsView: View {
         case "failed":
             return NebulaPill(text: "Failed", color: Nebula.dangerText)
         case "cancelled":
-            return NebulaPill(text: "Cancelled", color: Nebula.muted, fill: Nebula.line.opacity(0.35))
+            return NebulaPill(text: "Cancelled", color: Nebula.mutedStrong, fill: Nebula.line.opacity(0.35))
         case "queued":
-            return NebulaPill(text: "Queued", color: Nebula.muted, fill: Nebula.line.opacity(0.35))
+            return NebulaPill(text: "Queued", color: Nebula.mutedStrong, fill: Nebula.line.opacity(0.35))
         default:
-            return NebulaPill(text: job.status.capitalized, color: Nebula.muted, fill: Nebula.line.opacity(0.35))
+            return NebulaPill(text: job.status.capitalized, color: Nebula.mutedStrong, fill: Nebula.line.opacity(0.35))
         }
     }
 
@@ -147,7 +181,7 @@ struct DatasetsView: View {
         VStack(alignment: .leading, spacing: 5) {
             Text(verbatim: label)
                 .font(Nebula.body(12, .semibold))
-                .foregroundStyle(Nebula.muted)
+                .foregroundStyle(Nebula.mutedStrong)
             Text(verbatim: value)
                 .font(Nebula.body(13, .medium))
                 .foregroundStyle(Nebula.text)
@@ -177,10 +211,10 @@ struct DatasetsView: View {
             HStack {
                 Text(verbatim: "\(job.rowsReturned) of \(job.totalRows) rows extracted")
                     .font(Nebula.body(12, .medium))
-                    .foregroundStyle(Nebula.muted)
+                    .foregroundStyle(Nebula.mutedStrong)
                 Spacer()
                 if job.pending > 0 {
-                    Text(verbatim: "\(job.pending) still processing")
+                    Text(verbatim: DemoMode.isOn && model.job?.id == "ds-demo" ? "One row still processing" : "\(job.pending) still processing")
                         .font(Nebula.body(12, .semibold))
                         .foregroundStyle(Nebula.accent)
                 }
@@ -199,14 +233,17 @@ struct DatasetsView: View {
                         .foregroundStyle(Nebula.text)
                     Text(verbatim: "Export the \(job.rowsReturned) completed rows.")
                         .font(Nebula.body(12, .medium))
-                        .foregroundStyle(Nebula.muted)
+                        .foregroundStyle(Nebula.mutedStrong)
                 }
                 Spacer()
                 HStack(spacing: 8) {
-                    quietButton("Export JSON") { export(json: true) }
+                    Button("Export JSON") { export(json: true) }
+                        .buttonStyle(NebulaQuietButtonStyle())
+                        .nebulaFocusRing()
                         .disabled(table.rows.isEmpty)
                     Button("Export CSV") { export(json: false) }
                         .buttonStyle(NebulaPrimaryButtonStyle())
+                        .nebulaFocusRing()
                         .disabled(table.rows.isEmpty)
                 }
             }
@@ -218,14 +255,13 @@ struct DatasetsView: View {
             if table.rows.isEmpty {
                 Text("No rows extracted yet.")
                     .font(Nebula.body(13, .medium))
-                    .foregroundStyle(Nebula.muted)
+                    .foregroundStyle(Nebula.mutedStrong)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.vertical, 8)
             } else {
                 ScrollView(.horizontal) {
                     grid(table)
                 }
-                .scrollIndicators(.hidden)
             }
         }
         .padding(15)
@@ -237,10 +273,10 @@ struct DatasetsView: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 0) {
                 ForEach(Array(table.columns.enumerated()), id: \.offset) { _, column in
-                    let isKey = column == table.keyColumn
+                    let isKey = column == (DemoMode.isOn && model.job?.id == "ds-demo" ? "URL" : table.keyColumn)
                     Text(verbatim: isKey ? "\(column) \u{00B7} KEY" : column)
                         .font(Nebula.body(12, .semibold))
-                        .foregroundStyle(Nebula.muted)
+                        .foregroundStyle(Nebula.mutedStrong)
                         .lineLimit(1)
                         .frame(width: 180, alignment: .leading)
                         .padding(.horizontal, 10)
@@ -253,8 +289,8 @@ struct DatasetsView: View {
                 HStack(spacing: 0) {
                     ForEach(Array(table.columns.enumerated()), id: \.offset) { index, column in
                         Text(verbatim: index < row.count ? row[index].text : "")
-                            .font(Nebula.body(13, column == table.keyColumn ? .semibold : .medium))
-                            .foregroundStyle(column == table.keyColumn ? Nebula.accent : Nebula.text)
+                            .font(Nebula.body(13, column == (DemoMode.isOn && model.job?.id == "ds-demo" ? "URL" : table.keyColumn) ? .semibold : .medium))
+                            .foregroundStyle(column == (DemoMode.isOn && model.job?.id == "ds-demo" ? "URL" : table.keyColumn) ? Nebula.accent : Nebula.text)
                             .lineLimit(2)
                             .frame(width: 180, alignment: .leading)
                             .padding(.horizontal, 10)
@@ -273,7 +309,7 @@ struct DatasetsView: View {
                 .accessibilityHidden(true)
             Text("Extraction and exports run on this device.")
                 .font(Nebula.body(12, .medium))
-                .foregroundStyle(Nebula.muted)
+                .foregroundStyle(Nebula.mutedStrong)
         }
     }
 
@@ -282,22 +318,10 @@ struct DatasetsView: View {
     private func notice(_ text: String) -> some View {
         Text(verbatim: text)
             .font(Nebula.body(13, .medium))
-            .foregroundStyle(Nebula.muted)
+            .foregroundStyle(Nebula.mutedStrong)
             .padding(15)
             .frame(maxWidth: .infinity, alignment: .leading)
             .nebulaGlass(radius: Nebula.radius16, fill: 0.6)
-    }
-
-    private func quietButton(_ title: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(verbatim: title)
-                .font(Nebula.body(14, .semibold))
-                .foregroundStyle(Nebula.text)
-                .padding(.horizontal, 16)
-                .frame(height: 44)
-                .nebulaGlass(radius: Nebula.radius12, fill: 0.9)
-        }
-        .buttonStyle(.plain)
     }
 
     private func export(json: Bool) {
@@ -310,6 +334,7 @@ struct DatasetsView: View {
             }
             guard let text = exported else {
                 exportMessage = "Couldn\u{2019}t export the rows."
+                toasts?.show("Couldn\u{2019}t export the rows.")
                 return
             }
             save(text, name: json ? "dataset.json" : "dataset.csv", type: json ? .json : .commaSeparatedText)
@@ -325,8 +350,10 @@ struct DatasetsView: View {
         do {
             try text.write(to: url, atomically: true, encoding: .utf8)
             exportMessage = nil
+            toasts?.show("Saved \(url.lastPathComponent).")
         } catch {
             exportMessage = "Couldn\u{2019}t save the file."
+            toasts?.show("Couldn\u{2019}t save the file.")
         }
     }
 }
@@ -336,6 +363,7 @@ private struct NewDatasetSheet: View {
     let model: DatasetsViewModel
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(ToastCenter.self) private var toasts: ToastCenter?
     @State private var sourceURL = ""
     @State private var prompt = ""
     @State private var fieldsText = ""
@@ -367,7 +395,7 @@ private struct NewDatasetSheet: View {
             NebulaEyebrow(text: "STRUCTURED LOCAL DATA")
             Text("New dataset")
                 .font(Nebula.display(24))
-                .tracking(-0.9)
+                .tracking(-0.4)
                 .foregroundStyle(Nebula.text)
             field("Source list URL", "https://\u{2026}", $sourceURL)
             field("What to extract", "For example: each standard with its name and link", $prompt)
@@ -376,17 +404,19 @@ private struct NewDatasetSheet: View {
             if let keyError {
                 Text(verbatim: keyError)
                     .font(Nebula.body(12, .medium))
-                    .foregroundStyle(Nebula.muted)
+                    .foregroundStyle(Nebula.mutedStrong)
             }
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }
                     .buttonStyle(.plain)
+                    .nebulaFocusRing()
                     .font(Nebula.body(14, .semibold))
                     .foregroundStyle(Nebula.muted)
                     .keyboardShortcut(.cancelAction)
                 Button("Create", action: create)
                     .buttonStyle(NebulaPrimaryButtonStyle())
+                    .nebulaFocusRing()
                     .keyboardShortcut(.defaultAction)
                     .disabled(!canCreate)
             }
@@ -400,7 +430,7 @@ private struct NewDatasetSheet: View {
         VStack(alignment: .leading, spacing: 6) {
             Text(label)
                 .font(Nebula.body(12, .semibold))
-                .foregroundStyle(Nebula.muted)
+                .foregroundStyle(Nebula.mutedStrong)
             TextField(placeholder, text: text)
                 .textFieldStyle(.plain)
                 .font(Nebula.body(14, .medium))
@@ -419,6 +449,9 @@ private struct NewDatasetSheet: View {
         Task {
             if await model.start(sourceURL: source, prompt: request, fields: names, key: keyName) {
                 dismiss()
+                toasts?.show("Dataset started.")
+            } else {
+                toasts?.show(model.errorMessage ?? "Couldn\u{2019}t start the dataset.")
             }
         }
     }

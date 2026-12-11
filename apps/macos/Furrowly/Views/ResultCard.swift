@@ -6,6 +6,7 @@ struct ResultCard: View {
     let result: SearchResultDTO
     let now: Date
     var highlight: [String] = []
+    var selected = false
     let onVote: (Vote?) -> Void
     let onRead: () -> Void
 
@@ -17,14 +18,14 @@ struct ResultCard: View {
             HStack(spacing: 12) {
                 Text(verbatim: Self.displayURL(result.url))
                     .font(Nebula.mono(11))
-                    .foregroundStyle(Nebula.muted)
+                    .foregroundStyle(Nebula.mutedStrong)
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Spacer(minLength: 8)
                 badge
                 Text(verbatim: freshness)
                     .font(Nebula.body(11, .medium))
-                    .foregroundStyle(Nebula.muted)
+                    .foregroundStyle(Nebula.mutedStrong)
                     .lineLimit(1)
             }
             title
@@ -55,7 +56,7 @@ struct ResultCard: View {
         .nebulaGlass(
             radius: Nebula.radius16,
             fill: 0.6,
-            border: hovering ? Nebula.accent.opacity(0.82) : nil
+            border: hovering || selected ? Nebula.accent.opacity(0.82) : nil
         )
         .contentShape(RoundedRectangle(cornerRadius: Nebula.radius16, style: .continuous))
         .onHover { hovering = $0 }
@@ -81,6 +82,7 @@ struct ResultCard: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .nebulaFocusRing()
             .foregroundStyle(Nebula.accent)
         } else {
             Text(verbatim: result.title)

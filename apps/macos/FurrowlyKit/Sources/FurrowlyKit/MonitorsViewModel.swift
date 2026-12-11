@@ -74,6 +74,7 @@ public final class MonitorsViewModel {
     public private(set) var searches: [MonitorItem] = []
     public private(set) var events: [MonitorEventItem] = []
     public private(set) var isLoading = false
+    public private(set) var hasLoaded = false
     public private(set) var errorMessage: String?
     @ObservationIgnored private let core: any CoreAPI
 
@@ -86,7 +87,7 @@ public final class MonitorsViewModel {
     public func load() async {
         guard hasTools else { return }
         isLoading = true
-        defer { isLoading = false }
+        defer { isLoading = false; hasLoaded = true }
         do {
             let list: ToolResultDTO<MonitorList> = try await core.call("tools.call", ToolCallParams(name: "monitor_list", args: .object([:])))
             let log: ToolResultDTO<EventList> = try await core.call("tools.call", ToolCallParams(name: "monitor_log", args: .object(["limit": .number(50)])))

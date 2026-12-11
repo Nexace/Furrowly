@@ -13,6 +13,8 @@ public final class DashboardViewModel {
     public private(set) var status: IndexStatusDTO?
     public private(set) var updatedAt: Date?
     public private(set) var errorMessage: String?
+    public private(set) var isLoading = false
+    public private(set) var hasLoaded = false
     public private(set) var capabilities: [String]
 
     public var showsQueue: Bool { capabilities.contains("crawl_queue") }
@@ -78,6 +80,8 @@ public final class DashboardViewModel {
     }
 
     private func refresh() async {
+        isLoading = true
+        defer { isLoading = false; hasLoaded = true }
         do {
             let resources: ResourcesDTO = try await core.call("resources.get", Empty())
             self.resources = resources

@@ -12,7 +12,11 @@ struct SearchView: View {
     @Bindable var model: SearchViewModel
     @Environment(AppModel.self) private var appModel: AppModel?
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.openURL) private var openURL
     @FocusState private var searchFocused: Bool
+    /// Keyboard focus is on the result list (not the field); `selectedIndex` is the highlighted card.
+    @FocusState private var resultsFocused: Bool
+    @State private var selectedIndex: Int?
     @State private var hasSearched = false
     @Namespace private var scopeSpace
 
@@ -21,24 +25,27 @@ struct SearchView: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                if let appModel {
-                    ConnectionBanner(state: appModel.connection) {
-                        appModel.retry()
-                    }
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    hero
+                    content
                 }
-                hero
-                content
+                .padding(.horizontal, 26)
+                .padding(.top, compact ? 19 : 60)
+                .padding(.bottom, 20)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .nebulaMotion(compact, Nebula.Motion.slow)
+                .nebulaScrollEnd()
             }
-            .padding(.horizontal, 26)
-            .padding(.top, compact ? 19 : 60)
-            .padding(.bottom, 20)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .nebulaMotion(compact, Nebula.Motion.slow)
+            .nebulaScrollFade()
+            .frame(minWidth: 560, minHeight: 400)
+            .onChange(of: selectedIndex) { _, index in
+                guard let index, model.results.indices.contains(index) else { return }
+                proxy.scrollTo(index, anchor: .center)
+                AccessibilityNotification.Announcement("Result \(index + 1) of \(model.results.count)").post()
+            }
         }
-        .scrollIndicators(.hidden)
-        .frame(minWidth: 560, minHeight: 400)
         .onAppear {
             searchFocused = true
             appModel?.searchMode = model.mode
@@ -52,12 +59,47 @@ struct SearchView: View {
         .onChange(of: model.mode) { _, mode in
             appModel?.searchMode = mode
         }
+        .onChange(of: model.results) { _, _ in
+            selectedIndex = nil
+        }
         .onChange(of: appModel?.pendingRoute) { _, _ in
             consumePendingRoute()
         }
         .onReceive(NotificationCenter.default.publisher(for: .furrowlyFocusSearch)) { _ in
             searchFocused = true
         }
+    }
+
+    // MARK: result keyboard navigation
+
+    /// Down from the field enters the list; Up from the first result returns to the field.
+    private func moveSelection(_ step: Int) -> KeyPress.Result {
+        let count = model.results.count
+        guard count > 0 else { return .ignored }
+        let current = selectedIndex ?? -1
+        if step < 0, current <= 0 {
+            selectedIndex = nil
+            resultsFocused = false
+            searchFocused = true
+        } else {
+            selectedIndex = min(max(current + step, 0), count - 1)
+            resultsFocused = true
+            searchFocused = false
+        }
+        return .handled
+    }
+
+    /// Return opens the selected result in the browser; Space or ⌘Return opens it in the Reader.
+    private func openSelected(_ press: KeyPress) -> KeyPress.Result {
+        guard let index = selectedIndex, model.results.indices.contains(index),
+              let url = ResultCard.webURL(model.results[index].url)
+        else { return .ignored }
+        if press.key == .space || press.modifiers.contains(.command) {
+            openWindow(id: "reader", value: ReaderTarget(url: url, untrusted: false))
+        } else {
+            openURL(url)
+        }
+        return .handled
     }
 
     /// The compact heading shows once a search is under way or has results.
@@ -94,14 +136,14 @@ struct SearchView: View {
                 if compact {
                     Text("Search")
                         .font(Nebula.display(45))
-                        .tracking(-2)
+                        .tracking(-1.5)
                         .foregroundStyle(Nebula.text)
                         .accessibilityAddTraits(.isHeader)
                         .transition(.opacity)
                 } else {
                     Text("Your corner of the web.")
                         .font(Nebula.display(54))
-                        .tracking(-1.65)
+                        .tracking(-1.15)
                         .foregroundStyle(Nebula.text)
                         .minimumScaleFactor(0.6)
                         .lineLimit(2)
@@ -143,6 +185,7 @@ struct SearchView: View {
                 .foregroundStyle(Nebula.text)
                 .focused($searchFocused)
                 .onSubmit { submit() }
+                .onKeyPress(.downArrow) { moveSelection(1) }
                 .task(id: model.query) {
                     // Debounce lives here: each keystroke cancels the previous wait and its fetch.
                     do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
@@ -152,8 +195,23 @@ struct SearchView: View {
                 ProgressView()
                     .controlSize(.small)
             }
+            if !model.query.isEmpty {
+                Button {
+                    model.query = ""
+                    searchFocused = true
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 15))
+                        .foregroundStyle(Nebula.mutedStrong)
+                }
+                .buttonStyle(.plain)
+                .nebulaFocusRing()
+                .help("Clear search")
+                .accessibilityLabel("Clear search")
+            }
             Button("Search") { submit() }
                 .buttonStyle(NebulaPrimaryButtonStyle())
+                .nebulaFocusRing()
                 .keyboardShortcut(.return, modifiers: [])
                 .disabled(model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
@@ -161,9 +219,49 @@ struct SearchView: View {
         .padding(.trailing, 8)
         .frame(height: 56)
         .nebulaGlass(radius: Nebula.radius16, fill: 0.72)
+        .overlay(alignment: .top) {
+            if searchFocused, model.query.isEmpty, !model.recent.isEmpty {
+                recentMenu
+                    .offset(y: 64)
+                    .transition(.opacity)
+                    .zIndex(1)
+            }
+        }
+        .zIndex(1)
     }
 
-    /// Local, All, Web and Offline: the four search modes, in the design's segmented control.
+    /// Up to five recent queries under the field while it is focused and empty.
+    private var recentMenu: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(model.recent.prefix(5), id: \.self) { item in
+                Button {
+                    model.query = item
+                    submit()
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "clock")
+                            .font(.system(size: 12))
+                            .accessibilityHidden(true)
+                        Text(verbatim: item)
+                            .font(Nebula.body(13, .medium))
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                    }
+                    .foregroundStyle(Nebula.text)
+                    .padding(.horizontal, 10)
+                    .frame(height: 34)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .nebulaFocusRing(radius: 8)
+            }
+        }
+        .padding(6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .nebulaGlass(radius: Nebula.radius12, fill: 0.9, raised: true)
+    }
+
+    /// Local, All, Web and Saved only: the four search modes, in the design's segmented control.
     private var scope: some View {
         HStack(spacing: 2) {
             ForEach(Self.scopes, id: \.mode) { item in
@@ -173,9 +271,9 @@ struct SearchView: View {
                 } label: {
                     Text(verbatim: item.title)
                         .font(Nebula.body(13, selected ? .semibold : .medium))
-                        .foregroundStyle(selected ? Nebula.accent : Nebula.muted)
+                        .foregroundStyle(selected ? Nebula.accent : Nebula.mutedStrong)
                         .padding(.horizontal, 16)
-                        .frame(height: 38)
+                        .frame(height: 44)
                         .background {
                             if selected {
                                 RoundedRectangle(cornerRadius: 9, style: .continuous)
@@ -186,6 +284,8 @@ struct SearchView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .nebulaFocusRing()
+                .help(item.help ?? "")
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
@@ -199,8 +299,9 @@ struct SearchView: View {
         .accessibilityLabel("Search scope")
     }
 
-    private static let scopes: [(mode: SearchMode, title: String)] = [
-        (.local, "Local"), (.hybrid, "All"), (.live, "Web"), (.offline, "Offline"),
+    private static let scopes: [(mode: SearchMode, title: String, help: String?)] = [
+        (.local, "Local", nil), (.hybrid, "All", nil), (.live, "Web", nil),
+        (.offline, "Saved only", "Search only pages already saved on this device. No network."),
     ]
 
     // MARK: content
@@ -234,7 +335,7 @@ struct SearchView: View {
         } else if model.results.isEmpty, hasSearched {
             if model.mode == .offline {
                 SearchStateCard(
-                    kind: .offline, title: "Searching offline",
+                    kind: .offline, title: "Searching saved pages",
                     message: "Saved pages are still searchable. Live web results aren\u{2019}t available in this mode.",
                     status: "Web scope unavailable", actionTitle: "Search locally",
                     action: { model.mode = .local; submit() })
@@ -273,6 +374,7 @@ struct SearchView: View {
                                 .nebulaGlass(radius: Nebula.radius12, fill: 0.85)
                         }
                         .buttonStyle(.plain)
+                        .nebulaFocusRing()
                     }
                 }
             }
@@ -295,12 +397,13 @@ struct SearchView: View {
                 Text("Sorted by relevance")
                     .font(Nebula.body(12, .regular))
             }
-            .foregroundStyle(Nebula.muted)
+            .foregroundStyle(Nebula.mutedStrong)
             ForEach(Array(model.results.enumerated()), id: \.element.url) { index, result in
                 ResultCard(
                     result: result,
                     now: .now,
                     highlight: model.query.split(separator: " ").map(String.init),
+                    selected: selectedIndex == index,
                     onVote: { vote in Task { await model.vote(result, vote) } },
                     onRead: {
                         if let url = ResultCard.webURL(result.url) {
@@ -308,9 +411,16 @@ struct SearchView: View {
                         }
                     }
                 )
+                .id(index)
                 .nebulaAppear(delay: min(Double(index) * 0.04, 0.2))
             }
         }
+        .focusable()
+        .focusEffectDisabled()
+        .focused($resultsFocused)
+        .onKeyPress(.downArrow) { moveSelection(1) }
+        .onKeyPress(.upArrow) { moveSelection(-1) }
+        .onKeyPress(keys: [.return, .space]) { openSelected($0) }
     }
 }
 

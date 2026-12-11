@@ -44,7 +44,7 @@ struct SearchStateCard: View {
                     .font(Nebula.mono(10))
                     .tracking(0.8)
             }
-            .foregroundStyle(kind == .offline ? Nebula.muted : Nebula.accent)
+            .foregroundStyle(kind == .offline ? Nebula.mutedStrong : Nebula.accent)
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
             .background(
@@ -53,18 +53,18 @@ struct SearchStateCard: View {
             )
             Text(verbatim: title)
                 .font(Nebula.display(22))
-                .tracking(-0.4)
+                .tracking(0.1)
                 .foregroundStyle(Nebula.text)
                 .fixedSize(horizontal: false, vertical: true)
             Text(verbatim: message)
                 .font(Nebula.body(13, .regular))
-                .foregroundStyle(Nebula.muted)
+                .foregroundStyle(Nebula.mutedStrong)
                 .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 7) {
                 Circle().fill(Nebula.accent).frame(width: 5, height: 5)
                 Text(verbatim: status)
                     .font(Nebula.body(11, .medium))
-                    .foregroundStyle(Nebula.muted)
+                    .foregroundStyle(Nebula.mutedStrong)
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 10)
@@ -90,6 +90,7 @@ struct SearchStateCard: View {
                     .background(Nebula.tint, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
                 .buttonStyle(.plain)
+                .nebulaFocusRing()
             }
         }
         .padding(16)
@@ -112,7 +113,7 @@ struct SearchStateCard: View {
                 message: "Matching your query against saved titles and passages.",
                 status: "Local index · Search in progress")
             SearchStateCard(
-                kind: .offline, title: "Searching offline",
+                kind: .offline, title: "Searching saved pages",
                 message: "Saved pages are still searchable. Live web results aren't available right now.",
                 status: "Web scope unavailable", actionTitle: "Search locally")
         }

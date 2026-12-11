@@ -46,11 +46,11 @@ struct QuickSearchView: View {
             Text(verbatim: "FURROWLY QUICK SEARCH")
                 .font(Nebula.mono(11))
                 .tracking(1.35)
-                .foregroundStyle(Nebula.muted)
+                .foregroundStyle(Nebula.mutedStrong)
             Spacer()
             Text(verbatim: "Esc")
                 .font(Nebula.mono(10))
-                .foregroundStyle(Nebula.muted)
+                .foregroundStyle(Nebula.mutedStrong)
                 .padding(.horizontal, 7)
                 .padding(.vertical, 3)
                 .background(Nebula.chrome, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
@@ -106,7 +106,7 @@ struct QuickSearchView: View {
                 .font(Nebula.body(12, .semibold))
                 .foregroundStyle(Nebula.green)
         }
-        .foregroundStyle(Nebula.muted)
+        .foregroundStyle(Nebula.mutedStrong)
     }
 
     // MARK: content
@@ -138,7 +138,7 @@ struct QuickSearchView: View {
     private func stateLine(_ text: String) -> some View {
         Text(verbatim: text)
             .font(Nebula.body(13, .regular))
-            .foregroundStyle(Nebula.muted)
+            .foregroundStyle(Nebula.mutedStrong)
             .fixedSize(horizontal: false, vertical: true)
             .padding(.vertical, 6)
     }
@@ -148,7 +148,7 @@ struct QuickSearchView: View {
             HStack(spacing: 12) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(isSelected ? Nebula.accent : Nebula.muted)
+                    .foregroundStyle(isSelected ? Nebula.accent : Nebula.mutedStrong)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(verbatim: result.title.isEmpty ? ResultCard.displayURL(result.url) : result.title)
@@ -157,14 +157,14 @@ struct QuickSearchView: View {
                         .lineLimit(1)
                     Text(verbatim: ResultCard.displayURL(result.url))
                         .font(Nebula.mono(11))
-                        .foregroundStyle(Nebula.muted)
+                        .foregroundStyle(Nebula.mutedStrong)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
                 Spacer(minLength: 8)
                 Image(systemName: "arrow.up.right")
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(Nebula.muted)
+                    .foregroundStyle(Nebula.mutedStrong)
                     .accessibilityHidden(true)
             }
             .padding(.horizontal, 12)
@@ -177,6 +177,7 @@ struct QuickSearchView: View {
             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .buttonStyle(.plain)
+        .nebulaFocusRing()
         .animation(Nebula.Motion.fast, value: isSelected)
     }
 
@@ -185,7 +186,7 @@ struct QuickSearchView: View {
     private var footer: some View {
         Text(verbatim: "\u{2191} \u{2193} Move  \u{00B7}  \u{21A9} Open  \u{00B7}  Esc Close")
             .font(Nebula.body(11, .medium))
-            .foregroundStyle(Nebula.muted)
+            .foregroundStyle(Nebula.mutedStrong)
             .frame(maxWidth: .infinity, alignment: .center)
     }
 

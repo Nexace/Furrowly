@@ -16,16 +16,18 @@ struct ConnectionBanner: View {
             if let message {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(Nebula.dangerText)
                         .accessibilityHidden(true)
                     Text(verbatim: message)
+                        .font(Nebula.body(13, .semibold))
+                        .foregroundStyle(Nebula.text)
                         .accessibilityAddTraits(.isStaticText)
                     Spacer(minLength: 8)
-                    Button("Retry", action: onRetry)
+                    NebulaTextAction(title: "Retry", action: onRetry)
                 }
-                .font(.callout)
-                .padding(10)
-                .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .nebulaGlass(radius: Nebula.radius12, fill: 0.85)
             }
         }
         .onChange(of: state) { _, newState in

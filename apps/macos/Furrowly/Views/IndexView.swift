@@ -16,6 +16,11 @@ struct IndexView: View {
     @State private var pendingDomain: String?
     @State private var confirmingClearAll = false
     @State private var adding = false
+    @State private var addError: String?
+    @Environment(ToastCenter.self) private var toasts: ToastCenter?
+
+    /// First load in flight: show placeholder rows instead of empty-state text.
+    private var loading: Bool { model.isLoading && !model.hasLoaded }
 
     var body: some View {
         ScrollView {
@@ -25,7 +30,7 @@ struct IndexView: View {
                 if let message = model.message {
                     Text(verbatim: message)
                         .font(Nebula.body(13, .medium))
-                        .foregroundStyle(Nebula.muted)
+                        .foregroundStyle(Nebula.mutedStrong)
                         .textSelection(.enabled)
                 }
                 filterField
@@ -37,8 +42,9 @@ struct IndexView: View {
             .padding(.bottom, 20)
             .frame(maxWidth: .infinity, alignment: .leading)
             .nebulaMotion(adding, Nebula.Motion.standard)
+            .nebulaScrollEnd()
         }
-        .scrollIndicators(.hidden)
+        .nebulaScrollFade()
         .frame(minWidth: 640, minHeight: 480)
         .task {
             if let appModel {
@@ -51,6 +57,7 @@ struct IndexView: View {
             model.updateCapabilities(capabilities)
             Task { await model.load() }
         }
+        .onChange(of: addURL) { _, _ in addError = nil }
         .confirmationDialog(
             "Clear pages?",
             isPresented: domainDialogPresented,
@@ -85,7 +92,7 @@ struct IndexView: View {
                 NebulaEyebrow(text: "LOCAL WEB INDEX")
                 Text("Index")
                     .font(Nebula.display(37))
-                    .tracking(-1.65)
+                    .tracking(-1.15)
                     .foregroundStyle(Nebula.text)
                     .accessibilityAddTraits(.isHeader)
                 Text("Search and maintain the pages stored on this device.")
@@ -94,49 +101,48 @@ struct IndexView: View {
             }
             Spacer(minLength: 12)
             HStack(spacing: 8) {
-                quietButton("Clear cache\u{2026}") { confirmingClearAll = true }
+                Button("Clear cache\u{2026}") { confirmingClearAll = true }
+                    .buttonStyle(NebulaQuietButtonStyle())
+                    .nebulaFocusRing()
                 Button("Add URL") { withAnimation(Nebula.Motion.standard) { adding.toggle() } }
                     .buttonStyle(NebulaPrimaryButtonStyle())
+                    .nebulaFocusRing()
             }
         }
     }
 
-    private func quietButton(_ title: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(verbatim: title)
-                .font(Nebula.body(14, .semibold))
-                .foregroundStyle(Nebula.text)
-                .padding(.horizontal, 16)
-                .frame(height: 44)
-                .nebulaGlass(radius: Nebula.radius12, fill: 0.9)
-        }
-        .buttonStyle(.plain)
-    }
-
     private var addPanel: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "link")
-                .foregroundStyle(Nebula.accent)
-                .accessibilityHidden(true)
-            TextField("https://\u{2026}", text: $addURL)
-                .textFieldStyle(.plain)
-                .font(Nebula.body(14, .medium))
-                .onSubmit(add)
-            Button("Index page") { add() }
-                .buttonStyle(NebulaPrimaryButtonStyle())
-                .disabled(trimmed(addURL).isEmpty)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                Image(systemName: "link")
+                    .foregroundStyle(Nebula.accent)
+                    .accessibilityHidden(true)
+                TextField("https://\u{2026}", text: $addURL)
+                    .textFieldStyle(.plain)
+                    .font(Nebula.body(14, .medium))
+                    .onSubmit(add)
+                Button("Index page") { add() }
+                    .buttonStyle(NebulaPrimaryButtonStyle())
+                    .nebulaFocusRing()
+            }
+            .padding(.leading, 14)
+            .padding(.trailing, 6)
+            .frame(height: 56)
+            .nebulaGlass(radius: Nebula.radius16, fill: 0.72)
+            if let addError {
+                Text(verbatim: addError)
+                    .font(Nebula.body(12, .medium))
+                    .foregroundStyle(Nebula.dangerText)
+                    .padding(.leading, 14)
+            }
         }
-        .padding(.leading, 14)
-        .padding(.trailing, 6)
-        .frame(height: 56)
-        .nebulaGlass(radius: Nebula.radius16, fill: 0.72)
     }
 
     private var filterField: some View {
         HStack(spacing: 10) {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 13))
-                .foregroundStyle(Nebula.muted)
+                .foregroundStyle(Nebula.mutedStrong)
                 .accessibilityHidden(true)
             TextField("Find a site", text: $filter)
                 .textFieldStyle(.plain)
@@ -164,18 +170,31 @@ struct IndexView: View {
                 if let status = model.status {
                     Text(verbatim: "\(Self.size(status.dbBytes)) of \(Self.size(status.budgetBytes)) used")
                         .font(Nebula.body(12, .medium))
-                        .foregroundStyle(Nebula.muted)
+                        .foregroundStyle(Nebula.mutedStrong)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 15)
             .padding(.vertical, 12)
             Divider().overlay(Nebula.line)
-            row(["Site", "Pages", "Size", "Last fetched", ""])
-            if shown.isEmpty {
+            NebulaTableRow(isHeader: true) {
+                Text("Site").frame(maxWidth: .infinity, alignment: .leading)
+                Text("Pages").frame(width: 70, alignment: .trailing)
+                Text("Size").frame(width: 90, alignment: .trailing)
+                Text("Last fetched").frame(width: 130, alignment: .leading)
+                Color.clear.frame(width: 70)
+            }
+            if loading {
+                ForEach(0..<3, id: \.self) { _ in
+                    Divider().overlay(Nebula.line.opacity(0.7))
+                    NebulaSkeleton()
+                        .padding(.horizontal, 15)
+                        .frame(height: 46)
+                }
+            } else if shown.isEmpty {
                 Text(model.domains.isEmpty ? "Nothing is indexed yet." : "No site matches.")
                     .font(Nebula.body(13, .medium))
-                    .foregroundStyle(Nebula.muted)
+                    .foregroundStyle(Nebula.mutedStrong)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(15)
             }
@@ -188,10 +207,12 @@ struct IndexView: View {
             HStack {
                 Text(verbatim: "Showing \(shown.count) of \(model.domains.count)\(model.hasMoreDomains ? "+" : "") sites")
                     .font(Nebula.body(12, .regular))
-                    .foregroundStyle(Nebula.muted)
+                    .foregroundStyle(Nebula.mutedStrong)
                 Spacer()
                 if model.hasMoreDomains {
-                    quietButton("Load more") { Task { await model.loadMoreDomains() } }
+                    Button("Load more") { Task { await model.loadMoreDomains() } }
+                        .buttonStyle(NebulaQuietButtonStyle())
+                        .nebulaFocusRing()
                 }
             }
             .padding(15)
@@ -199,27 +220,12 @@ struct IndexView: View {
         .nebulaGlass(radius: Nebula.radius16, fill: 0.6, raised: true)
     }
 
-    private func row(_ cells: [String]) -> some View {
-        HStack(spacing: 12) {
-            Text(verbatim: cells[0]).frame(maxWidth: .infinity, alignment: .leading)
-            Text(verbatim: cells[1]).frame(width: 70, alignment: .trailing)
-            Text(verbatim: cells[2]).frame(width: 90, alignment: .trailing)
-            Text(verbatim: cells[3]).frame(width: 130, alignment: .leading)
-            Text(verbatim: cells[4]).frame(width: 70, alignment: .trailing)
-        }
-        .font(Nebula.body(12, .semibold))
-        .foregroundStyle(Nebula.muted)
-        .padding(.horizontal, 15)
-        .frame(height: 32)
-        .background(Nebula.chrome.opacity(0.5))
-    }
-
     private func domainRow(_ domain: DomainDTO) -> some View {
-        HStack(spacing: 12) {
+        NebulaTableRow {
             HStack(spacing: 10) {
                 Image(systemName: "doc.text")
                     .font(.system(size: 13))
-                    .foregroundStyle(Nebula.muted)
+                    .foregroundStyle(Nebula.mutedStrong)
                     .accessibilityHidden(true)
                 Text(verbatim: domain.domain)
                     .font(Nebula.body(14, .semibold))
@@ -234,21 +240,10 @@ struct IndexView: View {
                 .frame(width: 90, alignment: .trailing)
             Text(verbatim: Labels.retrieval(domain.lastFetched, now: .now))
                 .frame(width: 130, alignment: .leading)
-            Button {
-                pendingDomain = domain.domain
-            } label: {
-                Text("Clear")
-                    .font(Nebula.body(13, .semibold))
-                    .foregroundStyle(Nebula.accent)
-            }
-            .buttonStyle(.plain)
-            .frame(width: 70, alignment: .trailing)
-            .accessibilityLabel("Clear pages from \(domain.domain)")
+            NebulaTextAction(title: "Clear") { pendingDomain = domain.domain }
+                .frame(width: 70, alignment: .trailing)
+                .accessibilityLabel("Clear pages from \(domain.domain)")
         }
-        .font(Nebula.body(13, .medium))
-        .foregroundStyle(Nebula.text)
-        .padding(.horizontal, 15)
-        .frame(height: 46)
     }
 
     // MARK: pins
@@ -266,14 +261,11 @@ struct IndexView: View {
                             .foregroundStyle(Nebula.text)
                         Text(verbatim: pin.url)
                             .font(Nebula.mono(11))
-                            .foregroundStyle(Nebula.muted)
+                            .foregroundStyle(Nebula.mutedStrong)
                             .lineLimit(1)
                     }
                     Spacer()
-                    Button("Remove") { Task { await model.unpin(url: pin.url) } }
-                        .buttonStyle(.plain)
-                        .font(Nebula.body(13, .semibold))
-                        .foregroundStyle(Nebula.accent)
+                    NebulaTextAction(title: "Remove") { Task { await model.unpin(url: pin.url) } }
                 }
             }
             HStack {
@@ -283,6 +275,7 @@ struct IndexView: View {
                     .onSubmit(addPin)
                 Button("Pin") { addPin() }
                     .buttonStyle(.plain)
+                    .nebulaFocusRing()
                     .font(Nebula.body(13, .semibold))
                     .foregroundStyle(Nebula.accent)
                     .disabled(trimmed(pinURL).isEmpty)
@@ -304,9 +297,24 @@ struct IndexView: View {
 
     private func add() {
         let url = trimmed(addURL)
-        guard !url.isEmpty else { return }
+        if let problem = Self.urlProblem(url) {
+            addError = problem
+            return
+        }
         addURL = ""
-        Task { await model.refresh(url: url) }
+        Task {
+            await model.refresh(url: url)
+            toasts?.show(model.message ?? "Indexing finished.")
+        }
+    }
+
+    /// Only http and https pages can be indexed; the add is never sent when this returns a message.
+    static func urlProblem(_ text: String) -> String? {
+        guard !text.isEmpty else { return "Enter a web address." }
+        guard let url = URL(string: text), let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              url.host?.isEmpty == false
+        else { return "Use a full web address that starts with https:// or http://." }
+        return nil
     }
 
     private func addPin() {

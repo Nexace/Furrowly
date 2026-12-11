@@ -2,11 +2,14 @@ import AppKit
 import Foundation
 import FurrowlyKit
 
+#if DEBUG
+
 /// Demo mode (`FURROWLY_DEMO=1`): the app runs against fixture data instead of a core, so every screen
 /// and state can be opened and screenshotted without an index. It never ships as a user-facing feature.
 ///
 /// Optional variables: `FURROWLY_DEMO_APPEARANCE` (`light`/`dark`), `FURROWLY_DEMO_ROUTE`
-/// (`search`/`index`/`dashboard`), `FURROWLY_DEMO_QUERY`, `FURROWLY_DEMO_MODE` (`local`/`hybrid`/`live`/`offline`).
+/// (`search`/`index`/`dashboard`/`monitors`/`datasets`/`settings`/`setup`/`reader`/`quick`),
+/// `FURROWLY_DEMO_QUERY`, `FURROWLY_DEMO_MODE` (`local`/`hybrid`/`live`/`offline`).
 /// Queries: `urban tree canopy` finds nothing, `slow` never answers, `fail` errors, `degraded` adds a notice.
 enum DemoMode {
     static var isOn: Bool { ProcessInfo.processInfo.environment["FURROWLY_DEMO"] == "1" }
@@ -56,7 +59,9 @@ struct DemoCore: CoreAPI {
             if query == "urban tree canopy" {
                 return try decoder.decode(R.self, from: Data(#"{"results":[],"notices":[]}"#.utf8))
             }
-            return try decoder.decode(R.self, from: Data(Self.searchJSON(degraded: query == "degraded").utf8))
+            return try decoder.decode(R.self, from: Data(Self.searchJSON(degraded: query == "degraded", quick: query == "sqlite bm25 ranking").utf8))
+        case "page.get":
+            return try decoder.decode(R.self, from: Data(Self.pageJSON.utf8))
         case "history.list":
             return try decoder.decode(R.self, from: Data(Self.historyJSON.utf8))
         case "resources.get":
@@ -156,14 +161,20 @@ struct DemoCore: CoreAPI {
     private static let datasetFullJSON = #"""
     {"id":"ds-demo","status":"running","fetched":3,"failed":0,"pending":1,"stopped":null,"notices":[],
      "total_rows":4,"rows_returned":3,"truncated":false,"dropped_without_key":0,
-     "dataset":{"columns":["name","url","publisher"],"dropped_without_key":0,"rows":[
-       {"key":"WCAG 2.2","values":{"name":"WCAG 2.2","url":"https://www.w3.org/WAI/standards-guidelines/wcag/","publisher":"W3C"},
-        "sources":{"name":{"url":"https://www.w3.org/WAI/standards-guidelines/","layer":"table"}}},
-       {"key":"ACT rules","values":{"name":"ACT rules","url":"https://www.w3.org/WAI/standards-guidelines/act/","publisher":"W3C"},
-        "sources":{"name":{"url":"https://www.w3.org/WAI/standards-guidelines/","layer":"table"}}},
-       {"key":"ARIA Authoring Practices","values":{"name":"ARIA Authoring Practices","url":"https://www.w3.org/WAI/ARIA/apg/","publisher":"W3C"},
-        "sources":{"name":{"url":"https://www.w3.org/WAI/standards-guidelines/","layer":"table"}}}
+     "dataset":{"columns":["Standard","URL","category"],"dropped_without_key":0,"rows":[
+       {"values":{"Standard":"WCAG 2.2","URL":"w3.org/TR/WCAG22/","category":"Web content"},
+        "sources":{"Standard":{"url":"https://www.w3.org/WAI/standards-guidelines/","layer":"table"}},"conflicts":[]},
+       {"values":{"Standard":"WAI-ARIA 1.2","URL":"w3.org/TR/wai-aria-1.2/","category":"Semantics"},
+        "sources":{"Standard":{"url":"https://www.w3.org/WAI/standards-guidelines/","layer":"table"}},"conflicts":[]},
+       {"values":{"Standard":"ATAG 2.0","URL":"w3.org/TR/ATAG20/","category":"Authoring tools"},
+        "sources":{"Standard":{"url":"https://www.w3.org/WAI/standards-guidelines/","layer":"table"}},"conflicts":[]}
      ]}}
+    """#
+
+    private static let pageJSON = #"""
+    {"url":"https://sqlite.org/fts5.html#the_bm25_function","title":"How SQLite FTS5 ranks a full-text search",
+     "markdown":"# How SQLite FTS5 ranks a full-text search\n\n## BM25 ranking\n\nFTS5 uses BM25 to rank matches by term frequency and document length. Column weights can make title matches count more than body text.\n\n> Lower BM25 scores indicate better matches in FTS5.",
+     "html":null,"fetched_at":1764806400,"source":"cache","indexed":{"outcome":"indexed","reason":null},"truncated":false}
     """#
 
     private static let historyJSON = #"""
@@ -190,9 +201,17 @@ struct DemoCore: CoreAPI {
       "installed":false,"size_bytes":136314880,"licence":"Apache-2.0","worker_present":true}]
     """#
 
-    private static func searchJSON(degraded: Bool) -> String {
+    private static func searchJSON(degraded: Bool, quick: Bool) -> String {
         let now = Int64(Date().timeIntervalSince1970)
         let notices = degraded ? #"["The live provider timed out. The saved matches for your query are ready to read."]"# : "[]"
+        let extra = quick ? """
+          ,{"url":"https://sqlite.org/fts3.html","title":"SQLite FTS3 and FTS4 documentation",
+            "snippet":"Full-text search features and ranking functions in SQLite.",
+            "origin":{"kind":"local"},"fetched_at":\(now - 7200)}
+          ,{"url":"https://www.sqlite.org/queryplanner.html","title":"SQLite query planner",
+            "snippet":"How SQLite chooses efficient query plans and uses indexes.",
+            "origin":{"kind":"local"},"fetched_at":\(now - 14400)}
+        """ : ""
         return """
         {"results":[
           {"url":"https://sqlite.org/fts5.html#the_bm25_function","title":"How SQLite FTS5 ranks a full-text search",
@@ -203,8 +222,22 @@ struct DemoCore: CoreAPI {
            "origin":{"kind":"local"},"fetched_at":\(now - 86_400 * 9)},
           {"url":"https://inkandswitch.com/local-first/","title":"Local-first software: You own your data",
            "snippet":"A case for keeping documents and work on the devices people already use.",
-           "origin":{"kind":"local"},"fetched_at":\(now - 86_400 * 10)}
+           "origin":{"kind":"local"},"fetched_at":\(now - 86_400 * 10)}\(extra)
         ],"notices":\(notices)}
         """
     }
 }
+
+#else
+
+/// Release builds have no demo path: the env variables are ignored and every screen takes the normal route.
+enum DemoMode {
+    static var isOn: Bool { false }
+    static var query: String? { nil }
+    static var submits: Bool { true }
+    static var route: Route { .search }
+    static var mode: SearchMode? { nil }
+    @MainActor static func applyAppearance() {}
+}
+
+#endif

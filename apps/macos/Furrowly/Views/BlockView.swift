@@ -36,7 +36,6 @@ struct BlockView: View {
                     .fixedSize(horizontal: true, vertical: false)
                     .padding(12)
             }
-            .scrollIndicators(.hidden)
             .background(Nebula.chrome.opacity(0.7), in: RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous))
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(Text("Code block"))
@@ -88,6 +87,5 @@ struct BlockView: View {
         .padding(24)
         .frame(maxWidth: .infinity)
     }
-    .scrollIndicators(.hidden)
     .frame(width: 768, height: 640)
 }

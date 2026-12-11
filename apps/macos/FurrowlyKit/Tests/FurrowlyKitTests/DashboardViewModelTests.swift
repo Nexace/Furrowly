@@ -55,11 +55,15 @@ final class DashboardViewModelTests: XCTestCase {
         core.responses["resources.get"] = .success(resourcesJSON())
         let vm = DashboardViewModel(core: core, capabilities: [], interval: .milliseconds(10))
 
+        XCTAssertFalse(vm.isLoading)
+        XCTAssertFalse(vm.hasLoaded)
         vm.start()
-        try await waitUntil { core.calls.filter { $0.method == "resources.get" }.count >= 4 }
+        try await waitUntil { vm.hasLoaded && core.calls.filter { $0.method == "resources.get" }.count >= 4 }
 
         vm.stop()
         try await Task.sleep(for: .milliseconds(30)) // let an in-flight poll finish
+        XCTAssertFalse(vm.isLoading)
+        XCTAssertTrue(vm.hasLoaded)
         let after = core.calls.filter { $0.method == "resources.get" }.count
         try await Task.sleep(for: .milliseconds(60))
         XCTAssertEqual(core.calls.filter { $0.method == "resources.get" }.count, after)

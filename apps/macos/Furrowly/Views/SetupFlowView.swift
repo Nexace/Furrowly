@@ -8,12 +8,22 @@ struct SetupFlowView: View {
     @Bindable var settings: SettingsViewModel
     var onFinish: () -> Void
 
-    @State private var step = 1
+    @State private var step = SetupFlowView.initialStep
     @State private var forward = true
     @State private var provider = "Brave"
     @State private var wantsModel = false
+    @FocusState private var keyFocused: Bool
+    @State private var providerError: String?
+    @Environment(ToastCenter.self) private var toasts: ToastCenter?
 
     private let providers = ["Brave", "Tavily", "SearXNG", "Marginalia"]
+
+    /// Demo mode only: `FURROWLY_DEMO_STEP=2` or `3` opens that step for screenshots. Otherwise step 1.
+    private static var initialStep: Int {
+        guard DemoMode.isOn, let raw = ProcessInfo.processInfo.environment["FURROWLY_DEMO_STEP"],
+              let value = Int(raw) else { return 1 }
+        return min(max(value, 2), 3)
+    }
 
     var body: some View {
         HStack(spacing: 16) {
@@ -51,7 +61,7 @@ struct SetupFlowView: View {
                     Text("DESKTOP")
                         .font(Nebula.mono(10))
                         .tracking(1)
-                        .foregroundStyle(Nebula.muted)
+                        .foregroundStyle(Nebula.mutedStrong)
                 }
             }
             Spacer(minLength: 16)
@@ -63,12 +73,12 @@ struct SetupFlowView: View {
             VStack(alignment: .leading, spacing: 10) {
                 Text("Your web.\nYour index.")
                     .font(Nebula.display(34))
-                    .tracking(-1.4)
+                    .tracking(-0.9)
                     .foregroundStyle(Nebula.text)
                     .accessibilityAddTraits(.isHeader)
                 Text("A private search engine for the pages you and your agents read.")
                     .font(Nebula.body(13, .regular))
-                    .foregroundStyle(Nebula.muted)
+                    .foregroundStyle(Nebula.mutedStrong)
             }
         }
         .padding(24)
@@ -182,8 +192,10 @@ struct SetupFlowView: View {
             VStack(alignment: .leading, spacing: 12) {
                 Button("Continue with local search") { go(2) }
                     .buttonStyle(NebulaPrimaryButtonStyle())
+                    .nebulaFocusRing()
                 Button("Set up optional features") { go(2) }
                     .buttonStyle(.plain)
+                    .nebulaFocusRing()
                     .font(Nebula.body(14, .semibold))
                     .foregroundStyle(Nebula.accent)
             }
@@ -204,23 +216,29 @@ struct SetupFlowView: View {
                 Text("\(provider) Search API key")
                     .font(Nebula.body(15, .semibold))
                     .foregroundStyle(Nebula.text)
-                SecureField("Paste your key", text: $settings.braveKey)
-                    .textFieldStyle(.roundedBorder)
-                    .disabled(provider != "Brave")
+                HStack(spacing: 8) {
+                    NebulaKeyField(placeholder: "Paste your key", text: $settings.braveKey, focus: $keyFocused)
+                        .disabled(provider != "Brave")
+                    Button("Test") { Task { await settings.testBraveProvider() } }
+                        .buttonStyle(NebulaQuietButtonStyle())
+                        .nebulaFocusRing()
+                        .disabled(provider != "Brave" || settings.isTestingProvider)
+                }
                 if provider != "Brave" {
                     Text("Only Brave can be added here yet")
                         .font(Nebula.body(12, .regular))
-                        .foregroundStyle(Nebula.muted)
+                        .foregroundStyle(Nebula.mutedStrong)
                 }
-                HStack(spacing: 12) {
-                    Button("Test") { Task { await settings.testBraveProvider() } }
-                        .buttonStyle(.bordered)
-                        .disabled(provider != "Brave" || settings.isTestingProvider)
-                    if let message = settings.providerTestMessage {
-                        Text(verbatim: message)
-                            .font(Nebula.body(13, .regular))
-                            .foregroundStyle(Nebula.muted)
-                    }
+                if let providerError {
+                    Text(verbatim: providerError)
+                        .font(Nebula.body(13, .regular))
+                        .foregroundStyle(Nebula.dangerText)
+                        .textSelection(.enabled)
+                }
+                if let message = settings.providerTestMessage {
+                    Text(verbatim: message)
+                        .font(Nebula.body(13, .regular))
+                        .foregroundStyle(Nebula.mutedStrong)
                 }
             }
             .padding(16)
@@ -228,42 +246,65 @@ struct SetupFlowView: View {
             .nebulaGlass(radius: Nebula.radius16, fill: 0.6)
             Text("Keys are stored in furrowly.toml as plain text, readable only by your user. When you choose Web or All, the provider receives your query and requested filters. Saved pages stay here.")
                 .font(Nebula.body(12, .regular))
-                .foregroundStyle(Nebula.muted)
+                .foregroundStyle(Nebula.mutedStrong)
             Spacer(minLength: 0)
             HStack(spacing: 12) {
                 Button("Back") { go(1) }
                     .buttonStyle(.plain)
+                    .nebulaFocusRing()
                     .font(Nebula.body(14, .semibold))
                     .foregroundStyle(Nebula.muted)
                 Spacer(minLength: 0)
                 Button("Skip provider") { go(3) }
                     .buttonStyle(.plain)
+                    .nebulaFocusRing()
                     .font(Nebula.body(14, .semibold))
                     .foregroundStyle(Nebula.accent)
-                Button("Continue") {
-                    if !settings.braveKey.isEmpty {
-                        settings.braveEnabled = true
-                        Task { await settings.save() }
-                    }
-                    go(3)
-                }
+                Button("Continue", action: continueFromProvider)
                 .buttonStyle(NebulaPrimaryButtonStyle())
+                .nebulaFocusRing()
             }
         }
     }
 
+    /// Saves a typed Brave key before step 3. On failure the step stays and the core's message shows here.
+    private func continueFromProvider() {
+        guard !settings.braveKey.isEmpty else {
+            go(3)
+            return
+        }
+        settings.braveEnabled = true
+        providerError = nil
+        Task {
+            await settings.save()
+            if let message = settings.errorMessage {
+                providerError = message
+                toasts?.show(message)
+            } else {
+                toasts?.show("Key saved.")
+                go(3)
+            }
+        }
+    }
+
+    /// Only Brave is wired in this build; the other providers stay visible but cannot be picked.
     private func providerChip(_ name: String) -> some View {
         let selected = provider == name
+        let available = name == "Brave"
         return Button(name) { provider = name }
             .buttonStyle(.plain)
+            .nebulaFocusRing()
+            .disabled(!available)
             .font(Nebula.body(13, .semibold))
-            .foregroundStyle(selected ? Nebula.accent : Nebula.muted)
+            .foregroundStyle(selected ? Nebula.accent : Nebula.mutedStrong)
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
             .background(
                 selected ? Nebula.tint : Nebula.line.opacity(0.35),
                 in: RoundedRectangle(cornerRadius: 8, style: .continuous)
             )
+            .opacity(available ? 1 : 0.4)
+            .help(available ? "" : "Not supported in this build yet")
             .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
@@ -288,7 +329,7 @@ struct SetupFlowView: View {
                     .foregroundStyle(Nebula.accent)
                 Text("Only the model download needs a connection. Once installed, embeddings are generated on this device.")
                     .font(Nebula.body(12, .regular))
-                    .foregroundStyle(Nebula.muted)
+                    .foregroundStyle(Nebula.mutedStrong)
             }
             .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -297,11 +338,13 @@ struct SetupFlowView: View {
             HStack(spacing: 12) {
                 Button("Back") { go(2) }
                     .buttonStyle(.plain)
+                    .nebulaFocusRing()
                     .font(Nebula.body(14, .semibold))
                     .foregroundStyle(Nebula.muted)
                 Spacer(minLength: 0)
                 Button("Open search") { openSearch() }
                     .buttonStyle(NebulaPrimaryButtonStyle())
+                    .nebulaFocusRing()
                     .disabled(settings.isInstallingModel)
             }
         }
@@ -325,7 +368,7 @@ struct SetupFlowView: View {
             NebulaEyebrow(text: eyebrow)
             Text(verbatim: title)
                 .font(Nebula.display(34))
-                .tracking(-1.4)
+                .tracking(-0.9)
                 .foregroundStyle(Nebula.text)
                 .accessibilityAddTraits(.isHeader)
             Text(verbatim: text)
