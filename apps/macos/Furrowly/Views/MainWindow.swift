@@ -2,7 +2,7 @@ import AppKit
 import FurrowlyKit
 import SwiftUI
 
-/// The places the sidebar goes. Search, Index and Dashboard are built; Monitors and Datasets wait for their screens.
+/// The places the sidebar goes. Settings still waits for its screen.
 enum Route: String, CaseIterable, Identifiable {
     case search, index, dashboard, monitors, datasets, settings
 
@@ -37,6 +37,8 @@ struct MainWindow: View {
     let search: SearchViewModel
     let index: IndexViewModel
     let dashboard: DashboardViewModel
+    let monitors: MonitorsViewModel
+    let datasets: DatasetsViewModel
 
     @Environment(AppModel.self) private var appModel: AppModel?
     @Environment(\.openSettings) private var openSettings
@@ -82,7 +84,9 @@ struct MainWindow: View {
         case .search: SearchView(model: search)
         case .index: IndexView(model: index)
         case .dashboard: DashboardView(model: dashboard)
-        case .monitors, .datasets, .settings: ComingSoon(title: route.title)
+        case .monitors: MonitorsView(model: monitors)
+        case .datasets: DatasetsView(model: datasets)
+        case .settings: ComingSoon(title: route.title)
         }
     }
 

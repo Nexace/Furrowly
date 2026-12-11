@@ -10,6 +10,8 @@ struct FurrowlyApp: App {
     @State private var settings: SettingsViewModel
     @State private var index: IndexViewModel
     @State private var dashboard: DashboardViewModel
+    @State private var monitors: MonitorsViewModel
+    @State private var datasets: DatasetsViewModel
     @State private var launcher: LauncherStatus
     @State private var route: Route
 
@@ -35,6 +37,8 @@ struct FurrowlyApp: App {
         _settings = State(initialValue: SettingsViewModel(core: model.core))
         _index = State(initialValue: IndexViewModel(core: core, capabilities: demo ? ["crawl_queue"] : []))
         _dashboard = State(initialValue: DashboardViewModel(core: core, capabilities: demo ? ["crawl_queue"] : []))
+        _monitors = State(initialValue: MonitorsViewModel(core: core, capabilities: demo ? ["tools"] : []))
+        _datasets = State(initialValue: DatasetsViewModel(core: core, capabilities: demo ? ["tools"] : []))
         _route = State(initialValue: demo ? DemoMode.route : .search)
     }
 
@@ -42,7 +46,10 @@ struct FurrowlyApp: App {
         WindowGroup(id: "search") {
             VStack(spacing: 0) {
                 LauncherNoticeView(launcher: launcher)
-                MainWindow(route: $route, search: search, index: index, dashboard: dashboard)
+                MainWindow(
+                    route: $route, search: search, index: index, dashboard: dashboard, monitors: monitors,
+                    datasets: datasets
+                )
             }
             .environment(model)
             .onOpenURL {

@@ -26,7 +26,7 @@ final class AppModel {
         self.core = core
         Self.current = self
         if demo {
-            connection = .connected(capabilities: ["crawl_queue"])
+            connection = .connected(capabilities: ["crawl_queue", "tools"])
             return
         }
         Task { [weak self] in

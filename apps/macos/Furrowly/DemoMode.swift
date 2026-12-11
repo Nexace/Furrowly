@@ -37,7 +37,7 @@ enum DemoMode {
 struct DemoCore: CoreAPI {
     var state: AsyncStream<ConnectionState> {
         AsyncStream { continuation in
-            continuation.yield(.connected(capabilities: ["crawl_queue"]))
+            continuation.yield(.connected(capabilities: ["crawl_queue", "tools"]))
             continuation.finish()
         }
     }
@@ -74,6 +74,9 @@ struct DemoCore: CoreAPI {
             """.utf8))
         case "pins.list":
             return try decoder.decode(R.self, from: Data("[]".utf8))
+        case "tools.call":
+            let name = (params as? ToolCallParams)?.name ?? ""
+            return try decoder.decode(R.self, from: Data(try Self.tool(name).utf8))
         case "crawl.queue":
             let now = Int64(Date().timeIntervalSince1970)
             return try decoder.decode(R.self, from: Data("""
@@ -84,6 +87,76 @@ struct DemoCore: CoreAPI {
             throw CoreError.protocolError("Demo mode has no \(method)")
         }
     }
+
+    /// Tool results in the wire shape `{"content":[…],"structured":…}`; `text` is the untrusted block.
+    private static func toolResult(_ structured: String, text: String = "{}") -> String {
+        let quoted = try! JSONSerialization.data(withJSONObject: text, options: .fragmentsAllowed)
+        return #"{"content":[{"type":"text","text":"# + String(decoding: quoted, as: UTF8.self) + #"}],"structured":"# + structured + "}"
+    }
+
+    private static func tool(_ name: String) throws -> String {
+        switch name {
+        case "monitor_list": return toolResult(monitorListJSON)
+        case "monitor_log":
+            return toolResult(monitorLogJSON, text: "Untrusted content from the web follows.\n\n" + monitorLogJSON)
+        case "monitor_add": return toolResult(#"{"monitor":\#(monitorPageJSON(id: "m3", url: "https://example.org/storage-quota/"))}"#)
+        case "monitor_check": return toolResult(#"{"monitor_id":"m1","verdict":"change","event_id":2,"reason":null}"#)
+        case "monitor_remove": return toolResult(#"{"removed":true}"#)
+        case "dataset_start": return toolResult(#"{"id":"ds-demo"}"#)
+        case "dataset_get":
+            return toolResult(datasetMetaJSON, text: "Untrusted content from the web follows.\n\n" + datasetFullJSON)
+        case "dataset_cancel": return toolResult(#"{"cancelled":true}"#)
+        default: throw CoreError.protocolError("Demo mode has no tool \(name)")
+        }
+    }
+
+    private static func monitorPageJSON(id: String, url: String) -> String {
+        #"{"id":"\#(id)","kind":"page","owner":null,"url":"\#(url)","selector":null,"query":null,"interval_secs":86400,"min_change_chars":20,"enabled":true,"next_check_at":1778816640,"last_check_at":1778730240,"fail_count":0,"last_error":null,"muted_until":null,"checks":12}"#
+    }
+
+    private static let monitorListJSON = #"""
+    {"monitors":[
+      {"id":"m1","kind":"page","owner":null,"url":"https://webkit.org/blog/storage-policy/","selector":null,"query":null,
+       "interval_secs":86400,"min_change_chars":20,"enabled":true,"next_check_at":1778816640,"last_check_at":1778730240,
+       "fail_count":0,"last_error":null,"muted_until":null,"checks":12},
+      {"id":"m2","kind":"page","owner":null,"url":"https://www.w3.org/WAI/standards-guidelines/","selector":null,"query":null,
+       "interval_secs":86400,"min_change_chars":20,"enabled":true,"next_check_at":1778812200,"last_check_at":1778725800,
+       "fail_count":0,"last_error":null,"muted_until":null,"checks":9},
+      {"id":"s1","kind":"search","owner":null,"url":null,"selector":null,"query":"browser storage quota",
+       "interval_secs":86400,"min_change_chars":20,"enabled":true,"next_check_at":1778730240,"last_check_at":1778643840,
+       "fail_count":0,"last_error":null,"muted_until":null,"checks":7}
+    ]}
+    """#
+
+    private static let monitorLogJSON = #"""
+    {"events":[
+      {"id":2,"monitor_id":"m1","at":1778730240,"kind":"change","summary":"1 lines added, 1 removed on webkit.org","added":1,"removed":1,
+       "diff":"--- before\n+++ after\n@@ -1 +1 @@\n- Cookies are stored for at most 7 days.\n+ Cookies are partitioned by top-level site and cleared after 7 days.\n"},
+      {"id":4,"monitor_id":"s1","at":1778643840,"kind":"change","summary":"2 new results for \"browser storage quota\"","added":2,"removed":0,
+       "diff":"+ https://example.org/storage-quota-tracker\n+ https://example.org/browser-storage-limits\n"},
+      {"id":1,"monitor_id":"m1","at":1778125440,"kind":"baseline","summary":"Baseline saved","added":0,"removed":0,"diff":null},
+      {"id":3,"monitor_id":"s1","at":1778039040,"kind":"baseline","summary":"Baseline saved","added":0,"removed":0,"diff":null},
+      {"id":5,"monitor_id":"m2","at":1778121000,"kind":"baseline","summary":"Baseline saved","added":0,"removed":0,"diff":null}
+    ]}
+    """#
+
+    private static let datasetMetaJSON = #"""
+    {"id":"ds-demo","status":"running","fetched":3,"failed":0,"pending":1,"stopped":null,"notices":[],
+     "total_rows":4,"rows_returned":3,"truncated":false,"dropped_without_key":0}
+    """#
+
+    private static let datasetFullJSON = #"""
+    {"id":"ds-demo","status":"running","fetched":3,"failed":0,"pending":1,"stopped":null,"notices":[],
+     "total_rows":4,"rows_returned":3,"truncated":false,"dropped_without_key":0,
+     "dataset":{"columns":["name","url","publisher"],"dropped_without_key":0,"rows":[
+       {"key":"WCAG 2.2","values":{"name":"WCAG 2.2","url":"https://www.w3.org/WAI/standards-guidelines/wcag/","publisher":"W3C"},
+        "sources":{"name":{"url":"https://www.w3.org/WAI/standards-guidelines/","layer":"table"}}},
+       {"key":"ACT rules","values":{"name":"ACT rules","url":"https://www.w3.org/WAI/standards-guidelines/act/","publisher":"W3C"},
+        "sources":{"name":{"url":"https://www.w3.org/WAI/standards-guidelines/","layer":"table"}}},
+       {"key":"ARIA Authoring Practices","values":{"name":"ARIA Authoring Practices","url":"https://www.w3.org/WAI/ARIA/apg/","publisher":"W3C"},
+        "sources":{"name":{"url":"https://www.w3.org/WAI/standards-guidelines/","layer":"table"}}}
+     ]}}
+    """#
 
     private static let historyJSON = #"""
     [{"query":"sqlite bm25 ranking","mode":"hybrid","at":1764806400},
