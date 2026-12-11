@@ -186,6 +186,12 @@ pub struct TavilyExtracted {
 pub struct TavilyFailed {
     pub url: String,
     pub error: String,
+    /// Furrowly extension: the scrape status (`access_denied`, `rate_limited`, ...) and whether
+    /// trying again can work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retryable: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

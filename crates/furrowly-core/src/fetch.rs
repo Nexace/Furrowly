@@ -186,6 +186,9 @@ pub enum FetchError {
     },
     #[error("request timed out")]
     Timeout,
+    /// A redirect loop or chain past the limit: permanent, never retried.
+    #[error("too many redirects")]
+    TooManyRedirects,
     #[error("unsupported content type: {0}")]
     UnsupportedType(String),
     #[error("HTTP status {0}")]
@@ -716,7 +719,9 @@ fn map_err(err: reqwest::Error) -> FetchError {
         }
         source = e.source();
     }
-    if err.is_timeout() {
+    if err.is_redirect() {
+        FetchError::TooManyRedirects
+    } else if err.is_timeout() {
         FetchError::Timeout
     } else {
         FetchError::Network(err.to_string())

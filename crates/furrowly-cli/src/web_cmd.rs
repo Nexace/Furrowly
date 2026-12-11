@@ -201,6 +201,7 @@ pub async fn fetch(
         render,
         wait_for,
         index: !no_index,
+        allow_stale: true,
         ..ScrapeOptions::default()
     };
     let output = engine.scrape(url, &options).await?;

@@ -464,6 +464,13 @@ pub struct MetadataDto {
     pub content_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Furrowly extension: how the scrape ended (`success`, `unchanged`, a stale copy's failure).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scrape_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retryable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]

@@ -600,3 +600,35 @@ async fn max_seconds_counts_from_the_first_run() {
     assert_eq!(row.error.as_deref(), Some("stopped: max_seconds reached"));
     assert!(row.counts.done < 7, "pending pages were skipped");
 }
+
+/// A job that stops (here `max_seconds`) while an item waits to retry must still finish: the
+/// waiting item is skipped, not left `running`.
+#[tokio::test]
+async fn a_stop_while_an_item_waits_for_a_retry_finishes_the_job() {
+    let site = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/list"))
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "120"))
+        .mount(&site)
+        .await;
+    let dir = TempDir::new().unwrap();
+    let clock = Arc::new(ManualClock::new(1_000_000));
+    let options = EngineOptions {
+        clock: Arc::clone(&clock) as _,
+        ..EngineOptions::default()
+    };
+    let engine = engine_with_options(&dir, config(&dir, 0), options).await;
+    let id = engine
+        .start_dataset(
+            spec(json!({"seed_urls": [format!("{}/list", site.uri())], "max_seconds": 60})),
+            &Caller::local(),
+        )
+        .await
+        .unwrap();
+    let running = Running::start(&engine);
+    let row = wait_for(&engine, &id, finished).await;
+    assert_eq!(row.status, JobStatus::Completed);
+    assert_eq!(row.error.as_deref(), Some("stopped: max_seconds reached"));
+    assert_eq!(row.counts.running, 0);
+    running.shutdown().await;
+}

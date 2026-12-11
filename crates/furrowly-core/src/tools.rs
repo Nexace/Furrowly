@@ -1087,6 +1087,7 @@ async fn fetch_page(
         render,
         wait_for,
         index: may_index && args.index.unwrap_or(true),
+        allow_stale: true,
         ..ScrapeOptions::default()
     };
     let page = engine.scrape(&args.url, &opts).await.map_err(failed)?;
@@ -1111,6 +1112,10 @@ async fn fetch_page(
             "indexed": index_outcome(&page.indexed),
             "rendered": page.rendered,
             "notices": notices,
+            "status": page.scrape_status.as_str(),
+            "retryable": page.retryable,
+            "stale": page.stale,
+            "age_secs": page.age_secs,
         }),
     ))
 }

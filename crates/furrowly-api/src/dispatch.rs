@@ -250,6 +250,14 @@ fn engine_error(error: EngineError) -> RpcError {
     rpc(kind, &error.public_message())
 }
 
+/// [`engine_error`] for a fetch: also carries the scrape status and retry advice (additive).
+fn fetch_error(error: EngineError) -> RpcError {
+    let data = furrowly_core::status::status_of_error(&error).json();
+    let mut e = engine_error(error);
+    e.data = Some(data);
+    e
+}
+
 /// Control characters out, length capped: for text that is not ours (skip reasons, bind errors).
 fn clean(text: &str) -> String {
     text.chars()
@@ -668,7 +676,7 @@ async fn page_get(engine: &Engine, p: PageParams) -> Result<PageDto, RpcError> {
             engine
                 .fetch_page(&p.url, p.index)
                 .await
-                .map_err(engine_error)?,
+                .map_err(fetch_error)?,
             PageSource::Live,
         ),
     };
@@ -1122,8 +1130,13 @@ mod tests {
         assert_eq!(e.code, code::INVALID_PARAMS);
         assert!(e.message.contains("unsupported URL"));
 
-        let e = engine_error(EngineError::Fetch(FetchError::Http(500)));
+        let e = fetch_error(EngineError::Fetch(FetchError::Http(500)));
         assert_eq!(e.code, code::UPSTREAM);
+        // Additive status and retry advice (an HTTP 500 is not retried blindly).
+        assert_eq!(
+            e.data,
+            Some(serde_json::json!({"status": "network_error", "retryable": false}))
+        );
 
         // Local paths and OS text never leave the process.
         let io = EngineError::Io(io::Error::other("/home/me/.secret/furrowly.db is locked"));

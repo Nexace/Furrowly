@@ -14,7 +14,7 @@ use furrowly_core::jobs::{
     BatchSpec, CrawlSpec, ExtractJobSpec, ItemStatus, JobRow, JobStatus, JobsError,
 };
 use furrowly_core::map::SitemapMode;
-use furrowly_core::schedule::ManualClock;
+use furrowly_core::schedule::{Clock, ManualClock};
 use furrowly_core::scrape::{RenderMode, ScrapeOptions};
 use furrowly_core::structured::extract::{ExtractRequest, ExtractTargets};
 use furrowly_core::team::{Caller, Scope};
@@ -1486,4 +1486,188 @@ async fn job_readers_and_cancel_follow_the_owner() {
         "the refused cancel changed nothing"
     );
     assert!(engine.cancel_job(&id, &a).await.unwrap());
+}
+
+/// First request 429 with `Retry-After`, then the page.
+struct LimitedOnce {
+    calls: AtomicUsize,
+    retry_after: &'static str,
+}
+
+impl Respond for LimitedOnce {
+    fn respond(&self, _: &Request) -> ResponseTemplate {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            ResponseTemplate::new(429).insert_header("retry-after", self.retry_after)
+        } else {
+            html(page("Limited", &[]))
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_rate_limited_item_waits_outside_its_slot_and_then_succeeds() {
+    let site = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/limited"))
+        .respond_with(LimitedOnce {
+            calls: AtomicUsize::new(0),
+            retry_after: "1",
+        })
+        .mount(&site)
+        .await;
+    serve(&site, "/b", page("B", &[])).await;
+    let dir = TempDir::new().unwrap();
+    let mut c = config(&dir, 0);
+    c.crawl.concurrency = 2;
+    let engine = engine_with(&dir, c).await;
+    let id = engine
+        .start_batch(
+            batch(vec![url(&site, "/limited"), url(&site, "/b")]),
+            None,
+            &Caller::local(),
+        )
+        .await
+        .unwrap();
+    let running = Running::start(&engine);
+    running.notify.notify_one();
+    let row = wait_for(&engine, &id, finished).await;
+    assert_eq!(row.status, JobStatus::Completed);
+    assert_eq!(row.counts.done, 2);
+    // Both items share one host: /b only gets the host turn while /limited waits out its
+    // Retry-After, so the waiting item holds neither the turn nor a slot.
+    let order: Vec<String> = site
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.url.path().to_owned())
+        .filter(|p| p != "/robots.txt")
+        .collect();
+    assert_eq!(order, ["/limited", "/b", "/limited"]);
+    running.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_forbidden_item_fails_after_one_request() {
+    let site = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/denied"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&site)
+        .await;
+    let (engine, _dir) = engine(0).await;
+    let id = engine
+        .start_batch(batch(vec![url(&site, "/denied")]), None, &Caller::local())
+        .await
+        .unwrap();
+    let running = Running::start(&engine);
+    running.notify.notify_one();
+    let row = wait_for(&engine, &id, finished).await;
+    assert_eq!(row.counts.done, 0);
+    assert_eq!(hits(&site, "/denied").await, 1);
+    running.shutdown().await;
+}
+
+async fn engine_with_clock(dir: &TempDir, c: Config) -> (Arc<Engine>, Arc<ManualClock>) {
+    let clock = Arc::new(ManualClock::new(1_800_000_000));
+    let options = EngineOptions {
+        limits: FetchLimits {
+            allow_private: true,
+            timeout: Duration::from_secs(5),
+            ..FetchLimits::default()
+        },
+        clock: clock.clone(),
+        ..EngineOptions::default()
+    };
+    let engine = Engine::open_with_options(c, options).await.unwrap();
+    (
+        Arc::new(engine.with_secrets_file(dir.path().join("credentials.toml"))),
+        clock,
+    )
+}
+
+#[tokio::test]
+async fn waiting_retries_do_not_hold_leases_and_use_the_clock_seam() {
+    let site = MockServer::start().await;
+    let limited = ["/l1", "/l2", "/l3", "/l4"];
+    for p in limited {
+        Mock::given(method("GET"))
+            .and(path(p))
+            .respond_with(LimitedOnce {
+                calls: AtomicUsize::new(0),
+                retry_after: "30",
+            })
+            .mount(&site)
+            .await;
+    }
+    serve(&site, "/other", page("Other", &[])).await;
+    let dir = TempDir::new().unwrap();
+    let mut c = config(&dir, 0);
+    c.crawl.concurrency = 4;
+    let (engine, clock) = engine_with_clock(&dir, c).await;
+    let mut urls: Vec<Url> = limited.iter().map(|p| url(&site, p)).collect();
+    urls.push(url(&site, "/other"));
+    let id = engine
+        .start_batch(batch(urls), None, &Caller::local())
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let running = Running::start(&engine);
+    running.notify.notify_one();
+    let row = wait_for(&engine, &id, finished).await;
+    assert_eq!(row.status, JobStatus::Completed);
+    assert_eq!(row.counts.done, 5);
+    // Four items waiting on a 429 never block the fifth: it ran before any retry. The waits
+    // were taken on the manual clock (30 s each), not slept.
+    let order: Vec<String> = site
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.url.path().to_owned())
+        .filter(|p| p != "/robots.txt")
+        .collect();
+    let other = order.iter().position(|p| p == "/other").unwrap();
+    let before = order[..other].iter().filter(|p| *p != "/other").count();
+    assert_eq!(before, 4, "{order:?}");
+    assert_eq!(order.len(), 9);
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "no real 30 s waits"
+    );
+    assert!(clock.now_ms() >= 1_800_000_000_000 + 30_000);
+    running.shutdown().await;
+}
+
+#[tokio::test]
+async fn retry_after_past_the_window_fails_the_item_with_the_advice() {
+    let site = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/slow"))
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "3600"))
+        .mount(&site)
+        .await;
+    let dir = TempDir::new().unwrap();
+    let (engine, _clock) = engine_with_clock(&dir, config(&dir, 0)).await;
+    let id = engine
+        .start_batch(batch(vec![url(&site, "/slow")]), None, &Caller::local())
+        .await
+        .unwrap();
+    let running = Running::start(&engine);
+    running.notify.notify_one();
+    let row = wait_for(&engine, &id, finished).await;
+    assert_eq!(row.counts.done, 0);
+    assert_eq!(row.counts.failed, 1);
+    assert_eq!(
+        hits(&site, "/slow").await,
+        1,
+        "not retried before the advised time"
+    );
+    let errors = engine.job_errors(&id, &Caller::local()).await.unwrap();
+    let error = errors[0].error.as_deref().unwrap_or_default();
+    assert!(
+        error.contains("rate_limited") && error.contains("3600"),
+        "{error}"
+    );
+    running.shutdown().await;
 }
