@@ -18,7 +18,7 @@ UI-only checks are out of scope for this phase (the user rebuilds the UI separat
 | H4 | Backup, restore, doctor, fault matrix, upgrade from every schema | NOT RUN | | |
 | H5 | Contracts frozen and versioned; old-client fixtures pass | NOT RUN | | |
 | H5 | Official SDK matrix (pinned versions) | NOT RUN | | Needs SDK installs (approval) |
-| H6 | Release-profile RSS, binary size <= 18,000,000 B | NOT RUN | | 92,672 B headroom at 229cb66 |
+| H6 | Release-profile RSS, binary size <= 18,000,000 B | NOT RUN | Size: 16,864,320 B at the size-pass merge (macOS arm64, strip + stat); RSS not measured | Size PASS pending the final-tree re-measure; RSS NOT RUN |
 | H6 | 24 h soak | NOT RUN | | The user chose a shorter run (4 to 8 h) instead; recorded in the next row |
 | H6 | Short soak (4 to 8 h, duration recorded) | NOT RUN | | Mac must stay awake and plugged in; runs last, alone |
 | H6 | UI cold start, keystroke latency, scroll, Tauri memory | NOT RUN | | UI is out of scope |
