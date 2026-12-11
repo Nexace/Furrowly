@@ -106,13 +106,11 @@ struct MonitorsView: View {
     }
 
     private var tabBar: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 6) {
             ForEach(MonitorTab.allCases) { item in
                 tabButton(item)
             }
         }
-        .padding(4)
-        .nebulaGlass(radius: 14, fill: 0.7)
         .fixedSize()
     }
 
@@ -123,14 +121,12 @@ struct MonitorsView: View {
         } label: {
             Text(verbatim: item.title)
                 .font(Nebula.body(13, .semibold))
-                .foregroundStyle(selected ? Nebula.text : Nebula.muted)
+                .foregroundStyle(selected ? Nebula.text : Nebula.accent)
                 .padding(.horizontal, 14)
                 .frame(height: 32)
                 .background {
                     if selected {
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(Nebula.surface)
-                            .shadow(color: .black.opacity(0.10), radius: 4, y: 2)
+                        Color.clear.nebulaGlass(radius: 10, fill: 0.9)
                     }
                 }
                 .contentShape(Rectangle())

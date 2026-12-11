@@ -20,7 +20,6 @@ struct SetupFlowView: View {
             brandPanel
             card
         }
-        .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task { await settings.loadModels() }
     }
@@ -126,10 +125,12 @@ struct SetupFlowView: View {
                     .transition(.opacity.combined(with: .offset(x: forward ? 20 : -20)))
             }
             .nebulaMotion(step, Nebula.Motion.slow)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
         }
         .padding(32)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        // Takes only its content height, so the step spacers do not stretch the card to the window.
+        .fixedSize(horizontal: false, vertical: true)
         .nebulaGlass(radius: Nebula.radius24, fill: 0.7, raised: true)
     }
 

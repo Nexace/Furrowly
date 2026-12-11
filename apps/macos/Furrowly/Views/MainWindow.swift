@@ -54,7 +54,7 @@ struct MainWindow: View {
         ZStack(alignment: .top) {
             NebulaBackground()
             HStack(alignment: .top, spacing: 0) {
-                sidebar
+                if !inSetup { sidebar }
                 screen
                     .id(route)
                     .transition(.opacity.combined(with: .offset(y: 10)))
@@ -62,6 +62,7 @@ struct MainWindow: View {
             }
             .nebulaMotion(route, Nebula.Motion.slow)
             .padding(.leading, 12)
+            .padding(.trailing, inSetup ? 12 : 0)
             .padding(.vertical, 12)
         }
         .frame(minWidth: 860, minHeight: 600)
@@ -83,15 +84,15 @@ struct MainWindow: View {
             .accessibilityHidden(true)
     }
 
+    /// Setup takes the whole window: no sidebar, and `.setup` never shows the search screen.
+    private var inSetup: Bool { showSetup || route == .setup }
+
     @ViewBuilder private var screen: some View {
-        if showSetup {
-            ZStack {
-                NebulaBackground()
-                SetupFlowView(settings: settingsVM, onFinish: {
-                    showSetup = false
-                    if route == .setup { route = .search }
-                })
-            }
+        if inSetup {
+            SetupFlowView(settings: settingsVM, onFinish: {
+                showSetup = false
+                if route == .setup { route = .search }
+            })
             .task { await settingsVM.load() }
         } else {
             switch route {
@@ -101,7 +102,7 @@ struct MainWindow: View {
             case .monitors: MonitorsView(model: monitors)
             case .datasets: DatasetsView(model: datasets)
             case .settings: SettingsScreen(model: settingsVM, onRunSetup: { showSetup = true })
-            case .setup: SearchView(model: search)
+            case .setup: EmptyView()
             }
         }
     }
@@ -264,9 +265,7 @@ private struct WindowStyler: NSViewRepresentable {
         let view = NSView()
         DispatchQueue.main.async {
             guard let window = view.window else { return }
-            window.titlebarAppearsTransparent = true
-            window.styleMask.insert(.fullSizeContentView)
-            window.titleVisibility = .hidden
+            Self.style(window)
             if DemoMode.isOn {
                 // The design frames are 1080 x 790, so demo screenshots line up with them.
                 window.setFrame(NSRect(x: 80, y: 80, width: 1080, height: 790), display: true)
@@ -275,5 +274,14 @@ private struct WindowStyler: NSViewRepresentable {
         return view
     }
 
-    func updateNSView(_ view: NSView, context: Context) {}
+    func updateNSView(_ view: NSView, context: Context) {
+        // Re-applied on every SwiftUI update, so a late or re-shown window still hides the native title.
+        if let window = view.window { Self.style(window) }
+    }
+
+    private static func style(_ window: NSWindow) {
+        window.titlebarAppearsTransparent = true
+        window.styleMask.insert(.fullSizeContentView)
+        window.titleVisibility = .hidden
+    }
 }

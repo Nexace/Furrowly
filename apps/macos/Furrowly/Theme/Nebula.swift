@@ -93,13 +93,14 @@ private struct GlassSurface: ViewModifier {
         content
             .background {
                 shape
-                    .fill(.ultraThinMaterial)
-                    .overlay(shape.fill(Nebula.surface.opacity(scheme == .dark ? fill * 0.72 : fill)))
+                    .fill(scheme == .dark ? .regularMaterial : .ultraThinMaterial)
+                    .overlay(shape.fill(Nebula.surface.opacity(scheme == .dark ? fill * 0.42 : fill)))
+                    .overlay(shape.fill(.white.opacity(scheme == .dark ? 0.045 : 0)))
                     .overlay(
                         shape.fill(
                             LinearGradient(
                                 colors: [
-                                    .white.opacity(scheme == .dark ? 0.12 : 0.28),
+                                    .white.opacity(scheme == .dark ? 0.16 : 0.28),
                                     .white.opacity(0.02),
                                 ],
                                 startPoint: .top,

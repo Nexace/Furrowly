@@ -199,7 +199,7 @@ struct SettingsScreen: View {
                 } label: {
                     Text(verbatim: model.isTestingProvider ? "Testing\u{2026}" : "Test")
                 }
-                .buttonStyle(AccentTextButtonStyle())
+                .buttonStyle(QuietGlassButtonStyle())
                 .disabled(model.isTestingProvider || !canTest)
                 Spacer(minLength: 0)
             }
@@ -253,7 +253,7 @@ struct SettingsScreen: View {
                 } label: {
                     Text(verbatim: model.isInstallingModel ? "Installing\u{2026}" : "Install model")
                 }
-                .buttonStyle(NebulaPrimaryButtonStyle())
+                .buttonStyle(QuietGlassButtonStyle())
                 .disabled(model.isInstallingModel || model.embedModel == nil || model.embedModel?.installed == true)
                 Spacer(minLength: 0)
             }
@@ -276,7 +276,7 @@ struct SettingsScreen: View {
                 } label: {
                     Text(verbatim: "Manage keys")
                 }
-                .buttonStyle(AccentTextButtonStyle())
+                .buttonStyle(QuietGlassButtonStyle())
                 .disabled(true)
                 Spacer(minLength: 0)
             }
@@ -339,6 +339,21 @@ struct SettingsScreen: View {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(string, forType: .string)
+    }
+}
+
+/// The quiet action: white glass with dark text, dimmed when disabled. Orange stays for the selected tab only.
+private struct QuietGlassButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(Nebula.body(14, .semibold))
+            .foregroundStyle(Nebula.text)
+            .padding(.horizontal, 16)
+            .frame(height: 44)
+            .nebulaGlass(radius: Nebula.radius12, fill: 0.9)
+            .opacity(isEnabled ? (configuration.isPressed ? 0.7 : 1) : 0.4)
     }
 }
 
