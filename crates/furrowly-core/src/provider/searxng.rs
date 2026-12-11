@@ -248,7 +248,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_401_maps_to_not_configured() {
+    async fn http_401_maps_to_auth_failed() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(401))
@@ -256,7 +256,7 @@ mod tests {
             .await;
 
         let result = Searxng::new(client(), server.uri()).search("rust", 5).await;
-        assert!(matches!(result, Err(ProviderError::NotConfigured)));
+        assert!(matches!(result, Err(ProviderError::AuthFailed)));
     }
 
     #[tokio::test]
@@ -271,6 +271,27 @@ mod tests {
         match result {
             Err(ProviderError::RateLimited { retry_after }) => {
                 assert_eq!(retry_after, Duration::from_secs(7));
+            }
+            other => panic!("expected RateLimited, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn http_429_with_http_date_uses_the_date() {
+        let server = MockServer::start().await;
+        let date = httpdate::fmt_http_date(std::time::SystemTime::now() + Duration::from_secs(120));
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", date))
+            .mount(&server)
+            .await;
+
+        let result = Searxng::new(client(), server.uri()).search("rust", 5).await;
+        match result {
+            Err(ProviderError::RateLimited { retry_after }) => {
+                assert!(
+                    (110..=120).contains(&retry_after.as_secs()),
+                    "{retry_after:?}"
+                );
             }
             other => panic!("expected RateLimited, got {other:?}"),
         }

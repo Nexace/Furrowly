@@ -801,10 +801,12 @@ fn test_result(class: Option<ProviderErrorClass>, message: &str) -> ProviderTest
 /// were checked before the search, so a refusal is the key or the server's own access rule.
 fn provider_error_class(error: &ProviderError) -> ProviderErrorClass {
     match error {
-        ProviderError::NotConfigured => ProviderErrorClass::Auth,
+        ProviderError::AuthFailed | ProviderError::NotConfigured => ProviderErrorClass::Auth,
         ProviderError::RateLimited { .. } => ProviderErrorClass::RateLimited,
         ProviderError::Network(_) => ProviderErrorClass::Network,
-        ProviderError::Http(_) | ProviderError::Parse(_) => ProviderErrorClass::Other,
+        ProviderError::CircuitOpen | ProviderError::Http(_) | ProviderError::Parse(_) => {
+            ProviderErrorClass::Other
+        }
     }
 }
 
@@ -1364,6 +1366,8 @@ mod tests {
             class(ProviderError::NotConfigured),
             ProviderErrorClass::Auth
         );
+        assert_eq!(class(ProviderError::AuthFailed), ProviderErrorClass::Auth);
+        assert_eq!(class(ProviderError::CircuitOpen), ProviderErrorClass::Other);
         assert_eq!(
             class(ProviderError::RateLimited {
                 retry_after: Duration::from_secs(1)

@@ -253,6 +253,66 @@ async fn a_non_network_failure_is_not_offline() {
 }
 
 #[tokio::test]
+async fn all_providers_down_returns_local_results_with_a_degraded_notice() {
+    let (_site, url) = site(&article("Okapi field guide", "The okapi lives in forests.")).await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/search"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    let env = Env::new(&server.uri(), |_| {}).await;
+    env.index(&url).await;
+
+    let found = env.engine.search("okapi", Mode::Hybrid, 10).await.unwrap();
+
+    assert!(found.degraded, "{:?}", found.notices);
+    assert_eq!(
+        found.results.len(),
+        1,
+        "the local hit, and no fabricated web hit"
+    );
+    assert_eq!(found.results[0].origin, Origin::Local);
+    let notice = found
+        .notices
+        .iter()
+        .find(|n| n.contains("degraded"))
+        .expect("a degraded notice");
+    assert!(notice.contains("SearXNG: outage"), "{notice}");
+    assert!(
+        notice.contains("2023-11-14"),
+        "freshness is named: {notice}"
+    );
+    assert!(
+        !notice.contains(server.uri().as_str()),
+        "no provider URL leaks: {notice}"
+    );
+}
+
+#[tokio::test]
+async fn an_auth_failed_provider_latches_and_is_named_in_the_degraded_notice() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/search"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&server)
+        .await;
+    let env = Env::new(&server.uri(), |_| {}).await;
+
+    for _ in 0..2 {
+        let found = env.engine.search("okapi", Mode::Hybrid, 10).await.unwrap();
+        let notice = found
+            .notices
+            .iter()
+            .find(|n| n.contains("degraded"))
+            .expect("a degraded notice");
+        assert!(notice.contains("SearXNG: auth_failed"), "{notice}");
+    }
+    let sent = server.received_requests().await.unwrap().len();
+    assert_eq!(sent, 1, "an auth failure is never retried");
+}
+
+#[tokio::test]
 async fn coverage_counts_and_ages() {
     let live = live().await;
     let env = Env::new(&live.uri(), |_| {}).await;

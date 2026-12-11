@@ -583,7 +583,7 @@ impl Engine {
         let fetcher = Fetcher::new(limits)?;
         let providers = build_providers(&config.providers, fetcher.no_redirect_client());
         let live = Live {
-            chain: Arc::new(ProviderChain::new(providers)),
+            chain: Arc::new(ProviderChain::with_clock(providers, Arc::clone(&clock))),
             providers: config.providers.clone(),
             storage_budget_bytes: config.storage_budget_bytes,
             record_history: config.record_history,
@@ -1360,6 +1360,30 @@ impl Engine {
                         .all(|(_, err)| matches!(err, ProviderError::Network(_)));
                 if offline {
                     notices.push(OFFLINE_NOTICE.to_owned());
+                }
+                // Every provider failed or sat open behind its breaker: name each provider
+                // and its reason class, and how fresh the local results are. The classes are
+                // fixed words, so no key and no URL can appear here; web hits are never made up.
+                if provider.is_none() && !reached && !chain.failures.is_empty() {
+                    degraded = true;
+                    let classes = chain
+                        .failures
+                        .iter()
+                        .map(|(name, outcome)| {
+                            format!("{}: {}", display_name(name), outcome.as_str())
+                        })
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    let freshness = match local.iter().map(|hit| hit.fetched_at).max() {
+                        Some(at) => DateTime::from_timestamp(at, 0).map_or_else(
+                            || "showing local results".to_owned(),
+                            |at| {
+                                format!("showing local results, newest fetched {}", at.date_naive())
+                            },
+                        ),
+                        None => "no live or local results".to_owned(),
+                    };
+                    notices.push(format!("Live search degraded ({classes}); {freshness}"));
                 }
                 let today = DateTime::from_timestamp(now, 0)
                     .unwrap_or_default()
@@ -2355,7 +2379,11 @@ impl Engine {
         join_blocking(move || to_save.save(&path)).await??;
         let chain = patch.providers.is_some().then(|| {
             let providers = build_providers(&next.providers, self.fetcher.no_redirect_client());
-            Arc::new(ProviderChain::new(providers))
+            // A fresh chain resets every provider breaker (a fixed key clears an auth latch).
+            Arc::new(ProviderChain::with_clock(
+                providers,
+                Arc::clone(&self.clock),
+            ))
         });
         {
             let mut live = self.live.write().unwrap_or_else(PoisonError::into_inner);
