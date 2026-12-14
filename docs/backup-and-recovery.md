@@ -119,8 +119,37 @@ Each row is a fault a test injects. After every one the test runs the doctor's d
 | Another process holds the write lock | A writer waits 5 seconds, then gets a "database is locked" error; nothing is lost; readers and the doctor are not blocked; the writer works once the lock is released | `fault_matrix.rs`: `lock_contention_gives_a_bounded_wait_then_a_typed_error` |
 | Another process is upgrading an old index | The second process waits 5 seconds, then reports "the index is locked, possibly being upgraded by another process; try again in a moment" instead of "could not open the index store" | `migration_progress.rs`: `a_second_opener_during_a_long_step_is_told_the_index_is_being_upgraded` |
 | Damaged file (bad header, or garbage pages) | `doctor` reports FAILED (exit 2 or 3) with a next step; opening the index returns an error (`file is not a database`); no file is repaired, moved or deleted | `fault_matrix.rs`: `a_corrupt_file_fails_the_doctor_errors_on_open_and_nothing_is_deleted` |
+| Process killed (SIGKILL) mid-job (batch scrape) | The finished item and its stored result are kept; the leased item goes back to the queue; the job resumes and finishes with one document per URL | `fault_matrix.rs`: `kill_mid_job_recovers_without_duplicates` |
+| Crawl of 60 pages killed midway (the runner stops at the commit step, leases left `running`) | Finished pages are not fetched or rewritten again; the rest finish; one document per canonical URL | `jobs.rs`: `a_crawl_killed_midway_resumes_the_remaining_pages_and_commits_none_twice` |
 | Restore interrupted or refused half-way | The previous index is kept (see "Restore" above) | `backup.rs` (restore tests) |
 | Power loss | Not simulated by any test. The file stays consistent; the last few seconds of commits can be lost (see the durability contract above) | none |
+
+### Background jobs after a restart
+
+Crawl, batch scrape, extract and dataset jobs share one job table in the index; monitors have their own rows. All of it is stored, so a restart loses no state. These are the states you can see in `furrowly jobs status <id>` (add `--json` for `recoveries` and `max_recoveries`), in the Firecrawl-compatible job status (`status`, plus a `furrowly` object with `state`, `recoveries`, `maxRecoveries` and `error` once a job has been interrupted or has an error) and in `dataset status`.
+
+| State | Meaning | What happens next |
+|---|---|---|
+| `queued` | Waiting for a runner | Runs when a core is up. Fails as `expired` after 7 days. |
+| `running` | A runner is working on it | A clean stop of the core (Ctrl-C, SIGTERM or SIGHUP) moves it to `interrupted` when the runner stops. If the core crashes or is killed, the next start finds it `running` and moves it to `interrupted`, counting one recovery. |
+| `interrupted` | The core stopped while it ran (a clean stop, or a restart after a crash). Its leased pages went back to the queue; finished pages stay finished | Resumes by itself at the next runner pass and only does the remaining pages. Reads as still in progress (`scraping` in the Firecrawl status). |
+| `completed` | Done. A dataset's stop reason (`stopped: max_rows reached` and so on) stays in `error` | Kept for the retention period, then deleted. |
+| `failed` | A job error (for example `invalid job request`, `expired`, a store error), or the recovery limit | Final. |
+| `cancelled` | You cancelled it. Pending pages are skipped | Final. |
+
+Each page of a job has its own state (`pending`, `running`, `done`, `failed`, `skipped`). A page's result is committed when it is marked `done`; a crawl stores the links it found on a page before it marks the page done, so a crash costs one page fetched again, not its subtree.
+
+**Bounded attempts.**
+- A clean stop is not a crash: it pauses the job as `interrupted` without counting a recovery, so stopping and restarting the core cleanly any number of times never fails a job. A second signal during the shutdown drain ends the process at once, which counts like a crash. Only a job still found `running` when a core starts (a crash, a kill or a power loss) counts as a recovery, and that count never resets. Such a job is recovered at most 3 times. The 4th time, the job is failed with `interrupted: exceeded 3 recoveries`; its leased pages fail with `interrupted: recovery limit` and its pending pages are skipped. Start the job again to redo the rest.
+- A job that already recorded a reason keeps it: a dataset that had stopped at `max_rows` and then runs out of recoveries reads `interrupted: exceeded 3 recoveries (stopped: max_rows reached)`.
+- A page that fails with a timeout, 429 or 502 to 504 is tried up to 4 times within 5 minutes (backoff, `Retry-After` honored) and then fails with the server's reason. A busy browser gets 20 tries.
+- A page that was being fetched when the process stopped (crash or clean stop) is fetched again when the job resumes; that is at-least-once, not exactly-once.
+
+**Duplicates and merging.** A document is identified by its canonical URL (lowercase host, no default port, no fragment, no tracking parameters such as `utm_*` or `gclid`, query sorted; path case and trailing slashes are kept). A crawl queues each canonical URL once, so `/a`, `/a#top` and `/a?utm_source=x` are one page and one document. Saving a document again with the same text changes nothing (same content hash, no new passages, no new embeddings); changed text replaces the passages. The content hash is never used to merge two documents: two URLs with identical text stay two documents with their own source URL. Tests: `jobs.rs` (`a_resumed_crawl_dedups_by_canonical_url_and_keeps_distinct_sources`).
+
+**Monitors** keep no "running" state: a check commits its result, its events and its next time in one transaction, or nothing. A check killed mid-fetch commits nothing, the monitor stays due and is checked again after the restart, once. Failures in a row are stored (`fail_count`, `last_error`) and survive restarts; checks are retried at the monitor's interval with a growing delay of up to one hour, and the third failure in a row raises one `error` event. A monitor is not failed permanently; remove or pause it to stop it. Tests: `monitors.rs` (`a_check_killed_mid_fetch_is_redone_after_a_restart_and_commits_once`, `failures_in_a_row_are_counted_across_a_restart`).
+
+**Not covered by a test in this section:** webhook replay after a restart (monitor events from the last 24 hours, at most 50, are re-sent once at the next start), the Windows and macOS paths (only Linux was run), and a crawl of 500 pages (the crawl test uses 60).
 
 Upgrades from every schema version (1 to 8) are tested on fixtures in `tests/upgrade.rs`: document counts, content hashes, URLs, pins, history, settings tables and the link graph are compared before and after, and the doctor must report OK.
 

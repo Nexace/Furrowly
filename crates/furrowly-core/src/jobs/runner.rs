@@ -275,6 +275,9 @@ struct Ctx {
     wake: Arc<Notify>,
     /// Ids of the jobs with a live task; a task removes its id just before it wakes the loop.
     active: Mutex<HashSet<String>>,
+    /// Jobs a test step hook stopped "like a crash": a requested shutdown leaves them `running`
+    /// so the next start recovers (and counts) them as it would after a real crash.
+    crashed: Mutex<HashSet<String>>,
 }
 
 impl Ctx {
@@ -389,6 +392,7 @@ impl JobRunner {
             busy_backoff: options.busy_backoff.unwrap_or(BUSY_BACKOFF),
             wake: Arc::clone(&notify),
             active: Mutex::new(HashSet::new()),
+            crashed: Mutex::new(HashSet::new()),
         });
         Ok(JobRunner {
             task: tokio::spawn(main_loop(Arc::clone(&ctx), notify, lock)),
@@ -477,6 +481,21 @@ async fn main_loop(ctx: Arc<Ctx>, notify: Arc<Notify>, _lock: File) {
 async fn supervise(ctx: Arc<Ctx>, row: JobRow) {
     let id = row.id.clone();
     supervise_inner(&ctx, row).await;
+    // A requested stop is not a crash: pause the job without counting a recovery, so quitting
+    // the app any number of times never fails a job (ruling R19). Only a job still `running`
+    // at the next start (crash, kill, power loss) counts towards MAX_RECOVERIES.
+    let crashed = ctx
+        .crashed
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(&id);
+    if ctx.shutdown.is_cancelled() && !crashed {
+        let paused = id.clone();
+        let _ = ctx
+            .engine
+            .with_store(move |s| s.interrupt_job(&paused))
+            .await;
+    }
     ctx.active
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -1292,6 +1311,10 @@ async fn apply(
             if let Some(hook) = &ctx.step_hook
                 && hook(&url)
             {
+                ctx.crashed
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(id.to_owned());
                 return Ok(true);
             }
             p.used += size;

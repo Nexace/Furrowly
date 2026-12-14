@@ -135,6 +135,16 @@ There is a typing mistake in the file at the line shown, often a missing bracket
 
 Run `furrowly doctor` (add `--deep` for the full check). It is read-only and says what is wrong and what to do; exit code 2 means damage. Restore a backup with `furrowly restore <file>`, or see [backup-and-recovery.md](backup-and-recovery.md) for every step and exit code.
 
+## A background job says `interrupted` or failed after a restart
+
+`furrowly jobs status <id>` shows the state and how many times a crash interrupted the job (`recoveries: 1 of 3`). A clean stop of the core (Ctrl-C, SIGTERM or SIGHUP to `furrowly serve`) is not counted.
+
+- `interrupted`: the core stopped while the job ran. It resumes by itself the next time a core runs (`furrowly serve` or an app) and only fetches the pages it had not finished. Nothing to do.
+- `failed` with `interrupted: exceeded 3 recoveries`: the core crashed or was killed while the job ran, more than three times. The pages it finished stay in the index, and search still finds them. The job's results stay readable for 24 hours, then the failed job is deleted. A new job does not resume the failed one: it fetches its pages again.
+- `failed` with `expired`: it waited more than 7 days without a runner.
+
+See [backup-and-recovery.md](backup-and-recovery.md#background-jobs-after-a-restart) for every state and what is guaranteed.
+
 ## Doctor, logs and support diagnostics
 
 Run doctor for a healthy baseline, when results or background jobs look suspicious, or when the index or a feature stops working. It checks without repairing anything and does not use the network unless you request it.
