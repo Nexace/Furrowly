@@ -72,6 +72,16 @@ impl From<EngineError> for JobsError {
     }
 }
 
+impl JobsError {
+    /// `self` as a caller that is `remote` may read it ([`public_text_for`]).
+    fn for_caller(self, remote: bool) -> Self {
+        match self {
+            JobsError::Invalid(message) => JobsError::Invalid(public_text_for(remote, message)),
+            other => other,
+        }
+    }
+}
+
 fn invalid<T>(msg: &str) -> Result<T, JobsError> {
     Err(JobsError::Invalid(msg.to_owned()))
 }
@@ -437,7 +447,11 @@ impl Engine {
         let mut req = spec.request;
         let schema = parse_schema(&req)?;
         self.check_extract_inputs(schema.as_ref(), &req)?;
-        let urls = self.extract_urls(&req).await?;
+        // A glob is mapped now, so a refusal reaches the caller here: hide the exclusion list.
+        let urls = self
+            .extract_urls(&req)
+            .await
+            .map_err(|e| e.for_caller(caller.remote))?;
         if urls.is_empty() {
             return invalid("no URLs to extract from");
         }

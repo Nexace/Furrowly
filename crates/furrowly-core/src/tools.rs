@@ -872,6 +872,9 @@ pub async fn call_tool_as(
         Err(ToolError::Failed(message)) => {
             Err(ToolError::Failed(public_text_for(caller.remote, message)))
         }
+        Err(ToolError::InvalidArgs(message)) => {
+            Err(ToolError::InvalidArgs(public_text_for(caller.remote, message)))
+        }
         other => other,
     }
 }

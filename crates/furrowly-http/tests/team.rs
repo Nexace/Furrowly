@@ -2128,6 +2128,10 @@ async fn compat_routes_do_not_reveal_exclusions_to_a_key() {
         ("/v2/map", json!({"url": page})),
         ("/v1/map", json!({"url": page})),
         ("/extract", json!({"urls": [page]})),
+        (
+            "/v2/extract",
+            json!({"urls": [t.page("/*")], "schema": {"type": "object"}}),
+        ),
     ];
     for (p, body) in &requests {
         let r = t.post(&key, p, body.clone()).await;
