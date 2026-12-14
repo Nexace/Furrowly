@@ -4,7 +4,7 @@ Measured with `scripts/sdk-matrix/run.sh` (commands, fixture and pins: [scripts/
 This is a partial matrix over one fixture site. It does **not** claim full Firecrawl or Tavily compatibility; see the contracts in [contracts/firecrawl.md](contracts/firecrawl.md) and [contracts/tavily.md](contracts/tavily.md) for what is claimed.
 
 - Date: 2026-12-14. OS: Linux 6.18 x86_64 (the other OSes were not run).
-- Furrowly commit: the tip of branch `phase-8-sdk` at the time of the run (fix `e98c013`, extended in the follow-up commit; see `git log` for the exact hash; debug build, run with `FURROWLY_TEST_ALLOW_PRIVATE` so loopback fixtures are fetchable).
+- Furrowly commit: the merge of `phase-8-sdk` into `phase-8` (75804d1); harness last run on branch tip 5e1552c; debug build, run with `FURROWLY_TEST_ALLOW_PRIVATE` so loopback fixtures are fetchable).
 - Node v22.23.5, Python 3.13.18.
 - Versions: `@mendable/firecrawl-js` 4.60.0, `@tavily/core` 1.1.0, `firecrawl-py` 4.62.0, `tavily-python` 0.8.5.
 - Fixture: four-page site (one page carries JSON-LD), `robots.txt`, `sitemap.xml`, and a SearXNG `/search` stub returning three fixture pages. Search results below are those real stub hits, not an empty smoke.
