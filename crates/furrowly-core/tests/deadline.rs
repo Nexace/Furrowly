@@ -58,7 +58,11 @@ fn page(word: &str) -> String {
 fn notices(v: &Value) -> Vec<String> {
     v["notices"]
         .as_array()
-        .map(|a| a.iter().filter_map(|n| n.as_str().map(str::to_owned)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|n| n.as_str().map(str::to_owned))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -95,12 +99,7 @@ async fn research_deadline_cuts_slow_fetches_and_says_so() {
     assert!(elapsed < DEADLINE + SLACK, "{elapsed:?}");
     let s = &out.structured;
     assert!(has_deadline_notice(s), "{s}");
-    assert!(
-        s["limits_hit"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("time"))
-    );
+    assert!(s["limits_hit"].as_array().unwrap().contains(&json!("time")));
     assert_eq!(s["sources"][0]["status"], "timed_out");
 }
 

@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use tokio::time::Instant;
+
 use base64::Engine as _;
 use chrono::NaiveDate;
 use schemars::JsonSchema;
@@ -23,7 +25,9 @@ use crate::browser::{BrowserError, Screenshot, Target, WaitFor};
 use crate::dataset::DatasetSpec;
 use crate::dataset::rows::Dataset;
 use crate::docs::{Ecosystem, PackageSpec, validate_package_name};
-use crate::engine::{Changes, Engine, EngineError, IndexOutcome, Mode, public_text_for};
+use crate::engine::{
+    Changes, Engine, EngineError, IndexOutcome, Mode, SearchResponse, public_text_for,
+};
 use crate::fetch::{Body, Validators};
 use crate::filters::{Category, SearchFilters};
 use crate::jobs::{JobKind, JobRow, JobsError};
@@ -34,6 +38,7 @@ use crate::provider::specialist::SourceName;
 use crate::research::{ResearchBudget, ResearchRequest};
 use crate::scrape::{Formats, RenderMode, ScrapeOptions, ScreenshotOpts};
 use crate::semantic::similar::SimilarRequest;
+use crate::status::{DEADLINE_NOTICE, deadline_from_ms};
 use crate::store::IndexStatus;
 use crate::structured::extract::{ExtractRequest, ExtractTargets, MAX_EXTRACT_URLS};
 use crate::team::{Caller, REMOTE_BROWSER_REFUSED, restrict_render, tool_scope};
@@ -218,6 +223,9 @@ struct WebSearchArgs {
     /// uses result snippets and indexed passages, "advanced" also fetches the top pages.
     /// Needs `llm.base_url`; the answer is derived from untrusted pages.
     include_answer: Option<IncludeAnswerArg>,
+    /// End-to-end deadline in milliseconds (clamped to 100-120000). When it passes, unfinished
+    /// steps are cancelled and what finished is returned with a budget_exhausted notice.
+    deadline_ms: Option<u64>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -291,6 +299,9 @@ struct SearchPassagesArgs {
     max_passages: Option<usize>,
     /// Opaque cursor (decimal offset into the ranked, deduplicated list) from a previous call's next_cursor.
     cursor: Option<String>,
+    /// End-to-end deadline in milliseconds (clamped to 100-120000). When it passes, unfinished
+    /// steps are cancelled and what finished is returned with a budget_exhausted notice.
+    deadline_ms: Option<u64>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -464,6 +475,9 @@ struct ResearchArgs {
     /// Maximum seconds the run may take (default 45, max 120).
     #[serde(default = "default_max_seconds")]
     max_seconds: u64,
+    /// End-to-end deadline in milliseconds (clamped to 100-120000). When it passes, unfinished
+    /// steps are cancelled and what finished is returned with a budget_exhausted notice.
+    deadline_ms: Option<u64>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -1007,22 +1021,38 @@ async fn web_search(
         category: args.category.map(Into::into),
         sources,
     };
-    let response = engine
-        .search_with_discovery(&args.query, mode, limit, &filters, index)
-        .await
-        .map_err(failed)?;
+    let deadline = deadline_at(args.deadline_ms);
+    let search = engine.search_with_discovery(&args.query, mode, limit, &filters, index);
+    let response = match within(deadline, search).await {
+        Some(response) => response.map_err(failed)?,
+        // Cut short: no results, and the caller is told why.
+        None => SearchResponse {
+            results: Vec::new(),
+            notices: vec![DEADLINE_NOTICE.to_owned()],
+            offline: false,
+            coverage: Default::default(),
+            degraded: true,
+        },
+    };
     // Nothing is sent to the LLM unless the caller asked.
     let (answer, answer_notices) = match args.include_answer.as_ref().and_then(|a| a.depth()) {
         // An answer problem never fails the search.
-        Some(depth) => engine
-            .answer(&args.query, &response.results, depth, index)
+        Some(depth) => {
+            match within(
+                deadline,
+                engine.answer(&args.query, &response.results, depth, index),
+            )
             .await
-            .unwrap_or_else(|e| {
-                (
-                    None,
-                    vec![format!("answer skipped: {}", e.public_message_for(remote))],
-                )
-            }),
+            {
+                Some(result) => result.unwrap_or_else(|e| {
+                    (
+                        None,
+                        vec![format!("answer skipped: {}", e.public_message_for(remote))],
+                    )
+                }),
+                None => (None, vec![format!("answer skipped: {DEADLINE_NOTICE}")]),
+            }
+        }
         None => (None, Vec::new()),
     };
     let now = unix_now();
@@ -1676,16 +1706,29 @@ async fn search_passages(
     let max = clamp(args.max_passages, 5, 20);
     let offset: usize = match &args.cursor {
         None => 0,
-        Some(c) => c.trim().parse().map_err(|_| {
-            ToolError::InvalidArgs(format!("cursor is not a valid offset: {c:?}"))
-        })?,
+        Some(c) => c
+            .trim()
+            .parse()
+            .map_err(|_| ToolError::InvalidArgs(format!("cursor is not a valid offset: {c:?}")))?,
     };
     // Fetch the widest pool the tool allows, then apply this call's budgets, dedupe and
     // cursor here so every front end agrees and truncation is reported, never silent.
-    let (pool, notice) = engine
-        .search_passages_notice(&args.query, 8000, 20, touch && offset == 0)
-        .await
-        .map_err(failed)?;
+    let search = engine.search_passages_notice(&args.query, 8000, 20, touch && offset == 0);
+    let (pool, notice) = match within(deadline_at(args.deadline_ms), search).await {
+        Some(found) => found.map_err(failed)?,
+        // Cut short: nothing to return, and the caller is told why.
+        None => {
+            return Ok(output(
+                Vec::new(),
+                json!({
+                    "passages": [],
+                    "notices": [DEADLINE_NOTICE],
+                    "truncated": true,
+                    "next_cursor": null,
+                }),
+            ));
+        }
+    };
     let (pool, dropped) = crate::local::dedupe_passages(pool);
     let total = pool.len();
     let mut blocks: Vec<String> = vec![];
@@ -2372,6 +2415,7 @@ async fn research(
             subqueries: args.subqueries,
             budget,
             index: may_index,
+            deadline: args.deadline_ms.map(deadline_from_ms),
         })
         .await
         .map_err(|error| match error {
@@ -2465,6 +2509,20 @@ fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs() as i64)
+}
+
+/// When a caller's `deadline_ms` ends, counted from now.
+fn deadline_at(ms: Option<u64>) -> Option<Instant> {
+    ms.map(|ms| Instant::now() + deadline_from_ms(ms))
+}
+
+/// Runs `work` to the end, or until `deadline`; `None` means the deadline passed and `work`
+/// was dropped (cancelled).
+async fn within<F: Future>(deadline: Option<Instant>, work: F) -> Option<F::Output> {
+    match deadline {
+        Some(at) => tokio::time::timeout_at(at, work).await.ok(),
+        None => Some(work.await),
+    }
 }
 
 fn clamp(value: Option<usize>, default: usize, max: usize) -> usize {
