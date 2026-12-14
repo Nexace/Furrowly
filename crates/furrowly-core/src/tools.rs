@@ -78,6 +78,10 @@ pub enum ToolError {
     Forbidden(String),
     /// A per-key or remote quota is used up (HTTP 429).
     RateLimited(String),
+    /// The tool ran but what it was asked for does not exist (an unknown passage ref). The
+    /// frozen surfaces still answer it like [`ToolError::Failed`] (HTTP 502, MCP `isError`,
+    /// RPC `UPSTREAM`) with the same text, and add `kind: "not_found"` (docs/contracts).
+    NotFound(String),
 }
 
 impl std::fmt::Display for ToolError {
@@ -87,7 +91,8 @@ impl std::fmt::Display for ToolError {
             Self::InvalidArgs(message)
             | Self::Failed(message)
             | Self::Forbidden(message)
-            | Self::RateLimited(message) => f.write_str(message),
+            | Self::RateLimited(message)
+            | Self::NotFound(message) => f.write_str(message),
         }
     }
 }
@@ -315,6 +320,9 @@ struct GetPassageArgs {
     byte_budget: Option<usize>,
     /// Maximum estimated tokens returned in this window (default 2000, max 16000).
     token_budget: Option<usize>,
+    /// The content_hash the caller saw with this ref. When given, the result says whether
+    /// the page changed since (content_changed); the passage is returned either way.
+    content_hash: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -881,13 +889,17 @@ pub async fn call_tool_as(
     let result = call_tool_inner(engine, name, args, caller).await;
     match result {
         // The exclusion list is the owner's private browsing exclusions: a remote caller
-        // gets the same generic text as any other URL policy refusal, so it cannot probe
-        // which hosts are excluded.
+        // gets the same generic text as any other URL policy refusal, so the list and its
+        // reasons stay private. A caller that guesses a URL can still infer by elimination
+        // that its host is excluded (accepted risk R23, docs/security.md).
         Err(ToolError::Failed(message)) => {
             Err(ToolError::Failed(public_text_for(caller.remote, message)))
         }
         Err(ToolError::InvalidArgs(message)) => {
             Err(ToolError::InvalidArgs(public_text_for(caller.remote, message)))
+        }
+        Err(ToolError::NotFound(message)) => {
+            Err(ToolError::NotFound(public_text_for(caller.remote, message)))
         }
         other => other,
     }
@@ -1845,9 +1857,7 @@ async fn get_passage(engine: &Engine, args: GetPassageArgs) -> Result<ToolOutput
         .get_passage(doc_id, ordinal)
         .await
         .map_err(failed)?
-        .ok_or_else(|| {
-            ToolError::Failed(format!("no passage for ref {}", args.reference))
-        })?;
+        .ok_or_else(|| ToolError::NotFound(format!("no passage for ref {}", args.reference)))?;
     let offset = args.offset.unwrap_or(0);
     let chars: Vec<char> = hit.text.chars().collect();
     let start = offset.min(chars.len());
@@ -1879,23 +1889,24 @@ async fn get_passage(engine: &Engine, args: GetPassageArgs) -> Result<ToolOutput
         hit.fetched_at,
         &format!("{}\n\n{}", hit.title, text),
     );
-    Ok(output(
-        vec![block],
-        json!({
-            "ref": crate::local::passage_ref(hit.doc_id, hit.ordinal),
-            "url": hit.url,
-            "origin": "local",
-            "fetched_at": hit.fetched_at,
-            "content_hash": hit.content_hash,
-            "ordinal": hit.ordinal,
-            "text": text,
-            "offset": start,
-            "next_offset": next_offset,
-            "truncated": truncated,
-            "est_tokens": est_tokens(text),
-            "bytes": text.len(),
-        }),
-    ))
+    let mut metadata = json!({
+        "ref": crate::local::passage_ref(hit.doc_id, hit.ordinal),
+        "url": hit.url,
+        "origin": "local",
+        "fetched_at": hit.fetched_at,
+        "content_hash": hit.content_hash,
+        "ordinal": hit.ordinal,
+        "text": text,
+        "offset": start,
+        "next_offset": next_offset,
+        "truncated": truncated,
+        "est_tokens": est_tokens(text),
+        "bytes": text.len(),
+    });
+    if let Some(expected) = &args.content_hash {
+        metadata["content_changed"] = json!(*expected != hit.content_hash);
+    }
+    Ok(output(vec![block], metadata))
 }
 
 async fn search_local_index(

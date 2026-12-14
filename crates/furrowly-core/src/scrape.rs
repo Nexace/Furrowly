@@ -346,14 +346,16 @@ impl Engine {
         } else {
             log_host(url)
         };
-        observability::record(
+        // Off the runtime thread, like the search log line.
+        observability::record_async(
             &self.config.data_dir,
             "scrape",
             // Host only: the path of a page is browsing history, and the raw caller input may
             // carry a secret in its query or userinfo.
             json!({"status": status.as_str(), "cache_hit": cache_hit,
                    "latency_ms": latency.as_secs_f64() * 1000.0, "host": host}),
-        );
+        )
+        .await;
         result
     }
 

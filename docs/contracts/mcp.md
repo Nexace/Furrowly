@@ -76,15 +76,36 @@ Each tool result is content blocks plus structured metadata (also the last text 
   handed to the database thread finishes there, but its result is discarded. Without
   `deadline_ms` behaviour is unchanged (per-tool budgets only). Tests:
   `crates/furrowly-core/tests/deadline.rs`.
-- `get_passage {ref, offset?, byte_budget?, token_budget?}` → metadata `{ref,url,
+- `get_passage {ref, offset?, byte_budget?, token_budget?, content_hash?}` → metadata `{ref,url,
   origin:"local",fetched_at,content_hash,ordinal,text,offset,next_offset,truncated,
-  est_tokens,bytes}`. Follow-up: repeat with `offset = next_offset`; `next_offset:null` and
+  est_tokens,bytes[,content_changed]}`. Follow-up: repeat with `offset = next_offset`; `next_offset:null` and
   `truncated:false` mark the end. Bad ref syntax → `InvalidArgs`; unknown doc/passage →
-  `Failed` "no passage for ref …".
+  `isError` "no passage for ref …" (the same text as before; D5 adds `structuredContent:
+  {"kind":"not_found"}` to that error result, see Errors).
+  D5 (additive): the optional `content_hash` is the hash the caller saw with the ref (from
+  `search_passages` or an earlier `get_passage`). When it is given, metadata adds
+  `content_changed` (`true` when the page's current hash differs); the passage is returned
+  either way, from the current text. Without it the result is unchanged.
 
 ## Errors
 
 - Unknown tool name: JSON-RPC error `-32602` invalid params, "unknown tool: \<name\>".
 - InvalidArgs / Failed / Forbidden / RateLimited: successful JSON-RPC result with
   `isError:true` and one text block (the public message; no secrets, no raw engine Display).
+- Not found (D5, additive; today only an unknown `get_passage` ref): the same `isError:true`
+  result with the same text block, plus `structuredContent: {"kind":"not_found"}`. A client
+  that ignores `structuredContent` sees no change.
+
+## Response size
+
+There is no single ceiling on an MCP result: neither Furrowly nor rmcp limits the size of a
+stdio frame. Each tool bounds its own output with the clamped arguments above
+(`fetch_page` and `browser_read` `max_tokens` up to 16000, about 64 KB of text;
+`search_passages` and `get_passage` `byte_budget` up to 64000 bytes of passage text;
+`search_docs` and `page_changes` token budgets; result `limit`s). Some bounds multiply:
+`page_changes` applies its token budget to each diff, up to `limit` diffs. Screenshots
+(`fetch_page` with `screenshot`, `browser_screenshot`) are JPEG images of the viewport or the
+full page, base64 in an image block, with no byte cap. Metadata and the untrusted-content
+labels come on top of the budgets. A client that needs a hard ceiling must enforce it
+itself; a smaller budget argument is the way to ask for less.
 - Budgets are estimates: `est_tokens = ceil(chars/4)`, not a model tokenizer count.

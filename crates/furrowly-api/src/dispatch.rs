@@ -774,6 +774,11 @@ async fn tools_call(engine: &Engine, p: ToolsCallParams) -> Result<ToolResultDto
             ToolError::InvalidArgs(message) => rpc(code::INVALID_PARAMS, &clean(&message)),
             ToolError::Failed(message) => rpc(code::UPSTREAM, &clean(&message)),
             ToolError::RateLimited(message) => rpc(code::BUSY, &clean(&message)),
+            // Frozen as UPSTREAM with the same text; `data` adds the kind.
+            ToolError::NotFound(message) => RpcError {
+                data: Some(serde_json::json!({"kind": "not_found"})),
+                ..rpc(code::UPSTREAM, &clean(&message))
+            },
             // Neither happens for the local caller and an allowlisted name.
             ToolError::UnknownTool(_) | ToolError::Forbidden(_) => invalid_params(),
         })?;

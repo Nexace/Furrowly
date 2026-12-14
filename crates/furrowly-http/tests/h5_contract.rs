@@ -198,6 +198,18 @@ async fn native_tools_golden_and_body_ceiling() {
     assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
     assert!(v["error"].as_str().unwrap().contains("unknown tool"), "{v}");
 
+    // Unknown passage ref: still the frozen 502 and text, plus the additive `kind`.
+    let (s, _, v) = send(
+        &e,
+        "POST",
+        "/api/v1/tools/get_passage",
+        Some(json!({"ref": "doc:99999#p0"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_GATEWAY, "{v}");
+    assert_eq!(v["error"], "no passage for ref doc:99999#p0", "{v}");
+    assert_eq!(v["kind"], "not_found", "{v}");
+
     // Response-size ceiling on requests: >1 MiB body is rejected, never partially parsed.
     let big = json!({"query": "x".repeat(1_100_000)});
     let (s, _, v) = send(&e, "POST", "/api/v1/tools/web_search", Some(big)).await;

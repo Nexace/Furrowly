@@ -985,6 +985,17 @@ async fn tools_call_runs_allowlisted_tools_as_the_local_user() {
         )
         .await;
     assert_eq!(e.code, code::UPSTREAM, "{e:?}");
+
+    // A missing passage keeps the frozen code and text and says why in `data`.
+    let e = env
+        .err(
+            method::TOOLS_CALL,
+            json!({"name": "get_passage", "args": {"ref": "doc:99999#p0"}}),
+        )
+        .await;
+    assert_eq!(e.code, code::UPSTREAM, "{e:?}");
+    assert_eq!(e.message, "no passage for ref doc:99999#p0");
+    assert_eq!(e.data, Some(json!({"kind": "not_found"})), "{e:?}");
 }
 
 #[tokio::test]

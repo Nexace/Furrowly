@@ -1205,7 +1205,7 @@ impl Engine {
         let result = self
             .search_inner(query, mode, limit, f, discover, discover)
             .await;
-        self.record_search_latency(started.elapsed());
+        self.record_search_latency(started.elapsed()).await;
         result
     }
 
@@ -1222,17 +1222,19 @@ impl Engine {
     ) -> Result<SearchResponse, EngineError> {
         let started = Instant::now();
         let result = self.search_inner(query, mode, limit, f, false, false).await;
-        self.record_search_latency(started.elapsed());
+        self.record_search_latency(started.elapsed()).await;
         result
     }
 
-    fn record_search_latency(&self, latency: Duration) {
+    /// Counts the search and logs its latency. The log write runs off the runtime thread.
+    async fn record_search_latency(&self, latency: Duration) {
         self.counters.record_search(latency);
-        observability::record(
+        observability::record_async(
             &self.config.data_dir,
             "search",
             serde_json::json!({"latency_ms": latency.as_secs_f64() * 1000.0}),
-        );
+        )
+        .await;
     }
 
     /// `discover`: queue live results for the crawler. `touch`: count the local results as
@@ -1764,7 +1766,7 @@ impl Engine {
         let result = self
             .search_passages_inner(query, token_budget, max_passages, touch)
             .await;
-        self.record_search_latency(started.elapsed());
+        self.record_search_latency(started.elapsed()).await;
         result
     }
 
@@ -2696,7 +2698,10 @@ impl Engine {
         let mut signals_of_html = HtmlSignals::default();
         let job = match body {
             Body::Html(html) => {
-                signals_of_html = HtmlSignals::of(&html);
+                let (html, signals) = crate::quality::signals_off_thread(html)
+                    .await
+                    .map_err(|e| EngineError::Join(e.to_string()))?;
+                signals_of_html = signals;
                 Job::ExtractHtml {
                     html,
                     base: base.clone(),

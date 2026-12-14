@@ -96,6 +96,12 @@ impl ServerHandler for Server {
             ) => Ok(CallToolResult::error(vec![ContentBlock::text(
                 error.to_string(),
             )])),
+            // Frozen as an `isError` text block; `structuredContent` adds the kind.
+            Err(ToolError::NotFound(message)) => {
+                let mut result = CallToolResult::error(vec![ContentBlock::text(message)]);
+                result.structured_content = Some(serde_json::json!({"kind": "not_found"}));
+                Ok(result)
+            }
         }
     }
 }

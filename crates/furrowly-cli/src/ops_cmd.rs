@@ -303,4 +303,18 @@ mod tests {
             None
         );
     }
+
+    /// A refusal exits 2 (a usage error); an I/O failure, such as a failed restore that left
+    /// the restored file at the live name, exits 1.
+    #[test]
+    fn only_a_refusal_maps_to_the_usage_exit_code() {
+        use furrowly_core::backup::BackupError;
+        let refused = super::map(BackupError::Refused("no".into()));
+        assert!(refused.downcast_ref::<crate::UsageError>().is_some());
+        let failed = super::map(BackupError::Io(std::io::Error::other(
+            "the restored index was left at furrowly.db",
+        )));
+        assert!(failed.downcast_ref::<crate::UsageError>().is_none());
+        assert!(failed.to_string().contains("left at"), "{failed}");
+    }
 }

@@ -46,7 +46,7 @@ Migrations are one-way. The old binary cannot open an index that a newer binary 
 | --- | --- |
 | `uninstall.sh` or `--dry-run` | Prints what it would remove and edit. Changes nothing. |
 | `uninstall.sh --yes` | Removes the launch agents `dev.furrowly.crawl` and `dev.furrowly.core` (booted out, plists in `~/Library/LaunchAgents` deleted), `~/.local/bin/furrowly`, and the `furrowly` entries in the Claude, Cursor, OpenCode and Codex configs (each file backed up first as `<file>.furrowly-backup-<time>`, all files validated before any change). **Your index, models and provider keys are kept.** |
-| `uninstall.sh --yes --delete-data` | The same, and also deletes the data and config folders (`dev.furrowly.furrowly`). This is the only way the script deletes user data. `--delete-data` without `--yes` is refused. Refuses while a `furrowly serve` process is running. |
+| `uninstall.sh --yes --delete-data` | The same, and also deletes the data and config folders (`dev.furrowly.furrowly`). This is the only way the script deletes user data. `--delete-data` without `--yes` is refused. Refuses while a `furrowly serve` process is running (a process named `furrowly` whose first argument is `serve`; other command lines that mention the words do not count). |
 | `--home DIR` | Treat DIR as the home folder (testing). |
 
 Not removed by the script: `/Applications/Furrowly.app` (drag it to the Trash yourself), a `furrowly` found elsewhere on PATH (it prints the path), unrelated client entries, and the `.furrowly-backup-*` files it made. If any client config cannot be parsed, the script stops before changing anything. Run `furrowly backup create` before `--delete-data` if you want a copy.
