@@ -294,7 +294,7 @@ mod tests {
     }
 
     #[test]
-    fn breakers_are_read_and_a_malformed_field_reads_as_unknown() {
+    fn breakers_are_read_and_a_malformed_field_is_not_a_breaker_list() {
         let diag = json!({"provider_breakers": [{"name": "brave", "state": "closed",
             "cooldown_remaining_secs": 0, "auth_failed": false}]});
         assert_eq!(breakers_from_diagnostics(&diag).unwrap().len(), 1);
