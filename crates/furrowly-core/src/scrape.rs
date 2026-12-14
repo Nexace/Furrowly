@@ -333,13 +333,21 @@ impl Engine {
         };
         let latency = started.elapsed();
         self.counters.record_scrape(status, cache_hit, latency);
+        // An excluded domain is a "never record this" list: a refusal must not put the host
+        // (or anything else of the URL) into the log, only a generic reason.
+        let refused_exclusion = matches!(&result, Err(e) if e.to_string().contains("excluded domain"));
+        let host = if refused_exclusion {
+            "<refused>".to_owned()
+        } else {
+            log_host(url)
+        };
         observability::record(
             &self.config.data_dir,
             "scrape",
             // Host only: the path of a page is browsing history, and the raw caller input may
             // carry a secret in its query or userinfo.
             json!({"status": status.as_str(), "cache_hit": cache_hit,
-                   "latency_ms": latency.as_secs_f64() * 1000.0, "host": log_host(url)}),
+                   "latency_ms": latency.as_secs_f64() * 1000.0, "host": host}),
         );
         result
     }
