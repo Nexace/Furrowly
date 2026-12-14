@@ -62,8 +62,9 @@ Each tool result is content blocks plus structured metadata (also the last text 
 - Units: `get_passage.offset` is in characters; `bytes`/`byte_budget` are UTF-8 bytes. Each
   call returns at least one character of progress.
 - Deadlines (D2, additive): `research`, `web_search` and `search_passages` take an optional
-  `deadline_ms` (milliseconds, clamped to 100..120000, never rejected), counted from when the
-  tool starts. When it passes, unfinished steps (provider search, page fetches, the answer,
+  `deadline_ms` (a non-negative integer of milliseconds; any such value is clamped to
+  100..120000, never rejected; a negative or fractional value is invalid arguments),
+  counted from when the tool starts. When it passes, unfinished steps (provider search, page fetches, the answer,
   the local passage search) are dropped, which cancels in-flight fetches; what finished is
   returned with the notice `deadline reached: partial results (budget_exhausted)` in
   `notices[]` (`budget_exhausted` is the shared scrape status). The call is never failed for
