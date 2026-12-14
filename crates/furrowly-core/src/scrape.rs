@@ -335,8 +335,13 @@ impl Engine {
         self.counters.record_scrape(status, cache_hit, latency);
         // An excluded domain is a "never record this" list: a refusal must not put the host
         // (or anything else of the URL) into the log, only a generic reason.
-        let refused_exclusion = matches!(&result, Err(e) if e.to_string().contains("excluded domain"));
-        let host = if refused_exclusion {
+        // The list decides, not the error's wording: a URL to an excluded host refused for
+        // another reason first (credentials, not crawlable) logs no host either. A refused
+        // redirect hop to an excluded host keeps the start host out as well.
+        let excluded_url = url::Url::parse(url.trim()).is_ok_and(|u| self.fetcher.is_excluded(&u));
+        let refused_hop =
+            matches!(&result, Err(e) if e.to_string().contains(crate::engine::EXCLUDED_TEXT));
+        let host = if excluded_url || refused_hop {
             "<refused>".to_owned()
         } else {
             log_host(url)

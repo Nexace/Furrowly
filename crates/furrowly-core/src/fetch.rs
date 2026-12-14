@@ -321,6 +321,11 @@ impl Fetcher {
         self.exclusions.set(domains);
     }
 
+    /// `url`'s host is on the excluded-domain list this fetcher refuses.
+    pub fn is_excluded(&self, url: &Url) -> bool {
+        self.exclusions.contains(url)
+    }
+
     /// The underlying client, for trusted fixed URLs that carry no secret (model downloads follow
     /// the host's CDN redirects). A request with a key, token or body uses
     /// [`Fetcher::no_redirect_client`].
