@@ -436,11 +436,7 @@ impl Fs for RealFs {
         match run() {
             Ok(true) => Ok(Some(conn)),
             Ok(false) => refused(IN_USE),
-            Err(error) => match error.sqlite_error_code() {
-                Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => refused(IN_USE),
-                Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => Ok(None),
-                _ => Err(quiesce_failure(db, error)),
-            },
+            Err(error) => quiesce_error(db, error).map(|()| None),
         }
     }
 
@@ -455,14 +451,24 @@ impl Fs for RealFs {
     }
 }
 
+/// What a SQLite error while leaving WAL mode means: another connection (a refusal), a damaged
+/// index (`Ok`: it is swapped as it is), or a failure that stops the restore.
+fn quiesce_error(db: &Path, error: rusqlite::Error) -> Result<(), BackupError> {
+    match error.sqlite_error_code() {
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => refused(IN_USE),
+        Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => Ok(()),
+        _ => Err(quiesce_failure(db, error)),
+    }
+}
+
 /// Any other failure while folding the WAL in (a full disk, an I/O error). Leaving WAL mode
 /// failed, so the index is as it was; say so and what to fix. Not a refusal (exit 1).
 fn quiesce_failure(db: &Path, error: rusqlite::Error) -> BackupError {
     let dir = db.parent().unwrap_or(Path::new("."));
     BackupError::Io(io::Error::other(format!(
         "could not fold the index's write-ahead log into {} before the swap ({error}); nothing was changed. \
-         Free disk space in {} (folding the log in can need about as much free space as the `-wal` file), \
-         check the disk with `furrowly doctor`, then retry",
+         Free disk space in {} (folding the log in can need about as much free space as the `-wal` file) \
+         or check that the folder is writable, check the disk with `furrowly doctor`, then retry",
         db.display(),
         dir.display()
     )))
@@ -487,7 +493,12 @@ fn sync_dir(dir: &Path) {
 /// `<name>.pre-restore-<stamp>`, or with `-1`, `-2`... when that, or its `-wal` or `-shm`,
 /// already exists: an earlier pre-restore index is never overwritten.
 fn fresh_previous(dir: &Path, name: &str, at: i64) -> PathBuf {
-    let base = format!("{name}.pre-restore-{}", stamp(at));
+    fresh_name(dir, name, "pre-restore", at)
+}
+
+/// `<name>.<kind>-<stamp>`, made unique the same way as [`fresh_previous`].
+fn fresh_name(dir: &Path, name: &str, kind: &str, at: i64) -> PathBuf {
+    let base = format!("{name}.{kind}-{}", stamp(at));
     (0..)
         .map(|n| match n {
             0 => dir.join(&base),
@@ -623,6 +634,11 @@ enum Kept {
 /// the live name always holds the old index or the restored one, so no other process can
 /// create a fresh index there mid-swap. Only where hard links are unsupported is the main file
 /// renamed instead, which leaves the live name absent between that rename and the next.
+///
+/// If the restored copy does not open it is set aside (see [`SetAside`]) and the previous
+/// index put back; with no previous index the live name ends absent, as it started. When
+/// that cannot be done cleanly the restored file stays whole at the live name and the error
+/// says where the previous index is.
 fn swap(db: &Path, copy: &Path, previous: &Path, fs: &dyn Fs) -> Result<(), BackupError> {
     let held = fs.quiesce(db)?;
     // Windows cannot replace a file that is open (see docs/backup-and-recovery.md).
@@ -651,6 +667,7 @@ fn swap(db: &Path, copy: &Path, previous: &Path, fs: &dyn Fs) -> Result<(), Back
             }
         }
         sync_dir(dir);
+        main_back
     };
     if db.exists() {
         match fs.hard_link(db, previous) {
@@ -680,22 +697,109 @@ fn swap(db: &Path, copy: &Path, previous: &Path, fs: &dyn Fs) -> Result<(), Back
     }
     sync_dir(dir);
     if let Err(error) = fs.open_index(db) {
-        // Keep the restored file for inspection under another name; never delete it. A second
-        // name keeps the live name present; renaming is the fallback.
-        let failed = sidecar(db, &format!(".restore-failed-{}", stamp(now())));
-        let set_aside = fs.hard_link(db, &failed).is_ok() || fs.rename(db, &failed).is_ok();
-        if set_aside {
-            for suffix in &SIDECARS[1..] {
-                let restored = sidecar(db, suffix);
-                if restored.exists() {
-                    let _ = fs.rename(&restored, &sidecar(&failed, suffix));
-                }
-            }
-            rollback(kept, &moved, true);
+        // Keep the restored file for inspection under another name; never delete it.
+        let name = db
+            .file_name()
+            .map_or_else(|| "index.db".into(), |n| n.to_string_lossy().into_owned());
+        let failed = fresh_name(dir, &name, "restore-failed", now());
+        let Some(aside) = SetAside::make(db, &failed, kept, fs) else {
+            sync_dir(dir);
+            return Err(with_note(error, &left_in_place(db, kept, previous)));
+        };
+        if !rollback(kept, &moved, true) {
+            // The previous index did not go back: keep the restored file whole at the live
+            // name rather than leave it with two names or without its sidecars.
+            aside.undo(db, &failed, fs);
+            sync_dir(dir);
+            return Err(with_note(error, &left_in_place(db, kept, previous)));
         }
         return Err(error);
     }
     Ok(())
+}
+
+/// The restored file that did not open, moved to `failed` with its sidecars.
+struct SetAside {
+    /// `failed` is a second name; the live name still holds the restored file.
+    linked: bool,
+    /// Restored sidecars moved next to `failed`, as (live name, new name).
+    sidecars: Vec<(PathBuf, PathBuf)>,
+}
+
+impl SetAside {
+    /// With a previous index to put back, `failed` is first a second name, so the live name
+    /// stays present until the previous index replaces it (a rename where links fail). With
+    /// none, the live name was absent before the restore: a plain rename makes it so again
+    /// and never leaves one file with two names. `None` when the restored file and all its
+    /// sidecars cannot be moved: it is then left whole at the live name.
+    fn make(db: &Path, failed: &Path, kept: Kept, fs: &dyn Fs) -> Option<SetAside> {
+        let linked = kept != Kept::Nothing && fs.hard_link(db, failed).is_ok();
+        if !linked && fs.rename(db, failed).is_err() {
+            return None;
+        }
+        let mut aside = SetAside {
+            linked,
+            sidecars: Vec::new(),
+        };
+        for suffix in &SIDECARS[1..] {
+            let restored = sidecar(db, suffix);
+            if !restored.exists() {
+                continue;
+            }
+            let to = sidecar(failed, suffix);
+            if fs.rename(&restored, &to).is_err() {
+                aside.undo(db, failed, fs);
+                return None;
+            }
+            aside.sidecars.push((restored, to));
+        }
+        Some(aside)
+    }
+
+    /// Puts the restored file back at the live name: the main file first, then its sidecars,
+    /// then drops the extra name once it is provably a second name with no sidecars of its own.
+    fn undo(&self, db: &Path, failed: &Path, fs: &dyn Fs) {
+        if !self.linked && fs.rename(failed, db).is_err() {
+            return;
+        }
+        let mut all_back = true;
+        for (from, to) in self.sidecars.iter().rev() {
+            all_back &= fs.rename(to, from).is_ok();
+        }
+        if self.linked && all_back && same_file(db, failed) {
+            let _ = fs.remove_link(failed);
+        }
+    }
+}
+
+/// Where things are when a failed restore could not put the previous index back.
+fn left_in_place(db: &Path, kept: Kept, previous: &Path) -> String {
+    let db = db.display();
+    if kept == Kept::Nothing {
+        return format!(
+            "; the restored index was left at {db}: move it and its -wal and -shm files aside \
+             to start without an index"
+        );
+    }
+    let previous = previous.display();
+    format!(
+        "; the restored index was left at {db} and the previous index is kept at {previous}. \
+         To go back, stop every Furrowly program, move {db} and its -wal and -shm files aside, \
+         then rename {previous} (and its -wal and -shm, if any) to {db}"
+    )
+}
+
+/// `error` with `note` appended to its message, of the same kind (exit code unchanged).
+fn with_note(error: BackupError, note: &str) -> BackupError {
+    match error {
+        BackupError::Refused(message) => BackupError::Refused(format!("{message}{note}")),
+        BackupError::Io(error) => {
+            BackupError::Io(io::Error::new(error.kind(), format!("{error}{note}")))
+        }
+        BackupError::Db(error) => {
+            BackupError::Io(io::Error::other(format!("database error: {error}{note}")))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -713,6 +817,9 @@ mod tests {
         crash_from: Option<usize>,
         /// `hard_link` answers "not supported", as on FAT or exFAT.
         no_links: bool,
+        /// A failing open leaves `-wal` and `-shm` next to the restored file, as a `Store`
+        /// that got part way would.
+        open_leaves_sidecars: bool,
         renames: Cell<usize>,
         /// When set, every operation checks that this path (the live index) exists before and
         /// after it runs, and `absent` records any moment it did not.
@@ -727,6 +834,7 @@ mod tests {
                 fail_open,
                 crash_from: None,
                 no_links: false,
+                open_leaves_sidecars: false,
                 renames: Cell::new(0),
                 watch: None,
                 absent: Cell::new(false),
@@ -798,11 +906,18 @@ mod tests {
         fn open_index(&self, db: &Path) -> Result<(), BackupError> {
             self.look();
             if self.fail_open {
+                if self.open_leaves_sidecars {
+                    std::fs::write(sidecar(db, "-wal"), RESTORED_WAL).unwrap();
+                    std::fs::write(sidecar(db, "-shm"), RESTORED_SHM).unwrap();
+                }
                 return refused("injected open failure");
             }
             RealFs.open_index(db)
         }
     }
+
+    const RESTORED_WAL: &[u8] = b"restored wal";
+    const RESTORED_SHM: &[u8] = b"restored shm";
 
     fn index_with(dir: &Path, name: &str, docs: usize) -> PathBuf {
         let path = dir.join(name);
@@ -1170,15 +1285,153 @@ mod tests {
         let db = dir.path().join("furrowly.db");
         for code in [rusqlite::ffi::SQLITE_FULL, rusqlite::ffi::SQLITE_IOERR] {
             let error = rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
-            let failure = quiesce_failure(&db, error);
+            let failure = quiesce_error(&db, error).unwrap_err();
             assert!(!failure.is_refusal(), "an I/O failure is not a refusal");
             let message = failure.to_string();
             assert!(message.contains("nothing was changed"), "{message}");
             assert!(message.contains("disk space"), "{message}");
+            assert!(message.contains("writable"), "{message}");
             assert!(
                 message.contains(&dir.path().display().to_string()),
                 "{message}"
             );
         }
+    }
+
+    fn restore_failed(live: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(live.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.to_string_lossy().contains(".restore-failed-"))
+            .collect()
+    }
+
+    #[test]
+    fn a_first_restore_that_does_not_open_leaves_no_index_at_the_live_name() {
+        // No live index (a new machine). The restored copy does not open: the state before
+        // the restore was "no index", so the live name must be absent again, with the failed
+        // copy (one name only) and its sidecars kept for inspection.
+        let (_dir, file, live) = setup();
+        std::fs::remove_file(&live).unwrap();
+        let faulty = Faulty {
+            open_leaves_sidecars: true,
+            ..Faulty::new(None, true)
+        };
+        let result = restore_with(&file, &live, RestoreOptions::default(), &faulty);
+        assert!(result.is_err());
+        for suffix in SIDECARS {
+            assert!(
+                !sidecar(&live, suffix).exists(),
+                "{suffix} at the live name"
+            );
+        }
+        let failed: Vec<_> = restore_failed(&live)
+            .into_iter()
+            .filter(|p| {
+                !p.to_string_lossy().ends_with("-wal") && !p.to_string_lossy().ends_with("-shm")
+            })
+            .collect();
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(
+            std::fs::read(&failed[0]).unwrap(),
+            std::fs::read(&file).unwrap()
+        );
+        assert_eq!(
+            std::fs::read(sidecar(&failed[0], "-wal")).unwrap(),
+            RESTORED_WAL
+        );
+        assert_eq!(
+            std::fs::read(sidecar(&failed[0], "-shm")).unwrap(),
+            RESTORED_SHM
+        );
+        assert!(kept(&live).is_empty());
+    }
+
+    #[test]
+    fn a_restored_sidecar_that_cannot_be_moved_keeps_the_restored_pair_together() {
+        // Operations: link the index, move the copy in; the open fails and leaves -wal and
+        // -shm; then link the restored file aside (op 3), move its -wal (op 4), its -shm
+        // (op 5). If a restored sidecar cannot move, putting the old main back would pair it
+        // with the restored -wal: the restored file stays whole at the live name instead, and
+        // the error says where the previous index is.
+        for failing in [4, 5] {
+            let (_dir, file, live) = setup();
+            let faulty = Faulty {
+                open_leaves_sidecars: true,
+                ..Faulty::new(Some(failing), true)
+            };
+            let message = restore_with(&file, &live, RestoreOptions::default(), &faulty)
+                .unwrap_err()
+                .to_string();
+            let case = format!("op {failing}");
+            assert_eq!(
+                std::fs::read(&live).unwrap(),
+                std::fs::read(&file).unwrap(),
+                "{case}"
+            );
+            assert_eq!(
+                std::fs::read(sidecar(&live, "-wal")).unwrap(),
+                RESTORED_WAL,
+                "{case}"
+            );
+            assert_eq!(
+                std::fs::read(sidecar(&live, "-shm")).unwrap(),
+                RESTORED_SHM,
+                "{case}"
+            );
+            let previous = kept(&live);
+            assert_eq!(previous.len(), 1, "{case}");
+            assert_eq!(count(&previous[0]), 1, "{case}: the previous index is kept");
+            assert!(
+                message.contains(&previous[0].display().to_string()),
+                "{case}: {message}"
+            );
+            assert!(
+                restore_failed(&live).is_empty(),
+                "{case}: {:?}",
+                restore_failed(&live)
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_rollback_says_where_the_previous_index_is() {
+        // Link the index (1), move the copy in (2), open fails, link the restored file aside
+        // (3), put the previous index back (4): op 4 fails.
+        let (_dir, file, live) = setup();
+        let message = restore_with(
+            &file,
+            &live,
+            RestoreOptions::default(),
+            &Faulty::new(Some(4), true),
+        )
+        .unwrap_err()
+        .to_string();
+        let previous = kept(&live);
+        assert_eq!(previous.len(), 1);
+        assert_eq!(count(&previous[0]), 1);
+        assert!(
+            message.contains(&previous[0].display().to_string()),
+            "{message}"
+        );
+        // The restored file is not left with two names.
+        assert!(
+            restore_failed(&live).is_empty(),
+            "{:?}",
+            restore_failed(&live)
+        );
+    }
+
+    #[test]
+    fn a_retry_in_the_same_second_never_overwrites_an_earlier_failed_copy() {
+        let (_dir, file, live) = setup();
+        let open_fails = Faulty::new(None, true);
+        assert!(restore_with(&file, &live, RestoreOptions::default(), &open_fails).is_err());
+        let first = restore_failed(&live);
+        assert_eq!(first.len(), 1);
+        std::fs::write(&first[0], b"inspected").unwrap();
+        assert!(restore_with(&file, &live, RestoreOptions::default(), &open_fails).is_err());
+        assert_eq!(std::fs::read(&first[0]).unwrap(), b"inspected");
+        assert_eq!(restore_failed(&live).len(), 2);
     }
 }
