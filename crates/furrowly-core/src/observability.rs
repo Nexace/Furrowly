@@ -76,9 +76,27 @@ pub fn record(data_dir: &Path, event: &str, fields: Value) {
     record_capped(data_dir, &new_event_id(), event, fields, MAX_LOG_BYTES);
 }
 
+/// [`record`] for async callers: the same line, but the file I/O (directory, size check,
+/// rotation, append) runs on Tokio's blocking pool instead of the runtime thread. It returns
+/// once the line is written, so one caller's lines keep their order. A runtime that is
+/// shutting down may drop the line; the log is best-effort.
+pub async fn record_async(data_dir: &Path, event: &'static str, fields: Value) {
+    let data_dir = data_dir.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || record(&data_dir, event, fields)).await;
+}
+
+/// The threads that wrote a log line, per data dir (tests only).
+#[cfg(test)]
+static WRITERS: Mutex<Vec<(PathBuf, std::thread::ThreadId)>> = Mutex::new(Vec::new());
+
 fn record_capped(data_dir: &Path, event_id: &str, event: &str, fields: Value, cap: u64) {
     static LOCK: Mutex<()> = Mutex::new(());
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(test)]
+    WRITERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((data_dir.to_path_buf(), std::thread::current().id()));
     let path = log_path(data_dir);
     let Some(parent) = path.parent() else { return };
     if std::fs::create_dir_all(parent).is_err() {
@@ -439,6 +457,43 @@ mod tests {
     use crate::status::ScrapeStatus;
     use serde_json::json;
     use std::time::Duration;
+
+    /// The line `record_async` writes is the line `record` writes, and the file I/O runs on a
+    /// blocking-pool thread, not on the thread that drives the async caller.
+    #[tokio::test]
+    async fn record_async_writes_the_same_line_off_the_runtime_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = std::thread::current().id();
+        record(dir.path(), "search", json!({"latency_ms": 1.5}));
+        record_async(dir.path(), "search", json!({"latency_ms": 1.5})).await;
+        let writers: Vec<_> = WRITERS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(d, _)| d == dir.path())
+            .map(|(_, t)| *t)
+            .collect();
+        assert_eq!(writers.len(), 2);
+        assert_eq!(writers[0], here, "the sync write runs on the caller");
+        assert_ne!(
+            writers[1], here,
+            "the async write must not run on the runtime thread"
+        );
+        // Written by the time it returns, and identical but for the time and event id.
+        let text = std::fs::read_to_string(log_path(dir.path())).unwrap();
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|l| {
+                let mut v: Value = serde_json::from_str(l).unwrap();
+                let map = v.as_object_mut().unwrap();
+                assert!(map.remove("ts").is_some() && map.remove("event_id").is_some());
+                v
+            })
+            .collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        assert_eq!(lines[0], lines[1]);
+        assert_eq!(lines[0], json!({"event": "search", "latency_ms": 1.5}));
+    }
 
     #[test]
     fn redaction() {
