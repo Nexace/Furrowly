@@ -120,7 +120,7 @@ expression: "json.replace(env!(\"CARGO_PKG_VERSION\"), \"VERSION\")"
     "source": "none",
     "cache_hits": 0,
     "cache_misses": 0,
-    "cache_hit_ratio": 0.0,
+    "cache_hit_ratio": null,
     "scrape_outcomes": {
       "access_denied": 0,
       "budget_exhausted": 0,

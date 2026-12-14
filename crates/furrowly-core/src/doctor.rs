@@ -37,14 +37,16 @@ pub struct Options {
 }
 
 /// One small search against each configured provider (the only network the doctor ever
-/// makes, and only for `--network`). `client` carries the provider keys, so the caller passes
-/// the guarded client that follows no redirects (`Fetcher::no_redirect_client()`). A failure
+/// makes, and only for `--network`). The provider keys travel on the fetcher's guarded client
+/// that follows no redirects (`Fetcher::no_redirect_client()`); it is taken here, so a caller
+/// cannot hand the keys to a client that follows redirects. A failure
 /// reason is [`ProviderError::public_message`](crate::provider::ProviderError::public_message):
 /// reqwest's own text quotes the request URL, query and all.
 pub async fn probe_providers(
     providers: &[crate::config::ProviderConfig],
-    client: &reqwest::Client,
+    fetcher: &crate::fetch::Fetcher,
 ) -> Vec<ProbeOutcome> {
+    let client = fetcher.no_redirect_client();
     let mut outcomes = Vec::new();
     for config in providers {
         let provider = crate::provider::Provider::from_config(config, client.clone());
@@ -1015,10 +1017,13 @@ impl Report {
             out.push_str("  counters: none recorded yet (no structured log found)\n");
         } else {
             let known = |v: Option<u64>| v.map_or("not recorded".to_owned(), |n| n.to_string());
+            let ratio = c
+                .cache_hit_ratio
+                .map_or("n/a".to_owned(), |r| format!("{:.1}%", r * 100.0));
             out.push_str(&format!(
-                "  counters ({}): cache-hit ratio {:.1}% ({}/{}), retries {}, budget exhausted {}, queue depth {}; model loads/unloads not measured\n",
+                "  counters ({}): cache-hit ratio {} ({}/{}), retries {}, budget exhausted {}, queue depth {}; model loads/unloads not measured\n",
                 c.source,
-                c.cache_hit_ratio * 100.0,
+                ratio,
                 c.cache_hits,
                 c.cache_hits.saturating_add(c.cache_misses),
                 known(c.retries),

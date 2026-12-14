@@ -49,20 +49,12 @@ pub async fn doctor(
         .as_ref()
         .and_then(|v| v.get("counters"))
         .and_then(|v| serde_json::from_value(v.clone()).ok());
-    // A core answered, so an absent field means no live provider, not "no core". Only the
-    // breaker field is read: another field a newer core changes must not hide it.
-    let breaker_states = diag.as_ref().and_then(|v| {
-        serde_json::from_value::<furrowly_api::proto::IndexStatusDto>(serde_json::json!({
-            "documents": 0, "passages": 0, "db_bytes": 0, "budget_bytes": 0,
-            "provider_breakers": v.get("provider_breakers").cloned().unwrap_or_default(),
-        }))
-        .ok()
-        .map(|dto| dto.provider_breakers)
-    });
+    let breaker_states = diag.as_ref().and_then(breakers_from_diagnostics);
     let network_probe = if network {
-        // The provider keys travel on this client: the guarded one, which follows no redirects.
+        // `probe_providers` takes the guarded client that follows no redirects from the
+        // fetcher itself: the provider keys travel on it.
         let fetcher = Fetcher::new(FetchLimits::default())?;
-        Some(doctor::probe_providers(&config.providers, fetcher.no_redirect_client()).await)
+        Some(doctor::probe_providers(&config.providers, &fetcher).await)
     } else {
         None
     };
@@ -108,6 +100,24 @@ pub async fn doctor(
         0 => Ok(()),
         code => Err(ExitWith(code).into()),
     }
+}
+
+/// The provider breakers of a core's diagnostics. A core answered, so an absent or `null`
+/// field means no live provider (an empty list), not "no core". Only this field is read:
+/// another field a newer core changes must not hide it.
+fn breakers_from_diagnostics(
+    diag: &serde_json::Value,
+) -> Option<Vec<furrowly_core::provider::BreakerState>> {
+    let breakers = match diag.get("provider_breakers") {
+        Some(v) if !v.is_null() => v.clone(),
+        _ => serde_json::json!([]),
+    };
+    serde_json::from_value::<furrowly_api::proto::IndexStatusDto>(serde_json::json!({
+        "documents": 0, "passages": 0, "db_bytes": 0, "budget_bytes": 0,
+        "provider_breakers": breakers,
+    }))
+    .ok()
+    .map(|dto| dto.provider_breakers)
 }
 
 /// The path with the user's home directory written as `~`, so an export does not carry the
@@ -260,4 +270,37 @@ pub async fn restore(config: &Config, file: PathBuf, dry_run: bool) -> Result<()
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::breakers_from_diagnostics;
+
+    #[test]
+    fn a_core_with_no_providers_is_an_empty_list_not_no_core() {
+        for diag in [
+            json!({}),
+            json!({"provider_breakers": null}),
+            json!({"provider_breakers": []}),
+        ] {
+            assert_eq!(
+                breakers_from_diagnostics(&diag),
+                Some(Vec::new()),
+                "{diag}"
+            );
+        }
+    }
+
+    #[test]
+    fn breakers_are_read_and_a_malformed_field_reads_as_unknown() {
+        let diag = json!({"provider_breakers": [{"name": "brave", "state": "closed",
+            "cooldown_remaining_secs": 0, "auth_failed": false}]});
+        assert_eq!(breakers_from_diagnostics(&diag).unwrap().len(), 1);
+        assert_eq!(
+            breakers_from_diagnostics(&json!({"provider_breakers": "x"})),
+            None
+        );
+    }
 }

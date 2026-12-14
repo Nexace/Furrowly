@@ -262,7 +262,8 @@ pub struct CountersSnapshot {
     pub source: String,
     pub cache_hits: u64,
     pub cache_misses: u64,
-    pub cache_hit_ratio: f64,
+    /// `null` when nothing was looked up: no scrapes is not a measured 0%.
+    pub cache_hit_ratio: Option<f64>,
     /// Scrapes by outcome, `success` and `unchanged` included.
     pub scrape_outcomes: BTreeMap<String, u64>,
     /// `null` when this source does not record it (the log never does).
@@ -280,7 +281,7 @@ impl Default for CountersSnapshot {
             source: "none".into(),
             cache_hits: 0,
             cache_misses: 0,
-            cache_hit_ratio: 0.0,
+            cache_hit_ratio: None,
             scrape_outcomes: STATUSES
                 .iter()
                 .map(|s| (s.as_str().to_owned(), 0))
@@ -367,11 +368,7 @@ impl Counters {
             source: "in_process".into(),
             cache_hits: hits,
             cache_misses: misses,
-            cache_hit_ratio: if hits == 0 && misses == 0 {
-                0.0
-            } else {
-                hits as f64 / (hits as f64 + misses as f64)
-            },
+            cache_hit_ratio: (hits + misses > 0).then(|| hits as f64 / (hits + misses) as f64),
             scrape_outcomes: STATUSES
                 .iter()
                 .enumerate()
@@ -537,7 +534,8 @@ mod tests {
         c.record_retry();
         c.record_retry();
         let s = c.snapshot();
-        assert_eq!(s.cache_hit_ratio, 0.5);
+        assert_eq!(s.cache_hit_ratio, Some(0.5));
+        assert_eq!(Counters::new().snapshot().cache_hit_ratio, None);
         assert_eq!(s.scrape_outcomes["success"], 2);
         assert_eq!(s.scrape_outcomes["access_denied"], 1);
         assert_eq!(s.budget_exhausted, 1);

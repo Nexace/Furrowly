@@ -525,7 +525,7 @@ fn supplied_counters_are_reported() {
         source: "core".into(),
         cache_hits: 3,
         cache_misses: 1,
-        cache_hit_ratio: 0.75,
+        cache_hit_ratio: Some(0.75),
         ..Default::default()
     };
     let report = doctor::run(
@@ -535,7 +535,7 @@ fn supplied_counters_are_reported() {
             ..Default::default()
         },
     );
-    assert_eq!(report.counters.cache_hit_ratio, 0.75);
+    assert_eq!(report.counters.cache_hit_ratio, Some(0.75));
     assert!(
         report
             .render()
@@ -641,7 +641,7 @@ async fn the_probe_never_sends_a_key_to_a_redirect_target_or_prints_a_url() {
             base_url: "http://127.0.0.1:9/?api_key=FAKEKEY-not-real".into(),
         },
     ];
-    let outcomes = doctor::probe_providers(&providers, fetcher.no_redirect_client()).await;
+    let outcomes = doctor::probe_providers(&providers, &fetcher).await;
     assert!(
         target.received_requests().await.unwrap().is_empty(),
         "a redirect was followed with the provider key"
