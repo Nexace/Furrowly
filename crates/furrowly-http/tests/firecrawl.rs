@@ -510,10 +510,7 @@ async fn timeout_is_end_to_end_for_a_slow_page() {
         let started = std::time::Instant::now();
         let (status, resp) = call(&e.app, route, json!({"url": url, "timeout": 1000})).await;
         let elapsed = started.elapsed();
-        assert!(
-            elapsed < Duration::from_millis(2_000),
-            "{route}: {elapsed:?}"
-        );
+        assert!(elapsed < Duration::from_millis(2_000), "{route}: {elapsed:?}");
         assert_eq!(status, StatusCode::REQUEST_TIMEOUT, "{route}");
         let v = body_json(resp).await;
         assert_eq!(v["success"], false);
@@ -531,9 +528,7 @@ async fn timeout_covers_json_extraction_and_keeps_the_scraped_page() {
         .and(path("/v1/chat/completions"))
         .respond_with(
             ResponseTemplate::new(200)
-                .set_body_json(
-                    json!({"choices": [{"message": {"content": "{\"summary\":\"x\"}"}}]}),
-                )
+                .set_body_json(json!({"choices": [{"message": {"content": "{\"summary\":\"x\"}"}}]}))
                 .set_delay(Duration::from_secs(3)),
         )
         .mount(&llm)

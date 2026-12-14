@@ -88,24 +88,12 @@ fn request(verb: &str, uri: &str, body: Option<Value>) -> Request<Body> {
         .header("host", format!("127.0.0.1:{PORT}"))
         .header("content-type", "application/json")
         .header("authorization", format!("Bearer {TOK}"))
-        .body(Body::from(
-            body.as_ref().map(Value::to_string).unwrap_or_default(),
-        ))
+        .body(Body::from(body.as_ref().map(Value::to_string).unwrap_or_default()))
         .unwrap()
 }
 
-async fn send(
-    e: &Env,
-    verb: &str,
-    uri: &str,
-    body: Option<Value>,
-) -> (StatusCode, HeaderMap, Value) {
-    let resp = e
-        .app
-        .clone()
-        .oneshot(request(verb, uri, body))
-        .await
-        .unwrap();
+async fn send(e: &Env, verb: &str, uri: &str, body: Option<Value>) -> (StatusCode, HeaderMap, Value) {
+    let resp = e.app.clone().oneshot(request(verb, uri, body)).await.unwrap();
     let (status, headers) = (resp.status(), resp.headers().clone());
     let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     (
@@ -131,13 +119,7 @@ async fn firecrawl_v2_golden_warning_and_unsupported_error() {
     assert_eq!(v["success"], true);
     let warning = v["data"]["warning"].as_str().unwrap_or("");
     assert!(warning.contains("futureThing"), "{v}");
-    assert!(
-        v["data"]["markdown"]
-            .as_str()
-            .unwrap()
-            .contains("Ownership"),
-        "{v}"
-    );
+    assert!(v["data"]["markdown"].as_str().unwrap().contains("Ownership"), "{v}");
 
     // Unsupported format: documented 400 error naming the format (frozen).
     let (s, _, v) = send(
@@ -178,10 +160,7 @@ async fn tavily_golden_ignored_header_and_provider_notice() {
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert!(
-        v["results"].is_array() && v["request_id"].is_string(),
-        "{v}"
-    );
+    assert!(v["results"].is_array() && v["request_id"].is_string(), "{v}");
     let ignored = h
         .get("x-furrowly-ignored")
         .and_then(|x| x.to_str().ok())
@@ -239,18 +218,8 @@ async fn firecrawl_job_cancel_and_status_golden() {
     assert!(v["status"].is_string(), "{v}");
     assert!(v["total"].is_number() && v["completed"].is_number(), "{v}");
     let (s, _, v) = send(&e, "DELETE", &format!("/v2/crawl/{id}"), None).await;
-    assert_eq!(
-        (s, v.clone()),
-        (StatusCode::OK, json!({"status": "cancelled"})),
-        "{v}"
-    );
-    let (s, _, v) = send(
-        &e,
-        "GET",
-        "/v2/crawl/00000000-0000-0000-0000-000000000000",
-        None,
-    )
-    .await;
+    assert_eq!((s, v.clone()), (StatusCode::OK, json!({"status": "cancelled"})), "{v}");
+    let (s, _, v) = send(&e, "GET", "/v2/crawl/00000000-0000-0000-0000-000000000000", None).await;
     assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
     assert_eq!(v["success"], false);
 }
