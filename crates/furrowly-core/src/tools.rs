@@ -864,6 +864,30 @@ pub async fn call_tool_as(
     args: Value,
     caller: &Caller,
 ) -> Result<ToolOutput, ToolError> {
+    let result = call_tool_inner(engine, name, args, caller).await;
+    match result {
+        // The exclusion list is the owner's private browsing exclusions: a remote caller
+        // gets the same generic text as any other URL policy refusal, so it cannot probe
+        // which hosts are excluded.
+        Err(ToolError::Failed(message)) if caller.remote && message.contains(EXCLUDED_TEXT) => {
+            Err(ToolError::Failed(REMOTE_POLICY_REFUSAL.to_owned()))
+        }
+        other => other,
+    }
+}
+
+/// What a refusal for an excluded domain says to the owner (it is also in engine and fetch
+/// errors, which `call_tool_as` maps for remote callers).
+const EXCLUDED_TEXT: &str = "excluded domain";
+/// The text a remote caller reads for a URL the policy refuses, whatever the reason.
+const REMOTE_POLICY_REFUSAL: &str = "the URL is refused by this server's policy";
+
+async fn call_tool_inner(
+    engine: &Engine,
+    name: &str,
+    args: Value,
+    caller: &Caller,
+) -> Result<ToolOutput, ToolError> {
     if caller.remote {
         match tool_scope(name) {
             None => return Err(ToolError::UnknownTool(name.to_owned())),
@@ -2978,6 +3002,34 @@ mod tests {
             result.structured["excluded_domains"],
             json!(["example.com"])
         );
+    }
+
+    #[tokio::test]
+    async fn a_remote_caller_cannot_read_that_a_domain_is_excluded() {
+        use crate::team::Scope;
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine_in(&dir, false).await;
+        engine.add_excluded_domain("private-bank.example").await.unwrap();
+        let args = json!({"url": "https://private-bank.example/x"});
+        let key = Caller {
+            key_id: Some("k".to_owned()),
+            scope: Scope::Index,
+            remote: true,
+        };
+        for tool in ["fetch_page", "map_site"] {
+            let Err(ToolError::Failed(message)) =
+                call_tool_as(&engine, tool, args.clone(), &key).await
+            else {
+                panic!("{tool} should be refused");
+            };
+            assert!(!message.contains("exclu"), "{tool}: {message}");
+            assert!(!message.contains("private-bank"), "{tool}: {message}");
+        }
+        // The owner still reads the reason.
+        let Err(ToolError::Failed(message)) = call_tool(&engine, "fetch_page", args).await else {
+            panic!("refused for the owner too");
+        };
+        assert!(message.contains("excluded domain"), "{message}");
     }
 
     #[tokio::test]
