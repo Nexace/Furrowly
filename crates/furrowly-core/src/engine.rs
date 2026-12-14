@@ -36,11 +36,12 @@ use crate::imports::{ImportError, ImportItem, ImportKind};
 use crate::local::{self, LocalFilter, PassageHit};
 use crate::merge::{Origin, SearchResult, rrf_fuse_local, rrf_merge};
 use crate::models::{ModelState, model_state, models_dir};
+use crate::observability::{self, Counters, CountersSnapshot};
 use crate::pack::PackError;
 use crate::poller::FeedKind;
 use crate::prefs::{Prefs, RuleAction, Topic, apply_ranking_boosted};
 use crate::provider::specialist::{self, SourceName, Specialist, for_category, interleave};
-use crate::provider::{Provider, ProviderChain, ProviderError};
+use crate::provider::{BreakerState, Provider, ProviderChain, ProviderError};
 use crate::quality::{HtmlSignals, Unusable, Verdict, assess};
 use crate::rerank::proto::MAX_DOCS;
 use crate::rerank::{Reranker, RerankerSpec, RerankerState, RerankerStatus};
@@ -424,6 +425,7 @@ pub struct CrawlSummary {
 
 pub struct Engine {
     pub(crate) config: Arc<Config>,
+    pub(crate) counters: Arc<Counters>,
     pub(crate) fetcher: Arc<Fetcher>,
     pub(crate) robots: Arc<RobotsCache>,
     pub(crate) store: Arc<Mutex<Store>>,
@@ -613,9 +615,11 @@ impl Engine {
             built: build_embedder(&config, None),
             tried: Instant::now(),
         };
+        let counters = Arc::new(Counters::new());
         Ok(Engine {
             browser,
             config: Arc::new(config),
+            counters,
             fetcher: Arc::new(fetcher),
             robots: Arc::new(RobotsCache::new()),
             store: Arc::new(Mutex::new(store)),
@@ -667,10 +671,11 @@ impl Engine {
     pub fn with_semantic_worker(mut self, exe: PathBuf, env: Vec<(String, String)>) -> Self {
         self.semantic_worker = Some((exe, env));
         let built = build_embedder(&self.config, self.semantic_worker.as_ref());
-        self.embedder
+        let slot = self
+            .embedder
             .get_mut()
-            .unwrap_or_else(PoisonError::into_inner)
-            .built = built;
+            .unwrap_or_else(PoisonError::into_inner);
+        slot.built = built;
         self
     }
 
@@ -1116,8 +1121,12 @@ impl Engine {
         discover: bool,
     ) -> Result<SearchResponse, EngineError> {
         // A caller that may not grow the index does not move its access signals either.
-        self.search_inner(query, mode, limit, f, discover, discover)
-            .await
+        let started = Instant::now();
+        let result = self
+            .search_inner(query, mode, limit, f, discover, discover)
+            .await;
+        self.record_search_latency(started.elapsed());
+        result
     }
 
     /// [`Engine::search_filtered`] for callers that are not the user: it neither refreshes
@@ -1131,7 +1140,19 @@ impl Engine {
         limit: usize,
         f: &SearchFilters,
     ) -> Result<SearchResponse, EngineError> {
-        self.search_inner(query, mode, limit, f, false, false).await
+        let started = Instant::now();
+        let result = self.search_inner(query, mode, limit, f, false, false).await;
+        self.record_search_latency(started.elapsed());
+        result
+    }
+
+    fn record_search_latency(&self, latency: Duration) {
+        self.counters.record_search(latency);
+        observability::record(
+            &self.config.data_dir,
+            "search",
+            serde_json::json!({"latency_ms": latency.as_secs_f64() * 1000.0}),
+        );
     }
 
     /// `discover`: queue live results for the crawler. `touch`: count the local results as
@@ -1656,6 +1677,21 @@ impl Engine {
         max_passages: usize,
         touch: bool,
     ) -> Result<(Vec<PassageHit>, Option<String>), EngineError> {
+        let started = Instant::now();
+        let result = self
+            .search_passages_inner(query, token_budget, max_passages, touch)
+            .await;
+        self.record_search_latency(started.elapsed());
+        result
+    }
+
+    async fn search_passages_inner(
+        &self,
+        query: &str,
+        token_budget: usize,
+        max_passages: usize,
+        touch: bool,
+    ) -> Result<(Vec<PassageHit>, Option<String>), EngineError> {
         let query = query.to_owned();
         let prefs = self.prefs().await?;
         let personalize = touch.then_some(self.config.ranking.personalize);
@@ -1794,6 +1830,19 @@ impl Engine {
         if let ModelState::Installed { bytes, .. } = installed {
             status.model_bytes = bytes;
         }
+        let queued = self
+            .with_store(|store| {
+                store
+                    .conn()
+                    .query_row(
+                        "SELECT COUNT(*) FROM jobs WHERE status = 'queued'",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .map_err(StoreError::from)
+            })
+            .await?;
+        self.counters.set_queue_depth(queued as u64);
         Ok(status)
     }
 
@@ -2468,6 +2517,14 @@ impl Engine {
         self.read_live(|live| live.storage_budget_bytes)
     }
 
+    pub fn counters_snapshot(&self) -> CountersSnapshot {
+        self.counters.snapshot()
+    }
+
+    pub fn provider_breakers(&self) -> Vec<BreakerState> {
+        self.read_live(|live| live.chain.breaker_states())
+    }
+
     fn live_chain(&self) -> Arc<ProviderChain> {
         self.read_live(|live| Arc::clone(&live.chain))
     }
@@ -3138,6 +3195,30 @@ mod tests {
     use super::*;
     use wiremock::matchers::method;
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn engine_records_scrape_and_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            data_dir: dir.path().to_path_buf(),
+            ..Config::default()
+        };
+        let engine = Engine::open_with_options(config, EngineOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(engine.counters_snapshot().source, "in_process");
+        assert!(
+            engine
+                .scrape("not a url", &ScrapeOptions::default())
+                .await
+                .is_err()
+        );
+        let _ = engine.search("test", Mode::Local, 1).await;
+        let counters = engine.counters_snapshot();
+        assert_eq!(counters.scrape_latency_ms.count, 1);
+        assert_eq!(counters.cache_misses, 1);
+        assert_eq!(counters.search_latency_ms.count, 1);
+    }
 
     #[tokio::test]
     async fn vector_scan_does_not_need_the_store_lock() {

@@ -102,6 +102,7 @@ fn a_snapshot_taken_under_a_writer_is_consistent() {
             Options {
                 deep: true,
                 core_running: false,
+                ..Default::default()
             },
         );
         assert_eq!(report.status, Status::Ok, "{}", report.render());

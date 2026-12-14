@@ -117,6 +117,7 @@ fn sigkill_keeps_committed_rows_and_drops_the_open_transaction() {
         Options {
             deep: true,
             core_running: false,
+            ..Default::default()
         },
     );
     assert_eq!(report.status, Status::Ok, "{}", report.render());

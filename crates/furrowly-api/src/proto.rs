@@ -378,6 +378,54 @@ pub struct IndexStatusDto {
     /// Present only while semantic search is switched on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vectors: Option<VectorsDto>,
+    #[cfg(feature = "server")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counters: Option<furrowly_core::observability::CountersSnapshot>,
+    #[cfg(not(feature = "server"))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counters: Option<serde_json::Value>,
+    /// Circuit-breaker state of each live provider; left out when none is configured.
+    #[cfg(feature = "server")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_breakers"
+    )]
+    pub provider_breakers: Vec<furrowly_core::provider::BreakerState>,
+    #[cfg(not(feature = "server"))]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provider_breakers: Vec<serde_json::Value>,
+}
+
+#[cfg(feature = "server")]
+fn deserialize_breakers<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<furrowly_core::provider::BreakerState>, D::Error> {
+    #[derive(Deserialize)]
+    struct WireBreaker {
+        name: String,
+        state: String,
+        cooldown_remaining_secs: u64,
+        auth_failed: bool,
+    }
+    Vec::<WireBreaker>::deserialize(deserializer)?
+        .into_iter()
+        .map(|b| {
+            let state = match b.state.as_str() {
+                "open" => "open",
+                "closed" => "closed",
+                "half_open" => "half_open",
+                // A newer core may add a state; an older client still reads the rest.
+                _ => "unknown",
+            };
+            Ok(furrowly_core::provider::BreakerState {
+                name: b.name,
+                state,
+                cooldown_remaining_secs: b.cooldown_remaining_secs,
+                auth_failed: b.auth_failed,
+            })
+        })
+        .collect()
 }
 
 /// The semantic index as `index.status` reports it.

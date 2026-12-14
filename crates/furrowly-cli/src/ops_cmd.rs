@@ -3,13 +3,17 @@
 //! None of these opens the engine: the doctor and `backup` read the index read-only, and
 //! `restore` swaps the file while no core runs.
 
-use std::path::PathBuf;
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use clap::Subcommand;
 use furrowly_core::backup::{self, BackupError, RestoreOptions};
 use furrowly_core::config::Config;
 use furrowly_core::doctor::{self, Options};
+use furrowly_core::fetch::{FetchLimits, Fetcher};
+use furrowly_core::observability;
 
 use crate::{ExitWith, UsageError};
 
@@ -28,22 +32,163 @@ pub enum BackupAction {
 }
 
 /// Exit codes: 0 all OK, 1 degraded, 2 failed, 3 could not run.
-pub async fn doctor(config: &Config, deep: bool, json: bool) -> Result<()> {
+pub async fn doctor(
+    config: &Config,
+    deep: bool,
+    json: bool,
+    network: bool,
+    export: Option<&Path>,
+) -> Result<()> {
+    let answers = crate::serve::answers(&config.data_dir).await;
+    let diag = if answers {
+        crate::serve::diagnostics(&config.data_dir).await
+    } else {
+        None
+    };
+    let counters = diag
+        .as_ref()
+        .and_then(|v| v.get("counters"))
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+    // A core answered, so an absent field means no live provider, not "no core". Only the
+    // breaker field is read: another field a newer core changes must not hide it.
+    let breaker_states = diag.as_ref().and_then(|v| {
+        serde_json::from_value::<furrowly_api::proto::IndexStatusDto>(serde_json::json!({
+            "documents": 0, "passages": 0, "db_bytes": 0, "budget_bytes": 0,
+            "provider_breakers": v.get("provider_breakers").cloned().unwrap_or_default(),
+        }))
+        .ok()
+        .map(|dto| dto.provider_breakers)
+    });
+    let network_probe = if network {
+        // The provider keys travel on this client: the guarded one, which follows no redirects.
+        let fetcher = Fetcher::new(FetchLimits::default())?;
+        Some(doctor::probe_providers(&config.providers, fetcher.no_redirect_client()).await)
+    } else {
+        None
+    };
     let opts = Options {
         deep,
-        core_running: crate::serve::answers(&config.data_dir).await,
+        core_running: answers,
+        storage_budget_bytes: config.storage_budget_bytes,
+        providers: config.provider_summaries(),
+        network_probe,
+        breaker_states,
+        counters,
+        semantic_model: config
+            .semantic
+            .enabled
+            .then(|| config.semantic.model.clone()),
+        rerank_model: config.rerank.enabled.then(|| config.rerank.model.clone()),
+        browser_executable: config.browser.executable.clone(),
+        probe_browser: true,
     };
     // Blocking calls run inline: the command has nothing else to schedule.
     let report = doctor::run(&config.db_path(), opts);
+    // Refuse an export before printing a report that might imply it was written.
+    if let Some(path) = export {
+        write_export(config, &report, path)?;
+    }
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         print!("{}", report.render());
     }
+    if let Some(path) = export {
+        let message = format!(
+            "diagnostics written to {} (redacted: secrets, URL queries and bodies are removed, and your home directory shows as ~; open it and read it before sharing)",
+            path.display()
+        );
+        if json {
+            eprintln!("{message}");
+        } else {
+            println!("{message}");
+        }
+    }
     match report.exit_code() {
         0 => Ok(()),
         code => Err(ExitWith(code).into()),
     }
+}
+
+/// The path with the user's home directory written as `~`, so an export does not carry the
+/// OS user name.
+fn home_relative(path: &Path) -> String {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    match home
+        .as_ref()
+        .map(Path::new)
+        .and_then(|h| path.strip_prefix(h).ok())
+    {
+        Some(rest) => Path::new("~").join(rest).display().to_string(),
+        None => path.display().to_string(),
+    }
+}
+
+fn write_export(config: &Config, report: &doctor::Report, path: &Path) -> Result<()> {
+    let mut logs = VecDeque::new();
+    match std::fs::File::open(observability::log_path(&config.data_dir)) {
+        Ok(file) => {
+            for line in BufReader::new(file).lines() {
+                let line = line?;
+                if logs.len() == 200 {
+                    logs.pop_front();
+                }
+                logs.push_back(
+                    serde_json::from_str::<serde_json::Value>(&line)
+                        .unwrap_or(serde_json::Value::String(line)),
+                );
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let mut doc = serde_json::json!({
+        "doctor": report,
+        "config": {
+            "data_dir": home_relative(&config.data_dir),
+            "storage_budget_bytes": config.storage_budget_bytes,
+            "providers": config.provider_summaries(),
+            "semantic_enabled": config.semantic.enabled,
+            "rerank_enabled": config.rerank.enabled,
+        },
+        "logs": logs,
+    });
+    observability::redact_value(&mut doc);
+    let mut options = std::fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            // Exit 3 ("could not run"), not 2: 2 means "the index is damaged" to a script.
+            eprintln!(
+                "furrowly: diagnostics file already exists: {}",
+                path.display()
+            );
+            anyhow::Error::from(ExitWith(3))
+        } else {
+            e.into()
+        }
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    // Written in one go; a failed write must not leave a half file behind.
+    let text = format!("{}\n", serde_json::to_string_pretty(&doc)?);
+    if let Err(e) = file
+        .write_all(text.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(e.into());
+    }
+    Ok(())
 }
 
 /// A refusal is a usage error (exit 2); anything else is a failure (exit 1).

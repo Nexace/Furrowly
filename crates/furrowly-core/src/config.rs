@@ -41,6 +41,24 @@ pub enum ProviderConfig {
     },
 }
 
+impl ProviderConfig {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Searxng { .. } => "searxng",
+            Self::Brave { .. } => "brave",
+            Self::Tavily { .. } => "tavily",
+            Self::Marginalia { .. } => "marginalia",
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub struct ProviderSummary {
+    pub name: &'static str,
+    pub detail: String,
+    pub key_configured: bool,
+}
+
 // Manual impl so API keys never reach logs through `Debug`.
 impl fmt::Debug for ProviderConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -476,6 +494,43 @@ fn valid_public_host(entry: &str) -> bool {
 }
 
 impl Config {
+    pub fn provider_summaries(&self) -> Vec<ProviderSummary> {
+        self.providers
+            .iter()
+            .map(|provider| {
+                let (detail, key_configured) = match provider {
+                    ProviderConfig::Searxng { base_url } => {
+                        (crate::settings::redact_url(base_url), false)
+                    }
+                    ProviderConfig::Brave { api_key } | ProviderConfig::Tavily { api_key } => {
+                        let configured = !api_key.trim().is_empty();
+                        (
+                            if configured {
+                                "api key configured"
+                            } else {
+                                "api key missing"
+                            }
+                            .to_owned(),
+                            configured,
+                        )
+                    }
+                    ProviderConfig::Marginalia { api_key, base_url } => (
+                        base_url
+                            .as_deref()
+                            .map(crate::settings::redact_url)
+                            .unwrap_or_else(|| "default endpoint".to_owned()),
+                        api_key.as_ref().is_some_and(|key| !key.trim().is_empty()),
+                    ),
+                };
+                ProviderSummary {
+                    name: provider.name(),
+                    detail,
+                    key_configured,
+                }
+            })
+            .collect()
+    }
+
     /// Load from `path`, or the platform config path when `None`. A missing
     /// file means defaults; `FURROWLY_DATA_DIR` overrides `data_dir`.
     pub fn load(path: Option<&Path>) -> Result<Config, ConfigError> {
@@ -863,6 +918,40 @@ fn apply_data_dir_env(config: &mut Config, value: Option<&OsStr>) {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn provider_summaries_hide_keys_and_queries() {
+        let c = Config {
+            providers: vec![
+                ProviderConfig::Searxng {
+                    base_url: "https://user:pass@host/path?key=FAKE".into(),
+                },
+                ProviderConfig::Brave {
+                    api_key: "FAKE".into(),
+                },
+                ProviderConfig::Tavily {
+                    api_key: " ".into(),
+                },
+                ProviderConfig::Marginalia {
+                    api_key: Some("FAKE".into()),
+                    base_url: Some("https://host/?key=FAKE".into()),
+                },
+            ],
+            ..Config::default()
+        };
+        let s = c.provider_summaries();
+        let serialized = serde_json::to_string(&s).unwrap();
+        assert!(
+            !serialized.contains("FAKE")
+                && !serialized.contains('?')
+                && !serialized.contains("user:pass"),
+            "{serialized}"
+        );
+        assert_eq!(
+            s.iter().map(|x| x.key_configured).collect::<Vec<_>>(),
+            [false, true, false, true]
+        );
+    }
 
     #[test]
     fn parse_error_never_quotes_the_source() {

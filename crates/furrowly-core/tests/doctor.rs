@@ -15,6 +15,7 @@ fn run(path: &Path, deep: bool) -> Report {
         Options {
             deep,
             core_running: false,
+            ..Default::default()
         },
     )
 }
@@ -49,7 +50,7 @@ fn a_healthy_index_is_all_ok_in_both_modes() {
             report
                 .checks
                 .iter()
-                .all(|c| matches!(c.status, Status::Ok | Status::Skipped)),
+                .all(|c| matches!(c.status, Status::Ok | Status::Skipped | Status::Untested)),
             "{}",
             report.render()
         );
@@ -309,6 +310,7 @@ fn invariants_report_orphans_without_repairing() {
         Options {
             deep: false,
             core_running: true,
+            ..Default::default()
         },
     );
     assert_eq!(status_of(&with_core, "jobs_have_runner"), Status::Ok);
@@ -359,7 +361,10 @@ fn the_json_shape_is_stable() {
     let report = run(&path, false);
     let json = serde_json::to_value(&report).unwrap();
     let keys: Vec<_> = json.as_object().unwrap().keys().cloned().collect();
-    assert_eq!(keys, ["checks", "exit_code", "status", "version"]);
+    assert_eq!(
+        keys,
+        ["checks", "counters", "exit_code", "status", "version"]
+    );
     let check_keys: Vec<_> = json["checks"][0]
         .as_object()
         .unwrap()
@@ -367,6 +372,203 @@ fn the_json_shape_is_stable() {
         .cloned()
         .collect();
     assert_eq!(check_keys, ["name", "next_step", "reason", "status"]);
+}
+
+#[test]
+fn offline_checks_are_untested_without_affecting_status() {
+    let (_dir, path) = healthy();
+    let report = doctor::run(
+        &path,
+        Options {
+            providers: vec![furrowly_core::config::ProviderSummary {
+                name: "brave",
+                detail: "api key configured".into(),
+                key_configured: true,
+            }],
+            ..Default::default()
+        },
+    );
+    assert_eq!(report.exit_code(), 0);
+    assert_eq!(report.status, Status::Ok);
+    for name in ["core_socket", "provider_probe", "provider_breaker"] {
+        assert_eq!(status_of(&report, name), Status::Untested);
+    }
+    let provider = report
+        .checks
+        .iter()
+        .find(|c| c.name == "providers")
+        .unwrap();
+    assert_eq!(provider.status, Status::Ok);
+    assert_eq!(provider.reason, "brave: api key configured");
+}
+
+#[test]
+fn a_keyed_provider_without_a_key_is_degraded_not_ok() {
+    let (_dir, path) = healthy();
+    let providers = |brave_key: bool| {
+        vec![
+            furrowly_core::config::ProviderSummary {
+                name: "brave",
+                detail: if brave_key {
+                    "api key configured"
+                } else {
+                    "api key missing"
+                }
+                .into(),
+                key_configured: brave_key,
+            },
+            // Marginalia has a public fallback key, so it never needs one.
+            furrowly_core::config::ProviderSummary {
+                name: "marginalia",
+                detail: "public key".into(),
+                key_configured: false,
+            },
+        ]
+    };
+    let report = doctor::run(
+        &path,
+        Options {
+            providers: providers(false),
+            ..Default::default()
+        },
+    );
+    assert_eq!(status_of(&report, "providers"), Status::Degraded);
+    assert_eq!(report.exit_code(), 1);
+    let report = doctor::run(
+        &path,
+        Options {
+            providers: providers(true),
+            ..Default::default()
+        },
+    );
+    assert_eq!(status_of(&report, "providers"), Status::Ok);
+}
+
+#[test]
+fn the_model_worker_is_checked_for_semantic_search_alone() {
+    let (_dir, path) = healthy();
+    let report = doctor::run(
+        &path,
+        Options {
+            semantic_model: Some("minilm-l6-embed-int8".into()),
+            ..Default::default()
+        },
+    );
+    let check = report
+        .checks
+        .iter()
+        .find(|c| c.name == "models_workers")
+        .unwrap();
+    assert!(check.reason.contains("model worker"), "{}", check.reason);
+}
+
+#[test]
+fn a_missing_browser_override_is_degraded() {
+    let (_dir, path) = healthy();
+    let report = doctor::run(
+        &path,
+        Options {
+            probe_browser: true,
+            browser_executable: Some("/nonexistent/furrowly-test-browser".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(status_of(&report, "browser"), Status::Degraded);
+}
+
+#[test]
+fn missing_vectors_and_models_are_degraded() {
+    let (_dir, path) = healthy();
+    let report = doctor::run(
+        &path,
+        Options {
+            semantic_model: Some("minilm-l6-embed-int8".into()),
+            rerank_model: Some("minilm-l6-int8".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(status_of(&report, "vector_backlog"), Status::Degraded);
+    assert_eq!(status_of(&report, "models_workers"), Status::Degraded);
+    assert_eq!(report.exit_code(), 1);
+}
+
+#[test]
+fn budget_probe_and_breaker_are_degraded() {
+    let (_dir, path) = healthy();
+    let report = doctor::run(
+        &path,
+        Options {
+            storage_budget_bytes: 1,
+            network_probe: Some(vec![doctor::ProbeOutcome {
+                name: "brave".into(),
+                ok: false,
+                reason: "unavailable".into(),
+            }]),
+            breaker_states: Some(vec![furrowly_core::provider::BreakerState {
+                name: "brave".into(),
+                state: "open",
+                cooldown_remaining_secs: 10,
+                auth_failed: false,
+            }]),
+            ..Default::default()
+        },
+    );
+    for name in ["storage_budget", "provider_probe", "provider_breaker"] {
+        assert_eq!(status_of(&report, name), Status::Degraded);
+    }
+}
+
+#[test]
+fn supplied_counters_are_reported() {
+    let (_dir, path) = healthy();
+    let counters = furrowly_core::observability::CountersSnapshot {
+        source: "core".into(),
+        cache_hits: 3,
+        cache_misses: 1,
+        cache_hit_ratio: 0.75,
+        ..Default::default()
+    };
+    let report = doctor::run(
+        &path,
+        Options {
+            counters: Some(counters),
+            ..Default::default()
+        },
+    );
+    assert_eq!(report.counters.cache_hit_ratio, 0.75);
+    assert!(
+        report
+            .render()
+            .contains("counters (core): cache-hit ratio 75.0% (3/4)")
+    );
+}
+
+#[test]
+fn queued_jobs_are_counted_without_a_core() {
+    let (_dir, path) = healthy();
+    raw(&path)
+        .execute_batch(
+            "INSERT INTO jobs (id, kind, status, request, max_items, created_at, updated_at)
+         VALUES ('j1', 'crawl', 'queued', '{}', 1, 1, 1);",
+        )
+        .unwrap();
+    let report = run(&path, false);
+    let check = report
+        .checks
+        .iter()
+        .find(|c| c.name == "job_queue")
+        .unwrap();
+    assert_eq!(check.status, Status::Ok);
+    assert!(check.reason.contains("queued 1, running 0"));
+    assert_eq!(report.exit_code(), 0);
+    let report = doctor::run(
+        &path,
+        Options {
+            core_running: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(status_of(&report, "job_queue"), Status::Ok);
 }
 
 #[test]
@@ -402,4 +604,51 @@ fn vectors_of_another_model_revision_are_pending_not_corruption() {
         "{}",
         check.reason
     );
+}
+
+#[tokio::test]
+async fn the_probe_never_sends_a_key_to_a_redirect_target_or_prints_a_url() {
+    use furrowly_core::config::ProviderConfig;
+    use furrowly_core::fetch::{FetchLimits, Fetcher};
+    use wiremock::matchers::any;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let target = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&target)
+        .await;
+    let origin = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("location", format!("{}/stolen", target.uri())),
+        )
+        .mount(&origin)
+        .await;
+    let fetcher = Fetcher::new(FetchLimits {
+        allow_private: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let providers = [
+        ProviderConfig::Marginalia {
+            api_key: Some("FAKEKEY-not-real".into()),
+            base_url: Some(origin.uri()),
+        },
+        // A SearXNG URL whose query carries a secret, and nothing listening there.
+        ProviderConfig::Searxng {
+            base_url: "http://127.0.0.1:9/?api_key=FAKEKEY-not-real".into(),
+        },
+    ];
+    let outcomes = doctor::probe_providers(&providers, fetcher.no_redirect_client()).await;
+    assert!(
+        target.received_requests().await.unwrap().is_empty(),
+        "a redirect was followed with the provider key"
+    );
+    for outcome in &outcomes {
+        assert!(!outcome.ok, "{outcome:?}");
+        assert!(!outcome.reason.contains("FAKEKEY"), "{outcome:?}");
+        assert!(!outcome.reason.contains("api_key"), "{outcome:?}");
+    }
 }
