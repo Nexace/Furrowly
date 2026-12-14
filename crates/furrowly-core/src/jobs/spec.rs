@@ -595,6 +595,7 @@ impl Engine {
         max_bytes: usize,
         caller: &Caller,
     ) -> Result<JobPage, JobsError> {
+        let remote = caller.remote;
         let (id, caller) = (id.to_owned(), caller.clone());
         self.with_store(move |s| {
             if visible_job(s, &id, &caller)?.is_none() {
@@ -603,6 +604,10 @@ impl Engine {
             Ok(Some(s.job_results(&id, skip, max_items, max_bytes)?))
         })
         .await?
+        .map(|mut page| {
+            hide_exclusions(remote, &mut page.items);
+            page
+        })
         .ok_or(JobsError::NotFound)
     }
 
@@ -612,6 +617,7 @@ impl Engine {
         id: &str,
         caller: &Caller,
     ) -> Result<Vec<ItemResult>, JobsError> {
+        let remote = caller.remote;
         let (id, caller) = (id.to_owned(), caller.clone());
         self.with_store(move |s| {
             if visible_job(s, &id, &caller)?.is_none() {
@@ -620,6 +626,10 @@ impl Engine {
             Ok(Some(s.job_errors(&id)?))
         })
         .await?
+        .map(|mut items| {
+            hide_exclusions(remote, &mut items);
+            items
+        })
         .ok_or(JobsError::NotFound)
     }
 
@@ -702,4 +712,17 @@ pub struct ExtractJobResult {
     pub untrusted: bool,
     /// The job completed; before that the result is partial.
     pub finished: bool,
+}
+
+/// The exclusion list is the owner's private list: a team key reads the generic policy
+/// refusal that any other refused URL gets, not that the domain is excluded.
+fn hide_exclusions(remote: bool, items: &mut [ItemResult]) {
+    if !remote {
+        return;
+    }
+    for error in items.iter_mut().filter_map(|i| i.error.as_mut()) {
+        if error.contains("excluded domain") {
+            *error = "the URL is refused by this server's policy".to_owned();
+        }
+    }
 }

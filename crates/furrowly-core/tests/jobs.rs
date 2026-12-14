@@ -1802,3 +1802,36 @@ async fn restart_sweeps_expired_keys_before_recovering_their_jobs() {
     assert_eq!(hits(&site, "/s0").await + hits(&site, "/s1").await, 0);
     running.shutdown().await;
 }
+
+/// A team key reads an item error for an excluded host: the same generic text any other
+/// policy refusal gets, never the exclusion list's wording. The owner still reads the reason.
+#[tokio::test]
+async fn job_item_errors_do_not_reveal_exclusions_to_a_key() {
+    let (_site, urls) = slow_site(1).await;
+    let (engine, _dir) = engine(0).await;
+    let key = Caller {
+        key_id: Some("key-a".to_owned()),
+        scope: Scope::Index,
+        remote: true,
+    };
+    let id = engine.start_batch(batch(urls), None, &key).await.unwrap();
+    engine.add_excluded_domain("127.0.0.1").await.unwrap();
+    let running = Running::start(&engine);
+    running.notify.notify_one();
+    wait_for(&engine, &id, finished).await;
+    let own = engine.job_errors(&id, &Caller::local()).await.unwrap();
+    assert!(
+        own.iter()
+            .any(|i| i.error.as_deref().is_some_and(|e| e.contains("excluded domain"))),
+        "{own:?}"
+    );
+    let seen = engine.job_errors(&id, &key).await.unwrap();
+    assert!(!seen.is_empty());
+    for item in &seen {
+        let e = item.error.as_deref().unwrap_or_default();
+        assert!(!e.contains("exclu"), "{e}");
+    }
+    let page = engine.job_results(&id, 0, 10, 1 << 20, &key).await.unwrap();
+    assert!(page.items.iter().all(|i| !i.error.as_deref().unwrap_or("").contains("exclu")));
+    running.shutdown().await;
+}
