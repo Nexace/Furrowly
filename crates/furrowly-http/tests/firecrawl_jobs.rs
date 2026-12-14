@@ -566,7 +566,10 @@ async fn extract_job_status_shape() {
         (json!(true), json!("processing"))
     );
     assert!(v.get("data").is_none());
-    assert!(v["expiresAt"].as_str().is_some_and(|t| t.ends_with('Z')), "{v}");
+    assert!(
+        v["expiresAt"].as_str().is_some_and(|t| t.ends_with('Z')),
+        "{v}"
+    );
 
     e.start_runner();
     e.notify.notify_one();

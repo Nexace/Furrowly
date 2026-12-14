@@ -2137,7 +2137,10 @@ async fn compat_routes_do_not_reveal_exclusions_to_a_key() {
         let r = t.post(&key, p, body.clone()).await;
         let text = r.text().await.unwrap();
         assert!(!text.contains("exclu"), "{p}: {text}");
-        assert!(text.contains("refused by this server's policy"), "{p}: {text}");
+        assert!(
+            text.contains("refused by this server's policy"),
+            "{p}: {text}"
+        );
     }
     let app = router(t.st.clone());
     for (p, body) in &requests {

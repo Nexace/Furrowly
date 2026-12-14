@@ -28,7 +28,7 @@ use furrowly_core::team::restrict_scrape;
 use furrowly_core::urlnorm::Url;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use tokio::task::JoinSet;
+use tokio::task::{JoinError, JoinSet};
 
 use super::dto::{
     TavilyExtractDto, TavilyExtractResponse, TavilyExtracted, TavilyFailed, TavilyResult,
@@ -157,7 +157,17 @@ fn validate_search(d: &TavilySearchDto) -> Result<(), Error> {
             format!("chunks_per_source must be between 1 and {MAX_CHUNKS_PER_SOURCE}"),
         ));
     }
-    validate_timeout(d.timeout)
+    Ok(())
+}
+
+/// `/search`'s `timeout` (seconds): a number is clamped to 1..=[`MAX_TIMEOUT_SECS`]; anything
+/// else is ignored (named by [`search_ignored`]), so no value `/search` accepted before D2 is
+/// refused now.
+fn search_timeout(timeout: &Value) -> Option<f64> {
+    timeout
+        .as_f64()
+        .filter(|t| t.is_finite())
+        .map(|t| t.clamp(1.0, MAX_TIMEOUT_SECS))
 }
 
 /// `timeout` (seconds), when given, must be within 1..=[`MAX_TIMEOUT_SECS`].
@@ -305,7 +315,7 @@ async fn search(
     let query = dto.query.trim().to_owned();
     // `timeout` bounds every step together; a step it cuts is dropped (cancelled), what
     // finished is returned and the notices header says so.
-    let deadline = deadline(started, dto.timeout);
+    let deadline = deadline(started, search_timeout(&dto.timeout));
     let mut late = false;
 
     let (results, mut notices) = if dto.max_results == 0 {
@@ -458,6 +468,17 @@ async fn fill_raw(
         index,
         ..ScrapeOptions::default()
     };
+    let put =
+        |out: &mut [TavilyResult],
+         joined: Result<(usize, Result<ScrapeOutput, EngineError>), JoinError>| {
+            if let Ok((index, Ok(page))) = joined {
+                out[index].raw_content = Some(sanitize(&if text {
+                    strip_markdown(&page.markdown)
+                } else {
+                    page.markdown
+                }));
+            }
+        };
     let mut set = JoinSet::new();
     let mut next = 0;
     while next < urls.len() || !set.is_empty() {
@@ -468,19 +489,17 @@ async fn fill_raw(
             next += 1;
         }
         let Some(joined) = within(deadline, set.join_next()).await else {
-            // Dropping the set aborts the fetches still running.
+            // Keep fetches already finished but not yet joined; dropping the set then
+            // aborts the ones still running.
+            while let Some(joined) = set.try_join_next() {
+                put(out, joined);
+            }
             return false;
         };
         let Some(joined) = joined else {
             break;
         };
-        if let Ok((index, Ok(page))) = joined {
-            out[index].raw_content = Some(sanitize(&if text {
-                strip_markdown(&page.markdown)
-            } else {
-                page.markdown
-            }));
-        }
+        put(out, joined);
     }
     true
 }
@@ -619,7 +638,13 @@ async fn scrape_all(
             next += 1;
         }
         let Some(joined) = within(deadline, set.join_next()).await else {
-            // Dropping the set aborts the scrapes still running.
+            // Keep scrapes already finished but not yet joined; dropping the set then
+            // aborts the ones still running.
+            while let Some(joined) = set.try_join_next() {
+                if let Ok((index, result)) = joined {
+                    slots[index] = Some(result);
+                }
+            }
             return (slots, true);
         };
         let Some(joined) = joined else {

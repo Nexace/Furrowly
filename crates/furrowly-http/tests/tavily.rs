@@ -628,12 +628,7 @@ async fn search_timeout_is_end_to_end_with_a_notice() {
         .mount(&e.live)
         .await;
     let started = std::time::Instant::now();
-    let (status, resp) = call(
-        &e.app,
-        "/search",
-        json!({"query": "rust", "timeout": 1}),
-    )
-    .await;
+    let (status, resp) = call(&e.app, "/search", json!({"query": "rust", "timeout": 1})).await;
     let elapsed = started.elapsed();
     assert!(elapsed < Duration::from_millis(2_000), "{elapsed:?}");
     assert_eq!(status, StatusCode::OK);
@@ -686,5 +681,57 @@ async fn search_timeout_keeps_results_when_raw_content_runs_late() {
             .unwrap()
             .contains("Alpha body")
     );
-    assert!(results[1].get("raw_content").is_none_or(Value::is_null), "{v}");
+    assert!(
+        results[1].get("raw_content").is_none_or(Value::is_null),
+        "{v}"
+    );
+}
+
+#[tokio::test]
+async fn search_out_of_range_timeout_is_clamped_not_refused() {
+    let e = env().await;
+    for timeout in [json!(120), json!(61), json!(0), json!(-5), json!(0.25)] {
+        let (status, resp) = call(
+            &e.app,
+            "/search",
+            json!({"query": "rust", "timeout": timeout}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "timeout {timeout}");
+        assert!(
+            resp.headers().get("x-furrowly-ignored").is_none(),
+            "timeout {timeout}"
+        );
+    }
+    // A low value is clamped up to 1 s: the request is still cut at about 1 s.
+    e.live.reset().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(3)))
+        .mount(&e.live)
+        .await;
+    let started = std::time::Instant::now();
+    let (status, resp) = call(&e.app, "/search", json!({"query": "rust", "timeout": 0})).await;
+    let elapsed = started.elapsed();
+    assert_eq!(status, StatusCode::OK);
+    assert!(elapsed >= Duration::from_millis(900), "{elapsed:?}");
+    assert!(elapsed < Duration::from_millis(2_000), "{elapsed:?}");
+    let notices = resp.headers()["x-furrowly-notices"].to_str().unwrap();
+    assert!(notices.contains("budget_exhausted"), "{notices}");
+}
+
+#[tokio::test]
+async fn search_non_numeric_timeout_is_ignored_not_refused() {
+    let e = env().await;
+    for timeout in [json!("x"), json!(true), json!({"s": 1}), json!([1])] {
+        let (status, resp) = call(
+            &e.app,
+            "/search",
+            json!({"query": "rust", "timeout": timeout}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "timeout {timeout}");
+        let ignored = resp.headers()["x-furrowly-ignored"].to_str().unwrap();
+        assert!(ignored.contains("timeout"), "{ignored}");
+        assert!(resp.headers().get("x-furrowly-notices").is_none());
+    }
 }

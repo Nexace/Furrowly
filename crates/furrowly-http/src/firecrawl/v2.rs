@@ -276,7 +276,8 @@ pub(crate) fn to_document(
     }
 }
 
-/// Scrapes `url` with Firecrawl options (shared by the v1 mappers, crawl and batch jobs).
+/// Scrapes `url` with Firecrawl options for `/v1/scrape` and `/v2/scrape` (the v1 mappers),
+/// with `timeout` as the end-to-end deadline. Crawl and batch jobs do not use it.
 pub(crate) async fn scrape_document(
     engine: &Engine,
     url: &str,
@@ -455,7 +456,11 @@ mod tests {
     #[test]
     fn only_a_full_browser_pool_is_503() {
         let status = |what| {
-            engine_fail(&EngineError::Browser(BrowserError::LimitReached(what)), true).0
+            engine_fail(
+                &EngineError::Browser(BrowserError::LimitReached(what)),
+                true,
+            )
+            .0
         };
         assert_eq!(status("browser sessions"), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(status("sessions"), StatusCode::SERVICE_UNAVAILABLE);

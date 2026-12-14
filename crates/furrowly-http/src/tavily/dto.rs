@@ -92,8 +92,10 @@ pub struct TavilySearchDto {
     pub filter_by_published_date: Value,
     #[serde(default)]
     pub filter_by_language: Value,
-    /// Seconds (1-60): the whole request's deadline.
-    pub timeout: Option<f64>,
+    /// Seconds: the whole request's deadline. A number is clamped to 1-60; anything else
+    /// is ignored (as before D2, when `/search` ignored the field), never refused.
+    #[serde(default)]
+    pub timeout: Value,
     pub api_key: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -265,6 +267,9 @@ pub fn search_ignored(d: &TavilySearchDto) -> Vec<String> {
         if !is_unset(value) {
             ignored.push(name.to_owned());
         }
+    }
+    if !d.timeout.is_null() && !d.timeout.is_number() {
+        ignored.push("timeout".to_owned());
     }
     // An answer that was asked for but not produced is reported by the handler.
     if !is_unset(&d.include_answer) && answer_depth(&d.include_answer).is_none() {
