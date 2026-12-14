@@ -17,7 +17,9 @@ def check(sdk, route, fn, unsupported=False):
         out(sdk, route, "PASS", fn())
     except Exception as e:  # a failed call is a result, not a crash
         msg = f"{type(e).__name__}: {e}"
-        out(sdk, route, "UNSUPPORTED" if unsupported and re.search(r"404|Not supported by Furrowly", msg, re.I) else "FAIL", msg)
+        body = getattr(getattr(e, "response", None), "text", "")  # requests.HTTPError drops the body from str(e)
+        msg = f"{msg} {body}".strip()
+        out(sdk, route, "UNSUPPORTED" if unsupported and re.search(r"Not supported by Furrowly", msg, re.I) else "FAIL", msg)
 
 
 def must(cond, msg):
@@ -56,7 +58,7 @@ def search():
 
 def fmap():
     r = fc.map(SITE)
-    must(len(r.links) >= 1, "no links")
+    must(len(r.links) >= 1 and all(l.url.startswith(SITE) for l in r.links), "no fixture links")
     return f"{len(r.links)} links"
 
 
@@ -75,7 +77,11 @@ def crawl_wait():
 
 def crawl_cancel():
     s = fc.start_crawl(SITE, limit=3)
-    return f"cancel returned {fc.cancel_crawl(s.id)}"
+    ok = fc.cancel_crawl(s.id)
+    must(ok is True, f"cancel_crawl returned {ok}")
+    st = fc.get_crawl_status(s.id)
+    must(st.status == "cancelled", f"status after cancel = {st.status}")
+    return f"cancel True, status={st.status}"
 
 
 def batch():
@@ -112,7 +118,7 @@ def v1_scrape():
 
 def v1_map():
     r = v1.map_url(SITE)
-    must(len(r.links) >= 1, "no links")
+    must(len(r.links) >= 1 and all((l.url if hasattr(l, "url") else l).startswith(SITE) for l in r.links), "no fixture links")
     return f"{len(r.links)} links"
 
 

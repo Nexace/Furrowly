@@ -12,7 +12,7 @@ async function check(sdk, route, fn, unsupported = false) {
     out(sdk, route, "PASS", detail);
   } catch (e) {
     const msg = `${e?.name}: ${e?.message}`;
-    out(sdk, route, unsupported && /404|Not supported by Furrowly/i.test(msg) ? "UNSUPPORTED" : "FAIL", msg);
+    out(sdk, route, unsupported && /Not supported by Furrowly/i.test(msg) ? "UNSUPPORTED" : "FAIL", msg);
   }
 }
 const must = (cond, msg) => { if (!cond) throw new Error(msg); };
@@ -35,7 +35,7 @@ await check("firecrawl-js v2", "search", async () => {
 }, true);
 await check("firecrawl-js v2", "map", async () => {
   const r = await fc.map(SITE);
-  must(r.links?.length >= 1, "no links");
+  must(r.links?.length >= 1 && r.links.every(l => l.url.startsWith(SITE)), "no fixture links");
   return `${r.links.length} links`;
 });
 await check("firecrawl-js v2", "crawl start/status", async () => {
@@ -53,7 +53,10 @@ await check("firecrawl-js v2", "crawl (waiter)", async () => {
 await check("firecrawl-js v2", "crawl cancel", async () => {
   const s = await fc.startCrawl(SITE, { limit: 3 });
   const ok = await fc.cancelCrawl(s.id);
-  return `cancel returned ${ok}`;
+  must(ok === true, `cancelCrawl returned ${ok}`);
+  const st = await fc.getCrawlStatus(s.id);
+  must(st.status === "cancelled", `status after cancel = ${st.status}`);
+  return `cancel true, status=${st.status}`;
 });
 await check("firecrawl-js v2", "batch scrape", async () => {
   const j = await fc.batchScrape([`${SITE}/alpha`, `${SITE}/beta`], { options: { formats: ["markdown"] }, pollInterval: 1, timeout: 60 });
@@ -74,7 +77,7 @@ await check("firecrawl-js v1", "scrape", async () => {
 });
 await check("firecrawl-js v1", "map", async () => {
   const r = await v1.mapUrl(SITE);
-  must(r.success !== false && r.links?.length >= 1, JSON.stringify(r).slice(0, 200));
+  must(r.success !== false && r.links?.length >= 1 && r.links.every(l => (l.url ?? l).startsWith(SITE)), JSON.stringify(r).slice(0, 200));
   return `${r.links.length} links`;
 });
 await check("firecrawl-js v1", "crawl start/status/cancel", async () => {
@@ -84,7 +87,9 @@ await check("firecrawl-js v1", "crawl start/status/cancel", async () => {
   must(st.status === "completed" && st.data.length >= 1, `status=${st.status}`);
   const s2 = await v1.asyncCrawlUrl(SITE, { limit: 3 });
   const c = await v1.cancelCrawl(s2.id);
-  return `${st.data.length} pages; cancel=${JSON.stringify(c).slice(0, 60)}`;
+  const st2 = await v1.checkCrawlStatus(s2.id);
+  must(st2.status === "cancelled", `cancel=${JSON.stringify(c)} status after cancel = ${st2.status}`);
+  return `${st.data.length} pages; cancelled, status=${st2.status}`;
 });
 await check("firecrawl-js v1", "search", async () => {
   const r = await v1.search("rust ownership", { limit: 3 });

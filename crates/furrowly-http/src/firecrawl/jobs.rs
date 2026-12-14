@@ -622,7 +622,7 @@ async fn extract_status(
         }
         .into(),
         data: (!running).then(|| result.data.clone()),
-        expires_at: row.expires_at.and_then(iso),
+        expires_at: iso(row.expires_at.unwrap_or(row.created_at + JOB_TTL_SECS)),
         sources: (!running && spec.show_sources).then(|| sources(&result.pages)),
     };
     let mut v = serde_json::to_value(&dto).map_err(|_| internal())?;
