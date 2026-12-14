@@ -75,6 +75,18 @@ pub fn deadline_from_ms(ms: u64) -> Duration {
     Duration::from_millis(ms).clamp(MIN_DEADLINE, MAX_DEADLINE)
 }
 
+/// Runs `work` to the end, or until `deadline`; `None` means the deadline passed and `work`
+/// was dropped (cancelled).
+pub async fn within<F: Future>(
+    deadline: Option<tokio::time::Instant>,
+    work: F,
+) -> Option<F::Output> {
+    match deadline {
+        Some(at) => tokio::time::timeout_at(at, work).await.ok(),
+        None => Some(work.await),
+    }
+}
+
 /// A status with its retry advice, as a surface reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct StatusInfo {

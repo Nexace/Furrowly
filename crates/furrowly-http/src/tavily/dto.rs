@@ -92,6 +92,8 @@ pub struct TavilySearchDto {
     pub filter_by_published_date: Value,
     #[serde(default)]
     pub filter_by_language: Value,
+    /// Seconds (1-60): the whole request's deadline.
+    pub timeout: Option<f64>,
     pub api_key: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,

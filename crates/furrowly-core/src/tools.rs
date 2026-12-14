@@ -38,7 +38,7 @@ use crate::provider::specialist::SourceName;
 use crate::research::{ResearchBudget, ResearchRequest};
 use crate::scrape::{Formats, RenderMode, ScrapeOptions, ScreenshotOpts};
 use crate::semantic::similar::SimilarRequest;
-use crate::status::{DEADLINE_NOTICE, deadline_from_ms};
+use crate::status::{DEADLINE_NOTICE, deadline_from_ms, within};
 use crate::store::IndexStatus;
 use crate::structured::extract::{ExtractRequest, ExtractTargets, MAX_EXTRACT_URLS};
 use crate::team::{Caller, REMOTE_BROWSER_REFUSED, restrict_render, tool_scope};
@@ -2514,15 +2514,6 @@ fn unix_now() -> i64 {
 /// When a caller's `deadline_ms` ends, counted from now.
 fn deadline_at(ms: Option<u64>) -> Option<Instant> {
     ms.map(|ms| Instant::now() + deadline_from_ms(ms))
-}
-
-/// Runs `work` to the end, or until `deadline`; `None` means the deadline passed and `work`
-/// was dropped (cancelled).
-async fn within<F: Future>(deadline: Option<Instant>, work: F) -> Option<F::Output> {
-    match deadline {
-        Some(at) => tokio::time::timeout_at(at, work).await.ok(),
-        None => Some(work.await),
-    }
 }
 
 fn clamp(value: Option<usize>, default: usize, max: usize) -> usize {

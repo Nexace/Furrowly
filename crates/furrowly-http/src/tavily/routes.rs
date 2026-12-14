@@ -23,6 +23,7 @@ use furrowly_core::fetch::FetchError;
 use furrowly_core::filters::FilterError;
 use furrowly_core::research::sanitize;
 use furrowly_core::scrape::{RenderMode, ScrapeOptions, ScrapeOutput};
+use furrowly_core::status::{DEADLINE_NOTICE, ScrapeStatus, within};
 use furrowly_core::team::restrict_scrape;
 use furrowly_core::urlnorm::Url;
 use serde::de::DeserializeOwned;
@@ -156,7 +157,25 @@ fn validate_search(d: &TavilySearchDto) -> Result<(), Error> {
             format!("chunks_per_source must be between 1 and {MAX_CHUNKS_PER_SOURCE}"),
         ));
     }
+    validate_timeout(d.timeout)
+}
+
+/// `timeout` (seconds), when given, must be within 1..=[`MAX_TIMEOUT_SECS`].
+fn validate_timeout(timeout: Option<f64>) -> Result<(), Error> {
+    if let Some(timeout) = timeout
+        && !(1.0..=MAX_TIMEOUT_SECS).contains(&timeout)
+    {
+        return Err(Error::invalid(
+            "timeout",
+            format!("timeout must be between 1 and {MAX_TIMEOUT_SECS} seconds"),
+        ));
+    }
     Ok(())
+}
+
+/// When a request's `timeout` (seconds, already validated) ends, counted from `started`.
+fn deadline(started: Instant, timeout: Option<f64>) -> Option<tokio::time::Instant> {
+    timeout.map(|t| tokio::time::Instant::from_std(started) + Duration::from_secs_f64(t))
 }
 
 fn validate_extract(d: &TavilyExtractDto) -> Result<(), Error> {
@@ -175,15 +194,7 @@ fn validate_extract(d: &TavilyExtractDto) -> Result<(), Error> {
     if !matches!(d.format.as_str(), "markdown" | "text") {
         return Err(Error::invalid("format", "format must be markdown or text"));
     }
-    if let Some(timeout) = d.timeout
-        && !(1.0..=MAX_TIMEOUT_SECS).contains(&timeout)
-    {
-        return Err(Error::invalid(
-            "timeout",
-            format!("timeout must be between 1 and {MAX_TIMEOUT_SECS} seconds"),
-        ));
-    }
-    Ok(())
+    validate_timeout(d.timeout)
 }
 
 fn now_secs() -> i64 {
@@ -292,6 +303,10 @@ async fn search(
     let mut ignored = search_ignored(&dto);
     let filters = to_filters(&dto, today()).map_err(|e| filter_error(&e))?;
     let query = dto.query.trim().to_owned();
+    // `timeout` bounds every step together; a step it cuts is dropped (cancelled), what
+    // finished is returned and the notices header says so.
+    let deadline = deadline(started, dto.timeout);
+    let mut late = false;
 
     let (results, mut notices) = if dto.max_results == 0 {
         (Vec::new(), Vec::new())
@@ -301,33 +316,41 @@ async fn search(
         } else {
             query.clone()
         };
-        let found = st
-            .engine
-            .search_with_discovery(
-                &search,
-                Mode::Hybrid,
-                dto.max_results as usize,
-                &filters,
-                index,
-            )
-            .await
-            .map_err(|e| engine_error(&e, caller.remote))?;
-        (found.results, found.notices)
+        let found = st.engine.search_with_discovery(
+            &search,
+            Mode::Hybrid,
+            dto.max_results as usize,
+            &filters,
+            index,
+        );
+        match within(deadline, found).await {
+            Some(found) => {
+                let found = found.map_err(|e| engine_error(&e, caller.remote))?;
+                (found.results, found.notices)
+            }
+            None => {
+                late = true;
+                (Vec::new(), Vec::new())
+            }
+        }
     };
 
     let chunks = dto.chunks_per_source as usize;
     let mut passages: HashMap<String, Vec<String>> = HashMap::new();
-    if !results.is_empty()
-        && let Ok(hits) = st
-            .engine
-            .search_passages_as(
-                &query,
-                results.len() * chunks * 300,
-                results.len() * chunks,
-                index,
-            )
-            .await
-    {
+    let found = if results.is_empty() {
+        None
+    } else {
+        let search = st.engine.search_passages_as(
+            &query,
+            results.len() * chunks * 300,
+            results.len() * chunks,
+            index,
+        );
+        let found = within(deadline, search).await;
+        late |= found.is_none();
+        found
+    };
+    if let Some(Ok(hits)) = found {
         for hit in hits {
             passages
                 .entry(hit.url.to_string())
@@ -374,7 +397,7 @@ async fn search(
             .iter()
             .map(|r| r.url.to_string())
             .collect::<Vec<_>>();
-        fill_raw(st.engine.clone(), urls, &mut out, text, index).await;
+        late |= !fill_raw(st.engine.clone(), urls, &mut out, (text, index), deadline).await;
     }
 
     // Nothing reaches the LLM unless the body asked for an answer and `llm.base_url` is set.
@@ -382,10 +405,10 @@ async fn search(
     if let Some(depth) = answer_depth(&dto.include_answer) {
         // An advanced answer fetches the top pages again even when `include_raw_content`
         // already did; accepted, not deduplicated.
-        let (found, answer_notices) = st
-            .engine
-            .answer(&query, &results, depth, index)
-            .await
+        let answered = within(deadline, st.engine.answer(&query, &results, depth, index)).await;
+        late |= answered.is_none();
+        let (found, answer_notices) = answered
+            .unwrap_or_else(|| Ok((None, vec![format!("answer skipped: {DEADLINE_NOTICE}")])))
             .unwrap_or_else(|e| {
                 (
                     None,
@@ -401,6 +424,9 @@ async fn search(
             ignored.push("include_answer".to_owned());
             ignored.sort();
         }
+    }
+    if late {
+        notices.push(DEADLINE_NOTICE.to_owned());
     }
     let body = TavilySearchResponse {
         query: dto.query.clone(),
@@ -418,14 +444,15 @@ async fn search(
 }
 
 /// Fetches the top results through `scrape`, at most [`RAW_CONCURRENCY`] at a time;
-/// a failed fetch leaves `raw_content` absent.
+/// a failed fetch leaves `raw_content` absent. Returns false when `deadline` passed first:
+/// the fetches still running are cancelled and their `raw_content` stays absent.
 async fn fill_raw(
     engine: Arc<Engine>,
     urls: Vec<String>,
     out: &mut [TavilyResult],
-    text: bool,
-    index: bool,
-) {
+    (text, index): (bool, bool),
+    deadline: Option<tokio::time::Instant>,
+) -> bool {
     let opts = ScrapeOptions {
         render: RenderMode::Never,
         index,
@@ -440,7 +467,11 @@ async fn fill_raw(
             set.spawn(async move { (index, engine.scrape(&url, &opts).await) });
             next += 1;
         }
-        let Some(joined) = set.join_next().await else {
+        let Some(joined) = within(deadline, set.join_next()).await else {
+            // Dropping the set aborts the fetches still running.
+            return false;
+        };
+        let Some(joined) = joined else {
             break;
         };
         if let Ok((index, Ok(page))) = joined {
@@ -451,6 +482,7 @@ async fn fill_raw(
             }));
         }
     }
+    true
 }
 
 async fn extract(
@@ -481,7 +513,15 @@ async fn extract(
         ..ScrapeOptions::default()
     };
     restrict_scrape(&caller, &mut opts).map_err(Error::bad)?;
-    let pages = scrape_all(st.engine.clone(), urls.clone(), opts).await;
+    // `timeout` also bounds the whole request: URLs not done by then are reported in
+    // `failed_results` as `budget_exhausted`.
+    let (pages, late) = scrape_all(
+        st.engine.clone(),
+        urls.clone(),
+        opts,
+        deadline(started, dto.timeout),
+    )
+    .await;
     let chunks = dto.chunks_per_source as usize;
     let query = dto
         .query
@@ -527,6 +567,12 @@ async fn extract(
                     retryable: Some(info.retryable),
                 });
             }
+            None if late => failed.push(TavilyFailed {
+                url: urls[index].clone(),
+                error: "deadline reached before this page was fetched".to_owned(),
+                status: Some(ScrapeStatus::BudgetExhausted.as_str().to_owned()),
+                retryable: Some(ScrapeStatus::BudgetExhausted.retryable()),
+            }),
             None => failed.push(TavilyFailed {
                 url: urls[index].clone(),
                 error: "internal error".to_owned(),
@@ -534,6 +580,9 @@ async fn extract(
                 retryable: None,
             }),
         }
+    }
+    if late {
+        notices.push(DEADLINE_NOTICE.to_owned());
     }
 
     let body = TavilyExtractResponse {
@@ -549,12 +598,15 @@ async fn extract(
     ))
 }
 
-/// Scrapes every URL, at most [`RAW_CONCURRENCY`] at a time, keeping input order.
+/// Scrapes every URL, at most [`RAW_CONCURRENCY`] at a time, keeping input order. When
+/// `deadline` passes first, the scrapes still running are cancelled, their slots stay `None`
+/// and the flag is true.
 async fn scrape_all(
     engine: Arc<Engine>,
     urls: Vec<String>,
     opts: ScrapeOptions,
-) -> Vec<Option<Result<ScrapeOutput, EngineError>>> {
+    deadline: Option<tokio::time::Instant>,
+) -> (Vec<Option<Result<ScrapeOutput, EngineError>>>, bool) {
     let mut slots: Vec<Option<Result<ScrapeOutput, EngineError>>> =
         urls.iter().map(|_| None).collect();
     let mut set = JoinSet::new();
@@ -566,14 +618,18 @@ async fn scrape_all(
             set.spawn(async move { (index, engine.scrape(&url, &opts).await) });
             next += 1;
         }
-        let Some(joined) = set.join_next().await else {
+        let Some(joined) = within(deadline, set.join_next()).await else {
+            // Dropping the set aborts the scrapes still running.
+            return (slots, true);
+        };
+        let Some(joined) = joined else {
             break;
         };
         if let Ok((index, result)) = joined {
             slots[index] = Some(result);
         }
     }
-    slots
+    (slots, false)
 }
 
 /// Up to `max` passages, best query-term overlap first; ties keep page order.
