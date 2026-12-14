@@ -197,7 +197,8 @@ pub fn tool_scope(tool: &str) -> Option<Scope> {
 /// name; the last arm only catches names that are not tools.
 pub fn tool_decision(tool: &str) -> Option<Option<Scope>> {
     Some(match tool {
-        "web_search" | "search_local_index" | "search_passages" | "search_docs" | "map_site"
+        "web_search" | "search_local_index" | "search_passages" | "get_passage" | "search_docs"
+        | "map_site"
         | "find_similar" | "page_changes" | "related_pages" | "research" | "index_status"
         | "index_inspect" | "monitor_list" | "monitor_log" | "dataset_get" | "excluded_domains" => Some(Scope::Search),
         // Search scope runs these with `index: false` forced (`call_tool_as`).

@@ -218,6 +218,7 @@ async fn lists_docs_tools_and_no_pack_tools() {
             "extract",
             "fetch_page",
             "find_similar",
+            "get_passage",
             "index_docs",
             "index_inspect",
             "index_status",

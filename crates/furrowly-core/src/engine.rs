@@ -1618,6 +1618,17 @@ impl Engine {
             .await
     }
 
+    /// One stored passage by stable ref parts (`doc:{doc_id}#p{ordinal}`); `None` when the
+    /// document or passage is gone.
+    pub async fn get_passage(
+        &self,
+        doc_id: i64,
+        ordinal: usize,
+    ) -> Result<Option<PassageHit>, EngineError> {
+        self.with_store(move |store| local::passage_at(store, doc_id, ordinal))
+            .await
+    }
+
     /// [`Engine::search_passages`]; `touch: false` leaves `last_accessed` and `access_count`
     /// alone (a caller that may not write to the shared index).
     pub async fn search_passages_as(

@@ -1,0 +1,51 @@
+# Contract: Firecrawl v1/v2 compatibility — furrowly-firecrawl v1 (frozen 2026-12-11, Phase 8 H5)
+
+Routes (`crates/furrowly-http/src/firecrawl/{v1,v2,jobs}.rs`, DTOs in `dto.rs`).
+Auth: bearer token guard (401 `{"success":false,"error":"missing or invalid API token"}`).
+Request body ceiling: 1 MiB (413). In-flight cap 16 (503 "too many requests in flight").
+
+| route | purpose |
+|---|---|
+| POST /v1/scrape, POST /v2/scrape | scrape one URL |
+| POST /v1/map, POST /v2/map | list site URLs |
+| POST /v1/crawl, POST /v2/crawl | start crawl job |
+| GET /v1/crawl/{id}, GET /v2/crawl/{id} | job status (paginated `data`, `next` link) |
+| DELETE /v1/crawl/{id}, DELETE /v2/crawl/{id} | cancel job → `{"status":"cancelled"}` |
+| GET /v1/crawl/{id}/errors, GET /v2/crawl/{id}/errors | per-URL errors |
+| POST /v2/batch/scrape | start batch scrape |
+| GET /v2/batch/scrape/{id}, DELETE same, GET …/errors | batch status/cancel/errors |
+| POST /v2/extract | start extract job |
+| GET /v2/extract/{id} | extract status (`data`, `sources`) |
+
+There is no /v1/batch/scrape or /v1/extract; unknown paths → 404
+`{"success":false,"error":"Not supported by Furrowly: <path>"}`.
+
+## Request rules
+
+- Scrape options are camelCase (`formats`, `onlyMainContent`, `waitFor`, `timeout`,
+  `maxAge`, `storeInCache`, `removeBase64Images`, `actions`, `profile`,
+  `skipTlsVerification`, `includeTags`, `excludeTags`). Defaults match Firecrawl's
+  (`formats:["markdown"]`, `timeout:60000`, `maxAge:172800000`).
+- Unknown fields are accepted and named in `data.warning` ("ignored fields: …").
+- Unsupported option values are a 400 error naming them, e.g.
+  `{"success":false,"error":"Unsupported by Furrowly: summary"}` for an unknown format,
+  `executeJavascript` action, or `skipTlsVerification:true`; `ignoreRobotsTxt:true` on crawl
+  is likewise rejected (robots are never bypassed). `skipTlsVerification:false` is only ignored.
+
+## Response shapes (frozen)
+
+- Scrape: `{"success":true,"data":{markdown?,html?,rawHtml?,links?,screenshot?,json?,
+  actions?,warning?,metadata:{title?,description?,language?,sourceURL?,url?,statusCode?,
+  contentType?,error?,scrape_status?,retryable?,stale?}}}` — absent optionals are omitted.
+  `scrape_status`/`retryable`/`stale` are Furrowly extensions (H1) and additive.
+- Map: `{"success":true,"links":[{url,title?,description?}]}`.
+- Job start: `{"success":true,"id",url?,invalidURLs?}`.
+- Job status: `{"success":true,"status","total","completed","creditsUsed",expiresAt?,
+  createdAt?,completedAt?,duration?,next,data?}`. Pagination: `data` is one page;
+  `next` is `"<status-url>?skip=<n>"` or `null`; follow it with GET. Unknown id → 404
+  `{"success":false,"error":…}`. Cancel of a finished job returns its status, not an error.
+- Extract status: `{"success":true,"status",data?,expiresAt?,sources?}`.
+
+Goldens: `crates/furrowly-http/tests/h5_contract.rs`, `firecrawl.rs`, `firecrawl_v1.rs`,
+`firecrawl_jobs.rs`, DTO unit tests in `dto.rs`. Partial SDK compatibility is **not**
+claimed as complete; the official-SDK matrix is NOT RUN (see launch checklist).
