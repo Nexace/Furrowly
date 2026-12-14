@@ -21,7 +21,19 @@ if [[ ${1:-} == --self-test ]]; then
   # --delete-data without --yes is refused.
   ! env -u FURROWLY_DATA_DIR -u FURROWLY_CONFIG_DIR bash "$0" --delete-data --home "$d" 2>/dev/null
   [[ -f "$d/Library/Application Support/dev.furrowly.furrowly/index.db" ]]
+  # A furrowly binary running `serve` blocks --delete-data; a command line that only
+  # mentions "furrowly serve", or a furrowly process doing something else, does not.
+  mkdir -p "$d/bin" && cp "$(command -v sleep)" "$d/bin/furrowly"
+  bash -c 'exec -a "$1/bin/furrowly serve" "$1/bin/furrowly" 30' _ "$d" & core=$!
+  sleep 0.5
+  ! env -u FURROWLY_DATA_DIR -u FURROWLY_CONFIG_DIR bash "$0" --yes --delete-data --home "$d" 2>/dev/null
+  [[ -f "$d/Library/Application Support/dev.furrowly.furrowly/index.db" ]]
+  kill "$core"; wait "$core" 2>/dev/null || true
+  bash -c 'exec -a "vim notes-on-furrowly serve" sleep 30' & decoy1=$!
+  bash -c 'exec -a "$1/bin/furrowly mcp" "$1/bin/furrowly" 30' _ "$d" & decoy2=$!
+  sleep 0.5
   env -u FURROWLY_DATA_DIR -u FURROWLY_CONFIG_DIR bash "$0" --yes --delete-data --home "$d"
+  kill "$decoy1" "$decoy2"; wait "$decoy1" "$decoy2" 2>/dev/null || true
   python3 - "$d" <<'PY'
 import glob, json, os, sys
 d = sys.argv[1]
@@ -64,7 +76,7 @@ home=$(cd "$home" && pwd -P)
 [[ $home != / ]] || exit 2
 export FURROWLY_UNINSTALL_HOME=$home FURROWLY_UNINSTALL_APPLY=$apply FURROWLY_UNINSTALL_DATA=$delete_data
 python3 <<'PY'
-import json, os, pathlib, shutil, stat, subprocess, sys, time
+import json, os, pathlib, re, shutil, stat, subprocess, sys, time
 home = pathlib.Path(os.environ["FURROWLY_UNINSTALL_HOME"])
 apply = os.environ["FURROWLY_UNINSTALL_APPLY"] == "1"
 delete_data = os.environ["FURROWLY_UNINSTALL_DATA"] == "1"
@@ -114,8 +126,16 @@ for path, key in clients:
     edits.append((path, original, updated))
 data_paths = [p for p in dict.fromkeys((data, config)) if p.exists()]
 if apply and delete_data and data_paths:
-    running = subprocess.run(["pgrep", "-f", "furrowly serve"], capture_output=True).stdout.strip() if shutil.which("pgrep") else b""
-    if running: sys.exit("a 'furrowly serve' process is running; stop it first. Nothing was changed")
+    # A process named exactly `furrowly` whose first argument is `serve`; any other command
+    # line that merely contains the words is not a core.
+    def core_running():
+        if not shutil.which("pgrep"): return False
+        pids = subprocess.run(["pgrep", "-x", "furrowly"], capture_output=True, text=True).stdout.split()
+        for pid in pids:
+            args = subprocess.run(["ps", "-o", "args=", "-p", pid], capture_output=True, text=True).stdout.strip()
+            if re.search(r"(^|/)furrowly serve( |$)", args): return True
+        return False
+    if core_running(): sys.exit("a 'furrowly serve' process is running; stop it first. Nothing was changed")
 def size(p):
     if p.is_file(): return p.stat().st_size
     return sum(f.stat().st_size for f in p.rglob("*") if f.is_file() and not f.is_symlink())

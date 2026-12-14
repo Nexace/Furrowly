@@ -299,6 +299,11 @@ fn configure_json(path: &Path, key: &str, proposed: &Value, apply: bool) -> anyh
                 "existing furrowly entry differs; refusing to overwrite",
             ));
         }
+        return Ok(format!(
+            "existing furrowly entry differs; --apply would refuse to overwrite it\ncurrent:\n{}\nproposed:\n{}",
+            serde_json::to_string_pretty(existing)?,
+            serde_json::to_string_pretty(proposed)?
+        ));
     }
     let text = old.clone().unwrap_or_else(|| "{}\n".to_owned());
     let root_open = skip_ws(text.as_bytes(), 0);
@@ -321,6 +326,74 @@ fn configure_json(path: &Path, key: &str, proposed: &Value, apply: bool) -> anyh
     }
     save(path, old.as_deref(), &updated)?;
     Ok(preview)
+}
+
+/// Whether the TOML `text` defines `mcp_servers.furrowly` in any form: a table header, a
+/// dotted key (also under a `[mcp_servers]` header), or a member of an inline
+/// `mcp_servers = { .. }` table. Quotes are ignored; a doubtful line counts as a definition,
+/// since the answer only decides whether `--apply` refuses.
+fn codex_defines_furrowly(text: &str) -> bool {
+    const OURS: &str = "mcp_servers.furrowly";
+    let ours = |path: &str| {
+        path.strip_prefix(OURS)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+    };
+    let mut table = String::new();
+    text.lines().any(|line| {
+        let l: String = line
+            .trim()
+            .chars()
+            .filter(|c| !matches!(c, '"' | '\'' | ' ' | '\t'))
+            .collect();
+        if l.starts_with('#') {
+            return false;
+        }
+        if let Some(header) = l.strip_prefix('[') {
+            let header = header.trim_start_matches('[');
+            table = header.split(']').next().unwrap_or_default().to_owned();
+            return ours(&table);
+        }
+        let Some((key, value)) = l.split_once('=') else {
+            return false;
+        };
+        let path = if table.is_empty() {
+            key.to_owned()
+        } else {
+            format!("{table}.{key}")
+        };
+        ours(&path) || (path == "mcp_servers" && inline_has_furrowly(value))
+    })
+}
+
+/// Whether the inline table `value` (spaces and quotes removed) has a top-level `furrowly`
+/// key, as `furrowly = ..` or `furrowly.x = ..`.
+fn inline_has_furrowly(value: &str) -> bool {
+    let mut depth = 0_u32;
+    let mut at_key = false;
+    for (i, c) in value.char_indices() {
+        match c {
+            '{' | '[' => {
+                depth += 1;
+                at_key = depth == 1 && c == '{';
+                continue;
+            }
+            '}' | ']' => depth = depth.saturating_sub(1),
+            ',' => {
+                at_key = depth == 1;
+                continue;
+            }
+            _ => {}
+        }
+        if at_key
+            && value[i..]
+                .strip_prefix("furrowly")
+                .is_some_and(|rest| rest.starts_with(['=', '.']))
+        {
+            return true;
+        }
+        at_key = false;
+    }
+    false
 }
 
 fn configure_codex(path: &Path, exe: &str, apply: bool) -> anyhow::Result<String> {
@@ -349,16 +422,19 @@ fn configure_codex(path: &Path, exe: &str, apply: bool) -> anyhow::Result<String
     {
         return Ok("already configured".into());
     }
-    let unmanaged = current.is_none()
-        && text.lines().any(|line| {
-            let l = line.trim_start().replace(['"', '\''], "");
-            let l = l.trim_start_matches('[').trim_start();
-            l.starts_with("mcp_servers.furrowly")
-                && matches!(
-                    l["mcp_servers.furrowly".len()..].chars().next(),
-                    None | Some(']' | '.' | ' ' | '=' | '\t')
-                )
-        });
+    let unmanaged = current.is_none() && codex_defines_furrowly(text);
+    if !apply {
+        if let Some(existing) = current {
+            return Ok(format!(
+                "existing furrowly block differs; --apply would refuse to overwrite it\ncurrent:\n{existing}\nproposed:\n{block}"
+            ));
+        }
+        if unmanaged {
+            return Ok(format!(
+                "existing furrowly entry is not managed; --apply would refuse to overwrite it\nproposed:\n{block}"
+            ));
+        }
+    }
     let separator = if text.is_empty() || text.ends_with('\n') {
         ""
     } else {
@@ -608,5 +684,61 @@ mod tests {
         // A similarly named server is not ours.
         std::fs::write(&path, "[mcp_servers.furrowly2]\n").unwrap();
         assert!(configure_codex(&path, "/bin/furrowly", true).is_ok());
+    }
+
+    #[test]
+    fn codex_inline_table_forms_are_unmanaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        for text in [
+            "mcp_servers = { furrowly = { command = \"x\" } }\n",
+            "mcp_servers = { other = { command = \"o\" }, \"furrowly\" = { command = \"x\" } }\n",
+            "mcp_servers={furrowly.command=\"x\"}\n",
+            "[mcp_servers]\nfurrowly = { command = \"x\" }\n",
+            "[mcp_servers]\nother = 1\n\"furrowly\".command = \"x\"\n",
+        ] {
+            std::fs::write(&path, text).unwrap();
+            assert!(
+                configure_codex(&path, "/bin/furrowly", true).is_err(),
+                "{text}"
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+        // Not ours: another server, or `furrowly` under another table.
+        for text in [
+            "mcp_servers = { furrowly2 = { command = \"x\" } }\n",
+            "[mcp_servers]\nfurrowly2 = { command = \"x\" }\n",
+            "[mcp_servers]\nother = 1\n[profile]\nfurrowly = 1\n",
+        ] {
+            std::fs::write(&path, text).unwrap();
+            assert!(
+                configure_codex(&path, "/bin/furrowly", true).is_ok(),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn dry_run_of_a_conflict_says_apply_would_refuse() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client.json");
+        let original = r#"{"mcpServers":{"furrowly":{"command":"other"}}}"#;
+        std::fs::write(&path, original).unwrap();
+        let entry = json!({"command":"/bin/furrowly","args":["mcp"]});
+        let preview = configure_json(&path, "mcpServers", &entry, false).unwrap();
+        assert!(!preview.contains("(no changes)"), "{preview}");
+        assert!(preview.contains("--apply would refuse"), "{preview}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+        let toml = dir.path().join("config.toml");
+        configure_codex(&toml, "/bin/other", true).unwrap();
+        let saved = std::fs::read_to_string(&toml).unwrap();
+        let preview = configure_codex(&toml, "/bin/furrowly", false).unwrap();
+        assert!(preview.contains("--apply would refuse"), "{preview}");
+        assert!(!preview.contains("+ # furrowly:begin"), "{preview}");
+        assert_eq!(std::fs::read_to_string(&toml).unwrap(), saved);
+        std::fs::write(&toml, "[mcp_servers.furrowly]\ncommand = \"x\"\n").unwrap();
+        let preview = configure_codex(&toml, "/bin/furrowly", false).unwrap();
+        assert!(preview.contains("--apply would refuse"), "{preview}");
     }
 }
