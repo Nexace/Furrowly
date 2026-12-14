@@ -108,7 +108,7 @@ If folding the WAL in fails for another reason (the disk is full, an I/O error),
 
 `--dry-run` verifies the backup and reports what it would do; it changes nothing and leaves no files next to the backup. It cannot tell you whether another process has the index open.
 
-`restore`, `backup create` and `backup verify` exit 0 on success, 2 when they refuse (a damaged, newer or missing backup, a destination that exists, a running core or another process holding the index) and 1 on any other error (an I/O failure, for example).
+`restore`, `backup create` and `backup verify` exit 0 on success, 2 when they refuse (a damaged, newer or missing backup, a destination that exists, a running core or another process holding the index) and 1 on any other error (an I/O failure, for example). A restore whose copy did not open and that had to leave the restored file at `furrowly.db` (step 4) exits 1, not 2, because the live index did change; its message says where the previous index is.
 
 ## Fault matrix: what is guaranteed
 

@@ -704,14 +704,20 @@ fn swap(db: &Path, copy: &Path, previous: &Path, fs: &dyn Fs) -> Result<(), Back
         let failed = fresh_name(dir, &name, "restore-failed", now());
         let Some(aside) = SetAside::make(db, &failed, kept, fs) else {
             sync_dir(dir);
-            return Err(with_note(error, &left_in_place(db, kept, previous)));
+            return Err(changed(with_note(
+                error,
+                &left_in_place(db, kept, previous),
+            )));
         };
         if !rollback(kept, &moved, true) {
             // The previous index did not go back: keep the restored file whole at the live
             // name rather than leave it with two names or without its sidecars.
             aside.undo(db, &failed, fs);
             sync_dir(dir);
-            return Err(with_note(error, &left_in_place(db, kept, previous)));
+            return Err(changed(with_note(
+                error,
+                &left_in_place(db, kept, previous),
+            )));
         }
         return Err(error);
     }
@@ -794,6 +800,16 @@ fn left_in_place(db: &Path, kept: Kept, previous: &Path) -> String {
          To go back, stop every Furrowly program, move {db} and its -wal and -shm files aside, \
          then rename {previous} (and its -wal and -shm, if any) to {db}"
     )
+}
+
+/// A failed restore that left the restored file at the live name changed the index, so it
+/// is never a refusal ("nothing was changed", exit 2): a refusal becomes an I/O failure
+/// (exit 1) with the same message.
+fn changed(error: BackupError) -> BackupError {
+    match error {
+        BackupError::Refused(message) => BackupError::Io(io::Error::other(message)),
+        other => other,
+    }
 }
 
 /// `error` with `note` appended to its message, of the same kind (exit code unchanged).
@@ -1399,10 +1415,10 @@ mod tests {
                 open_leaves_sidecars: true,
                 ..Faulty::new(Some(failing), true)
             };
-            let message = restore_with(&file, &live, RestoreOptions::default(), &faulty)
-                .unwrap_err()
-                .to_string();
+            let error = restore_with(&file, &live, RestoreOptions::default(), &faulty).unwrap_err();
             let case = format!("op {failing}");
+            assert!(matches!(error, BackupError::Io(_)), "{case}: {error:?}");
+            let message = error.to_string();
             assert_eq!(
                 std::fs::read(&live).unwrap(),
                 std::fs::read(&file).unwrap(),
@@ -1438,14 +1454,17 @@ mod tests {
         // Link the index (1), move the copy in (2), open fails, link the restored file aside
         // (3), put the previous index back (4): op 4 fails.
         let (_dir, file, live) = setup();
-        let message = restore_with(
+        let error = restore_with(
             &file,
             &live,
             RestoreOptions::default(),
             &Faulty::new(Some(4), true),
         )
-        .unwrap_err()
-        .to_string();
+        .unwrap_err();
+        // The live index changed (it holds the restored file): a failure, not a refusal.
+        assert!(matches!(error, BackupError::Io(_)), "{error:?}");
+        let message = error.to_string();
+        assert!(message.contains("injected open failure"), "{message}");
         let previous = kept(&live);
         assert_eq!(previous.len(), 1);
         assert_eq!(count(&previous[0]), 1);
@@ -1459,6 +1478,30 @@ mod tests {
             "{:?}",
             restore_failed(&live)
         );
+    }
+
+    #[test]
+    fn a_first_restore_left_at_the_live_name_is_a_failure_not_a_refusal() {
+        // No live index. Move the copy in (1), the open fails, renaming the restored file
+        // aside (2) fails: it stays at the live name, so the restore changed something.
+        let (_dir, file, live) = setup();
+        std::fs::remove_file(&live).unwrap();
+        let error = restore_with(
+            &file,
+            &live,
+            RestoreOptions::default(),
+            &Faulty::new(Some(2), true),
+        )
+        .unwrap_err();
+        assert!(matches!(error, BackupError::Io(_)), "{error:?}");
+        assert!(!error.is_refusal());
+        let message = error.to_string();
+        assert!(message.contains("injected open failure"), "{message}");
+        assert!(
+            message.contains("the restored index was left at"),
+            "{message}"
+        );
+        assert_eq!(std::fs::read(&live).unwrap(), std::fs::read(&file).unwrap());
     }
 
     #[test]
