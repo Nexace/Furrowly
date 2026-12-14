@@ -1370,7 +1370,10 @@ impl Engine {
                     }
                     // Never embedded here: a search only reports the documents still waiting.
                     // Documents this process gave up on are left out: a build cannot fix them.
-                    if let Ok(pending) = self.backlog_count(&self.config.semantic.model).await {
+                    // The failed set is checked against the store only when something waits.
+                    if let Ok(pending) = self.backlog_count(&self.config.semantic.model).await
+                        && pending > 0
+                    {
                         let failed = self.failed_count(&self.config.semantic.model).await;
                         if pending > failed {
                             notices.push(pending_notice(pending - failed));

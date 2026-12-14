@@ -163,8 +163,9 @@ impl Ord for Scored {
 const MAX_SCAN_THREADS: usize = 4;
 /// Below this many doc ids the scan stays on one thread.
 const PARALLEL_MIN_ROWS: i64 = 20_000;
-/// Most filter-passing document ids a filtered scan holds at once (8 bytes each, so 8 MiB); a
-/// broader filter is resolved page by page instead (see [`scan_eligible`]).
+/// Most filter-passing document ids a filtered scan holds at once (8 bytes each, so 8 MiB) per
+/// scan thread; a broader filter is resolved page by page instead (see [`scan_eligible`]), so a
+/// search holds at most this many ids per thread (up to [`MAX_SCAN_THREADS`]).
 const MAX_ELIGIBLE_IDS: usize = 1 << 20;
 
 /// Heap capacity hint: `k` may be huge (`usize::MAX`), the heap grows only as entries arrive.
@@ -207,25 +208,36 @@ fn sorted(heap: BinaryHeap<Reverse<Scored>>) -> Vec<(i64, f32)> {
         .collect()
 }
 
-/// Up to `limit` ids of the documents that pass `only` with `from <= id <= to`, ascending.
-fn eligible_ids(
-    conn: &rusqlite::Connection,
-    only: &DocFilter,
-    (from, to): (i64, i64),
-    limit: usize,
-) -> Result<Vec<i64>, StoreError> {
+/// The eligible-id query: ids passing `only`, ascending, at most `limit`; with `bound`, only
+/// `from <= id <= to`.
+fn eligible_sql(only: &DocFilter, bound: Option<(i64, i64)>, limit: usize) -> String {
     // `?1` and `?2` are pinned to NULL: the shared filter SQL binds its values from `?3`.
     let mut sql = String::from("SELECT id FROM documents WHERE ?1 IS NULL AND ?2 IS NULL");
     for condition in &only.conditions {
         sql.push_str(" AND ");
         sql.push_str(condition);
     }
+    // No id bound on the first probe: an id range would steer SQLite to walk the documents
+    // table by rowid instead of the filter's own index (O(documents) on every filtered
+    // search). A page (only for a filter broader than the cap) keeps the range: it walks that
+    // range once, as the vector scan of the range does anyway.
+    if let Some((from, to)) = bound {
+        sql.push_str(&format!(" AND id BETWEEN {from} AND {to}"));
+    }
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-    sql.push_str(&format!(
-        " AND id BETWEEN {from} AND {to} ORDER BY id LIMIT {limit}"
-    ));
+    sql.push_str(&format!(" ORDER BY id LIMIT {limit}"));
+    sql
+}
+
+/// Up to `limit` ids of the documents that pass `only` (within `bound`, if given), ascending.
+fn eligible_ids(
+    conn: &rusqlite::Connection,
+    only: &DocFilter,
+    bound: Option<(i64, i64)>,
+    limit: usize,
+) -> Result<Vec<i64>, StoreError> {
     let head = [rusqlite::types::Value::Null, rusqlite::types::Value::Null];
-    let mut stmt = conn.prepare(&sql)?;
+    let mut stmt = conn.prepare(&eligible_sql(only, bound, limit))?;
     let ids = stmt
         .query_map(
             rusqlite::params_from_iter(head.iter().chain(&only.args)),
@@ -256,7 +268,7 @@ impl Eligible {
             return Ok(Self::All);
         }
         let cap = cap.max(1);
-        let ids = eligible_ids(conn, only, (i64::MIN, i64::MAX), cap.saturating_add(1))?;
+        let ids = eligible_ids(conn, only, None, cap.saturating_add(1))?;
         Ok(if ids.len() > cap {
             Self::Paged(cap)
         } else {
@@ -286,7 +298,7 @@ fn scan_eligible(
     let mut heap = heap_for(k);
     let mut from = lo;
     loop {
-        let page = eligible_ids(conn, only, (from, hi), cap)?;
+        let page = eligible_ids(conn, only, Some((from, hi)), cap)?;
         let (Some(&first), Some(&last)) = (page.first(), page.last()) else {
             break;
         };
@@ -1118,6 +1130,14 @@ mod tests {
             ..Default::default()
         }
         .scan_filter();
+        // The cap is applied: 20 eligible ids are held up to a cap of 20 and paged below it.
+        for cap in [1, 2, 6, 19, 20, 21, 100] {
+            match Eligible::resolve(s.conn(), &only, cap).unwrap() {
+                Eligible::Ids(ids) => assert!(cap >= 20 && ids == eligible, "cap {cap}"),
+                Eligible::Paged(page) => assert!(cap < 20 && page == cap, "cap {cap}"),
+                Eligible::All => panic!("cap {cap}: a filter is not All"),
+            }
+        }
         let q = rng.unit();
         let run = |threads: usize, cap: usize, skip: Option<i64>| {
             let config = ScanConfig {
@@ -1155,6 +1175,36 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// SQLite's plan for the first eligible-id probe (every filtered search runs it): a
+    /// selective indexed filter (a published-date range) reads its matches through
+    /// `documents_published`, not by walking every document by rowid.
+    #[test]
+    fn the_eligible_id_query_keeps_the_filter_index() {
+        let s = store();
+        let only = crate::local::LocalFilter {
+            published_from: Some(1),
+            published_to: Some(2),
+            ..Default::default()
+        }
+        .scan_filter();
+        let plan = |bound: Option<(i64, i64)>| {
+            let sql = format!("EXPLAIN QUERY PLAN {}", eligible_sql(&only, bound, 11));
+            let head = [rusqlite::types::Value::Null, rusqlite::types::Value::Null];
+            let mut stmt = s.conn().prepare(&sql).unwrap();
+            stmt.query_map(
+                rusqlite::params_from_iter(head.iter().chain(&only.args)),
+                |row| row.get::<_, String>(3),
+            )
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .join("; ")
+        };
+        let plan = plan(None);
+        assert!(plan.contains("documents_published"), "{plan}");
+        assert!(!plan.contains("INTEGER PRIMARY KEY"), "{plan}");
     }
 
     #[test]
