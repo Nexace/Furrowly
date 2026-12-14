@@ -161,7 +161,7 @@ carry it have the header `x-furrowly-content: untrusted`.
 | --- | --- |
 | `GET /api/v1/ping` | none (answers `{"status":"ok"}`, without the version) |
 | `GET /api/v1/tools` | `search` (lists only the tools the key's scope allows) |
-| Tools `web_search`, `search_local_index`, `search_passages`, `search_docs`, `map_site`, `find_similar`, `page_changes`, `related_pages`, `research`, `index_status`, `index_inspect`, `monitor_list`, `monitor_log`, `dataset_get` | `search` (`search_docs` without `project_dir`, which is refused with 400; `index_inspect` without `last_accessed` and `access_count`) |
+| Tools `web_search`, `search_local_index`, `search_passages`, `search_docs`, `map_site`, `find_similar`, `page_changes`, `related_pages`, `research`, `index_status`, `index_inspect`, `monitor_list`, `monitor_log`, `dataset_get` | `search` (`search_docs` without `project_dir`, which is refused with 400; `index_inspect` without `last_accessed` and `access_count`; without a URL, `index_inspect` and `page_changes` leave out blocked and excluded hosts and `index_inspect` drops `rule`) |
 | Tools `fetch_page`, `extract` | `search` (pages are not stored); `index` to store |
 | Tavily `POST /search`, `POST /extract` | `search` |
 | Firecrawl `POST /v2/scrape`, `/v2/map`, `/v1/scrape`, `/v1/map` | `search` (pages are not stored); `index` to store. A `profile`, `actions` or a screenshot is refused with 400 |

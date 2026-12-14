@@ -81,7 +81,9 @@ Each tool result is content blocks plus structured metadata (also the last text 
   est_tokens,bytes[,content_changed]}`. Follow-up: repeat with `offset = next_offset`; `next_offset:null` and
   `truncated:false` mark the end. Bad ref syntax → `InvalidArgs`; unknown doc/passage →
   `isError` "no passage for ref …" (the same text as before; D5 adds `structuredContent:
-  {"kind":"not_found"}` to that error result, see Errors).
+  {"kind":"not_found"}` to that error result, see Errors). F1 (I1): a ref of a page whose
+  host is blocked by a rule or excluded answers exactly as an unknown ref, for every caller,
+  the same check search makes.
   D5 (additive): the optional `content_hash` is the hash the caller saw with the ref (from
   `search_passages` or an earlier `get_passage`). When it is given, metadata adds
   `content_changed` (`true` when the page's current hash differs); the passage is returned

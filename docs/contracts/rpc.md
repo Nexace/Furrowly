@@ -37,7 +37,8 @@ provider failures (never silent). `page.get` result adds `truncated:bool` and
 `indexed:{outcome,reason?}`. `tools.call` runs only `TOOLS_CALL_ALLOWED` (monitor_*,
 dataset_*, find_similar, get_passage — H5 additive); other names are refused.
 An unknown `get_passage` ref keeps the `UPSTREAM` error code and text; D5 adds
-`data: {"kind":"not_found"}` to that error (additive).
+`data: {"kind":"not_found"}` to that error (additive). A ref of a page on a blocked or
+excluded host answers the same (F1, see mcp.md `get_passage`).
 `settings_extended` capability gates `semantic_enabled`/`reranker_status`/`team` fields.
 
 Golden fixtures (old-client compatibility): `crates/furrowly-api/tests/fixtures/v1/`

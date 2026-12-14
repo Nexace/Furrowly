@@ -27,6 +27,7 @@ use crate::dataset::rows::Dataset;
 use crate::docs::{Ecosystem, PackageSpec, validate_package_name};
 use crate::engine::{
     Changes, Engine, EngineError, IndexOutcome, Mode, SearchResponse, public_text_for,
+    split_host_key,
 };
 use crate::fetch::{Body, Validators};
 use crate::filters::{Category, SearchFilters};
@@ -994,7 +995,7 @@ async fn call_tool_inner(
         }
         "index_docs" => index_docs(engine, parse(args)?).await,
         "index_url" => index_url(engine, parse(args)?, caller.remote).await,
-        "page_changes" => page_changes(engine, parse(args)?).await,
+        "page_changes" => page_changes(engine, parse(args)?, caller.remote).await,
         "related_pages" => related_pages(engine, parse(args)?).await,
         "research" => research(engine, parse(args)?, index, caller.remote).await,
         "index_inspect" => index_inspect(engine, parse(args)?, caller.remote).await,
@@ -2021,7 +2022,12 @@ async fn index_url(
     Ok(output(Vec::new(), json!({"indexed": indexed})))
 }
 
-async fn page_changes(engine: &Engine, args: PageChangesArgs) -> Result<ToolOutput, ToolError> {
+/// `remote`: the url-less list leaves out pages on blocked or excluded hosts (I1/M5).
+async fn page_changes(
+    engine: &Engine,
+    args: PageChangesArgs,
+    remote: bool,
+) -> Result<ToolOutput, ToolError> {
     let hours = clamp(args.since_hours, 24, 8760) as i64;
     let budget = clamp(args.token_budget, 2000, 8000);
     let limit = clamp(args.limit, 20, 100);
@@ -2052,7 +2058,11 @@ async fn page_changes(engine: &Engine, args: PageChangesArgs) -> Result<ToolOutp
         }
         Changes::Diff(_) => no_change(),
         Changes::List(list) => {
-            let list: Vec<_> = list.iter().filter(|c| !has_credentials(&c.url)).collect();
+            let hidden = hidden_hosts(engine, remote).await?;
+            let list: Vec<_> = list
+                .iter()
+                .filter(|c| !has_credentials(&c.url) && !hidden(c.url.host_str().unwrap_or("")))
+                .collect();
             let blocks = list
                 .iter()
                 .map(|c| labelled(&c.url, c.changed_at, &c.title))
@@ -2068,6 +2078,17 @@ async fn page_changes(engine: &Engine, args: PageChangesArgs) -> Result<ToolOutp
     }
 }
 
+/// For a remote caller, whether a host is hidden (blocked or excluded, as search hides it);
+/// for the owner, never.
+async fn hidden_hosts(engine: &Engine, remote: bool) -> Result<impl Fn(&str) -> bool, ToolError> {
+    let prefs = if remote {
+        Some(engine.prefs().await.map_err(failed)?)
+    } else {
+        None
+    };
+    Ok(move |host: &str| prefs.as_ref().is_some_and(|p| p.is_blocked(host)))
+}
+
 /// `remote`: the shared access signals (`last_accessed`, `access_count`) are left out.
 async fn index_inspect(
     engine: &Engine,
@@ -2077,6 +2098,15 @@ async fn index_inspect(
     let Some(url) = args.url else {
         let (crawl, domains) = tokio::join!(engine.crawl_status(), engine.domains(20, 0));
         let (crawl, domains) = (crawl.map_err(failed)?, domains.map_err(failed)?);
+        let mut domains = json!(domains);
+        if remote && let Some(list) = domains.as_array_mut() {
+            // A key reads neither the owner's rules nor the hosts they block or exclude.
+            let hidden = hidden_hosts(engine, remote).await?;
+            list.retain(|d| !hidden(split_host_key(d["host"].as_str().unwrap_or_default()).0));
+            for d in list.iter_mut().filter_map(Value::as_object_mut) {
+                d.remove("rule");
+            }
+        }
         return Ok(output(
             Vec::new(),
             json!({"crawl": crawl, "domains": domains}),
@@ -3142,6 +3172,134 @@ mod tests {
             panic!("refused for the owner too");
         };
         assert!(message.contains("excluded domain"), "{message}");
+    }
+
+    /// I1: a page indexed before its domain was excluded (or block-ruled) is gone for a team
+    /// key on every url-less surface, and its passage ref reads like a missing one.
+    #[tokio::test]
+    async fn a_remote_caller_cannot_read_pages_of_an_excluded_domain_indexed_earlier() {
+        use crate::prefs::RuleAction;
+        use crate::team::Scope;
+        let dir = tempfile::tempdir().unwrap();
+        let page = |url: &str, words: &str| NewDocument {
+            url: Url::parse(url).unwrap(),
+            title: format!("title {words}"),
+            markdown: words.to_owned(),
+            text: words.to_owned(),
+            passages: vec![words.to_owned()],
+            fetched_at: 1_700_000_000,
+            source: DocSource::Explicit,
+        };
+        let mut store = Store::open(&dir.path().join("furrowly.db")).unwrap();
+        store
+            .upsert_batch(&[
+                page("https://private-bank.example/acct", "secret balance"),
+                page("https://blocked.example/x", "blocked words"),
+                page("https://public.example/a", "public words"),
+            ])
+            .unwrap();
+        // Every page changed just now, so the url-less change list names all three.
+        store
+            .conn()
+            .execute("UPDATE documents SET changed_at = ?1", [unix_now()])
+            .unwrap();
+        let id_of = |url: &str| -> i64 {
+            store
+                .conn()
+                .query_row("SELECT id FROM documents WHERE url = ?1", [url], |r| {
+                    r.get(0)
+                })
+                .unwrap()
+        };
+        let (private_id, blocked_id, public_id) = (
+            id_of("https://private-bank.example/acct"),
+            id_of("https://blocked.example/x"),
+            id_of("https://public.example/a"),
+        );
+        drop(store);
+        let engine = engine_in(&dir, false).await;
+        engine
+            .add_excluded_domain("private-bank.example")
+            .await
+            .unwrap();
+        engine
+            .set_rule("blocked.example", RuleAction::Block)
+            .await
+            .unwrap();
+        let key = Caller {
+            key_id: Some("k".to_owned()),
+            scope: Scope::Search,
+            remote: true,
+        };
+        let passage = |caller: Caller, r: String| {
+            let engine = &engine;
+            async move { call_tool_as(engine, "get_passage", json!({"ref": r}), &caller).await }
+        };
+
+        // get_passage: the excluded and the blocked page answer exactly as a missing ref.
+        let missing = passage(key.clone(), "doc:999999#p0".to_owned()).await;
+        assert_eq!(
+            missing,
+            Err(ToolError::NotFound(
+                "no passage for ref doc:999999#p0".into()
+            ))
+        );
+        for id in [private_id, blocked_id] {
+            let r = format!("doc:{id}#p0");
+            for caller in [key.clone(), Caller::local()] {
+                assert_eq!(
+                    passage(caller, r.clone()).await,
+                    Err(ToolError::NotFound(format!("no passage for ref {r}")))
+                );
+            }
+        }
+        let public = passage(key.clone(), format!("doc:{public_id}#p0"))
+            .await
+            .unwrap();
+        assert!(texts(&public).concat().contains("public words"));
+
+        // index_inspect without a URL: no excluded or blocked host, and no rules, for a key.
+        let inspect = call_tool_as(&engine, "index_inspect", json!({}), &key)
+            .await
+            .unwrap();
+        let domains = inspect.structured["domains"].as_array().unwrap();
+        let hosts: Vec<&str> = domains
+            .iter()
+            .map(|d| d["host"].as_str().unwrap())
+            .collect();
+        assert_eq!(hosts, ["public.example"], "{domains:?}");
+        assert!(
+            domains.iter().all(|d| d.get("rule").is_none()),
+            "{domains:?}"
+        );
+        let raw = inspect.structured.to_string();
+        assert!(
+            !raw.contains("private-bank") && !raw.contains("blocked.example"),
+            "{raw}"
+        );
+        // The owner still sees every host and its rule.
+        let own = call_tool(&engine, "index_inspect", json!({}))
+            .await
+            .unwrap();
+        let own = own.structured["domains"].as_array().unwrap().clone();
+        assert_eq!(own.len(), 3, "{own:?}");
+        let blocked = own.iter().find(|d| d["host"] == "blocked.example").unwrap();
+        assert_eq!(blocked["rule"], "block");
+
+        // page_changes without a URL: nothing of the excluded or blocked host for a key.
+        let changes = call_tool_as(&engine, "page_changes", json!({}), &key)
+            .await
+            .unwrap();
+        let pages = changes.structured["pages"].as_array().unwrap();
+        let urls: Vec<&str> = pages.iter().map(|p| p["url"].as_str().unwrap()).collect();
+        assert_eq!(urls, ["https://public.example/a"], "{pages:?}");
+        let all = texts(&changes).concat();
+        assert!(
+            !all.contains("private-bank") && !all.contains("blocked.example"),
+            "{all}"
+        );
+        let own = call_tool(&engine, "page_changes", json!({})).await.unwrap();
+        assert_eq!(own.structured["pages"].as_array().unwrap().len(), 3);
     }
 
     #[test]

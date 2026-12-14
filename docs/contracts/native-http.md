@@ -26,7 +26,8 @@ response carries `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`,
 - Not found (D5, additive): an unknown `get_passage` ref is still 502 with the same
   `error` text, and the body adds `"kind":"not_found"`
   (`{"error":"no passage for ref doc:…","kind":"not_found"}`). The status stays 502 within v1;
-  a 404 would change a frozen status.
+  a 404 would change a frozen status. A ref of a page on a blocked or excluded host answers
+  the same (F1, see mcp.md `get_passage`).
 - Unknown argument fields are ignored; unsupported option values use the same errors as
   MCP (e.g. `sources` > 6 → 400). Arguments are clamped to the documented maxima.
 - Deadline (D2, additive): the optional `deadline_ms` argument of `research`, `web_search`

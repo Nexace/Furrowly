@@ -1721,14 +1721,18 @@ impl Engine {
     }
 
     /// One stored passage by stable ref parts (`doc:{doc_id}#p{ordinal}`); `None` when the
-    /// document or passage is gone.
+    /// document or passage is gone, or when its host is blocked or excluded (the same check
+    /// search makes), so a ref of a hidden page reads exactly like a missing one.
     pub async fn get_passage(
         &self,
         doc_id: i64,
         ordinal: usize,
     ) -> Result<Option<PassageHit>, EngineError> {
-        self.with_store(move |store| local::passage_at(store, doc_id, ordinal))
-            .await
+        let prefs = self.prefs().await?;
+        let hit = self
+            .with_store(move |store| local::passage_at(store, doc_id, ordinal))
+            .await?;
+        Ok(hit.filter(|hit| !prefs.is_blocked(hit.url.host_str().unwrap_or_default())))
     }
 
     /// [`Engine::search_passages`]; `touch: false` leaves `last_accessed` and `access_count`
@@ -3148,7 +3152,7 @@ impl HostMatch {
 }
 
 /// Splits a host key into host and port.
-fn split_host_key(key: &str) -> (&str, Option<&str>) {
+pub(crate) fn split_host_key(key: &str) -> (&str, Option<&str>) {
     match key.rsplit_once(':') {
         Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
             (host, Some(port))
