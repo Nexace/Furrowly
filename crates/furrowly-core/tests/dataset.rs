@@ -537,9 +537,20 @@ async fn a_saved_stop_reason_survives_recovery_and_the_final_state() {
     first.shutdown().await;
     let mid = a.job(&id, &Caller::local()).await.unwrap().unwrap();
     assert_eq!(mid.error.as_deref(), Some("stopped: max_fetches reached"));
+    // The requested stop paused the job without counting a recovery (R19).
+    assert_eq!(
+        (mid.status, mid.recoveries, mid.counts.running),
+        (JobStatus::Interrupted, 0, 0)
+    );
     drop(a);
 
-    let mut store = furrowly_core::store::Store::open(&config(&dir, 0).db_path()).unwrap();
+    // Then a crash: the job is found `running` at the next start and counts one recovery.
+    let db = config(&dir, 0).db_path();
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute("UPDATE jobs SET status = 'running' WHERE id = ?1", [&id])
+        .unwrap();
+    let mut store = furrowly_core::store::Store::open(&db).unwrap();
     assert_eq!(store.recover_jobs().unwrap(), 1);
     let recovered = store.job(&id).unwrap().unwrap();
     assert_eq!(recovered.status, JobStatus::Interrupted);

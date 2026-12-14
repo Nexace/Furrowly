@@ -500,8 +500,9 @@ impl Store {
 
     /// Recovers jobs that were running, returning their count, including exhausted jobs.
     ///
-    /// A job found `running` (its runner died or was stopped) goes to `interrupted` and its
-    /// leased items back to `pending`; finished items stay finished, so a resumed job only
+    /// A job found `running` at runner start (its runner crashed or was killed; a requested
+    /// stop leaves it `interrupted` instead, see [`Store::interrupt_job`]) goes to `interrupted`,
+    /// counts one recovery, and its leased items go back to `pending`; finished items stay finished, so a resumed job only
     /// does the remaining work. A job already recovered [`MAX_RECOVERIES`] times fails instead,
     /// with its unfinished items settled (`failed` for the leased ones, `skipped` for the
     /// pending ones). Anything the job had already recorded in `error` (a dataset's stop
@@ -541,6 +542,28 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(u32::try_from(jobs + failed).unwrap_or(u32::MAX))
+    }
+
+    /// Pauses a job its own runner stopped on a requested shutdown: `running` goes to
+    /// `interrupted` and its leased items back to `pending`, without counting a recovery (a
+    /// requested stop is not a crash). Returns false when the job was not `running`.
+    pub fn interrupt_job(&mut self, id: &str) -> Result<bool, StoreError> {
+        let tx = self
+            .conn_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let moved = tx.execute(
+            "UPDATE jobs SET status = 'interrupted', updated_at = unixepoch()
+             WHERE id = ?1 AND status = 'running'",
+            [id],
+        )?;
+        if moved > 0 {
+            tx.execute(
+                "UPDATE job_items SET status = 'pending' WHERE job_id = ?1 AND status = 'running'",
+                [id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(moved > 0)
     }
 
     /// Completed and failed jobs with a webhook whose closing event (`max_items + 1`) was never
@@ -894,6 +917,41 @@ mod tests {
         assert_eq!(row.counts.pending, 0);
         // A failed job is final: a later recovery pass leaves it alone.
         assert_eq!(store.recover_jobs().unwrap(), 0);
+    }
+
+    /// A stop the runner asked for is not a crash: the job pauses without spending a recovery,
+    /// its leases go back to the queue, and a finished or cancelled job is left alone.
+    #[test]
+    fn a_requested_stop_pauses_without_counting_a_recovery() {
+        let (_dir, mut store) = open();
+        let id = create(&mut store, 3);
+        add(
+            &mut store,
+            &id,
+            &["https://a.test/1", "https://a.test/2", "https://a.test/3"],
+        );
+        let cancelled = create(&mut store, 1);
+        add(&mut store, &cancelled, &["https://b.test/1"]);
+        store.cancel_job(&cancelled, NOW, 60).unwrap();
+        for _ in 0..5 {
+            store
+                .set_job_status(&id, JobStatus::Running, None, NOW, 60)
+                .unwrap();
+            store.next_job_items(&id, 2).unwrap();
+            assert!(store.interrupt_job(&id).unwrap());
+            let row = store.job(&id).unwrap().unwrap();
+            assert_eq!(row.status, JobStatus::Interrupted);
+            assert_eq!(row.recoveries, 0);
+            assert_eq!((row.counts.pending, row.counts.running), (3, 0));
+            // The next start finds nothing running, so it counts nothing either.
+            assert_eq!(store.recover_jobs().unwrap(), 0);
+        }
+        assert!(!store.interrupt_job(&id).unwrap(), "already interrupted");
+        assert!(!store.interrupt_job(&cancelled).unwrap());
+        assert_eq!(
+            store.job(&cancelled).unwrap().unwrap().status,
+            JobStatus::Cancelled
+        );
     }
 
     #[test]

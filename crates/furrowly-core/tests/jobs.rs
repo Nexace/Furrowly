@@ -402,7 +402,11 @@ async fn job_resumes_after_restart_without_duplicates() {
     first.shutdown().await;
     let mid = a.job(&id, &Caller::local()).await.unwrap().unwrap();
     assert!(mid.counts.done < 10, "the first runner stopped early");
-    assert!(mid.counts.running >= 1, "an item was leased at shutdown");
+    // A requested stop pauses the job itself (R19): its leases are back in the queue and no
+    // recovery is counted.
+    assert_eq!(mid.status, JobStatus::Interrupted);
+    assert_eq!((mid.counts.running, mid.recoveries), (0, 0));
+    assert!(mid.counts.pending >= 1, "work remains after the stop");
     let done_before = a
         .job_results(&id, 0, 100, 1 << 20, &Caller::local())
         .await
@@ -413,18 +417,18 @@ async fn job_resumes_after_restart_without_duplicates() {
 
     let db_path = config(&dir, 200).db_path();
     let mut store = furrowly_core::store::Store::open(&db_path).unwrap();
-    assert_eq!(store.recover_jobs().unwrap(), 1);
+    assert_eq!(store.recover_jobs().unwrap(), 0, "nothing was left running");
     let recovered = store.job(&id).unwrap().unwrap();
     assert_eq!(recovered.status, JobStatus::Interrupted);
     assert_eq!(recovered.counts.running, 0);
-    assert!(recovered.counts.pending >= mid.counts.running);
+    assert_eq!(recovered.counts.pending, mid.counts.pending);
     let conn = rusqlite::Connection::open(&db_path).unwrap();
     let recoveries: i64 = conn
         .query_row("SELECT recoveries FROM jobs WHERE id=?1", [&id], |r| {
             r.get(0)
         })
         .unwrap();
-    assert_eq!(recoveries, 1);
+    assert_eq!(recoveries, 0);
     let pending_url: String = conn
         .query_row(
             "SELECT url FROM job_items WHERE job_id=?1 AND status='pending' ORDER BY seq LIMIT 1",
@@ -466,7 +470,7 @@ async fn job_resumes_after_restart_without_duplicates() {
             r.get(0)
         })
         .unwrap();
-    assert_eq!(recoveries, 1);
+    assert_eq!(recoveries, 0);
     let documents: i64 = conn
         .query_row(
             "SELECT count(*) FROM documents WHERE url=?1",
@@ -1874,12 +1878,35 @@ async fn a_crawl_killed_midway_resumes_the_remaining_pages_and_commits_none_twic
     );
     assert_eq!(row.recoveries, 1);
 
-    // One document per URL; the ones committed before the kill were not touched again.
+    // One document per URL. Pages marked done before the kill were not touched again (exact
+    // id, hash and fetched_at). A page indexed but killed before its done step is legitimately
+    // fetched again on resume, which rewrites `fetched_at`; it keeps its id and hash.
     let docs_after = stored_docs(&db, &site);
     assert_eq!(docs_after.len(), PAGES + 1);
+    assert_eq!(
+        docs_before
+            .iter()
+            .filter(|d| done_before.contains(&d.0))
+            .count(),
+        done_before.len(),
+        "every page done before the kill has its document"
+    );
     for before in &docs_before {
         let after = docs_after.iter().find(|d| d.0 == before.0).unwrap();
-        assert_eq!(after, before, "committed document rewritten: {}", before.0);
+        if done_before.contains(&before.0) {
+            assert_eq!(
+                after, before,
+                "a page done before the kill was rewritten: {}",
+                before.0
+            );
+        } else {
+            assert_eq!(
+                (after.1, &after.2),
+                (before.1, &before.2),
+                "a re-fetched page changed id or hash: {}",
+                before.0
+            );
+        }
     }
     for u in &done_before {
         let p = Url::parse(u).unwrap().path().to_owned();
@@ -2010,4 +2037,41 @@ async fn a_job_that_keeps_getting_interrupted_fails_with_a_clear_visible_state()
         Some("interrupted: exceeded 3 recoveries")
     );
     assert_eq!(row.counts.running + row.counts.pending, 0, "{row:?}");
+}
+
+/// Quitting the app is not a crash: a job stopped cleanly any number of times pauses as
+/// `interrupted`, spends no recovery, and still finishes (ruling R19).
+#[tokio::test]
+async fn a_job_stopped_cleanly_many_times_still_completes() {
+    let (_site, urls) = slow_site(20).await;
+    let dir = TempDir::new().unwrap();
+    let a = engine_with(&dir, config(&dir, 200)).await;
+    let id = a
+        .start_batch(batch(urls), None, &Caller::local())
+        .await
+        .unwrap();
+    for round in 1..=5u32 {
+        let runner = Running::start(&a);
+        runner.notify.notify_one();
+        wait_for(&a, &id, |r| {
+            r.counts.done >= 2 * round && r.counts.running >= 1
+        })
+        .await;
+        runner.shutdown().await;
+        let row = a.job(&id, &Caller::local()).await.unwrap().unwrap();
+        assert_eq!(
+            (row.status, row.recoveries, row.counts.running),
+            (JobStatus::Interrupted, 0, 0),
+            "round {round}: {row:?}"
+        );
+        assert!(row.counts.pending >= 1, "round {round}: {row:?}");
+    }
+    let runner = Running::start(&a);
+    runner.notify.notify_one();
+    let row = wait_for(&a, &id, finished).await;
+    runner.shutdown().await;
+    assert_eq!(row.status, JobStatus::Completed, "{row:?}");
+    assert_eq!(row.counts.done, 20);
+    assert_eq!(row.recoveries, 0);
+    assert_eq!(row.error, None);
 }
