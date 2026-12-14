@@ -566,6 +566,7 @@ async fn extract_job_status_shape() {
         (json!(true), json!("processing"))
     );
     assert!(v.get("data").is_none());
+    assert!(v["expiresAt"].as_str().is_some_and(|t| t.ends_with('Z')), "{v}");
 
     e.start_runner();
     e.notify.notify_one();
@@ -831,4 +832,30 @@ async fn cancelled_job_status_still_carries_success() {
     let (_, _, v) = get(&e, &uri).await;
     assert_eq!(v["status"], "cancelled", "{v}");
     assert_eq!(v["success"], true, "{v}");
+}
+
+/// firecrawl-py's v1 client validates `expiresAt` as a required datetime on every crawl status
+/// body, so a job that has not finished (no stored expiry yet) must still carry an ISO one.
+#[tokio::test]
+async fn unfinished_job_status_carries_expires_at() {
+    let e = env(false).await;
+    for (family, body) in [
+        ("crawl", json!({"url": e.url("/never"), "limit": 1})),
+        ("batch/scrape", json!({"urls": [e.url("/never")]})),
+    ] {
+        let (_, started) = post(&e, &format!("/v2/{family}"), body).await;
+        let uri = format!("/v2/{family}/{}", started["id"].as_str().unwrap());
+        let v1_uri = uri.replacen("/v2/", "/v1/", 1);
+        for uri in [uri, v1_uri] {
+            if uri.starts_with("/v1/batch") {
+                continue; // no v1 batch route
+            }
+            let (_, _, v) = get(&e, &uri).await;
+            assert_ne!(v["status"], "completed", "{uri}: {v}");
+            assert!(
+                v["expiresAt"].as_str().is_some_and(|t| t.ends_with('Z')),
+                "{uri} unfinished: {v}"
+            );
+        }
+    }
 }

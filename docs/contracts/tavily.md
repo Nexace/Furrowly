@@ -38,4 +38,4 @@ Ignored (header): `include_images`, `include_published_date`, unknown fields.
 - No pagination: `max_results` bounds the result list; there is no cursor.
 
 Goldens: `crates/furrowly-http/tests/h5_contract.rs`, `tavily.rs`, DTO tests in `dto.rs`.
-The official-SDK matrix is NOT RUN (see launch checklist).
+The official-SDK matrix is partial (see [../compat-matrix.md](../compat-matrix.md)); `/crawl` and `/map` are not routed.

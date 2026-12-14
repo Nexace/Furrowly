@@ -48,4 +48,4 @@ There is no /v1/batch/scrape or /v1/extract; unknown paths → 404
 
 Goldens: `crates/furrowly-http/tests/h5_contract.rs`, `firecrawl.rs`, `firecrawl_v1.rs`,
 `firecrawl_jobs.rs`, DTO unit tests in `dto.rs`. Partial SDK compatibility is **not**
-claimed as complete; the official-SDK matrix is NOT RUN (see launch checklist).
+claimed as complete; the official-SDK matrix is partial (see [../compat-matrix.md](../compat-matrix.md)).
