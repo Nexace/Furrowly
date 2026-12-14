@@ -316,6 +316,12 @@ enum Command {
         /// Print the report as JSON.
         #[arg(long)]
         json: bool,
+        /// Probe configured providers over the network (default: no network calls).
+        #[arg(long)]
+        network: bool,
+        /// Also write a redacted local diagnostics file to FILE. Refuses to overwrite; nothing is sent anywhere.
+        #[arg(long, value_name = "FILE")]
+        export: Option<PathBuf>,
     },
     /// Create or verify a backup of the index.
     Backup {
@@ -571,7 +577,12 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
     }
     match &cli.command {
         Command::Service { action } => return manage::service(action, &config),
-        Command::Doctor { deep, json } => return ops_cmd::doctor(&config, *deep, *json).await,
+        Command::Doctor {
+            deep,
+            json,
+            network,
+            export,
+        } => return ops_cmd::doctor(&config, *deep, *json, *network, export.as_deref()).await,
         Command::Restore { file, dry_run } => {
             return ops_cmd::restore(&config, file.clone(), *dry_run).await;
         }
@@ -743,6 +754,20 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
             if json {
                 let mut value = serde_json::to_value(&status)?;
                 value["crawl"] = serde_json::to_value(&crawl)?;
+                let diag = serve::diagnostics(&config.data_dir).await;
+                value["counters"] = diag
+                    .as_ref()
+                    .and_then(|v| v.get("counters").cloned())
+                    .unwrap_or_else(|| {
+                        serde_json::to_value(furrowly_core::observability::aggregate_log(
+                            &config.data_dir,
+                        ))
+                        .unwrap_or(serde_json::Value::Null)
+                    });
+                value["providers"] = diag
+                    .as_ref()
+                    .and_then(|v| v.get("providers").cloned())
+                    .unwrap_or(serde_json::Value::Null);
                 println!("{}", serde_json::to_string_pretty(&value)?);
             } else {
                 println!("{} documents", status.documents);

@@ -262,6 +262,7 @@ fn check_upgrade(n: i64) {
         furrowly_core::doctor::Options {
             deep: true,
             core_running: false,
+            ..Default::default()
         },
     );
     assert_eq!(

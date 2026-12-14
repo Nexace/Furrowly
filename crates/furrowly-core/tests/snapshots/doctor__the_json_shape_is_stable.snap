@@ -60,6 +60,130 @@ expression: "json.replace(env!(\"CARGO_PKG_VERSION\"), \"VERSION\")"
       "status": "OK",
       "reason": "no job is marked running",
       "next_step": null
+    },
+    {
+      "name": "core_socket",
+      "status": "UNTESTED",
+      "reason": "no core answered the local socket probe; doctor did not start one",
+      "next_step": "Start the core (`furrowly serve`) for live breaker/counter state; the checks below ran read-only."
+    },
+    {
+      "name": "vector_backlog",
+      "status": "SKIPPED",
+      "reason": "semantic search is not enabled",
+      "next_step": null
+    },
+    {
+      "name": "job_queue",
+      "status": "OK",
+      "reason": "queued 0, running 0",
+      "next_step": null
+    },
+    {
+      "name": "storage_budget",
+      "status": "UNTESTED",
+      "reason": "no storage budget was supplied to this run",
+      "next_step": "Run `furrowly doctor` from the CLI with your normal config."
+    },
+    {
+      "name": "providers",
+      "status": "OK",
+      "reason": "no live providers configured (local-only mode)",
+      "next_step": null
+    },
+    {
+      "name": "provider_probe",
+      "status": "UNTESTED",
+      "reason": "not probed: doctor makes no network calls by default",
+      "next_step": "Re-run with --network to probe configured providers (this uses provider quota)."
+    },
+    {
+      "name": "provider_breaker",
+      "status": "UNTESTED",
+      "reason": "circuit-breaker state lives in the running core, and no core answered",
+      "next_step": "Start the core (`furrowly serve`), then re-run doctor."
+    },
+    {
+      "name": "models_workers",
+      "status": "SKIPPED",
+      "reason": "semantic search and reranker are not enabled",
+      "next_step": null
+    },
+    {
+      "name": "browser",
+      "status": "UNTESTED",
+      "reason": "browser not probed in this run",
+      "next_step": "Run `furrowly doctor` from the CLI to probe for a Chromium-family browser."
     }
-  ]
+  ],
+  "counters": {
+    "source": "none",
+    "cache_hits": 0,
+    "cache_misses": 0,
+    "cache_hit_ratio": 0.0,
+    "scrape_failures": {
+      "access_denied": 0,
+      "budget_exhausted": 0,
+      "cancelled": 0,
+      "extraction_failed": 0,
+      "network_error": 0,
+      "rate_limited": 0,
+      "skipped_policy": 0,
+      "success": 0,
+      "unchanged": 0
+    },
+    "retries": 0,
+    "budget_exhausted": 0,
+    "model_loads": 0,
+    "model_unloads": 0,
+    "queue_depth": 0,
+    "search_latency_ms": {
+      "bounds_ms": [
+        1,
+        5,
+        10,
+        25,
+        50,
+        100,
+        500,
+        1000
+      ],
+      "counts": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "count": 0
+    },
+    "scrape_latency_ms": {
+      "bounds_ms": [
+        1,
+        5,
+        10,
+        25,
+        50,
+        100,
+        500,
+        1000
+      ],
+      "counts": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "count": 0
+    }
+  }
 }

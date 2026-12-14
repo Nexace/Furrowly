@@ -31,6 +31,7 @@ pub mod merge;
 pub mod models;
 pub mod monitor;
 pub mod notify;
+pub mod observability;
 pub mod office;
 pub mod pack;
 pub mod pdf;

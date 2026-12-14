@@ -15,6 +15,7 @@ fn run(path: &Path, deep: bool) -> Report {
         Options {
             deep,
             core_running: false,
+            ..Default::default()
         },
     )
 }
@@ -49,7 +50,7 @@ fn a_healthy_index_is_all_ok_in_both_modes() {
             report
                 .checks
                 .iter()
-                .all(|c| matches!(c.status, Status::Ok | Status::Skipped)),
+                .all(|c| matches!(c.status, Status::Ok | Status::Skipped | Status::Untested)),
             "{}",
             report.render()
         );
@@ -309,6 +310,7 @@ fn invariants_report_orphans_without_repairing() {
         Options {
             deep: false,
             core_running: true,
+            ..Default::default()
         },
     );
     assert_eq!(status_of(&with_core, "jobs_have_runner"), Status::Ok);
@@ -359,7 +361,10 @@ fn the_json_shape_is_stable() {
     let report = run(&path, false);
     let json = serde_json::to_value(&report).unwrap();
     let keys: Vec<_> = json.as_object().unwrap().keys().cloned().collect();
-    assert_eq!(keys, ["checks", "exit_code", "status", "version"]);
+    assert_eq!(
+        keys,
+        ["checks", "counters", "exit_code", "status", "version"]
+    );
     let check_keys: Vec<_> = json["checks"][0]
         .as_object()
         .unwrap()
@@ -367,6 +372,129 @@ fn the_json_shape_is_stable() {
         .cloned()
         .collect();
     assert_eq!(check_keys, ["name", "next_step", "reason", "status"]);
+}
+
+#[test]
+fn offline_checks_are_untested_without_affecting_status() {
+    let (_dir, path) = healthy();
+    let report = doctor::run(
+        &path,
+        Options {
+            providers: vec![furrowly_core::config::ProviderSummary {
+                name: "brave",
+                detail: "api key configured".into(),
+                key_configured: true,
+            }],
+            ..Default::default()
+        },
+    );
+    assert_eq!(report.exit_code(), 0);
+    assert_eq!(report.status, Status::Ok);
+    for name in ["core_socket", "provider_probe", "provider_breaker"] {
+        assert_eq!(status_of(&report, name), Status::Untested);
+    }
+    let provider = report
+        .checks
+        .iter()
+        .find(|c| c.name == "providers")
+        .unwrap();
+    assert_eq!(provider.status, Status::Ok);
+    assert_eq!(provider.reason, "brave: api key configured");
+}
+
+#[test]
+fn missing_vectors_and_models_are_degraded() {
+    let (_dir, path) = healthy();
+    let report = doctor::run(
+        &path,
+        Options {
+            semantic_model: Some("minilm-l6-embed-int8".into()),
+            rerank_model: Some("minilm-l6-int8".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(status_of(&report, "vector_backlog"), Status::Degraded);
+    assert_eq!(status_of(&report, "models_workers"), Status::Degraded);
+    assert_eq!(report.exit_code(), 1);
+}
+
+#[test]
+fn budget_probe_and_breaker_are_degraded() {
+    let (_dir, path) = healthy();
+    let report = doctor::run(
+        &path,
+        Options {
+            storage_budget_bytes: 1,
+            network_probe: Some(vec![doctor::ProbeOutcome {
+                name: "brave".into(),
+                ok: false,
+                reason: "unavailable".into(),
+            }]),
+            breaker_states: Some(vec![furrowly_core::provider::BreakerState {
+                name: "brave".into(),
+                state: "open",
+                cooldown_remaining_secs: 10,
+                auth_failed: false,
+            }]),
+            ..Default::default()
+        },
+    );
+    for name in ["storage_budget", "provider_probe", "provider_breaker"] {
+        assert_eq!(status_of(&report, name), Status::Degraded);
+    }
+}
+
+#[test]
+fn supplied_counters_are_reported() {
+    let (_dir, path) = healthy();
+    let counters = furrowly_core::observability::CountersSnapshot {
+        source: "core".into(),
+        cache_hits: 3,
+        cache_misses: 1,
+        cache_hit_ratio: 0.75,
+        ..Default::default()
+    };
+    let report = doctor::run(
+        &path,
+        Options {
+            counters: Some(counters),
+            ..Default::default()
+        },
+    );
+    assert_eq!(report.counters.cache_hit_ratio, 0.75);
+    assert!(
+        report
+            .render()
+            .contains("counters (core): cache-hit ratio 75.0% (3/4)")
+    );
+}
+
+#[test]
+fn queued_jobs_are_counted_without_a_core() {
+    let (_dir, path) = healthy();
+    raw(&path)
+        .execute_batch(
+            "INSERT INTO jobs (id, kind, status, request, max_items, created_at, updated_at)
+         VALUES ('j1', 'crawl', 'queued', '{}', 1, 1, 1);",
+        )
+        .unwrap();
+    let report = run(&path, false);
+    let check = report
+        .checks
+        .iter()
+        .find(|c| c.name == "job_queue")
+        .unwrap();
+    assert_eq!(check.status, Status::Ok);
+    assert!(check.reason.contains("queued 1, running 0"));
+    assert_eq!(report.exit_code(), 0);
+    let report = doctor::run(
+        &path,
+        Options {
+            core_running: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(status_of(&report, "job_queue"), Status::Ok);
 }
 
 #[test]
