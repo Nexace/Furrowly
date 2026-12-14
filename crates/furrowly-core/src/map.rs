@@ -141,7 +141,7 @@ impl Engine {
         // Reading the preferences also points the fetcher at the current exclusions, which
         // then refuse every robots, sitemap and page request (and redirect hop) to them.
         if self.prefs().await?.is_excluded_url(&seed) {
-            return Err(EngineError::Refused("excluded domain".into()));
+            return Err(EngineError::Refused(crate::engine::EXCLUDED_TEXT.into()));
         }
         let mut out = MapResult::default();
         let limit = opts.limit.min(MAP_MAX_LIMIT);

@@ -374,7 +374,7 @@ impl Engine {
             canonicalize(url)?
         };
         if self.prefs().await?.is_excluded_url(&url) {
-            return Err(EngineError::Refused("excluded domain".into()));
+            return Err(EngineError::Refused(crate::engine::EXCLUDED_TEXT.into()));
         }
         let f = &opts.formats;
         let cacheable = f.markdown
@@ -644,7 +644,7 @@ impl Engine {
                 // The fetch refuses excluded redirect hops; this covers a URL it reports that
                 // the browser would load anyway.
                 if self.prefs().await?.is_excluded_url(&page.final_url) {
-                    return Err(EngineError::Refused("excluded domain".into()));
+                    return Err(EngineError::Refused(crate::engine::EXCLUDED_TEXT.into()));
                 }
                 match self.render(&page.final_url, opts, index).await {
                     Ok(r) => page = self.page_from_render(r, keep_html).await?,
@@ -662,7 +662,7 @@ impl Engine {
             page
         };
         if self.prefs().await?.is_excluded_url(&page.final_url) {
-            return Err(EngineError::Refused("excluded domain".into()));
+            return Err(EngineError::Refused(crate::engine::EXCLUDED_TEXT.into()));
         }
         if forced {
             final_ok = final_url_indexable(&page.final_url);

@@ -1362,7 +1362,7 @@ async fn browser_open(engine: &Engine, args: BrowserOpenArgs) -> Result<ToolOutp
     let url = Url::parse(args.url.trim())
         .map_err(|_| ToolError::InvalidArgs("invalid url".to_owned()))?;
     if engine.prefs().await.map_err(failed)?.is_excluded_url(&url) {
-        return Err(ToolError::Failed("excluded domain".to_owned()));
+        return Err(ToolError::Failed(crate::engine::EXCLUDED_TEXT.to_owned()));
     }
     if let Some(profile) = args.profile.as_deref() {
         // The tool may only name an existing profile; the manager's own bad-name and
@@ -1518,7 +1518,7 @@ async fn browser_navigate(
     let url = Url::parse(args.url.trim())
         .map_err(|_| ToolError::InvalidArgs("invalid url".to_owned()))?;
     if engine.prefs().await.map_err(failed)?.is_excluded_url(&url) {
-        return Err(ToolError::Failed("excluded domain".to_owned()));
+        return Err(ToolError::Failed(crate::engine::EXCLUDED_TEXT.to_owned()));
     }
     let outcome = engine
         .browser()

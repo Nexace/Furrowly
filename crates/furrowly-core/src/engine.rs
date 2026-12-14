@@ -1630,7 +1630,7 @@ impl Engine {
         };
         let prefs = self.prefs().await?;
         if prefs.is_excluded_url(&url) {
-            return Ok((IndexOutcome::Skipped("excluded domain".into()), None));
+            return Ok((IndexOutcome::Skipped(EXCLUDED_TEXT.into()), None));
         }
         if !self.robots.allowed(&self.fetcher, &url).await {
             return Ok((IndexOutcome::Skipped("robots.txt".into()), None));

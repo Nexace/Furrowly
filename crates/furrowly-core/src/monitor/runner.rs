@@ -229,7 +229,7 @@ impl Engine {
             && let Ok(url) = crate::urlnorm::canonicalize(url)
             && self.prefs().await?.is_excluded_url(&url)
         {
-            return Err(EngineError::Refused("excluded domain".into()));
+            return Err(EngineError::Refused(crate::engine::EXCLUDED_TEXT.into()));
         }
         if let Some(target) = &mut spec.webhook {
             // A key's webhook never uses the operator's local allow-list.
