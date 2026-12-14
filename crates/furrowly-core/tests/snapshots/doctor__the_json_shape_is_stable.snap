@@ -121,7 +121,7 @@ expression: "json.replace(env!(\"CARGO_PKG_VERSION\"), \"VERSION\")"
     "cache_hits": 0,
     "cache_misses": 0,
     "cache_hit_ratio": 0.0,
-    "scrape_failures": {
+    "scrape_outcomes": {
       "access_denied": 0,
       "budget_exhausted": 0,
       "cancelled": 0,
@@ -132,11 +132,9 @@ expression: "json.replace(env!(\"CARGO_PKG_VERSION\"), \"VERSION\")"
       "success": 0,
       "unchanged": 0
     },
-    "retries": 0,
+    "retries": null,
     "budget_exhausted": 0,
-    "model_loads": 0,
-    "model_unloads": 0,
-    "queue_depth": 0,
+    "queue_depth": null,
     "search_latency_ms": {
       "bounds_ms": [
         1,

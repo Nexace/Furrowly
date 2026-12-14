@@ -36,6 +36,37 @@ pub struct Options {
     pub probe_browser: bool,
 }
 
+/// One small search against each configured provider (the only network the doctor ever
+/// makes, and only for `--network`). `client` carries the provider keys, so the caller passes
+/// the guarded client that follows no redirects (`Fetcher::no_redirect_client()`). A failure
+/// reason is [`ProviderError::public_message`](crate::provider::ProviderError::public_message):
+/// reqwest's own text quotes the request URL, query and all.
+pub async fn probe_providers(
+    providers: &[crate::config::ProviderConfig],
+    client: &reqwest::Client,
+) -> Vec<ProbeOutcome> {
+    let mut outcomes = Vec::new();
+    for config in providers {
+        let provider = crate::provider::Provider::from_config(config, client.clone());
+        let (ok, reason) = match tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            provider.search("furrowly doctor probe", 1),
+        )
+        .await
+        {
+            Ok(Ok(_)) => (true, "answered".to_owned()),
+            Ok(Err(e)) => (false, e.public_message()),
+            Err(_) => (false, "timed out after 15s".to_owned()),
+        };
+        outcomes.push(ProbeOutcome {
+            name: config.name().to_owned(),
+            ok,
+            reason,
+        });
+    }
+    outcomes
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProbeOutcome {
     pub name: String,
@@ -668,6 +699,18 @@ fn check_vector_backlog(ctx: &Ctx) -> Check {
                 "the index has no documents or vectors table",
             ));
         }
+        // A database from before schema 9 has no generation columns and doctor never migrates
+        // it: the backlog is not measurable until the upgrade, and that is not damage.
+        let has_generation = ctx.count(
+            "SELECT count(*) FROM pragma_table_info('doc_vectors') WHERE name = 'chunker_version'",
+        )? > 0;
+        if !has_generation {
+            return Ok(Check::untested(
+                NAME,
+                "this index predates schema 9, which tracks vector generations; the backlog cannot be measured until it is upgraded",
+                "Back up (`furrowly backup create <file>`), then run any furrowly command that opens the index to upgrade it, and re-run doctor.",
+            ));
+        }
         let pending: i64 = ctx.conn.query_row(
             "SELECT count(*) FROM documents d LEFT JOIN doc_vectors v ON v.doc_id = d.id
              WHERE v.doc_id IS NULL OR v.model != ?1 OR v.dims != ?2
@@ -756,14 +799,10 @@ fn check_storage_budget(ctx: &Ctx) -> Check {
         if n >= 1_000_000 {
             format!("{:.1} MB", n as f64 / 1_000_000.0)
         } else {
-            n.to_string()
+            format!("{n} bytes")
         }
     };
-    let reason = format!(
-        "{}/{} bytes of the storage budget used",
-        size(used),
-        size(budget)
-    );
+    let reason = format!("{} of the {} storage budget used", size(used), size(budget));
     if used > budget {
         Check::degraded(
             NAME,
@@ -778,16 +817,31 @@ fn check_storage_budget(ctx: &Ctx) -> Check {
 fn check_providers(ctx: &Ctx) -> Check {
     const NAME: &str = "providers";
     if ctx.opts.providers.is_empty() {
-        Check::ok(NAME, "no live providers configured (local-only mode)")
+        return Check::ok(NAME, "no live providers configured (local-only mode)");
+    }
+    let detail = ctx
+        .opts
+        .providers
+        .iter()
+        .map(|p| format!("{}: {}", p.name, p.detail))
+        .collect::<Vec<_>>()
+        .join(", ");
+    // Brave and Tavily cannot answer without a key (Marginalia has a public fallback key and
+    // SearXNG needs none), so a missing key is a provider that will fail, not a healthy one.
+    let keyless = ctx
+        .opts
+        .providers
+        .iter()
+        .filter(|p| matches!(p.name, "brave" | "tavily") && !p.key_configured)
+        .map(|p| p.name)
+        .collect::<Vec<_>>();
+    if keyless.is_empty() {
+        Check::ok(NAME, detail)
     } else {
-        Check::ok(
+        Check::degraded(
             NAME,
-            ctx.opts
-                .providers
-                .iter()
-                .map(|p| format!("{}: {}", p.name, p.detail))
-                .collect::<Vec<_>>()
-                .join(", "),
+            format!("{detail}; every search to {} will fail", keyless.join(", ")),
+            "Add the api key under [[providers]] in furrowly.toml, or remove the provider.",
         )
     }
 }
@@ -888,18 +942,17 @@ fn check_models_workers(ctx: &Ctx) -> Check {
             ));
         }
     }
-    if ctx.opts.rerank_model.is_some() {
-        let present = crate::rerank::worker_exe().is_some_and(|p| p.is_file());
-        missing |= !present;
-        parts.push(
-            if present {
-                "rerank worker present"
-            } else {
-                "rerank worker not found next to the furrowly binary"
-            }
-            .to_owned(),
-        );
-    }
+    // The embedder and the reranker both run in the one worker binary.
+    let present = crate::rerank::worker_exe().is_some_and(|p| p.is_file());
+    missing |= !present;
+    parts.push(
+        if present {
+            "model worker present"
+        } else {
+            "model worker (furrowly-rerank) not found next to the furrowly binary"
+        }
+        .to_owned(),
+    );
     if missing {
         Check::degraded(
             NAME,
@@ -925,10 +978,15 @@ fn check_browser(ctx: &Ctx) -> Check {
             NAME,
             format!("{:?} found at {}", found.kind, found.path.display()),
         ),
-        None => Check::untested(
+        None if ctx.opts.browser_executable.is_some() => Check::degraded(
+            NAME,
+            "browser.executable is set but no file exists there; JS rendering unavailable (native fetch still works)",
+            "Fix browser.executable in furrowly.toml, or remove it to search for an installed browser.",
+        ),
+        // Probed and not found: a result, so not UNTESTED, and optional, so not degraded.
+        None => Check::skipped(
             NAME,
             "no Chromium-family browser found; JS rendering unavailable (native fetch still works)",
-            "Install Chrome, Chromium, Edge or Brave, or set browser.executable in furrowly.toml.",
         ),
     }
 }
@@ -956,9 +1014,17 @@ impl Report {
         if c.source == "none" {
             out.push_str("  counters: none recorded yet (no structured log found)\n");
         } else {
-            out.push_str(&format!("  counters ({}): cache-hit ratio {:.1}% ({}/{}), retries {}, budget exhausted {}, model loads/unloads {}/{}, queue depth {}\n",
-                c.source, c.cache_hit_ratio * 100.0, c.cache_hits, c.cache_hits.saturating_add(c.cache_misses),
-                c.retries, c.budget_exhausted, c.model_loads, c.model_unloads, c.queue_depth));
+            let known = |v: Option<u64>| v.map_or("not recorded".to_owned(), |n| n.to_string());
+            out.push_str(&format!(
+                "  counters ({}): cache-hit ratio {:.1}% ({}/{}), retries {}, budget exhausted {}, queue depth {}; model loads/unloads not measured\n",
+                c.source,
+                c.cache_hit_ratio * 100.0,
+                c.cache_hits,
+                c.cache_hits.saturating_add(c.cache_misses),
+                known(c.retries),
+                c.budget_exhausted,
+                known(c.queue_depth),
+            ));
         }
         out
     }

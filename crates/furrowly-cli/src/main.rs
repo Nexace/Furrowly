@@ -764,9 +764,9 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
                         ))
                         .unwrap_or(serde_json::Value::Null)
                     });
-                value["providers"] = diag
+                value["provider_breakers"] = diag
                     .as_ref()
-                    .and_then(|v| v.get("providers").cloned())
+                    .and_then(|v| v.get("provider_breakers").cloned())
                     .unwrap_or(serde_json::Value::Null);
                 println!("{}", serde_json::to_string_pretty(&value)?);
             } else {

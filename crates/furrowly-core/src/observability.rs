@@ -24,39 +24,41 @@ const STATUSES: [ScrapeStatus; 9] = [
     ScrapeStatus::BudgetExhausted,
     ScrapeStatus::Cancelled,
 ];
-const SECRET_KEYS: &[&str] = &[
-    "api_key",
-    "apikey",
-    "api-key",
-    "x-api-key",
+/// A key is secret when its name contains any of these (case-insensitive). Over-redacting a
+/// log field is cheap; leaking a credential is not.
+const SECRET_PARTS: &[&str] = &[
+    "key",
     "token",
-    "access_token",
-    "refresh_token",
-    "authorization",
+    "secret",
+    "password",
+    "passwd",
     "auth",
     "cookie",
-    "set-cookie",
-    "password",
-    "secret",
-    "private_key",
+    "session",
+    "credential",
 ];
-const BODY_KEYS: &[&str] = &["body", "content", "html", "raw_html", "markdown", "text"];
-const TEXT_KEYS: &[&str] = &[
-    "api_key",
-    "apikey",
-    "token",
-    "secret",
-    "password",
-    "authorization",
-    "cookie",
-    "access_token",
+/// Keys that look secret but are not (a flag, not the key).
+const NOT_SECRET: &[&str] = &["key_configured"];
+const BODY_KEYS: &[&str] = &[
+    "body", "content", "html", "raw_html", "markdown", "text", "headers",
 ];
+
+fn is_secret_key(key: &str) -> bool {
+    let key = key
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+        .to_ascii_lowercase();
+    !key.is_empty()
+        && !NOT_SECRET.contains(&key.as_str())
+        && SECRET_PARTS.iter().any(|part| key.contains(part))
+}
 
 pub fn log_path(data_dir: &Path) -> PathBuf {
     data_dir.join("logs").join("furrowly.jsonl")
 }
 
-pub fn new_correlation_id() -> String {
+/// A unique id for one log event. It is NOT a request or job correlation id: nothing threads
+/// the same id through a request, its job and its retries (see docs/launch-checklist.md).
+pub fn new_event_id() -> String {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -70,31 +72,11 @@ pub fn new_correlation_id() -> String {
     )
 }
 
-pub fn record(
-    data_dir: &Path,
-    correlation_id: &str,
-    job_id: Option<i64>,
-    event: &str,
-    fields: Value,
-) {
-    record_capped(
-        data_dir,
-        correlation_id,
-        job_id,
-        event,
-        fields,
-        MAX_LOG_BYTES,
-    );
+pub fn record(data_dir: &Path, event: &str, fields: Value) {
+    record_capped(data_dir, &new_event_id(), event, fields, MAX_LOG_BYTES);
 }
 
-fn record_capped(
-    data_dir: &Path,
-    correlation_id: &str,
-    job_id: Option<i64>,
-    event: &str,
-    fields: Value,
-    cap: u64,
-) {
+fn record_capped(data_dir: &Path, event_id: &str, event: &str, fields: Value, cap: u64) {
     static LOCK: Mutex<()> = Mutex::new(());
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = log_path(data_dir);
@@ -106,10 +88,7 @@ fn record_capped(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let mut obj = json!({"ts": ts, "correlation_id": correlation_id, "event": event});
-    if let Some(id) = job_id {
-        obj["job_id"] = json!(id);
-    }
+    let mut obj = json!({"ts": ts, "event_id": event_id, "event": event});
     if let Some(map) = fields.as_object() {
         for (key, value) in map {
             obj[key] = value.clone();
@@ -129,11 +108,14 @@ fn record_capped(
         let _ = std::fs::remove_file(&backup);
         let _ = std::fs::rename(&path, backup);
     }
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
     {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    if let Ok(mut file) = options.open(path) {
         let _ = file.write_all(&line);
     }
 }
@@ -142,8 +124,7 @@ pub fn redact_value(v: &mut Value) {
     match v {
         Value::Object(map) => {
             for (key, value) in map {
-                let key = key.to_ascii_lowercase();
-                if SECRET_KEYS.contains(&key.as_str()) || BODY_KEYS.contains(&key.as_str()) {
+                if is_secret_key(key) || BODY_KEYS.contains(&key.to_ascii_lowercase().as_str()) {
                     *value = Value::String("<redacted>".into());
                 } else {
                     redact_value(value);
@@ -160,43 +141,103 @@ pub fn redact_value(v: &mut Value) {
     }
 }
 
+/// Redacts free text: URL userinfo, query and fragment (a URL may sit anywhere in a word, in
+/// any letter case, inside quotes or brackets), `key=value` and `key: value` pairs whose key
+/// looks secret, and everything after an `Authorization:` header on its line. Whitespace is
+/// kept as it was.
 pub fn redact_text(s: &str) -> String {
-    let mut result = Vec::new();
+    let mut out = String::with_capacity(s.len());
+    // The next word is a value to hide.
     let mut pending = false;
-    for word in s.split_whitespace() {
+    // Everything up to the end of the line is a credential (`Authorization: Basic abc`).
+    let mut rest_of_line = false;
+    let mut chars = s.char_indices().peekable();
+    while let Some(&(start, c)) = chars.peek() {
+        let is_space = c.is_whitespace();
+        let mut end = start;
+        while let Some(&(i, c)) = chars.peek() {
+            if c.is_whitespace() != is_space {
+                break;
+            }
+            end = i + c.len_utf8();
+            chars.next();
+        }
+        let part = &s[start..end];
+        if is_space {
+            if part.contains('\n') {
+                rest_of_line = false;
+            }
+            out.push_str(part);
+            continue;
+        }
+        if rest_of_line {
+            out.push_str("<redacted>");
+            continue;
+        }
+        let lower = part.to_ascii_lowercase();
+        let scheme_word = matches!(lower.as_str(), "bearer" | "basic" | "digest");
         if pending {
-            if word.eq_ignore_ascii_case("bearer") {
-                result.push("Bearer".to_owned());
+            if scheme_word {
+                out.push_str(part);
             } else {
-                result.push("<redacted>".to_owned());
+                out.push_str("<redacted>");
                 pending = false;
             }
-        } else if word.eq_ignore_ascii_case("bearer") {
-            result.push("Bearer".to_owned());
+            continue;
+        }
+        if scheme_word {
+            out.push_str(part);
             pending = true;
-        } else if word.starts_with("http://") || word.starts_with("https://") {
-            result.push(crate::urlpolicy::redact_input(word));
-        } else if let Some(pos) = word.find(['=', ':']) {
-            let key = &word[..pos];
-            if TEXT_KEYS.contains(&key.to_ascii_lowercase().as_str()) {
-                let value = &word[pos + 1..];
-                if value.is_empty() {
-                    result.push(word.to_owned());
+            continue;
+        }
+        if let Some(pos) = part.find(['=', ':']) {
+            let key = &part[..pos];
+            // `https://...` and `host:80` are not keys; a key is only judged when the
+            // separator is not the start of `://`.
+            let url_colon = part[pos..].starts_with("://");
+            if !url_colon && is_secret_key(key) {
+                let value = &part[pos + 1..];
+                out.push_str(&part[..=pos]);
+                let lower_key = key.to_ascii_lowercase();
+                if lower_key.contains("authorization") {
+                    rest_of_line = true;
+                    if !value.is_empty() {
+                        out.push_str("<redacted>");
+                    }
+                } else if value.is_empty() {
                     pending = true;
-                } else if value.eq_ignore_ascii_case("bearer") {
-                    result.push(format!("{}Bearer", &word[..=pos]));
+                } else if matches!(value.to_ascii_lowercase().as_str(), "bearer" | "basic") {
+                    out.push_str(value);
                     pending = true;
                 } else {
-                    result.push(format!("{}<redacted>", &word[..=pos]));
+                    out.push_str("<redacted>");
                 }
-            } else {
-                result.push(word.to_owned());
+                continue;
             }
-        } else {
-            result.push(word.to_owned());
         }
+        if let Some(at) = lower.find("://") {
+            let scheme_start = part[..at]
+                .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+                .map_or(0, |i| i + 1);
+            let url_end = part
+                .trim_end_matches(|c: char| {
+                    matches!(
+                        c,
+                        ')' | '>' | ']' | '}' | '"' | '\'' | ',' | ';' | '.' | '!'
+                    )
+                })
+                .len()
+                .max(at + 3);
+            out.push_str(&part[..scheme_start]);
+            out.push_str(&crate::urlpolicy::redact_input(
+                &part[scheme_start..url_end],
+            ));
+            out.push_str(&part[url_end..]);
+            continue;
+        }
+        out.push_str(part);
     }
-    result.join(" ")
+    out
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -222,12 +263,13 @@ pub struct CountersSnapshot {
     pub cache_hits: u64,
     pub cache_misses: u64,
     pub cache_hit_ratio: f64,
-    pub scrape_failures: BTreeMap<String, u64>,
-    pub retries: u64,
+    /// Scrapes by outcome, `success` and `unchanged` included.
+    pub scrape_outcomes: BTreeMap<String, u64>,
+    /// `null` when this source does not record it (the log never does).
+    pub retries: Option<u64>,
     pub budget_exhausted: u64,
-    pub model_loads: u64,
-    pub model_unloads: u64,
-    pub queue_depth: u64,
+    /// `null` when this source does not record it (the log never does).
+    pub queue_depth: Option<u64>,
     pub search_latency_ms: LatencyHist,
     pub scrape_latency_ms: LatencyHist,
 }
@@ -239,15 +281,13 @@ impl Default for CountersSnapshot {
             cache_hits: 0,
             cache_misses: 0,
             cache_hit_ratio: 0.0,
-            scrape_failures: STATUSES
+            scrape_outcomes: STATUSES
                 .iter()
                 .map(|s| (s.as_str().to_owned(), 0))
                 .collect(),
-            retries: 0,
+            retries: None,
             budget_exhausted: 0,
-            model_loads: 0,
-            model_unloads: 0,
-            queue_depth: 0,
+            queue_depth: None,
             search_latency_ms: LatencyHist::default(),
             scrape_latency_ms: LatencyHist::default(),
         }
@@ -283,8 +323,6 @@ pub struct Counters {
     misses: AtomicU64,
     retries: AtomicU64,
     budget: AtomicU64,
-    loads: AtomicU64,
-    unloads: AtomicU64,
     depth: AtomicU64,
     search: AtomicHist,
     scrape: AtomicHist,
@@ -294,13 +332,7 @@ impl Counters {
     pub fn new() -> Self {
         Self::default()
     }
-    pub fn record_scrape(
-        &self,
-        status: ScrapeStatus,
-        cache_hit: bool,
-        retries: u64,
-        latency: Duration,
-    ) {
+    pub fn record_scrape(&self, status: ScrapeStatus, cache_hit: bool, latency: Duration) {
         let index = match status {
             ScrapeStatus::Success => 0,
             ScrapeStatus::Unchanged => 1,
@@ -314,7 +346,6 @@ impl Counters {
         };
         self.statuses[index].fetch_add(1, Ordering::Relaxed);
         if cache_hit { &self.hits } else { &self.misses }.fetch_add(1, Ordering::Relaxed);
-        self.retries.fetch_add(retries, Ordering::Relaxed);
         if status == ScrapeStatus::BudgetExhausted {
             self.budget.fetch_add(1, Ordering::Relaxed);
         }
@@ -325,12 +356,6 @@ impl Counters {
     }
     pub fn record_retry(&self) {
         self.retries.fetch_add(1, Ordering::Relaxed);
-    }
-    pub fn record_model_load(&self) {
-        self.loads.fetch_add(1, Ordering::Relaxed);
-    }
-    pub fn record_model_unload(&self) {
-        self.unloads.fetch_add(1, Ordering::Relaxed);
     }
     pub fn set_queue_depth(&self, depth: u64) {
         self.depth.store(depth, Ordering::Relaxed);
@@ -347,7 +372,7 @@ impl Counters {
             } else {
                 hits as f64 / (hits as f64 + misses as f64)
             },
-            scrape_failures: STATUSES
+            scrape_outcomes: STATUSES
                 .iter()
                 .enumerate()
                 .map(|(i, s)| {
@@ -357,17 +382,18 @@ impl Counters {
                     )
                 })
                 .collect(),
-            retries: self.retries.load(Ordering::Relaxed),
+            retries: Some(self.retries.load(Ordering::Relaxed)),
             budget_exhausted: self.budget.load(Ordering::Relaxed),
-            model_loads: self.loads.load(Ordering::Relaxed),
-            model_unloads: self.unloads.load(Ordering::Relaxed),
-            queue_depth: self.depth.load(Ordering::Relaxed),
+            queue_depth: Some(self.depth.load(Ordering::Relaxed)),
             search_latency_ms: self.search.snapshot(),
             scrape_latency_ms: self.scrape.snapshot(),
         }
     }
 }
 
+/// Counters rebuilt from the current log file only (a rotation starts them over). The log
+/// holds `scrape` and `search` events, so retries and queue depth are reported as unknown
+/// (`null`), never as zero; worker loads are not measured at all.
 pub fn aggregate_log(data_dir: &Path) -> CountersSnapshot {
     let Ok(text) = std::fs::read_to_string(log_path(data_dir)) else {
         return CountersSnapshot::default();
@@ -391,7 +417,6 @@ pub fn aggregate_log(data_dir: &Path) -> CountersSnapshot {
                     counters.record_scrape(
                         *status,
                         v["cache_hit"].as_bool().unwrap_or(false),
-                        v["retries"].as_u64().unwrap_or(0),
                         latency().unwrap_or_default(),
                     );
                 }
@@ -401,26 +426,13 @@ pub fn aggregate_log(data_dir: &Path) -> CountersSnapshot {
                     counters.record_search(d);
                 }
             }
-            Some("retry") => {
-                counters
-                    .retries
-                    .fetch_add(v["count"].as_u64().unwrap_or(1), Ordering::Relaxed);
-            }
-            Some("budget_exhausted") => {
-                counters.budget.fetch_add(1, Ordering::Relaxed);
-            }
-            Some("model_load") => counters.record_model_load(),
-            Some("model_unload") => counters.record_model_unload(),
-            Some("queue_depth") => {
-                if let Some(depth) = v["depth"].as_u64() {
-                    counters.set_queue_depth(depth);
-                }
-            }
             _ => {}
         }
     }
     let mut snapshot = counters.snapshot();
     snapshot.source = "log".into();
+    snapshot.retries = None;
+    snapshot.queue_depth = None;
     snapshot
 }
 
@@ -445,10 +457,62 @@ mod tests {
     }
 
     #[test]
+    fn redaction_bypasses_are_closed() {
+        let cases = [
+            "Authorization: Basic dXNlcjpwYXNz-FAKE",
+            "Authorization: Token FAKE",
+            "proxy-authorization: Basic FAKE",
+            "HTTPS://h/?token=FAKE",
+            "\"https://h/?key=FAKE\"",
+            "error sending request for url (https://h/search?api_key=FAKE&q=1)",
+            "url=https://h/?key=FAKE",
+            "<https://u:FAKE@h/x>",
+            "x-api-key: FAKE",
+            "X-Subscription-Token: FAKE",
+            "api-key=FAKE",
+            "client_secret=FAKE",
+            "key=FAKE",
+            "session=FAKE",
+            "{\"api_key\":\"FAKE\"}",
+            "{\"api_key\": \"FAKE\"}",
+            "token: Bearer FAKE",
+        ];
+        for case in cases {
+            let out = redact_text(case);
+            assert!(
+                !out.contains("FAKE") && !out.contains("dXNlcjpwYXNz"),
+                "{case} -> {out}"
+            );
+        }
+        for key in [
+            "brave_api_key",
+            "x-subscription-token",
+            "client_secret",
+            "key",
+            "headers",
+            "cookies",
+            "Session_Id",
+        ] {
+            let mut v = json!({ key: "FAKE" });
+            redact_value(&mut v);
+            assert_eq!(v[key], "<redacted>", "{key}");
+        }
+        // Whitespace is kept and harmless text survives.
+        assert_eq!(redact_text("a  b\n c"), "a  b\n c");
+        assert_eq!(
+            redact_text("scraped https://h/p?x=1 ok"),
+            "scraped https://h/p ok"
+        );
+        let mut flag = json!({"key_configured": true});
+        redact_value(&mut flag);
+        assert_eq!(flag["key_configured"], true);
+    }
+
+    #[test]
     fn rotation() {
         let dir = tempfile::tempdir().unwrap();
         for i in 0..30 {
-            record_capped(dir.path(), &format!("id-{i}"), None, "test", json!({}), 300);
+            record_capped(dir.path(), &format!("id-{i}"), "test", json!({}), 300);
         }
         let path = log_path(dir.path());
         let content = std::fs::read_to_string(&path).unwrap();
@@ -459,29 +523,25 @@ mod tests {
 
     #[test]
     fn counters_and_ids() {
-        let ids: std::collections::HashSet<_> = (0..100).map(|_| new_correlation_id()).collect();
+        let ids: std::collections::HashSet<_> = (0..100).map(|_| new_event_id()).collect();
         assert_eq!(ids.len(), 100);
         let c = Counters::new();
-        c.record_scrape(ScrapeStatus::Success, true, 0, Duration::from_millis(3));
-        c.record_scrape(ScrapeStatus::Success, true, 0, Duration::from_millis(3));
-        c.record_scrape(
-            ScrapeStatus::AccessDenied,
-            false,
-            0,
-            Duration::from_millis(3),
-        );
+        c.record_scrape(ScrapeStatus::Success, true, Duration::from_millis(3));
+        c.record_scrape(ScrapeStatus::Success, true, Duration::from_millis(3));
+        c.record_scrape(ScrapeStatus::AccessDenied, false, Duration::from_millis(3));
         c.record_scrape(
             ScrapeStatus::BudgetExhausted,
             false,
-            2,
             Duration::from_millis(1001),
         );
+        c.record_retry();
+        c.record_retry();
         let s = c.snapshot();
         assert_eq!(s.cache_hit_ratio, 0.5);
-        assert_eq!(s.scrape_failures["success"], 2);
-        assert_eq!(s.scrape_failures["access_denied"], 1);
+        assert_eq!(s.scrape_outcomes["success"], 2);
+        assert_eq!(s.scrape_outcomes["access_denied"], 1);
         assert_eq!(s.budget_exhausted, 1);
-        assert_eq!(s.retries, 2);
+        assert_eq!(s.retries, Some(2));
         assert_eq!(s.scrape_latency_ms.counts[1], 3);
         assert_eq!(s.scrape_latency_ms.counts[8], 1);
     }
@@ -493,25 +553,24 @@ mod tests {
         for (event, fields) in [
             (
                 "scrape",
-                json!({"status":"success","cache_hit":true,"retries":2,"latency_ms":3.0}),
+                json!({"status":"success","cache_hit":true,"latency_ms":3.0}),
+            ),
+            (
+                "scrape",
+                json!({"status":"budget_exhausted","cache_hit":false,"latency_ms":3.0}),
             ),
             ("search", json!({"latency_ms": 6.0})),
-            ("retry", json!({"count":3})),
-            ("budget_exhausted", json!({})),
-            ("model_load", json!({})),
-            ("model_unload", json!({})),
-            ("queue_depth", json!({"depth":7})),
         ] {
-            record_capped(dir.path(), "id", None, event, fields, 10000);
+            record_capped(dir.path(), "id", event, fields, 10000);
         }
         let s = aggregate_log(dir.path());
         assert_eq!(s.source, "log");
-        assert_eq!(s.scrape_failures["success"], 1);
+        assert_eq!(s.scrape_outcomes["success"], 1);
         assert_eq!(s.cache_hits, 1);
-        assert_eq!(s.retries, 5);
         assert_eq!(s.budget_exhausted, 1);
-        assert_eq!((s.model_loads, s.model_unloads, s.queue_depth), (1, 1, 7));
-        assert_eq!(s.scrape_latency_ms.counts[1], 1);
+        // Never written to the log: unknown, not zero.
+        assert_eq!((s.retries, s.queue_depth), (None, None));
+        assert_eq!(s.scrape_latency_ms.counts[1], 2);
         assert_eq!(s.search_latency_ms.counts[2], 1);
     }
 }

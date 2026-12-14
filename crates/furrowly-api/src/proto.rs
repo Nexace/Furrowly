@@ -383,16 +383,17 @@ pub struct IndexStatusDto {
     #[cfg(not(feature = "server"))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub counters: Option<serde_json::Value>,
+    /// Circuit-breaker state of each live provider; left out when none is configured.
     #[cfg(feature = "server")]
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",
         deserialize_with = "deserialize_breakers"
     )]
-    pub providers: Vec<furrowly_core::provider::BreakerState>,
+    pub provider_breakers: Vec<furrowly_core::provider::BreakerState>,
     #[cfg(not(feature = "server"))]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub providers: Vec<serde_json::Value>,
+    pub provider_breakers: Vec<serde_json::Value>,
 }
 
 #[cfg(feature = "server")]
@@ -413,7 +414,8 @@ fn deserialize_breakers<'de, D: Deserializer<'de>>(
                 "open" => "open",
                 "closed" => "closed",
                 "half_open" => "half_open",
-                _ => return Err(D::Error::custom("unknown breaker state")),
+                // A newer core may add a state; an older client still reads the rest.
+                _ => "unknown",
             };
             Ok(furrowly_core::provider::BreakerState {
                 name: b.name,

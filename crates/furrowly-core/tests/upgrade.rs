@@ -501,3 +501,34 @@ fn v8_vectors_survive_as_stale() {
     );
     assert_eq!(rows("SELECT count(*) FROM doc_vectors"), FIXTURE_DOCS);
 }
+
+/// The doctor never migrates, and a pre-v9 index has no generation columns: the backlog check
+/// must not turn that into a FAILED "damaged index" with advice to discard it.
+#[test]
+fn doctor_on_a_v8_index_with_semantic_search_is_not_failed() {
+    let (_dir, path) = fixture(8);
+    let report = furrowly_core::doctor::run(
+        &path,
+        furrowly_core::doctor::Options {
+            semantic_model: Some("minilm-l6-embed-int8".into()),
+            ..Default::default()
+        },
+    );
+    let check = report
+        .checks
+        .iter()
+        .find(|c| c.name == "vector_backlog")
+        .unwrap();
+    assert_ne!(
+        check.status,
+        furrowly_core::doctor::Status::Failed,
+        "{}",
+        report.render()
+    );
+    assert!(
+        !report.render().contains("furrowly restore"),
+        "{}",
+        report.render()
+    );
+    assert_eq!(user_version(&raw(&path)), 8, "doctor must not migrate");
+}

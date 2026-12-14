@@ -23,6 +23,13 @@ without it answers `-32004` (or `-32601` if it predates the method). Their fixtu
 | `models.status` | `models` | `{}` | list of models |
 | `models.install` | `models` | `{name}` | `{}` (returns at once) |
 
+`index.status` also carries `counters` (cache hits and misses, scrape outcomes, latency
+histograms, budget exhaustion; `retries` and `queue_depth` are `null` where the source does not
+record them) and `provider_breakers` (name, `state` of `closed`, `open`, `half_open` or
+`unknown`, `cooldown_remaining_secs`, `auth_failed`; left out with no live provider). Both are
+additive and optional. Counters cover scrapes made through the core only (see
+docs/troubleshooting.md).
+
 `tools.call` runs one of `monitor_add`, `monitor_check`, `monitor_list`, `monitor_log`,
 `monitor_remove`, `dataset_start`, `dataset_get`, `dataset_cancel` and `find_similar` as the
 local user, with the same arguments and output as the MCP tool. Any other name is refused

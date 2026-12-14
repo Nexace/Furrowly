@@ -354,7 +354,7 @@ fn doctor_export_redacted_and_no_overwrite() {
         .args(["doctor", "--export"])
         .arg(&path)
         .assert()
-        .code(2);
+        .code(3);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
 }
 
@@ -386,7 +386,55 @@ fn doctor_broken_db_never_panics() {
     let result = cmd(&dir).args(["doctor", "--json"]).assert();
     let code = result.get_output().status.code().unwrap();
     assert!((2..=3).contains(&code));
-    assert!(!out(&result).contains("panic"));
+    let all = format!("{}{}", out(&result), err(&result));
+    assert!(!all.contains("panic"), "{all}");
+}
+
+#[test]
+fn doctor_network_probe_hides_a_secret_in_the_provider_url() {
+    let dir = configured(
+        "[[providers]]\ntype = \"searxng\"\nbase_url = \"http://127.0.0.1:9/?api_key=FAKEPROBEKEY-not-real\"\n",
+    );
+    add_docs(&dir, 0, 1);
+    let path = dir.path().join("probe.json");
+    let result = cmd(&dir)
+        .args(["doctor", "--json", "--network", "--export"])
+        .arg(&path)
+        .assert()
+        .code(1);
+    let all = format!(
+        "{}{}{}",
+        out(&result),
+        err(&result),
+        std::fs::read_to_string(&path).unwrap()
+    );
+    assert!(!all.contains("FAKEPROBEKEY"), "{all}");
+}
+
+#[test]
+fn doctor_export_redacts_secrets_already_in_the_log() {
+    let dir = configured(PROVIDERS);
+    add_docs(&dir, 0, 1);
+    let logs = dir.path().join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let lines = [
+        r#"{"ts":1,"event":"scrape","host":"h","url":"HTTPS://h/p?token=FAKELOGSECRET1","brave_api_key":"FAKELOGSECRET2"}"#,
+        "plain line: Authorization: Basic FAKELOGSECRET3 and (https://u:FAKELOGSECRET4@h/x?k=FAKELOGSECRET5)",
+        r#"{"ts":2,"event":"x","message":"x-subscription-token: FAKELOGSECRET6"}"#,
+    ];
+    std::fs::write(logs.join("furrowly.jsonl"), lines.join("\n") + "\n").unwrap();
+    let path = dir.path().join("diag.json");
+    cmd(&dir)
+        .args(["doctor", "--export"])
+        .arg(&path)
+        .assert()
+        .code(0);
+    let contents = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        contents.contains("scrape"),
+        "the log lines were not exported"
+    );
+    assert!(!contents.contains("FAKELOGSECRET"), "{contents}");
 }
 
 #[test]

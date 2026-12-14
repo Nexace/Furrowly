@@ -516,7 +516,7 @@ async fn call(inner: &Inner, name: &str, params: Value) -> Result<Value, RpcErro
             let s = engine.status().await.map_err(engine_error)?;
             let mut dto = index_status_dto(&s);
             dto.counters = Some(engine.counters_snapshot());
-            dto.providers = engine.provider_breakers();
+            dto.provider_breakers = engine.provider_breakers();
             reply(dto)
         }
         method::INDEX_DOMAINS => {
@@ -1063,7 +1063,7 @@ fn index_status_dto(s: &furrowly_core::store::IndexStatus) -> IndexStatusDto {
         db_bytes: s.index_bytes(),
         budget_bytes: s.budget_bytes,
         counters: None,
-        providers: Vec::new(),
+        provider_breakers: Vec::new(),
         vectors: s.vectors.as_ref().map(|v| VectorsDto {
             model: v.model.clone(),
             docs: v.docs,

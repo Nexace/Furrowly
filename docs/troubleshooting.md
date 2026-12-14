@@ -156,20 +156,20 @@ Each check has a name, status, reason and `next_step`. Exit code **0** means OK,
 | `foreign_keys` | Foreign-key problems, checked with `--deep`. |
 | `passages_have_documents`, `vectors_have_documents`, `links_have_documents` | Whether passages, vectors and links refer to documents. |
 | `jobs_have_runner`, `core_socket` | Whether running jobs have a runner and the core socket answers. |
-| `vector_backlog` | Standing and backlog of vectors when semantic search is enabled. |
+| `vector_backlog` | Standing and backlog of vectors when semantic search is enabled; `UNTESTED` on an index older than schema 9 until it is upgraded. |
 | `job_queue` | Counts of queued jobs. |
 | `storage_budget` | Index bytes compared with the storage budget. |
-| `providers` | Configured provider names and details, never keys. |
+| `providers` | Configured provider names and details, never keys. `DEGRADED` when Brave or Tavily has no key. |
 | `provider_probe` | Provider probe results, only with `--network`. |
 | `provider_breaker` | Breaker state from a running core, or `UNTESTED` when none answers. |
-| `models_workers` | Installed embedding and reranker models and rerank worker presence, when enabled. |
-| `browser` | Whether a Chromium-family browser was found, or `UNTESTED` if not probed. |
+| `models_workers` | Installed embedding and reranker models and the model worker binary (needed by both), when either is enabled. |
+| `browser` | Whether a Chromium-family browser was found. `DEGRADED` if `browser.executable` points at nothing, `SKIPPED` if none is installed, `UNTESTED` if not probed. |
 
-Structured logs are in `<data_dir>/logs/furrowly.jsonl`, one JSON object per line, with `ts`, `correlation_id`, `job_id`, `event` and event fields. At 5 MiB the file rotates to `furrowly.jsonl.1`; one backup is kept, for about 10 MiB total. Secret-looking keys, Authorization/Bearer values, and URL userinfo, query and fragment are redacted by default; bodies are never logged.
+Structured logs are in `<data_dir>/logs/furrowly.jsonl`, one JSON object per line, with `ts`, `event_id`, `event` and event fields. Two events are written: `search` (latency) and `scrape` (outcome, cache hit, latency and the page's **host only**, never its path or query). `event_id` is unique per line; it is **not** a request or job correlation id, and nothing links a search or scrape to the job or request behind it (not built). At 5 MiB the file rotates to `furrowly.jsonl.1`; one backup is kept, for about 10 MiB total, and counters rebuilt from the log start over at each rotation. Keys whose name contains `key`, `token`, `secret`, `password`, `auth`, `cookie` or `session`, `Authorization` values, and URL userinfo, query and fragment are redacted, and bodies are never logged. This is pattern matching on a best-effort log, not a guarantee: read an export before you share it. The log is not touched by `forget`; see [privacy.md](privacy.md).
 
-Doctor shows a counters summary and includes `counters` in JSON. Counters cover cache hits, misses and hit ratio; scrape outcomes by status; retries; budget exhaustion; model loads and unloads; queue depth; and search and scrape latency buckets (1, 5, 10, 25, 50, 100, 500 and 1000 ms, plus overflow). `furrowly status --json` also exposes `counters` and provider breaker states when a core answers; otherwise counters are aggregated from logs.
+Doctor shows a counters summary and includes `counters` in JSON. Counters cover cache hits, misses and hit ratio; scrape outcomes by status (`scrape_outcomes`, `success` and `unchanged` included); budget exhaustion; and search and scrape latency buckets (1, 5, 10, 25, 50, 100, 500 and 1000 ms, plus overflow). They count only scrapes made through the core (`scrape`, `fetch_page` and the like); the background crawler, refresh and `index` paths are not counted. `retries` and `queue_depth` are measured only by a running core (`source: in_process`); counters rebuilt from the log (`source: log`) show them as `null` / "not recorded", never as 0. Model loads and unloads are not measured at all. `furrowly status --json` also exposes `counters` and `provider_breakers` when a core answers; otherwise counters are aggregated from logs.
 
-The export contains the doctor report, redacted config summary, counters and the last 200 redacted structured-log lines. It creates one local JSON file with mode 0600, refuses to overwrite an existing file and sends nothing anywhere. Redaction is not a substitute for your review.
+The export contains the doctor report, redacted config summary, counters and the last 200 redacted structured-log lines. It creates one local JSON file with mode 0600, refuses to overwrite an existing file (exit 3) and sends nothing anywhere. Your home directory shows as `~`. There is no separate preview step: the file is the preview, so open it and read it before sharing. Redaction is not a substitute for your review.
 
 ### Support workflow
 

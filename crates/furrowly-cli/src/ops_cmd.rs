@@ -6,15 +6,14 @@
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use anyhow::Result;
 use clap::Subcommand;
 use furrowly_core::backup::{self, BackupError, RestoreOptions};
 use furrowly_core::config::Config;
-use furrowly_core::doctor::{self, Options, ProbeOutcome};
+use furrowly_core::doctor::{self, Options};
+use furrowly_core::fetch::{FetchLimits, Fetcher};
 use furrowly_core::observability;
-use furrowly_core::provider::Provider;
 
 use crate::{ExitWith, UsageError};
 
@@ -50,42 +49,20 @@ pub async fn doctor(
         .as_ref()
         .and_then(|v| v.get("counters"))
         .and_then(|v| serde_json::from_value(v.clone()).ok());
-    let breaker_states = diag
-        .as_ref()
-        .filter(|v| v.get("providers").is_some())
-        .and_then(|v| serde_json::from_value::<furrowly_api::proto::IndexStatusDto>(v.clone()).ok())
-        .map(|dto| dto.providers);
+    // A core answered, so an absent field means no live provider, not "no core". Only the
+    // breaker field is read: another field a newer core changes must not hide it.
+    let breaker_states = diag.as_ref().and_then(|v| {
+        serde_json::from_value::<furrowly_api::proto::IndexStatusDto>(serde_json::json!({
+            "documents": 0, "passages": 0, "db_bytes": 0, "budget_bytes": 0,
+            "provider_breakers": v.get("provider_breakers").cloned().unwrap_or_default(),
+        }))
+        .ok()
+        .map(|dto| dto.provider_breakers)
+    });
     let network_probe = if network {
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(10))
-            .build()?;
-        let mut outcomes = Vec::new();
-        for pcfg in &config.providers {
-            let provider = Provider::from_config(pcfg, client.clone());
-            let (ok, reason) = match tokio::time::timeout(
-                Duration::from_secs(15),
-                provider.search("furrowly doctor probe", 1),
-            )
-            .await
-            {
-                Ok(Ok(_)) => (true, "answered".to_owned()),
-                Ok(Err(e)) => (
-                    false,
-                    observability::redact_text(&e.to_string())
-                        .chars()
-                        .take(200)
-                        .collect(),
-                ),
-                Err(_) => (false, "timed out after 15s".to_owned()),
-            };
-            outcomes.push(ProbeOutcome {
-                name: pcfg.name().to_string(),
-                ok,
-                reason,
-            });
-        }
-        Some(outcomes)
+        // The provider keys travel on this client: the guarded one, which follows no redirects.
+        let fetcher = Fetcher::new(FetchLimits::default())?;
+        Some(doctor::probe_providers(&config.providers, fetcher.no_redirect_client()).await)
     } else {
         None
     };
@@ -118,7 +95,7 @@ pub async fn doctor(
     }
     if let Some(path) = export {
         let message = format!(
-            "diagnostics written to {} (redacted; review it before sharing)",
+            "diagnostics written to {} (redacted: secrets, URL queries and bodies are removed, and your home directory shows as ~; open it and read it before sharing)",
             path.display()
         );
         if json {
@@ -130,6 +107,20 @@ pub async fn doctor(
     match report.exit_code() {
         0 => Ok(()),
         code => Err(ExitWith(code).into()),
+    }
+}
+
+/// The path with the user's home directory written as `~`, so an export does not carry the
+/// OS user name.
+fn home_relative(path: &Path) -> String {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    match home
+        .as_ref()
+        .map(Path::new)
+        .and_then(|h| path.strip_prefix(h).ok())
+    {
+        Some(rest) => Path::new("~").join(rest).display().to_string(),
+        None => path.display().to_string(),
     }
 }
 
@@ -154,7 +145,7 @@ fn write_export(config: &Config, report: &doctor::Report, path: &Path) -> Result
     let mut doc = serde_json::json!({
         "doctor": report,
         "config": {
-            "data_dir": config.data_dir.display().to_string(),
+            "data_dir": home_relative(&config.data_dir),
             "storage_budget_bytes": config.storage_budget_bytes,
             "providers": config.provider_summaries(),
             "semantic_enabled": config.semantic.enabled,
@@ -172,10 +163,12 @@ fn write_export(config: &Config, report: &doctor::Report, path: &Path) -> Result
     }
     let mut file = options.open(path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::AlreadyExists {
-            anyhow::Error::from(UsageError(format!(
-                "diagnostics file already exists: {}",
+            // Exit 3 ("could not run"), not 2: 2 means "the index is damaged" to a script.
+            eprintln!(
+                "furrowly: diagnostics file already exists: {}",
                 path.display()
-            )))
+            );
+            anyhow::Error::from(ExitWith(3))
         } else {
             e.into()
         }
@@ -185,7 +178,16 @@ fn write_export(config: &Config, report: &doctor::Report, path: &Path) -> Result
         use std::os::unix::fs::PermissionsExt;
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
-    writeln!(file, "{}", serde_json::to_string_pretty(&doc)?)?;
+    // Written in one go; a failed write must not leave a half file behind.
+    let text = format!("{}\n", serde_json::to_string_pretty(&doc)?);
+    if let Err(e) = file
+        .write_all(text.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(e.into());
+    }
     Ok(())
 }
 

@@ -242,7 +242,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(out, 2);
-        assert_eq!(counters.snapshot().retries, 2);
+        assert_eq!(counters.snapshot().retries, Some(2));
         // Two waits of Retry-After 10 s, taken on the manual clock.
         assert_eq!(clock.now(), 1_020);
     }
@@ -309,7 +309,7 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(counters.snapshot().retries, 0);
+        assert_eq!(counters.snapshot().retries, Some(0));
         assert_eq!(clock.now(), 0);
         // The caller still sees the server's advice.
         let EngineError::Fetch(FetchError::RateLimited { retry_after }) = err else {
@@ -335,7 +335,7 @@ mod tests {
         )
         .await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(counters.snapshot().retries, 0);
+        assert_eq!(counters.snapshot().retries, Some(0));
     }
 
     /// A clock whose `sleep` never ends, to prove cancellation ends the wait.

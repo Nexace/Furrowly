@@ -62,6 +62,7 @@ There are two folders. Each can be moved with an environment variable.
 - `furrowly.db`: the index and everything about it (pages, passages, links, history, feedback, monitors, datasets, jobs, the team key hashes and audit log). It is one SQLite database; the `-wal` and `-shm` files next to it are normal.
 - `models/`: models you installed.
 - `browser/`: scratch profiles for JavaScript rendering, if used.
+- `logs/furrowly.jsonl` (and `furrowly.jsonl.1`): a local log, capped at about 10 MiB, of search and scrape events: when, how long, the outcome, and for a scrape the page's host (never its path or query). It is never sent anywhere. `forget` does not remove it; delete it yourself if you want those hosts gone.
 - `logs/crawl.log`: on macOS, the output of the background crawl job.
 - `core.sock`: the local socket the apps use (on Linux it is `$XDG_RUNTIME_DIR/furrowly/core.sock` when that is set; `FURROWLY_SOCKET` overrides it). Only your user can open it. On Windows a named pipe is used instead.
 - `crawl.lock`, `monitors.lock`, `vectors.lock`: lock files.
@@ -76,7 +77,7 @@ The HTTP API listens on `127.0.0.1` only (port 47615 by default) and needs the l
 
 - Provider keys (Tavily, Brave, Marginalia) and the optional `[specialists] stackexchange_key` live in `furrowly.toml` as plain text. When the app or API writes the file on macOS or Linux, mode 0600 applies (readable only by your user); Windows has no equivalent, so the file relies on the permissions of your user profile folder. If you edit the file by hand on macOS or Linux, keep it at mode 0600 (`chmod 600 furrowly.toml`); Furrowly prints a one-time warning on start when it holds a key and other users can read it. The data directory is created with mode 0700 and the database files (`furrowly.db`, `-wal`, `-shm`) with mode 0600. They are not stored in the macOS Keychain, the Windows credential store or the Linux secret service in this version.
 - Other tokens live in `credentials.toml`, set by reading from standard input (`pbpaste | furrowly secret set raindrop`) so they never appear in your shell history or in a process list. They can also come from environment variables such as `FURROWLY_GITHUB_TOKEN`.
-- Keys and tokens are not written to the index, logs, error messages or the command line, and are shown as `<redacted>` in debug output.
+- Keys and tokens are not written to the index, error messages or the command line, and are shown as `<redacted>` in debug output. Logs redact by pattern (key-like names, Authorization values, URL userinfo and query) and record hosts, not full URLs; that is best effort, so read a diagnostics export before you share it.
 - Do not commit `furrowly.toml` or `credentials.toml` to a repository or put them in a backup you share.
 
 ## Questions or concerns

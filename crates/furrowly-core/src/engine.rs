@@ -616,12 +616,6 @@ impl Engine {
             tried: Instant::now(),
         };
         let counters = Arc::new(Counters::new());
-        if reranker.reranker.is_some() {
-            counters.record_model_load();
-        }
-        if embedder.built.is_ok() {
-            counters.record_model_load();
-        }
         Ok(Engine {
             browser,
             config: Arc::new(config),
@@ -681,11 +675,6 @@ impl Engine {
             .embedder
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner);
-        if slot.built.is_err() && built.is_ok() {
-            self.counters.record_model_load();
-        } else if slot.built.is_ok() && built.is_err() {
-            self.counters.record_model_unload();
-        }
         slot.built = built;
         self
     }
@@ -754,9 +743,6 @@ impl Engine {
         if slot.reranker.is_none() && slot.tried.elapsed() >= RERANK_RETRY {
             slot.tried = Instant::now();
             slot.reranker = build_reranker(&self.config);
-            if slot.reranker.is_some() {
-                self.counters.record_model_load();
-            }
         }
         slot.reranker.clone()
     }
@@ -781,9 +767,6 @@ impl Engine {
         if slot.built.is_err() && slot.tried.elapsed() >= RERANK_RETRY {
             slot.tried = Instant::now();
             slot.built = build_embedder(&self.settings(), self.semantic_worker.as_ref());
-            if slot.built.is_ok() {
-                self.counters.record_model_load();
-            }
         }
         slot.built.clone()
     }
@@ -1167,8 +1150,6 @@ impl Engine {
         self.counters.record_search(latency);
         observability::record(
             &self.config.data_dir,
-            &observability::new_correlation_id(),
-            None,
             "search",
             serde_json::json!({"latency_ms": latency.as_secs_f64() * 1000.0}),
         );
@@ -2469,13 +2450,7 @@ impl Engine {
             // Rebuilt now, not after the 30 s retry: the switch takes effect at once.
             let mut slot = self.embedder.lock().unwrap_or_else(PoisonError::into_inner);
             slot.tried = Instant::now();
-            let was_built = slot.built.is_ok();
             slot.built = build_embedder(&next, self.semantic_worker.as_ref());
-            if !was_built && slot.built.is_ok() {
-                self.counters.record_model_load();
-            } else if was_built && slot.built.is_err() {
-                self.counters.record_model_unload();
-            }
         }
         let (budget, policy, now) = (
             next.storage_budget_bytes,

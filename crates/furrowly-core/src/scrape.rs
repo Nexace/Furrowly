@@ -126,6 +126,15 @@ impl ScrapeOptions {
     }
 }
 
+/// The host of a caller-supplied URL, for the log: never the path, query or userinfo. A string
+/// that does not parse is not echoed.
+fn log_host(raw: &str) -> String {
+    url::Url::parse(raw.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .unwrap_or_else(|| "<unparsed>".to_owned())
+}
+
 fn clamp_wait(w: WaitFor) -> WaitFor {
     match w {
         WaitFor::Ms(ms) => WaitFor::Ms(ms.min(MAX_RENDER_TIMEOUT.as_millis() as u64)),
@@ -314,7 +323,6 @@ impl Engine {
         cancel: &CancellationToken,
     ) -> Result<ScrapeOutput, EngineError> {
         let started = Instant::now();
-        let cid = observability::new_correlation_id();
         let result = self.scrape_inner(url, opts, retry, cancel).await;
         let (status, cache_hit) = match &result {
             Ok(out) => (
@@ -324,14 +332,14 @@ impl Engine {
             Err(error) => (status_of_error(error).status, false),
         };
         let latency = started.elapsed();
-        self.counters.record_scrape(status, cache_hit, 0, latency);
+        self.counters.record_scrape(status, cache_hit, latency);
         observability::record(
             &self.config.data_dir,
-            &cid,
-            None,
             "scrape",
-            json!({"status": status.as_str(), "cache_hit": cache_hit, "retries": 0,
-                   "latency_ms": latency.as_secs_f64() * 1000.0, "url": url}),
+            // Host only: the path of a page is browsing history, and the raw caller input may
+            // carry a secret in its query or userinfo.
+            json!({"status": status.as_str(), "cache_hit": cache_hit,
+                   "latency_ms": latency.as_secs_f64() * 1000.0, "host": log_host(url)}),
         );
         result
     }
@@ -949,6 +957,16 @@ pub(crate) fn test_output(screenshots: usize, scrapes: usize) -> ScrapeOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_log_gets_a_host_and_never_a_path_or_secret() {
+        assert_eq!(
+            log_host("HTTPS://Example.org/a/b?api_key=SECRET#x"),
+            "example.org"
+        );
+        assert_eq!(log_host("https://u:SECRET@h.test/p"), "h.test");
+        assert_eq!(log_host("not a url SECRET"), "<unparsed>");
+    }
 
     #[test]
     fn page_screenshot_is_the_last_and_actions_keep_the_rest() {

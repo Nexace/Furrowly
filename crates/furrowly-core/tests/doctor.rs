@@ -403,6 +403,80 @@ fn offline_checks_are_untested_without_affecting_status() {
 }
 
 #[test]
+fn a_keyed_provider_without_a_key_is_degraded_not_ok() {
+    let (_dir, path) = healthy();
+    let providers = |brave_key: bool| {
+        vec![
+            furrowly_core::config::ProviderSummary {
+                name: "brave",
+                detail: if brave_key {
+                    "api key configured"
+                } else {
+                    "api key missing"
+                }
+                .into(),
+                key_configured: brave_key,
+            },
+            // Marginalia has a public fallback key, so it never needs one.
+            furrowly_core::config::ProviderSummary {
+                name: "marginalia",
+                detail: "public key".into(),
+                key_configured: false,
+            },
+        ]
+    };
+    let report = doctor::run(
+        &path,
+        Options {
+            providers: providers(false),
+            ..Default::default()
+        },
+    );
+    assert_eq!(status_of(&report, "providers"), Status::Degraded);
+    assert_eq!(report.exit_code(), 1);
+    let report = doctor::run(
+        &path,
+        Options {
+            providers: providers(true),
+            ..Default::default()
+        },
+    );
+    assert_eq!(status_of(&report, "providers"), Status::Ok);
+}
+
+#[test]
+fn the_model_worker_is_checked_for_semantic_search_alone() {
+    let (_dir, path) = healthy();
+    let report = doctor::run(
+        &path,
+        Options {
+            semantic_model: Some("minilm-l6-embed-int8".into()),
+            ..Default::default()
+        },
+    );
+    let check = report
+        .checks
+        .iter()
+        .find(|c| c.name == "models_workers")
+        .unwrap();
+    assert!(check.reason.contains("model worker"), "{}", check.reason);
+}
+
+#[test]
+fn a_missing_browser_override_is_degraded() {
+    let (_dir, path) = healthy();
+    let report = doctor::run(
+        &path,
+        Options {
+            probe_browser: true,
+            browser_executable: Some("/nonexistent/furrowly-test-browser".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(status_of(&report, "browser"), Status::Degraded);
+}
+
+#[test]
 fn missing_vectors_and_models_are_degraded() {
     let (_dir, path) = healthy();
     let report = doctor::run(
@@ -530,4 +604,51 @@ fn vectors_of_another_model_revision_are_pending_not_corruption() {
         "{}",
         check.reason
     );
+}
+
+#[tokio::test]
+async fn the_probe_never_sends_a_key_to_a_redirect_target_or_prints_a_url() {
+    use furrowly_core::config::ProviderConfig;
+    use furrowly_core::fetch::{FetchLimits, Fetcher};
+    use wiremock::matchers::any;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let target = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&target)
+        .await;
+    let origin = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("location", format!("{}/stolen", target.uri())),
+        )
+        .mount(&origin)
+        .await;
+    let fetcher = Fetcher::new(FetchLimits {
+        allow_private: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let providers = [
+        ProviderConfig::Marginalia {
+            api_key: Some("FAKEKEY-not-real".into()),
+            base_url: Some(origin.uri()),
+        },
+        // A SearXNG URL whose query carries a secret, and nothing listening there.
+        ProviderConfig::Searxng {
+            base_url: "http://127.0.0.1:9/?api_key=FAKEKEY-not-real".into(),
+        },
+    ];
+    let outcomes = doctor::probe_providers(&providers, fetcher.no_redirect_client()).await;
+    assert!(
+        target.received_requests().await.unwrap().is_empty(),
+        "a redirect was followed with the provider key"
+    );
+    for outcome in &outcomes {
+        assert!(!outcome.ok, "{outcome:?}");
+        assert!(!outcome.reason.contains("FAKEKEY"), "{outcome:?}");
+        assert!(!outcome.reason.contains("api_key"), "{outcome:?}");
+    }
 }
