@@ -4,7 +4,7 @@
 
 Downloads are on the project's GitHub Releases page. Every release has a `SHA256SUMS` file; see [Verify a download](#verify-a-download).
 
-Status: none of these install paths has been tested on a clean machine yet. The release pipeline has not been run on a real tag, and the package-manager channels (Homebrew tap, Scoop bucket, winget, AUR) are defined in `packaging/` but not necessarily published. Treat each section as the intended procedure and report what differs.
+Status: none of these install paths has been tested on a clean machine yet (NOT RUN; Windows and Linux in particular are written from the packaging definitions, not from a run). The release pipeline has not been run on a real tag, and the package-manager channels (Homebrew tap, Scoop bucket, winget, AUR) are defined in `packaging/` but not necessarily published. Treat each section as the intended procedure and report what differs.
 
 ## macOS (14 or later)
 
@@ -15,6 +15,10 @@ Furrowly for macOS is **not signed with an Apple Developer ID and is not notariz
 3. First launch: open Furrowly once from Applications. macOS blocks it and says it cannot verify the app. Then either:
    - Open System Settings > Privacy & Security, scroll to the message about Furrowly and click **Open Anyway** (the button only appears after you have tried to open the app once). On macOS 14 you can instead right-click (or Control-click) Furrowly in Applications, choose **Open**, then **Open** again.
    - Or, in Terminal: `xattr -dr com.apple.quarantine /Applications/Furrowly.app`. This removes the Gatekeeper check for that one app only, so use it only after you have verified the download. Nothing here turns Gatekeeper off for other apps.
+
+Do not disable Gatekeeper for the whole system (for example with `spctl --master-disable`); approving this one app is enough. The DMG is ad-hoc signed and not notarized, there is no auto-update (download a new release to upgrade), and the steps above were not run on a real Mac for this page.
+
+Upgrade, rollback and uninstall: [upgrade-and-uninstall.md](upgrade-and-uninstall.md). Connecting Codex, Claude Code, OpenCode or Cursor: [agent-setup.md](agent-setup.md).
 
 After that the app opens normally. The universal build runs on Apple Silicon and Intel; the reranker worker (`furrowly-rerank`) is Apple Silicon only, so on an Intel Mac it is present but cannot run and reranking stays off.
 
@@ -66,11 +70,13 @@ Release downloads ship the `furrowly-rerank` worker next to `furrowly`; the mode
 
 `scripts/macos/make-release-archive.sh <binary> <outdir> [worker]` writes a directory and a `.tar.gz` (with a `.sha256` file). The directory holds `furrowly`, `furrowly-rerank` when a worker is supplied or sits next to the binary, `uninstall.sh`, `manifest.txt`, `SHA256SUMS`, and the licence files (`LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE`, `THIRD_PARTY_LICENSES.md`). Check the `.tar.gz` against its `.sha256` file, extract it, run `shasum -a 256 -c SHA256SUMS` inside, then copy `furrowly` to `~/.local/bin/furrowly` and add that directory to your PATH. The binaries are stripped and ad-hoc signed when `codesign` is available; they are not Developer ID signed and not notarized, so Gatekeeper blocks them on first run: right-click and choose **Open**, or use **Privacy & Security > Open Anyway** after the first attempt. Do not disable Gatekeeper globally.
 
-For an upgrade, back up first with `furrowly backup` (see `furrowly backup --help`), then replace the binary. You do not need the uninstall script for upgrades. The upgrade path has not been tested end to end.
+For an upgrade, back up first with `furrowly backup create <file>` (see [upgrade-and-uninstall.md](upgrade-and-uninstall.md)), then replace the binary. You do not need the uninstall script for upgrades. The upgrade path has not been tested end to end (NOT RUN).
 
-Run `uninstall.sh` to preview removal. `--yes` removes Furrowly's launch agents, the local binary and its MCP client entries (only entries that look like Furrowly's); MCP config files are backed up first with their original permissions, and every file is validated before anything is changed. Your data and config directory (index, models, provider keys) is kept unless you also pass `--delete-data` (which requires `--yes`); run `furrowly backup` first if you want a copy. Unrelated client entries and system-installed binaries are not removed.
+Run `uninstall.sh` to preview removal (it does not remove `/Applications/Furrowly.app`). `--yes` removes Furrowly's launch agents, the local binary and its MCP client entries (only entries that look like Furrowly's); MCP config files are backed up first with their original permissions, and every file is validated before anything is changed. Your data and config directory (index, models, provider keys) is kept unless you also pass `--delete-data` (which requires `--yes`); run `furrowly backup` first if you want a copy. Unrelated client entries and system-installed binaries are not removed.
 
 ### MCP clients
+
+Per-client setup, the safe-config flow and troubleshooting are in [agent-setup.md](agent-setup.md). In brief:
 
 GUI clients may have a minimal PATH. Use the absolute binary path. Preview with `furrowly mcp config --client claude --dry-run` (also `cursor`, `opencode`, `codex`, or `generic`); use `--apply` to merge, with a backup first. The file is edited in place: existing content, key order and formatting are kept, and the preview is a line diff. Existing conflicting entries are not overwritten. JSON with comments (for example a JSONC `opencode.json`) is refused rather than rewritten; add the entry by hand.
 
