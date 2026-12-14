@@ -901,3 +901,63 @@ impl Rig {
 
 #[allow(dead_code)]
 fn _types(_: CheckReport) {}
+
+/// A team key's monitor whose host the owner later excludes fails with the generic policy
+/// text everywhere the key can read it (last error, check reason, the error event and so its
+/// webhook summary). The owner's own monitor keeps the specific reason.
+#[tokio::test]
+async fn a_keys_monitor_errors_do_not_reveal_exclusions() {
+    let (server, _site) = site(page("")).await;
+    let r = rig().await;
+    let url = format!("{}/page", server.uri());
+    let owned = r
+        .engine
+        .add_monitor(spec(&url), Some("key1"))
+        .await
+        .unwrap();
+    let own = r.engine.add_monitor(spec(&url), None).await.unwrap();
+    r.engine.add_excluded_domain("127.0.0.1").await.unwrap();
+    let mut reasons = Vec::new();
+    for _ in 0..3 {
+        r.clock.advance(3_600);
+        for id in [&owned.id, &own.id] {
+            let report = r.engine.check_monitor(id).await.unwrap();
+            assert_eq!(report.verdict, "error");
+            reasons.push((id.clone(), report.reason.unwrap_or_default()));
+        }
+    }
+    let monitors = r.engine.monitors(Owner::All).await.unwrap();
+    let last_error = |id: &str| {
+        monitors
+            .iter()
+            .find(|m| m.id == id)
+            .and_then(|m| m.last_error.clone())
+            .unwrap_or_default()
+    };
+    let summary = |events: Vec<MonitorEvent>| {
+        events
+            .into_iter()
+            .find(|e| e.kind == EventKind::Error)
+            .map(|e| e.summary)
+            .unwrap_or_default()
+    };
+    let owned_texts = [
+        last_error(&owned.id),
+        summary(events(&r, &owned.id).await),
+    ];
+    for text in owned_texts
+        .iter()
+        .chain(reasons.iter().filter(|(id, _)| *id == owned.id).map(|(_, t)| t))
+    {
+        assert!(!text.is_empty());
+        assert!(!text.contains("exclu"), "{text}");
+        assert!(text.contains("refused by this server's policy"), "{text}");
+    }
+    let own_texts = [last_error(&own.id), summary(events(&r, &own.id).await)];
+    for text in own_texts
+        .iter()
+        .chain(reasons.iter().filter(|(id, _)| *id == own.id).map(|(_, t)| t))
+    {
+        assert!(text.contains("excluded domain"), "{text}");
+    }
+}

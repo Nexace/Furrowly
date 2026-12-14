@@ -813,18 +813,26 @@ impl Store {
 
     /// Change and error events since `since` of monitors with a webhook that were never
     /// delivered (both sent flags clear): what a process that died mid-delivery left. Oldest
-    /// first.
-    pub fn unsent_events(&self, since: i64, limit: usize) -> Result<Vec<MonitorEvent>, StoreError> {
-        let mut stmt = self.conn().prepare(
+    /// first. A monitor whose key is revoked or expired at `now` is skipped, swept or not.
+    pub fn unsent_events(
+        &self,
+        since: i64,
+        now: i64,
+        limit: usize,
+    ) -> Result<Vec<MonitorEvent>, StoreError> {
+        let sql = format!(
             "SELECT e.id, e.monitor_id, e.at, e.kind, e.summary, e.added, e.removed, e.diff
              FROM monitor_events e JOIN monitors m ON m.id = e.monitor_id
              WHERE e.kind IN ('change', 'error') AND e.desktop_sent = 0 AND e.webhook_sent = 0
                AND e.at >= ?1 AND m.webhook IS NOT NULL AND m.enabled = 1
+               AND (m.owner IS NULL OR m.owner NOT IN ({}))
              ORDER BY e.at, e.id LIMIT ?2",
-        )?;
+            inactive_key_ids_sql("?3")
+        );
+        let mut stmt = self.conn().prepare(&sql)?;
         let rows = stmt
             .query_map(
-                params![since, i64::try_from(limit).unwrap_or(i64::MAX)],
+                params![since, i64::try_from(limit).unwrap_or(i64::MAX), now],
                 event_row,
             )?
             .collect::<Result<Vec<_>, _>>()?;
