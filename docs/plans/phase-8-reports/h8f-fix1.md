@@ -82,3 +82,76 @@ schema change, nothing under apps/.
   filter owners.
 - Local-only routes (pages, api.rs index/visit) keep the specific text by design.
 - rustfmt not run on the whole tree (base tree is not fmt-clean); new lines kept under 100 cols.
+
+# Round 2 (fixes for h8f-rereview1)
+
+## Changes per finding
+
+- **Important 1 (`extract` tool page errors).** `extract` now takes `caller.remote` and maps each
+  `pages[].error`, each page's `notices` and the response `notices` with `public_text_for`
+  (new `public_texts` helper). The glob `Target::Failed` text lands in the same field and is
+  covered. Test: extended `tools::tests::a_remote_caller_cannot_read_that_a_domain_is_excluded`
+  with `extract` for a URL and for a glob (`.../*`): key reads the generic text, owner reads
+  `excluded domain`. Red first (`refused: excluded domain`), green after.
+- **Important 2 (`/v2/extract` job creation).** `start_extract` maps the `extract_urls` error
+  through new `JobsError::for_caller(remote)` (`Invalid` text via `public_text_for`). Also, as
+  the reviewer suggested, `call_tool_as` now maps `ToolError::InvalidArgs` the same way as
+  `Failed`, so a future tool path that returns an engine message as invalid args is covered by
+  default. Test: `tests/team.rs::compat_routes_do_not_reveal_exclusions_to_a_key` adds
+  `POST /v2/extract {"urls":["<site>/*"],"schema":{...}}` (key: generic text; owner through the
+  local router: `excluded domain`). Red first (`{"error":"refused: excluded domain"}`), green after.
+- **Minor (unmapped Ok-output notices).** `web_search` takes `remote`: the answer-skipped notice
+  uses `public_message_for(remote)` and the whole notices list goes through `public_texts`.
+  `research` takes `remote` and maps every `SourceStatus::Failed` text
+  (`hide_source_exclusions`) before the bundle is rendered or serialized. Test:
+  `tools::tests::research_source_failures_hide_exclusions_from_a_remote_caller` (unit test of the
+  helper; red with a no-op stub, green after). The web_search notice is not separately tested:
+  `Engine::answer` turns its own failures into `Ok` notices, so the `Err` branch is effectively
+  unreachable; the mapping is there for consistency.
+- **Minor (one constant).** Every refusal site now builds its text from
+  `engine::EXCLUDED_TEXT`: fetch.rs (3), scrape.rs (3), map.rs, engine.rs (index skip),
+  monitor/runner.rs, docs/ingest.rs, tools.rs (`browser_open`, `browser_navigate`) and http
+  api.rs (owner-only 403). No literal `"excluded domain"` is left in non-test code except the
+  constant itself.
+- **Minor (`recover_jobs` labels a dead key's job failed).** Not changed. It needs the SQL turned
+  into a `format!` with `inactive_key_ids_sql("unixepoch()")` plus a test, which is more than a
+  one-line change. Impact stays the terminal label only (no fetch, no webhook: the replay filter
+  skips it).
+- **Not changed (per coordinator):** the generic text itself; it remains distinguishable by
+  elimination (accepted risk recorded by the coordinator).
+
+## Sweep for remaining team-reachable exclusion text
+
+Grepped every `public_message()`, `to_string()` and `"excluded"` literal in furrowly-core and
+furrowly-http, and every team-reachable route (`/search`, `/extract`, `/v2|v1/scrape`,
+`/v2|v1/map`, `/v2|v1/crawl[/{id}[/errors]]`, `/v2/batch/scrape[/{id}/errors]`,
+`/v2/extract[/{id}]`, `/api/v1/tools/{name}`). Found and fixed in this round: the four items
+above. Checked and clean:
+- Job status, results and errors (`job_results`, `job_errors` via `hide_exclusions`); the extract
+  job result only holds successful pages (a page error becomes an item error) and its notices
+  come from successful pages.
+- Job-level `error` and the final job webhook: fixed texts only (`Runner::fail`, recovery,
+  expiry, size cap). Page webhooks carry successful documents only.
+- Scrape notices `render failed: ...` and the stale-copy `refresh failed (...)` notice: a remote
+  caller is always `render: never` (`restrict_scrape`/`restrict_render`), and an exclusion
+  refusal is `SkippedPolicy`, which never takes the stale-copy path.
+- Monitor add/check/list/log tools: errors go through `failed` and `call_tool_as`; stored
+  key-monitor errors are generic since round 1.
+- Tavily `x-furrowly-notices`: search and answer notices hold no exclusion text (search hides
+  excluded hosts; advanced-answer fetch failures become a fixed "could not be fetched" notice).
+- `crawler.rs` failure reasons: owner background crawl only, not reachable by a key.
+- `excluded_domains` tool: unknown to a key. Pages and api.rs routes: owner only.
+
+## Tests run (scripts/noproxy.sh, CARGO_TARGET_DIR=/home/user/cargo-target)
+
+- `cargo test -p furrowly-core --lib --test exclusions --test jobs --test monitors --test team_store`:
+  lib 1082 passed (1 ignored), exclusions 14, jobs 37, monitors 22, team_store 24.
+- `cargo test -p furrowly-http --test firecrawl --test firecrawl_jobs --test firecrawl_v1
+  --test tavily --test team --test native`: 17, 18, 11, 16, 53, 6, all passed.
+- `cargo clippy -p furrowly-core -p furrowly-http --all-targets -- -D warnings`: clean.
+
+## Docs
+
+security.md "Local only" bullet now lists the extract page errors and notices, research source
+failures, web_search notices and `/v2/extract` job creation among the paths that read the
+generic text.
