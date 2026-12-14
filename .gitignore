@@ -6,3 +6,4 @@ apps/macos/build/
 graphify-out/
 crates/furrowly-core/tests/fixtures/db/*.sqlite-shm
 crates/furrowly-core/tests/fixtures/db/*.sqlite-wal
+__pycache__/
