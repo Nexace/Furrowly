@@ -299,7 +299,6 @@ fn scan_range(
             score_row(row)?;
         }
     }
-    drop(score_row);
     Ok(heap)
 }
 
