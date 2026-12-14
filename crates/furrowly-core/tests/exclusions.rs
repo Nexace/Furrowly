@@ -365,3 +365,69 @@ async fn map_site_refuses_an_excluded_seed_without_any_request() {
     assert!(engine.map_site(&seed, &MapOptions::default()).await.is_err());
     assert!(server.received_requests().await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn a_refused_excluded_scrape_writes_no_host_or_path_to_the_log() {
+    use furrowly_core::config::Config;
+    use furrowly_core::engine::{Engine, EngineError};
+    use furrowly_core::observability::log_path;
+    use furrowly_core::scrape::ScrapeOptions;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(Config {
+        data_dir: dir.path().to_path_buf(),
+        ..Config::default()
+    })
+    .await
+    .unwrap();
+    engine
+        .add_excluded_domain("secret-bank.example")
+        .await
+        .unwrap();
+    let result = engine
+        .scrape(
+            "https://www.secret-bank.example/accounts/12345",
+            &ScrapeOptions::default(),
+        )
+        .await;
+    assert!(matches!(result, Err(EngineError::Refused(_))), "{result:?}");
+    let log = std::fs::read_to_string(log_path(dir.path())).unwrap();
+    assert!(log.contains("\"scrape\""), "the refusal is still counted: {log}");
+    for needle in ["secret-bank", "accounts", "12345"] {
+        assert!(!log.contains(needle), "{needle} leaked into the log: {log}");
+    }
+}
+
+/// A URL to an excluded host that is refused for another reason first (credentials in the
+/// URL, refused before the exclusion check) still writes no host to the log: the decision is
+/// the exclusion list's, not the error's wording.
+#[tokio::test]
+async fn an_excluded_host_refused_for_another_reason_writes_no_host_to_the_log() {
+    use furrowly_core::config::Config;
+    use furrowly_core::engine::Engine;
+    use furrowly_core::observability::log_path;
+    use furrowly_core::scrape::ScrapeOptions;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(Config {
+        data_dir: dir.path().to_path_buf(),
+        ..Config::default()
+    })
+    .await
+    .unwrap();
+    engine
+        .add_excluded_domain("secret-bank.example")
+        .await
+        .unwrap();
+    let result = engine
+        .scrape(
+            "https://u:p@www.secret-bank.example/accounts/12345",
+            &ScrapeOptions::default(),
+        )
+        .await;
+    let error = result.unwrap_err().to_string();
+    assert!(!error.contains("excluded domain"), "refused before the list: {error}");
+    let log = std::fs::read_to_string(log_path(dir.path())).unwrap();
+    assert!(log.contains("\"scrape\""), "the refusal is still counted: {log}");
+    for needle in ["secret-bank", "accounts", "12345"] {
+        assert!(!log.contains(needle), "{needle} leaked into the log: {log}");
+    }
+}

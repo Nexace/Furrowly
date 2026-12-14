@@ -321,6 +321,11 @@ impl Fetcher {
         self.exclusions.set(domains);
     }
 
+    /// `url`'s host is on the excluded-domain list this fetcher refuses.
+    pub fn is_excluded(&self, url: &Url) -> bool {
+        self.exclusions.contains(url)
+    }
+
     /// The underlying client, for trusted fixed URLs that carry no secret (model downloads follow
     /// the host's CDN redirects). A request with a key, token or body uses
     /// [`Fetcher::no_redirect_client`].
@@ -446,7 +451,7 @@ impl Fetcher {
         let _ = url.set_password(None);
         check_target(&url, self.limits.allow_private).map_err(|b| FetchError::Blocked(b.0))?;
         if self.exclusions.contains(&url) {
-            return Err(FetchError::Blocked("excluded domain".into()));
+            return Err(FetchError::Blocked(crate::engine::EXCLUDED_TEXT.into()));
         }
         Ok(url)
     }
@@ -464,7 +469,7 @@ impl Fetcher {
             .as_ref()
             .is_some_and(|prefs| prefs.is_excluded_url(&url))
         {
-            return Err(FetchError::Blocked("excluded domain".into()));
+            return Err(FetchError::Blocked(crate::engine::EXCLUDED_TEXT.into()));
         }
 
         let request_origin = url.origin();
@@ -634,7 +639,7 @@ fn guarded_builder(limits: &FetchLimits, exclusions: &Exclusions) -> reqwest::Cl
             return attempt.error("too many redirects");
         }
         if exclusions.contains(attempt.url()) {
-            return attempt.error(Blocked("excluded domain".into()));
+            return attempt.error(Blocked(crate::engine::EXCLUDED_TEXT.into()));
         }
         match check_target(attempt.url(), allow_private) {
             Ok(()) => attempt.follow(),

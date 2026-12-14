@@ -844,3 +844,101 @@ fn audit_cap_keeps_the_newest_and_latest_reads_the_end_of_a_window() {
     );
     assert_eq!(store.audit_since(NOW + 12, 5).unwrap()[0].at, NOW + 12);
 }
+
+/// Webhook replay at runner start skips work whose owner's key is no longer active, even
+/// before any sweep has disabled its monitors or cancelled its jobs: a dead key's target is
+/// never called again.
+#[test]
+fn replay_skips_events_of_owners_whose_keys_are_inactive() {
+    use furrowly_core::jobs::{JobKind, JobStatus, NewJob};
+    let (mut store, db, _dir) = store();
+    let exp = NOW + 100;
+    let dead = store
+        .create_api_key("expiring", Scope::Index, None, Some(exp), NOW)
+        .unwrap()
+        .id;
+    let live = store
+        .create_api_key("live", Scope::Index, None, None, NOW)
+        .unwrap()
+        .id;
+    let hook: furrowly_core::jobs::webhook::WebhookTarget =
+        serde_json::from_value(json!({ "url": "https://hook.example/" })).unwrap();
+    let mut monitor = |owner: Option<&str>, url: &str| {
+        let mut spec = monitor_spec(url);
+        spec.webhook = Some(hook.clone());
+        store.add_monitor(&spec, owner, false, 1000, NOW).unwrap().id
+    };
+    let m_dead = monitor(Some(&dead), "https://a.example/");
+    let m_live = monitor(Some(&live), "https://b.example/");
+    let m_own = monitor(None, "https://c.example/");
+    let db_conn = rusqlite::Connection::open(&db).unwrap();
+    for id in [&m_dead, &m_live, &m_own] {
+        db_conn
+            .execute(
+                "INSERT INTO monitor_events (monitor_id, at, kind, summary, webhook_sent)
+                 VALUES (?1, ?2, 'change', 'stored text', 0)",
+                rusqlite::params![id, NOW + 50],
+            )
+            .unwrap();
+    }
+    let mut job = |owner: Option<&str>| {
+        let id = store
+            .create_job(
+                &NewJob {
+                    kind: JobKind::Crawl,
+                    request: json!({ "url": "https://a.example/" }),
+                    webhook: Some(json!({ "url": "https://hook.example/" })),
+                    max_items: 1,
+                    owner: owner.map(str::to_owned),
+                },
+                NOW,
+            )
+            .unwrap();
+        store
+            .set_job_status(&id, JobStatus::Completed, None, NOW + 50, 3600)
+            .unwrap();
+        id
+    };
+    let (j_dead, j_live, j_own) = (job(Some(&dead)), job(Some(&live)), job(None));
+
+    let monitors_of = |store: &Store, now: i64| {
+        let mut ids: Vec<String> = store
+            .unsent_events(NOW, now, 100)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.monitor_id)
+            .collect();
+        ids.sort();
+        ids
+    };
+    let jobs_of = |store: &Store, now: i64| {
+        let mut ids: Vec<String> = store
+            .unsent_final_events(now)
+            .unwrap()
+            .into_iter()
+            .map(|j| j.id)
+            .collect();
+        ids.sort();
+        ids
+    };
+    let sorted = |mut v: Vec<String>| {
+        v.sort();
+        v
+    };
+    // Before expiry every owner's events replay.
+    assert_eq!(
+        monitors_of(&store, exp - 1),
+        sorted(vec![m_dead.clone(), m_live.clone(), m_own.clone()])
+    );
+    assert_eq!(
+        jobs_of(&store, exp - 1),
+        sorted(vec![j_dead.clone(), j_live.clone(), j_own.clone()])
+    );
+    // From the expiry second on, the dead key's are skipped though nothing was swept.
+    assert_eq!(monitors_of(&store, exp), sorted(vec![m_live.clone(), m_own.clone()]));
+    assert_eq!(jobs_of(&store, exp), sorted(vec![j_live.clone(), j_own.clone()]));
+    // A revoked key's too.
+    store.revoke_api_key(&live, exp, 60).unwrap();
+    assert_eq!(monitors_of(&store, exp), vec![m_own]);
+    assert_eq!(jobs_of(&store, exp), vec![j_own]);
+}

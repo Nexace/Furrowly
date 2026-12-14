@@ -430,8 +430,16 @@ fn take_lock(engine: &Engine) -> Result<File, JobsError> {
 }
 
 async fn main_loop(ctx: Arc<Ctx>, notify: Arc<Notify>, _lock: File) {
+    // First, so work of a key that expired while no runner ran is cancelled, not recovered
+    // (or failed by the recovery limit, with a webhook event) and replayed.
+    // A failed sweep (the store busy) leaves recovery to the per-key checks: the replay
+    // below skips inactive keys' jobs by itself.
+    if ctx.engine.expire_api_keys().await.is_err() {
+        eprintln!("furrowly: job runner start: the key expiry sweep failed; retrying later");
+    }
     let _ = ctx.engine.with_store(|s| s.recover_jobs()).await;
-    if let Ok(rows) = ctx.engine.with_store(|s| s.unsent_final_events()).await {
+    let now = ctx.engine.clock.now();
+    if let Ok(rows) = ctx.engine.with_store(move |s| s.unsent_final_events(now)).await {
         for row in rows {
             let _ = replay_final(&ctx, &row).await;
         }

@@ -82,6 +82,7 @@ async fn scrape(
 
 async fn map(
     State(st): State<ApiState>,
+    Who(caller): Who,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, Fail> {
     let mut v = json_object(body)?;
@@ -98,7 +99,7 @@ async fn map(
             o.insert("sitemap".into(), json!(if only { "only" } else { "skip" }));
         }
     }
-    let links: Vec<String> = v2::map_links(&st, v)
+    let links: Vec<String> = v2::map_links(&st, v, &caller)
         .await?
         .into_iter()
         .map(|l| l.url)

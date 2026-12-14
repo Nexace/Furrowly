@@ -333,13 +333,26 @@ impl Engine {
         };
         let latency = started.elapsed();
         self.counters.record_scrape(status, cache_hit, latency);
+        // An excluded domain is a "never record this" list: a refusal must not put the host
+        // (or anything else of the URL) into the log, only a generic reason.
+        // The list decides, not the error's wording: a URL to an excluded host refused for
+        // another reason first (credentials, not crawlable) logs no host either. A refused
+        // redirect hop to an excluded host keeps the start host out as well.
+        let excluded_url = url::Url::parse(url.trim()).is_ok_and(|u| self.fetcher.is_excluded(&u));
+        let refused_hop =
+            matches!(&result, Err(e) if e.to_string().contains(crate::engine::EXCLUDED_TEXT));
+        let host = if excluded_url || refused_hop {
+            "<refused>".to_owned()
+        } else {
+            log_host(url)
+        };
         observability::record(
             &self.config.data_dir,
             "scrape",
             // Host only: the path of a page is browsing history, and the raw caller input may
             // carry a secret in its query or userinfo.
             json!({"status": status.as_str(), "cache_hit": cache_hit,
-                   "latency_ms": latency.as_secs_f64() * 1000.0, "host": log_host(url)}),
+                   "latency_ms": latency.as_secs_f64() * 1000.0, "host": host}),
         );
         result
     }
@@ -361,7 +374,7 @@ impl Engine {
             canonicalize(url)?
         };
         if self.prefs().await?.is_excluded_url(&url) {
-            return Err(EngineError::Refused("excluded domain".into()));
+            return Err(EngineError::Refused(crate::engine::EXCLUDED_TEXT.into()));
         }
         let f = &opts.formats;
         let cacheable = f.markdown
@@ -631,7 +644,7 @@ impl Engine {
                 // The fetch refuses excluded redirect hops; this covers a URL it reports that
                 // the browser would load anyway.
                 if self.prefs().await?.is_excluded_url(&page.final_url) {
-                    return Err(EngineError::Refused("excluded domain".into()));
+                    return Err(EngineError::Refused(crate::engine::EXCLUDED_TEXT.into()));
                 }
                 match self.render(&page.final_url, opts, index).await {
                     Ok(r) => page = self.page_from_render(r, keep_html).await?,
@@ -649,7 +662,7 @@ impl Engine {
             page
         };
         if self.prefs().await?.is_excluded_url(&page.final_url) {
-            return Err(EngineError::Refused("excluded domain".into()));
+            return Err(EngineError::Refused(crate::engine::EXCLUDED_TEXT.into()));
         }
         if forced {
             final_ok = final_url_indexable(&page.final_url);

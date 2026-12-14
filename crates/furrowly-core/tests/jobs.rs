@@ -2075,3 +2075,87 @@ async fn a_job_stopped_cleanly_many_times_still_completes() {
     assert_eq!(row.recoveries, 0);
     assert_eq!(row.error, None);
 }
+
+/// A job of an expired key that was running when the process died: the key-expiry sweep must
+/// run before recovery and webhook replay. Recovery first would fail it ("exceeded 3
+/// recoveries", which replays a `failed` event to the key's webhook); the sweep first
+/// cancels it.
+#[tokio::test]
+async fn restart_sweeps_expired_keys_before_recovering_their_jobs() {
+    let (site, urls) = slow_site(2).await;
+    let dir = TempDir::new().unwrap();
+    let (engine, clock) = engine_with_clock(&dir, config(&dir, 0)).await;
+    // Near the real time: the store stamps some rows with it, and a far-future engine clock
+    // would delete them as expired at once.
+    let real = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    clock.set(real);
+    let expires = real + 100;
+    let key = engine
+        .create_api_key("exp".into(), Scope::Index, None, Some(expires))
+        .await
+        .unwrap();
+    let caller = Caller {
+        key_id: Some(key.id.clone()),
+        scope: Scope::Index,
+        remote: true,
+    };
+    let id = engine.start_batch(batch(urls), None, &caller).await.unwrap();
+    let changed = rusqlite::Connection::open(dir.path().join("furrowly.db"))
+        .unwrap()
+        .execute(
+            "UPDATE jobs SET status = 'running', recoveries = 3 WHERE id = ?1",
+            [&id],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    clock.advance(200);
+    let running = Running::start(&engine);
+    running.notify.notify_one();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let (status, error): (String, Option<String>) =
+        rusqlite::Connection::open(dir.path().join("furrowly.db"))
+            .unwrap()
+            .query_row("SELECT status, error FROM jobs WHERE id = ?1", [&id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+    assert_eq!((status.as_str(), error), ("cancelled", None));
+    assert_eq!(hits(&site, "/s0").await + hits(&site, "/s1").await, 0);
+    running.shutdown().await;
+}
+
+/// A team key reads an item error for an excluded host: the same generic text any other
+/// policy refusal gets, never the exclusion list's wording. The owner still reads the reason.
+#[tokio::test]
+async fn job_item_errors_do_not_reveal_exclusions_to_a_key() {
+    let (_site, urls) = slow_site(1).await;
+    let (engine, _dir) = engine(0).await;
+    let key = Caller {
+        key_id: Some("key-a".to_owned()),
+        scope: Scope::Index,
+        remote: true,
+    };
+    let id = engine.start_batch(batch(urls), None, &key).await.unwrap();
+    engine.add_excluded_domain("127.0.0.1").await.unwrap();
+    let running = Running::start(&engine);
+    running.notify.notify_one();
+    wait_for(&engine, &id, finished).await;
+    let own = engine.job_errors(&id, &Caller::local()).await.unwrap();
+    assert!(
+        own.iter()
+            .any(|i| i.error.as_deref().is_some_and(|e| e.contains("excluded domain"))),
+        "{own:?}"
+    );
+    let seen = engine.job_errors(&id, &key).await.unwrap();
+    assert!(!seen.is_empty());
+    for item in &seen {
+        let e = item.error.as_deref().unwrap_or_default();
+        assert!(!e.contains("exclu"), "{e}");
+    }
+    let page = engine.job_results(&id, 0, 10, 1 << 20, &key).await.unwrap();
+    assert!(page.items.iter().all(|i| !i.error.as_deref().unwrap_or("").contains("exclu")));
+    running.shutdown().await;
+}

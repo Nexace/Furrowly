@@ -84,8 +84,9 @@ impl IntoResponse for Error {
     }
 }
 
-/// 400 for caller mistakes, 502 for fetch failures, 500 otherwise; text is always public.
-fn engine_error(e: &EngineError) -> Error {
+/// 400 for caller mistakes, 502 for fetch failures, 500 otherwise; text is always public,
+/// and for a `remote` (team key) caller never names the exclusion list.
+fn engine_error(e: &EngineError, remote: bool) -> Error {
     let status = match e {
         EngineError::Url(_)
         | EngineError::Refused(_)
@@ -104,7 +105,7 @@ fn engine_error(e: &EngineError) -> Error {
         EngineError::Fetch(_) => StatusCode::BAD_GATEWAY,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
-    Error::Simple(status, e.public_message())
+    Error::Simple(status, e.public_message_for(remote))
 }
 
 fn filter_error(e: &FilterError) -> Error {
@@ -310,7 +311,7 @@ async fn search(
                 index,
             )
             .await
-            .map_err(|e| engine_error(&e))?;
+            .map_err(|e| engine_error(&e, caller.remote))?;
         (found.results, found.notices)
     };
 
@@ -388,7 +389,10 @@ async fn search(
             .unwrap_or_else(|e| {
                 (
                     None,
-                    vec![format!("answer skipped: {}", e.public_message())],
+                    vec![format!(
+                        "answer skipped: {}",
+                        e.public_message_for(caller.remote)
+                    )],
                 )
             });
         notices.extend(answer_notices);
@@ -518,7 +522,7 @@ async fn extract(
                 let info = furrowly_core::status::status_of_error(&e);
                 failed.push(TavilyFailed {
                     url: urls[index].clone(),
-                    error: e.public_message(),
+                    error: e.public_message_for(caller.remote),
                     status: Some(info.status.as_str().to_owned()),
                     retryable: Some(info.retryable),
                 });
