@@ -26,6 +26,15 @@ There is no /v1/batch/scrape or /v1/extract; unknown paths → 404
   `maxAge`, `storeInCache`, `removeBase64Images`, `actions`, `profile`,
   `skipTlsVerification`, `includeTags`, `excludeTags`). Defaults match Firecrawl's
   (`formats:["markdown"]`, `timeout:60000`, `maxAge:172800000`).
+- `timeout` (ms, clamped to 1000..120000) is the end-to-end deadline of one scrape
+  on `/v1/scrape` and `/v2/scrape`: page fetch or render and
+  `json` extraction together (D2). If the page itself is not done in time the scrape fails
+  with 408 `{"success":false,"error":"Scrape timed out (budget_exhausted)"}`; if only the
+  `json` extraction runs late, the page is returned without `json` and `data.warning`
+  ends with `json extraction skipped; deadline reached: partial results (budget_exhausted)`.
+  In-flight work is cancelled at the deadline. `/v2/map` keeps its own `timeout` (504).
+  Crawl, batch-scrape and extract jobs are unchanged: there `timeout` still bounds browser
+  renders only (jobs have their own limits and cancel).
 - Unknown fields are accepted and named in `data.warning` ("ignored fields: …").
 - Unsupported option values are a 400 error naming them, e.g.
   `{"success":false,"error":"Unsupported by Furrowly: summary"}` for an unknown format,
