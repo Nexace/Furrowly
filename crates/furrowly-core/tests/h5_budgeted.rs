@@ -172,7 +172,10 @@ async fn bad_ref_and_unsupported_options_are_documented_errors() {
     let err = call_tool(&engine, "get_passage", json!({"ref": "doc:99999#p0"}))
         .await
         .unwrap_err();
-    assert!(matches!(err, ToolError::Failed(_)), "{err:?}");
+    assert!(
+        matches!(&err, ToolError::NotFound(m) if m == "no passage for ref doc:99999#p0"),
+        "{err:?}"
+    );
     // Unknown specialist names fail schema parsing; over-length sources fail validation.
     let err = call_tool(
         &engine,
@@ -376,4 +379,36 @@ async fn get_passage_always_progresses_with_multibyte_text() {
             .unwrap(),
     );
     assert!(p["next_offset"].as_u64().unwrap_or(0) > 0, "no progress: {p}");
+}
+
+#[tokio::test]
+async fn get_passage_compares_an_expected_content_hash() {
+    let dir = TempDir::new().unwrap();
+    seed(&dir);
+    let engine = engine(&dir, vec![]).await;
+    let get = async |args: Value| meta(&call_tool(&engine, "get_passage", args).await.unwrap());
+    let found = call_tool(
+        &engine,
+        "search_passages",
+        json!({"query": "quokka lanterns"}),
+    )
+    .await
+    .unwrap();
+    let m = meta(&found);
+    let r = m["passages"][0]["ref"].as_str().unwrap().to_string();
+    let hash = m["passages"][0]["content_hash"].clone();
+    assert!(hash.is_string(), "{m}");
+
+    let plain = get(json!({"ref": r})).await;
+    assert!(plain.get("content_changed").is_none(), "{plain}");
+    assert_eq!(plain["content_hash"], hash);
+
+    let same = get(json!({"ref": r, "content_hash": hash})).await;
+    assert_eq!(same["content_changed"], false, "{same}");
+
+    // A stale hash still returns the passage, flagged as changed.
+    let stale = get(json!({"ref": r, "content_hash": "0000"})).await;
+    assert_eq!(stale["content_changed"], true, "{stale}");
+    assert!(!stale["text"].as_str().unwrap().is_empty(), "{stale}");
+    assert_eq!(stale["content_hash"], hash);
 }

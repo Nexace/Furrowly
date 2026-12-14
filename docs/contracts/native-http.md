@@ -23,6 +23,10 @@ response carries `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`,
 - Unknown tool → 404 `{"error":"unknown tool: <name>"}`.
 - Invalid arguments → 400 `{"error":…}`; failed tool run → 502; forbidden scope → 403;
   rate limited → 429. Invalid JSON body → 400 "request body is not valid JSON".
+- Not found (D5, additive): an unknown `get_passage` ref is still 502 with the same
+  `error` text, and the body adds `"kind":"not_found"`
+  (`{"error":"no passage for ref doc:…","kind":"not_found"}`). The status stays 502 within v1;
+  a 404 would change a frozen status.
 - Unknown argument fields are ignored; unsupported option values use the same errors as
   MCP (e.g. `sources` > 6 → 400). Arguments are clamped to the documented maxima.
 - Deadline (D2, additive): the optional `deadline_ms` argument of `research`, `web_search`

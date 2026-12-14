@@ -162,6 +162,26 @@ async fn stdio_purity_concurrency_and_restart() {
     let gp = meta_of(&f);
     assert_eq!(gp["ref"], r, "{gp}");
     assert!(gp["text"].as_str().unwrap().len() <= 30, "{gp}");
+
+    // A missing passage: the frozen isError text block, plus a machine-readable kind.
+    send(
+        &mut p,
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{
+            "name":"get_passage","arguments":{"ref":"doc:99999#p0"}}}),
+    )
+    .await;
+    let f = recv(&mut p).await;
+    assert_eq!(f["result"]["isError"], true, "{f}");
+    let result = &f["result"];
+    assert_eq!(
+        result["content"][0]["text"],
+        "no passage for ref doc:99999#p0"
+    );
+    assert_eq!(
+        result["structuredContent"],
+        json!({"kind": "not_found"}),
+        "{f}"
+    );
     p.child.kill().await.unwrap();
     let _ = p.child.wait().await;
     // stderr was a separate pipe the whole time; stdout stayed pure (asserted per line).
