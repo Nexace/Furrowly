@@ -1752,3 +1752,78 @@ async fn a_poison_document_shows_as_failed() {
         Some(DocVectorState::Failed)
     );
 }
+
+/// A document skipped as failed stops counting as failed once its text changes, is embedded or
+/// is deleted: `failed` does not overstate, and the pending notice comes back for work a build
+/// can still do.
+#[tokio::test]
+async fn a_failed_document_that_changes_is_pending_again_then_embedded() {
+    let e = env_with(
+        None,
+        true,
+        PowerState::default(),
+        None,
+        vec![("FAKE_EMBED_POISON".into(), "poison".into())],
+    )
+    .await;
+    let bad = "https://bad.example/p";
+    open_store(e.dir.path())
+        .upsert(&doc(bad, "a poison page"))
+        .unwrap();
+    assert_eq!(e.engine.embed_backlog_tick(16).await.unwrap(), 3);
+    let status = e.engine.status().await.unwrap().vectors.unwrap();
+    assert_eq!((status.backlog, status.failed), (1, 1));
+    // Only the failed document waits: no notice (a build cannot fix it).
+    let found = e.engine.search("page", Mode::Local, 10).await.unwrap();
+    assert!(found.notices.is_empty(), "{:?}", found.notices);
+
+    // The page changes: it is pending again, not failed, and the notice is back.
+    open_store(e.dir.path())
+        .upsert(&doc(bad, "a healthy page now"))
+        .unwrap();
+    let url = Url::parse(bad).unwrap();
+    assert_eq!(
+        e.engine.vector_doc_state(&url).await.unwrap(),
+        Some(DocVectorState::Pending)
+    );
+    let status = e.engine.status().await.unwrap().vectors.unwrap();
+    assert_eq!((status.backlog, status.failed), (1, 0));
+    let found = e.engine.search("page", Mode::Local, 10).await.unwrap();
+    assert_eq!(
+        found.notices,
+        [
+            "semantic search: 1 document is not embedded yet and matches on keywords only (run: furrowly vectors build)"
+        ]
+    );
+
+    // The next tick embeds it; nothing is failed or pending.
+    assert_eq!(e.engine.embed_backlog_tick(16).await.unwrap(), 1);
+    assert_eq!(
+        e.engine.vector_doc_state(&url).await.unwrap(),
+        Some(DocVectorState::Ready)
+    );
+    let status = e.engine.status().await.unwrap().vectors.unwrap();
+    assert_eq!((status.backlog, status.failed), (0, 0));
+}
+
+/// A failed document that is deleted no longer counts as failed.
+#[tokio::test]
+async fn a_deleted_failed_document_is_not_counted() {
+    let e = env_with(
+        None,
+        true,
+        PowerState::default(),
+        None,
+        vec![("FAKE_EMBED_POISON".into(), "poison".into())],
+    )
+    .await;
+    let bad = "https://bad.example/p";
+    open_store(e.dir.path())
+        .upsert(&doc(bad, "a poison page"))
+        .unwrap();
+    assert_eq!(e.engine.embed_backlog_tick(16).await.unwrap(), 3);
+    assert_eq!(e.engine.status().await.unwrap().vectors.unwrap().failed, 1);
+    let id = doc_record(&e, bad).id;
+    open_store(e.dir.path()).delete_doc(id).unwrap();
+    assert_eq!(e.engine.status().await.unwrap().vectors.unwrap().failed, 0);
+}
