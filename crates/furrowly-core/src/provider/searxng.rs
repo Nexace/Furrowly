@@ -52,19 +52,14 @@ impl Searxng {
                 pairs.append_pair(key, value);
             }
         }
-        let resp = self
-            .client
-            .get(url)
-            .send()
-            .await
-            .map_err(|error| {
-                // A refused hop gets fixed text: reqwest's message would carry the URL.
-                if error.is_redirect() {
-                    ProviderError::Network(REDIRECT_REFUSED.to_owned())
-                } else {
-                    ProviderError::Network(error.to_string())
-                }
-            })?;
+        let resp = self.client.get(url).send().await.map_err(|error| {
+            // A refused hop gets fixed text: reqwest's message would carry the URL.
+            if error.is_redirect() {
+                ProviderError::Network(REDIRECT_REFUSED.to_owned())
+            } else {
+                ProviderError::Network(error.to_string())
+            }
+        })?;
         if let Some(error) = api_error(resp.status().as_u16(), resp.headers()) {
             return Err(error);
         }
