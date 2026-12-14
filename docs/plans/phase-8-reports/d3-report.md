@@ -13,7 +13,7 @@ Branch `phase-8-d3` (cut from `phase-8` at c9ca8b0). Crate touched: furrowly-cor
 ## 2. Eligible-id cap (commit after cfa0d09, see git log)
 - `MAX_ELIGIBLE_IDS = 1 << 20` (8 MiB of ids), carried in `ScanConfig::max_eligible` so tests can set a small cap.
 - `Eligible::resolve` reads at most `cap + 1` filter-passing ids. Up to the cap, the existing path is unchanged (`Eligible::Ids`). Above it (`Eligible::Paged`), each scan range (single thread or each reader thread) walks the eligible ids in keyset pages of at most `cap` (`id BETWEEN from AND hi ORDER BY id LIMIT cap`), runs the existing `scan_range` per page and merges the pages' top-k heaps. The result equals one scan with every id. Peak memory is cap + 1 ids for the probe, then cap per thread.
-- Cost above the cap: one extra filter query per page per range (about 1 per million eligible documents); below the cap nothing changes, except `LIMIT cap+1` and an `id BETWEEN` bound on the one filter query.
+- Cost above the cap: one extra filter query per page per range (about 1 per million eligible documents); below the cap nothing changes, except `LIMIT cap+1` on the one filter query. (Corrected after fix round 1: that first probe carries no `id BETWEEN` bound; only the pages above the cap do. See "Fix round 1".)
 - Test (red first: it did not compile without the field): `semantic::codec::tests::a_capped_eligible_set_gives_the_same_result`: 60 documents, 20 eligible, file-backed store; caps 1, 2, 6, 19, 20, 21, 100 at 1 and 3 threads, with and without a skipped document, all equal the uncapped result; a filter nothing passes with cap 1 returns nothing.
 
 ## Commands and results
@@ -23,7 +23,7 @@ Branch `phase-8-d3` (cut from `phase-8` at c9ca8b0). Crate touched: furrowly-cor
 - `cargo clippy -p furrowly-core --all-targets -- -D warnings`: clean.
 
 ## Size
-`cargo build --release -p furrowly-cli`, stripped copy: 22,350,064 B. That is +65,280 B over the R27 base 22,284,784 at bb85e94; with phase-8 at about +40 KB, this branch adds about +25 KB (estimate; phase-8 head not re-measured, one measurement only as asked). Above the 18,000,000 B figure in common.md, which R27 replaced with the measured Linux base.
+Superseded by the measured figures in "Fix round 1" below: phase-8 base c9ca8b0 22,324,592 B, this branch at a6b378d 22,350,320 B, **+25,728 B** (Linux x86_64, stripped). The macOS 18,000,000 B gate stays per R27.
 
 ## Decisions
 - Cleared the failed set on `clear_vectors`: the brief asks for an end on generation change; model and generation are fixed for an engine's life, and clear is the rebuild path.
