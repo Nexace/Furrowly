@@ -149,14 +149,45 @@ async fn deadline_out_of_range_is_clamped_not_refused() {
     let dir = TempDir::new().unwrap();
     let engine = engine(&live, &dir).await;
     for ms in [0_u64, 10_000_000] {
-        call_tool(
+        let out = call_tool(
             &engine,
             "search_passages",
             json!({"query": "otter", "deadline_ms": ms}),
         )
         .await
         .unwrap();
+        // Empty store: done well within even the 100 ms floor, so no cut.
+        assert!(
+            !has_deadline_notice(&out.structured),
+            "{ms}: {}",
+            out.structured
+        );
     }
+}
+
+#[tokio::test]
+async fn zero_deadline_is_raised_to_the_100ms_floor() {
+    let live = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_delay(SLOW))
+        .mount(&live)
+        .await;
+    let dir = TempDir::new().unwrap();
+    let engine = engine(&live, &dir).await;
+
+    let started = Instant::now();
+    let out = call_tool(
+        &engine,
+        "web_search",
+        json!({"query": "otter", "mode": "live", "deadline_ms": 0}),
+    )
+    .await
+    .unwrap();
+    let elapsed = started.elapsed();
+    // Clamped to 100 ms: neither cut at once nor left to run for the slow provider.
+    assert!(elapsed >= Duration::from_millis(90), "{elapsed:?}");
+    assert!(elapsed < Duration::from_millis(100) + SLACK, "{elapsed:?}");
+    assert!(has_deadline_notice(&out.structured), "{}", out.structured);
 }
 
 #[test]
