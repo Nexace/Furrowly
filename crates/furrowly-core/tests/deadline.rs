@@ -1,0 +1,174 @@
+//! End-to-end `deadline_ms` on the multi-step MCP tools (`research`, `web_search`,
+//! `search_passages`): a slow provider or page never holds the call past the deadline plus a
+//! small slack, and the cut is reported with a `budget_exhausted` notice, never dropped.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use furrowly_core::config::{Config, ProviderConfig};
+use furrowly_core::engine::{Engine, EngineOptions};
+use furrowly_core::fetch::FetchLimits;
+use furrowly_core::schedule::ManualClock;
+use furrowly_core::tools::call_tool;
+use furrowly_core::worker::Isolation;
+use furrowly_testkit::{mount_searxng, numbered_hits};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+/// What the deadline may be overrun by: the post-deadline grace plus scheduling.
+const SLACK: Duration = Duration::from_millis(1_000);
+const DEADLINE: Duration = Duration::from_millis(500);
+const SLOW: Duration = Duration::from_secs(3);
+
+async fn engine(live: &MockServer, dir: &TempDir) -> Engine {
+    let config = Config {
+        data_dir: dir.path().to_path_buf(),
+        providers: vec![ProviderConfig::Searxng {
+            base_url: live.uri(),
+        }],
+        ..Config::default()
+    };
+    Engine::open_with_options(
+        config,
+        EngineOptions {
+            limits: FetchLimits {
+                allow_private: true,
+                timeout: Duration::from_secs(30),
+                ..FetchLimits::default()
+            },
+            isolation: Isolation::InProcess,
+            clock: Arc::new(ManualClock::new(1_700_000_000)),
+            ..EngineOptions::default()
+        },
+    )
+    .await
+    .unwrap()
+}
+
+fn page(word: &str) -> String {
+    format!(
+        "<html><head><title>About {word}</title></head><body><article><h1>{word}</h1>\
+         <p>The {word} is a well known subject and {word} facts are listed here, in enough \
+         words for extraction to keep it as the main content of the page.</p></article></body></html>"
+    )
+}
+
+fn notices(v: &Value) -> Vec<String> {
+    v["notices"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|n| n.as_str().map(str::to_owned)).collect())
+        .unwrap_or_default()
+}
+
+fn has_deadline_notice(v: &Value) -> bool {
+    notices(v).iter().any(|n| n.contains("budget_exhausted"))
+}
+
+#[tokio::test]
+async fn research_deadline_cuts_slow_fetches_and_says_so() {
+    let site = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/slow"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(page("otter").into_bytes(), "text/html")
+                .set_delay(SLOW),
+        )
+        .mount(&site)
+        .await;
+    let live = MockServer::start().await;
+    mount_searxng(&live, &numbered_hits(&[format!("{}/slow", site.uri())])).await;
+    let dir = TempDir::new().unwrap();
+    let engine = engine(&live, &dir).await;
+
+    let started = Instant::now();
+    let out = call_tool(
+        &engine,
+        "research",
+        json!({"query": "otter", "deadline_ms": DEADLINE.as_millis() as u64}),
+    )
+    .await
+    .unwrap();
+    let elapsed = started.elapsed();
+    assert!(elapsed < DEADLINE + SLACK, "{elapsed:?}");
+    let s = &out.structured;
+    assert!(has_deadline_notice(s), "{s}");
+    assert!(
+        s["limits_hit"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("time"))
+    );
+    assert_eq!(s["sources"][0]["status"], "timed_out");
+}
+
+#[tokio::test]
+async fn web_search_deadline_returns_a_notice_not_a_hang() {
+    let live = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_delay(SLOW))
+        .mount(&live)
+        .await;
+    let dir = TempDir::new().unwrap();
+    let engine = engine(&live, &dir).await;
+
+    let started = Instant::now();
+    let out = call_tool(
+        &engine,
+        "web_search",
+        json!({"query": "otter", "mode": "live", "deadline_ms": DEADLINE.as_millis() as u64}),
+    )
+    .await
+    .unwrap();
+    let elapsed = started.elapsed();
+    assert!(elapsed < DEADLINE + SLACK, "{elapsed:?}");
+    assert!(has_deadline_notice(&out.structured), "{}", out.structured);
+    assert_eq!(out.structured["results"], json!([]));
+}
+
+#[tokio::test]
+async fn search_passages_accepts_a_deadline() {
+    let live = MockServer::start().await;
+    let dir = TempDir::new().unwrap();
+    let engine = engine(&live, &dir).await;
+    let out = call_tool(
+        &engine,
+        "search_passages",
+        json!({"query": "otter", "deadline_ms": 2_000}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.structured["passages"], json!([]));
+    assert!(!has_deadline_notice(&out.structured));
+}
+
+#[tokio::test]
+async fn deadline_out_of_range_is_clamped_not_refused() {
+    let live = MockServer::start().await;
+    let dir = TempDir::new().unwrap();
+    let engine = engine(&live, &dir).await;
+    for ms in [0_u64, 10_000_000] {
+        call_tool(
+            &engine,
+            "search_passages",
+            json!({"query": "otter", "deadline_ms": ms}),
+        )
+        .await
+        .unwrap();
+    }
+}
+
+#[test]
+fn multi_step_tools_advertise_deadline_ms() {
+    let specs = furrowly_core::tools::tool_specs();
+    for name in ["research", "web_search", "search_passages"] {
+        let spec = specs.iter().find(|s| s.name == name).unwrap();
+        assert!(
+            spec.input_schema["properties"]["deadline_ms"].is_object(),
+            "{name}: {}",
+            spec.input_schema
+        );
+    }
+}
