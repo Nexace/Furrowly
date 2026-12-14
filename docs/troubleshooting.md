@@ -135,6 +135,50 @@ There is a typing mistake in the file at the line shown, often a missing bracket
 
 Run `furrowly doctor` (add `--deep` for the full check). It is read-only and says what is wrong and what to do; exit code 2 means damage. Restore a backup with `furrowly restore <file>`, or see [backup-and-recovery.md](backup-and-recovery.md) for every step and exit code.
 
+## Doctor, logs and support diagnostics
+
+Run doctor for a healthy baseline, when results or background jobs look suspicious, or when the index or a feature stops working. It checks without repairing anything and does not use the network unless you request it.
+
+```sh
+furrowly doctor                        # readable report
+furrowly doctor --json                 # JSON report
+furrowly doctor --deep                 # deeper index and foreign-key checks
+furrowly doctor --network              # also probe providers over the network
+furrowly doctor --export diagnostics.json  # write a local support file
+```
+
+Each check has a name, status, reason and `next_step`. Exit code **0** means OK, **1** degraded, **2** failed and **3** doctor could not run. `SKIPPED` means a check was not applicable or not run. `UNTESTED` means it was not probed: for example, a provider without `--network`, breaker state when no core answers, or a browser not probed. It is deliberately not green and does not change the exit code.
+
+| Check | What it tells you |
+|---|---|
+| `schema_version`, `integrity` | Whether the index schema matches and the database is sound. |
+| `index_counts`, `fts_consistency` | Stored index counts and whether full-text rows match passages. |
+| `foreign_keys` | Foreign-key problems, checked with `--deep`. |
+| `passages_have_documents`, `vectors_have_documents`, `links_have_documents` | Whether passages, vectors and links refer to documents. |
+| `jobs_have_runner`, `core_socket` | Whether running jobs have a runner and the core socket answers. |
+| `vector_backlog` | Standing and backlog of vectors when semantic search is enabled. |
+| `job_queue` | Counts of queued jobs. |
+| `storage_budget` | Index bytes compared with the storage budget. |
+| `providers` | Configured provider names and details, never keys. |
+| `provider_probe` | Provider probe results, only with `--network`. |
+| `provider_breaker` | Breaker state from a running core, or `UNTESTED` when none answers. |
+| `models_workers` | Installed embedding and reranker models and rerank worker presence, when enabled. |
+| `browser` | Whether a Chromium-family browser was found, or `UNTESTED` if not probed. |
+
+Structured logs are in `<data_dir>/logs/furrowly.jsonl`, one JSON object per line, with `ts`, `correlation_id`, `job_id`, `event` and event fields. At 5 MiB the file rotates to `furrowly.jsonl.1`; one backup is kept, for about 10 MiB total. Secret-looking keys, Authorization/Bearer values, and URL userinfo, query and fragment are redacted by default; bodies are never logged.
+
+Doctor shows a counters summary and includes `counters` in JSON. Counters cover cache hits, misses and hit ratio; scrape outcomes by status; retries; budget exhaustion; model loads and unloads; queue depth; and search and scrape latency buckets (1, 5, 10, 25, 50, 100, 500 and 1000 ms, plus overflow). `furrowly status --json` also exposes `counters` and provider breaker states when a core answers; otherwise counters are aggregated from logs.
+
+The export contains the doctor report, redacted config summary, counters and the last 200 redacted structured-log lines. It creates one local JSON file with mode 0600, refuses to overwrite an existing file and sends nothing anywhere. Redaction is not a substitute for your review.
+
+### Support workflow
+
+1. Run `furrowly doctor` and read each `next_step`. Use `--deep` or opt in to `--network` when needed.
+2. Run `furrowly doctor --export diagnostics.json`, choosing a new file name if it already exists.
+3. Open the file yourself and search for anything you recognize or do not want to share. Remove sensitive details before sharing.
+4. Share only that reviewed file. Never share `furrowly.toml`, the database or raw `logs/furrowly.jsonl`.
+5. See [known-issues.md](known-issues.md) for limitations, [backup-and-recovery.md](backup-and-recovery.md) for damage and repair, and [security.md](security.md#logging-redaction-and-retention) for logging, redaction and retention.
+
 ## The background crawl
 
 `furrowly service install` sets up a repeating background crawl; `furrowly service status` says whether it is loaded and `furrowly service uninstall` removes it. That scheduled job is not the only background crawl: `furrowly serve` (started by the apps) also crawls every `crawl.background_interval_mins` while it runs, whether or not you installed the service.

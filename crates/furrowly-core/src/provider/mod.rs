@@ -248,7 +248,45 @@ pub struct ProviderChain {
     clock: Arc<dyn Clock>,
 }
 
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub struct BreakerState {
+    pub name: String,
+    pub state: &'static str,
+    pub cooldown_remaining_secs: u64,
+    pub auth_failed: bool,
+}
+
 impl ProviderChain {
+    pub fn breaker_states(&self) -> Vec<BreakerState> {
+        let now = self.clock.now();
+        self.providers
+            .iter()
+            .zip(&self.breakers)
+            .map(|(provider, breaker)| {
+                let breaker = lock(breaker);
+                // Any expired cooldown, including a rate limit, admits a single probe.
+                let state =
+                    if breaker.auth_failed || breaker.open_until.is_some_and(|until| until > now) {
+                        "open"
+                    } else if breaker.open_until.is_some()
+                        || breaker.probe_until.is_some_and(|until| until > now)
+                    {
+                        "half_open"
+                    } else {
+                        "closed"
+                    };
+                BreakerState {
+                    name: provider.name().to_owned(),
+                    state,
+                    cooldown_remaining_secs: breaker
+                        .open_until
+                        .map_or(0, |until| until.saturating_sub(now).max(0) as u64),
+                    auth_failed: breaker.auth_failed,
+                }
+            })
+            .collect()
+    }
+
     pub fn new(providers: Vec<Provider>) -> Self {
         Self::with_clock(providers, Arc::new(SystemClock))
     }
@@ -759,6 +797,7 @@ mod tests {
             .await;
         let clock = Arc::new(ManualClock::new(1_700_000_000));
         let chain = manual_chain(vec![searxng(&server)], &clock);
+        assert_eq!(chain.breaker_states()[0].state, "closed");
 
         for _ in 0..3 {
             let result = chain.search("rust", 5).await;
@@ -771,11 +810,19 @@ mod tests {
             );
         }
         assert_eq!(sent(&server).await, 3);
+        let state = &chain.breaker_states()[0];
+        assert_eq!(
+            (state.name.as_str(), state.state, state.auth_failed),
+            ("searxng", "open", false)
+        );
+        assert!(state.cooldown_remaining_secs > 0);
 
         let result = chain.search("rust", 5).await;
         assert_eq!(sent(&server).await, 3, "an open breaker sends nothing");
         assert_eq!(result.failures, [("searxng", ProviderOutcome::Outage)]);
         assert!(matches!(result.errors[0].1, ProviderError::CircuitOpen));
+        clock.advance(3600);
+        assert_eq!(chain.breaker_states()[0].state, "half_open");
     }
 
     #[tokio::test]

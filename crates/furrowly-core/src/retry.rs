@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::engine::EngineError;
 use crate::fetch::FetchError;
+use crate::observability::Counters;
 use crate::schedule::Clock;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,6 +115,7 @@ pub async fn run<T, F, Fut>(
     policy: &RetryPolicy,
     clock: &dyn Clock,
     cancel: &CancellationToken,
+    counters: Option<&Counters>,
     mut op: F,
 ) -> Result<T, EngineError>
 where
@@ -143,6 +145,9 @@ where
         let Some(wait) = policy.delay(failed, retry_after_of(fetch), remaining, jitter()) else {
             return Err(error);
         };
+        if let Some(counters) = counters {
+            counters.record_retry();
+        }
         tokio::select! {
             () = cancel.cancelled() => return Err(EngineError::Cancelled),
             () = clock.sleep(wait) => {}
@@ -223,10 +228,12 @@ mod tests {
         let clock = ManualClock::new(1_000);
         let calls = Arc::new(AtomicU32::new(0));
         let c = Arc::clone(&calls);
+        let counters = Counters::new();
         let out = run(
             &RetryPolicy::default(),
             &clock,
             &CancellationToken::new(),
+            Some(&counters),
             || {
                 let n = c.fetch_add(1, Ordering::SeqCst);
                 async move { if n < 2 { Err(rate_limited(10)) } else { Ok(n) } }
@@ -235,6 +242,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(out, 2);
+        assert_eq!(counters.snapshot().retries, 2);
         // Two waits of Retry-After 10 s, taken on the manual clock.
         assert_eq!(clock.now(), 1_020);
     }
@@ -247,6 +255,7 @@ mod tests {
             &RetryPolicy::default(),
             &clock,
             &CancellationToken::new(),
+            None,
             || {
                 calls.fetch_add(1, Ordering::SeqCst);
                 async { Err::<(), _>(EngineError::Fetch(FetchError::Timeout)) }
@@ -268,6 +277,7 @@ mod tests {
                 &RetryPolicy::default(),
                 &clock,
                 &CancellationToken::new(),
+                None,
                 || {
                     calls.fetch_add(1, Ordering::SeqCst);
                     async move { Err::<(), _>(EngineError::Fetch(FetchError::Http(status))) }
@@ -285,10 +295,12 @@ mod tests {
     async fn retry_after_past_the_deadline_is_not_slept() {
         let clock = ManualClock::new(0);
         let calls = AtomicU32::new(0);
+        let counters = Counters::new();
         let err = run(
             &RetryPolicy::default(),
             &clock,
             &CancellationToken::new(),
+            Some(&counters),
             || {
                 calls.fetch_add(1, Ordering::SeqCst);
                 async { Err::<(), _>(rate_limited(3_600)) }
@@ -297,6 +309,7 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(counters.snapshot().retries, 0);
         assert_eq!(clock.now(), 0);
         // The caller still sees the server's advice.
         let EngineError::Fetch(FetchError::RateLimited { retry_after }) = err else {
@@ -309,10 +322,12 @@ mod tests {
     async fn once_never_waits() {
         let clock = ManualClock::new(0);
         let calls = AtomicU32::new(0);
+        let counters = Counters::new();
         let _ = run(
             &RetryPolicy::once(),
             &clock,
             &CancellationToken::new(),
+            Some(&counters),
             || {
                 calls.fetch_add(1, Ordering::SeqCst);
                 async { Err::<(), _>(EngineError::Fetch(FetchError::Timeout)) }
@@ -320,6 +335,7 @@ mod tests {
         )
         .await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(counters.snapshot().retries, 0);
     }
 
     /// A clock whose `sleep` never ends, to prove cancellation ends the wait.
@@ -338,7 +354,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let c = cancel.clone();
         let task = tokio::spawn(async move {
-            run(&RetryPolicy::default(), &Stuck, &c, || async {
+            run(&RetryPolicy::default(), &Stuck, &c, None, || async {
                 Err::<(), _>(EngineError::Fetch(FetchError::Timeout))
             })
             .await

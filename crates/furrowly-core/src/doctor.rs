@@ -8,7 +8,7 @@
 //! Every check is a plain `fn(&Ctx) -> Check` in [`CHECKS`]; adding one (H8 does) means adding a
 //! function and a table row.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 use serde::Serialize;
@@ -19,12 +19,28 @@ const BUSY_SECS: u64 = 5;
 const SAMPLE: usize = 3;
 
 /// How the doctor was asked to run.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Options {
     /// `integrity_check`, the FTS5 `integrity-check` command and `foreign_key_check`.
     pub deep: bool,
     /// A core answers on the local socket, so `running` jobs have a live runner.
     pub core_running: bool,
+    pub storage_budget_bytes: u64,
+    pub providers: Vec<crate::config::ProviderSummary>,
+    pub network_probe: Option<Vec<ProbeOutcome>>,
+    pub breaker_states: Option<Vec<crate::provider::BreakerState>>,
+    pub counters: Option<crate::observability::CountersSnapshot>,
+    pub semantic_model: Option<String>,
+    pub rerank_model: Option<String>,
+    pub browser_executable: Option<PathBuf>,
+    pub probe_browser: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProbeOutcome {
+    pub name: String,
+    pub ok: bool,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -34,6 +50,7 @@ pub enum Status {
     Degraded,
     Failed,
     Skipped,
+    Untested,
 }
 
 impl Status {
@@ -43,6 +60,7 @@ impl Status {
             Status::Degraded => "DEGRADED",
             Status::Failed => "FAILED",
             Status::Skipped => "SKIPPED",
+            Status::Untested => "UNTESTED",
         }
     }
 }
@@ -67,6 +85,10 @@ impl Check {
 
     fn degraded(name: &'static str, reason: impl Into<String>, next: impl Into<String>) -> Check {
         Check::new(name, Status::Degraded, reason, Some(next.into()))
+    }
+
+    fn untested(name: &'static str, reason: impl Into<String>, next: impl Into<String>) -> Check {
+        Check::new(name, Status::Untested, reason, Some(next.into()))
     }
 
     fn new(
@@ -119,6 +141,7 @@ pub struct Report {
     /// all (then `status` is `FAILED`, as for 2; this field tells them apart).
     pub exit_code: u8,
     pub checks: Vec<Check>,
+    pub counters: crate::observability::CountersSnapshot,
 }
 
 impl Report {
@@ -127,16 +150,20 @@ impl Report {
         self.exit_code
     }
 
-    fn from_checks(checks: Vec<Check>, could_not_run: bool) -> Report {
+    fn from_checks(
+        checks: Vec<Check>,
+        could_not_run: bool,
+        counters: crate::observability::CountersSnapshot,
+    ) -> Report {
         let status = checks
             .iter()
             .map(|c| c.status)
-            .filter(|s| *s != Status::Skipped)
+            .filter(|s| !matches!(s, Status::Skipped | Status::Untested))
             .max()
             .unwrap_or(Status::Ok);
         let exit_code = match (could_not_run, status) {
             (true, _) => 3,
-            (_, Status::Ok | Status::Skipped) => 0,
+            (_, Status::Ok | Status::Skipped | Status::Untested) => 0,
             (_, Status::Degraded) => 1,
             (_, Status::Failed) => 2,
         };
@@ -145,6 +172,7 @@ impl Report {
             status,
             exit_code,
             checks,
+            counters,
         }
     }
 }
@@ -184,6 +212,15 @@ const CHECKS: &[(&str, CheckFn)] = &[
     ("vectors_have_documents", check_vectors),
     ("links_have_documents", check_links),
     ("jobs_have_runner", check_jobs),
+    ("core_socket", check_core_socket),
+    ("vector_backlog", check_vector_backlog),
+    ("job_queue", check_job_queue),
+    ("storage_budget", check_storage_budget),
+    ("providers", check_providers),
+    ("provider_probe", check_provider_probe),
+    ("provider_breaker", check_provider_breaker),
+    ("models_workers", check_models_workers),
+    ("browser", check_browser),
 ];
 const STRUCTURAL: usize = 2;
 
@@ -204,9 +241,12 @@ pub(crate) fn open_read_only(path: &Path) -> rusqlite::Result<Connection> {
 
 /// Runs the checks against the index at `path`.
 pub fn run(path: &Path, opts: Options) -> Report {
+    let counters = opts.counters.clone().unwrap_or_else(|| {
+        crate::observability::aggregate_log(path.parent().unwrap_or(Path::new(".")))
+    });
     let conn = match open_index(path) {
         Ok(conn) => conn,
-        Err(check) => return Report::from_checks(vec![check], true),
+        Err(check) => return Report::from_checks(vec![check], true, counters),
     };
     let ctx = Ctx { path, conn, opts };
     let mut checks = Vec::new();
@@ -225,7 +265,7 @@ pub fn run(path: &Path, opts: Options) -> Report {
         }
         checks.push(result);
     }
-    Report::from_checks(checks, false)
+    Report::from_checks(checks, false, counters)
 }
 
 fn open_index(path: &Path) -> Result<Connection, Check> {
@@ -603,6 +643,296 @@ fn check_jobs(ctx: &Ctx) -> Check {
     inner().unwrap_or_else(|e| Check::from_error(NAME, &e))
 }
 
+fn check_core_socket(ctx: &Ctx) -> Check {
+    const NAME: &str = "core_socket";
+    if ctx.opts.core_running {
+        Check::ok(NAME, "core answers on the local socket")
+    } else {
+        Check::untested(
+            NAME,
+            "no core answered the local socket probe; doctor did not start one",
+            "Start the core (`furrowly serve`) for live breaker/counter state; the checks below ran read-only.",
+        )
+    }
+}
+
+fn check_vector_backlog(ctx: &Ctx) -> Check {
+    const NAME: &str = "vector_backlog";
+    let Some(model) = &ctx.opts.semantic_model else {
+        return Check::skipped(NAME, "semantic search is not enabled");
+    };
+    let inner = || -> rusqlite::Result<Check> {
+        if !ctx.table_exists("documents")? || !ctx.table_exists("doc_vectors")? {
+            return Ok(Check::skipped(
+                NAME,
+                "the index has no documents or vectors table",
+            ));
+        }
+        let pending: i64 = ctx.conn.query_row(
+            "SELECT count(*) FROM documents d LEFT JOIN doc_vectors v ON v.doc_id = d.id
+             WHERE v.doc_id IS NULL OR v.model != ?1 OR v.dims != ?2
+                OR v.content_hash != d.content_hash
+                OR v.model_version != ?3 OR v.chunker_version != ?4",
+            rusqlite::params![
+                model,
+                crate::semantic::codec::DIMS as i64,
+                crate::semantic::codec::model_version(model),
+                crate::chunk::CHUNKER_VERSION
+            ],
+            |row| row.get(0),
+        )?;
+        let total = ctx.count("SELECT count(*) FROM documents")?;
+        Ok(if pending == 0 {
+            Check::ok(NAME, "every document has a current vector")
+        } else {
+            Check::degraded(
+                NAME,
+                format!(
+                    "{pending} of {total} documents pending embedding; keyword search still works"
+                ),
+                "Start the core (`furrowly serve`) so the background embedder drains the backlog.",
+            )
+        })
+    };
+    inner().unwrap_or_else(|e| Check::from_error(NAME, &e))
+}
+
+fn check_job_queue(ctx: &Ctx) -> Check {
+    const NAME: &str = "job_queue";
+    let inner = || -> rusqlite::Result<Check> {
+        if !ctx.table_exists("jobs")? {
+            return Ok(Check::skipped(
+                NAME,
+                "the index has no jobs table at its schema version",
+            ));
+        }
+        let mut stmt = ctx
+            .conn
+            .prepare("SELECT status, count(*) FROM jobs GROUP BY status ORDER BY status")?;
+        let counts = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let count = |status: &str| {
+            counts
+                .iter()
+                .find(|(s, _)| s == status)
+                .map_or(0, |(_, n)| *n)
+        };
+        let queued = count("queued");
+        let mut parts = vec![
+            format!("queued {queued}"),
+            format!("running {}", count("running")),
+        ];
+        parts.extend(
+            counts
+                .iter()
+                .filter(|(s, _)| s != "queued" && s != "running")
+                .map(|(s, n)| format!("{s} {n}")),
+        );
+        Ok(Check::ok(NAME, parts.join(", ")))
+    };
+    inner().unwrap_or_else(|e| Check::from_error(NAME, &e))
+}
+
+fn check_storage_budget(ctx: &Ctx) -> Check {
+    const NAME: &str = "storage_budget";
+    let budget = ctx.opts.storage_budget_bytes;
+    if budget == 0 {
+        return Check::untested(
+            NAME,
+            "no storage budget was supplied to this run",
+            "Run `furrowly doctor` from the CLI with your normal config.",
+        );
+    }
+    let used: u64 = ["", "-wal", "-shm"]
+        .iter()
+        .map(|suffix| {
+            let mut path = ctx.path.as_os_str().to_os_string();
+            path.push(suffix);
+            std::fs::metadata(path).map_or(0, |m| m.len())
+        })
+        .sum();
+    let size = |n: u64| {
+        if n >= 1_000_000 {
+            format!("{:.1} MB", n as f64 / 1_000_000.0)
+        } else {
+            n.to_string()
+        }
+    };
+    let reason = format!(
+        "{}/{} bytes of the storage budget used",
+        size(used),
+        size(budget)
+    );
+    if used > budget {
+        Check::degraded(
+            NAME,
+            reason,
+            "Free space or raise storage_budget_bytes in furrowly.toml; doctor changed nothing.",
+        )
+    } else {
+        Check::ok(NAME, reason)
+    }
+}
+
+fn check_providers(ctx: &Ctx) -> Check {
+    const NAME: &str = "providers";
+    if ctx.opts.providers.is_empty() {
+        Check::ok(NAME, "no live providers configured (local-only mode)")
+    } else {
+        Check::ok(
+            NAME,
+            ctx.opts
+                .providers
+                .iter()
+                .map(|p| format!("{}: {}", p.name, p.detail))
+                .collect::<Vec<_>>()
+                .join(", "),
+        )
+    }
+}
+
+fn check_provider_probe(ctx: &Ctx) -> Check {
+    const NAME: &str = "provider_probe";
+    let Some(probes) = &ctx.opts.network_probe else {
+        return Check::untested(
+            NAME,
+            "not probed: doctor makes no network calls by default",
+            "Re-run with --network to probe configured providers (this uses provider quota).",
+        );
+    };
+    if probes.is_empty() {
+        return Check::ok(NAME, "no providers to probe");
+    }
+    let failures = probes
+        .iter()
+        .filter(|p| !p.ok)
+        .map(|p| format!("{}: {}", p.name, p.reason))
+        .collect::<Vec<_>>();
+    if failures.is_empty() {
+        Check::ok(NAME, "all configured providers answered")
+    } else {
+        Check::degraded(
+            NAME,
+            failures.join("; "),
+            "Check provider configuration in furrowly.toml. Local search still works; nothing was changed.",
+        )
+    }
+}
+
+fn check_provider_breaker(ctx: &Ctx) -> Check {
+    const NAME: &str = "provider_breaker";
+    let Some(states) = &ctx.opts.breaker_states else {
+        return Check::untested(
+            NAME,
+            "circuit-breaker state lives in the running core, and no core answered",
+            "Start the core (`furrowly serve`), then re-run doctor.",
+        );
+    };
+    if states.is_empty() {
+        return Check::ok(NAME, "no providers configured");
+    }
+    let problems = states
+        .iter()
+        .filter(|s| s.state == "open" || s.auth_failed)
+        .map(|s| {
+            if s.auth_failed {
+                format!("{} breaker open (auth failed)", s.name)
+            } else {
+                format!(
+                    "{} breaker open (cooldown {}s)",
+                    s.name, s.cooldown_remaining_secs
+                )
+            }
+        })
+        .collect::<Vec<_>>();
+    if problems.is_empty() {
+        Check::ok(
+            NAME,
+            format!("all {} provider breakers closed", states.len()),
+        )
+    } else {
+        Check::degraded(
+            NAME,
+            problems.join("; "),
+            "Wait for the cooldown (a half-open probe runs automatically) or fix the provider key/config.",
+        )
+    }
+}
+
+fn check_models_workers(ctx: &Ctx) -> Check {
+    const NAME: &str = "models_workers";
+    if ctx.opts.semantic_model.is_none() && ctx.opts.rerank_model.is_none() {
+        return Check::skipped(NAME, "semantic search and reranker are not enabled");
+    }
+    let models_dir = ctx.path.parent().unwrap_or(Path::new(".")).join("models");
+    let mut parts = Vec::new();
+    let mut missing = false;
+    for (label, model) in [
+        ("embedding", &ctx.opts.semantic_model),
+        ("reranker", &ctx.opts.rerank_model),
+    ] {
+        if let Some(model) = model {
+            let installed = matches!(
+                crate::models::model_state(&models_dir, model),
+                crate::models::ModelState::Installed { .. }
+            );
+            missing |= !installed;
+            parts.push(format!(
+                "{label} model {model} {}",
+                if installed {
+                    "installed"
+                } else {
+                    "not installed"
+                }
+            ));
+        }
+    }
+    if ctx.opts.rerank_model.is_some() {
+        let present = crate::rerank::worker_exe().is_some_and(|p| p.is_file());
+        missing |= !present;
+        parts.push(
+            if present {
+                "rerank worker present"
+            } else {
+                "rerank worker not found next to the furrowly binary"
+            }
+            .to_owned(),
+        );
+    }
+    if missing {
+        Check::degraded(
+            NAME,
+            parts.join(", "),
+            "Install missing models with `furrowly models install <name>`; nothing was changed.",
+        )
+    } else {
+        Check::ok(NAME, parts.join(", "))
+    }
+}
+
+fn check_browser(ctx: &Ctx) -> Check {
+    const NAME: &str = "browser";
+    if !ctx.opts.probe_browser {
+        return Check::untested(
+            NAME,
+            "browser not probed in this run",
+            "Run `furrowly doctor` from the CLI to probe for a Chromium-family browser.",
+        );
+    }
+    match crate::browser::discover::discover(ctx.opts.browser_executable.as_deref()) {
+        Some(found) => Check::ok(
+            NAME,
+            format!("{:?} found at {}", found.kind, found.path.display()),
+        ),
+        None => Check::untested(
+            NAME,
+            "no Chromium-family browser found; JS rendering unavailable (native fetch still works)",
+            "Install Chrome, Chromium, Edge or Brave, or set browser.executable in furrowly.toml.",
+        ),
+    }
+}
+
 impl Report {
     /// The plain-text form: one line per check, then the next steps.
     pub fn render(&self) -> String {
@@ -621,6 +951,14 @@ impl Report {
             if let (Some(next), true) = (&check.next_step, check.status != Status::Ok) {
                 out.push_str(&format!("             next: {next}\n"));
             }
+        }
+        let c = &self.counters;
+        if c.source == "none" {
+            out.push_str("  counters: none recorded yet (no structured log found)\n");
+        } else {
+            out.push_str(&format!("  counters ({}): cache-hit ratio {:.1}% ({}/{}), retries {}, budget exhausted {}, model loads/unloads {}/{}, queue depth {}\n",
+                c.source, c.cache_hit_ratio * 100.0, c.cache_hits, c.cache_hits.saturating_add(c.cache_misses),
+                c.retries, c.budget_exhausted, c.model_loads, c.model_unloads, c.queue_depth));
         }
         out
     }

@@ -1,7 +1,7 @@
 //! Scrape: fetch a page, render it in the browser when asked (or when it looks empty), shape
 //! it and, unless a named profile is involved, index it.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -15,6 +15,7 @@ use crate::engine::{
 };
 use crate::extract::{Shape, ShapeError, shaped_extract};
 use crate::fetch::{Body, FetchError, FetchOptions, FetchOutcome, RawPage, Validators};
+use crate::observability;
 use crate::office::OfficeKind;
 use crate::quality::Verdict;
 use crate::retry::{self, RetryPolicy};
@@ -312,6 +313,36 @@ impl Engine {
         retry: &RetryPolicy,
         cancel: &CancellationToken,
     ) -> Result<ScrapeOutput, EngineError> {
+        let started = Instant::now();
+        let cid = observability::new_correlation_id();
+        let result = self.scrape_inner(url, opts, retry, cancel).await;
+        let (status, cache_hit) = match &result {
+            Ok(out) => (
+                out.scrape_status,
+                out.from_cache && out.scrape_status.is_success(),
+            ),
+            Err(error) => (status_of_error(error).status, false),
+        };
+        let latency = started.elapsed();
+        self.counters.record_scrape(status, cache_hit, 0, latency);
+        observability::record(
+            &self.config.data_dir,
+            &cid,
+            None,
+            "scrape",
+            json!({"status": status.as_str(), "cache_hit": cache_hit, "retries": 0,
+                   "latency_ms": latency.as_secs_f64() * 1000.0, "url": url}),
+        );
+        result
+    }
+
+    async fn scrape_inner(
+        &self,
+        url: &str,
+        opts: &ScrapeOptions,
+        retry: &RetryPolicy,
+        cancel: &CancellationToken,
+    ) -> Result<ScrapeOutput, EngineError> {
         let opts = &opts.normalized();
         // A named profile holds logged-in content, and caller actions change what the page
         // shows: nothing of either is ever stored under the real URL.
@@ -494,17 +525,23 @@ impl Engine {
             validators,
             ..FetchOptions::default()
         };
-        retry::run(retry, &*self.clock, cancel, || async {
-            match self.fetcher.fetch_with(url, &options).await {
-                Ok(FetchOutcome::Fetched(page)) => {
-                    let final_url = canonicalize(page.final_url.as_str())?;
-                    Ok(Some((final_url, page)))
+        retry::run(
+            retry,
+            &*self.clock,
+            cancel,
+            Some(&self.counters),
+            || async {
+                match self.fetcher.fetch_with(url, &options).await {
+                    Ok(FetchOutcome::Fetched(page)) => {
+                        let final_url = canonicalize(page.final_url.as_str())?;
+                        Ok(Some((final_url, page)))
+                    }
+                    Ok(FetchOutcome::NotModified { .. }) => Ok(None),
+                    Err(FetchError::Interrupted { cause, .. }) => Err(EngineError::Fetch(*cause)),
+                    Err(e) => Err(EngineError::Fetch(e)),
                 }
-                Ok(FetchOutcome::NotModified { .. }) => Ok(None),
-                Err(FetchError::Interrupted { cause, .. }) => Err(EngineError::Fetch(*cause)),
-                Err(e) => Err(EngineError::Fetch(e)),
-            }
-        })
+            },
+        )
         .await
     }
 

@@ -42,6 +42,7 @@ fn deep(path: &Path) -> Report {
         Options {
             deep: true,
             core_running: false,
+            ..Default::default()
         },
     )
 }
