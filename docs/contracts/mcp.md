@@ -37,6 +37,7 @@ Key defaults/clamps (arguments are clamped, never rejected for exceeding max):
 | search_passages | token_budget / byte_budget / max_passages | 2000 / 16000 / 5 | 8000 / 64000 / 20 |
 | get_passage | byte_budget / token_budget | 8000 / 2000 | 64000 / 16000 |
 | research | max_fetches / max_tokens / max_seconds | 8 / 6000 / 45 | 25 / 16000 / 120 |
+| research, web_search, search_passages | deadline_ms (D2, optional) | none | clamped to 100..120000 |
 
 ## Output shape
 
@@ -60,8 +61,21 @@ Each tool result is content blocks plus structured metadata (also the last text 
   is reported in `notices`. `also_from` lists source URLs (not refs) of dropped duplicates.
 - Units: `get_passage.offset` is in characters; `bytes`/`byte_budget` are UTF-8 bytes. Each
   call returns at least one character of progress.
-- Deadlines: there is no end-to-end request deadline in contract v1; only per-tool budgets
-  (`token_budget`, `byte_budget`, `max_passages`, and `research` max_tokens/max_seconds).
+- Deadlines (D2, additive): `research`, `web_search` and `search_passages` take an optional
+  `deadline_ms` (a non-negative integer of milliseconds; any such value is clamped to
+  100..120000, never rejected; a negative or fractional value is invalid arguments),
+  counted from when the tool starts. When it passes, unfinished steps (provider search, page fetches, the answer,
+  the local passage search) are dropped, which cancels in-flight fetches; what finished is
+  returned with the notice `deadline reached: partial results (budget_exhausted)` in
+  `notices[]` (`budget_exhausted` is the shared scrape status). The call is never failed for
+  the deadline. Per tool: `research` stops at the earlier of `deadline_ms` and `max_seconds`
+  (`limits_hit` has `time`, cut sources are `timed_out`; ranking/comparison may run up to
+  min(500 ms, deadline) more); `web_search` cut during the search returns `results:[]`, cut
+  during the answer returns the results with `answer skipped: …`; `search_passages` cut
+  returns `passages:[]`, `truncated:true`, `next_cursor:null`. A local index query already
+  handed to the database thread finishes there, but its result is discarded. Without
+  `deadline_ms` behaviour is unchanged (per-tool budgets only). Tests:
+  `crates/furrowly-core/tests/deadline.rs`.
 - `get_passage {ref, offset?, byte_budget?, token_budget?}` → metadata `{ref,url,
   origin:"local",fetched_at,content_hash,ordinal,text,offset,next_offset,truncated,
   est_tokens,bytes}`. Follow-up: repeat with `offset = next_offset`; `next_offset:null` and

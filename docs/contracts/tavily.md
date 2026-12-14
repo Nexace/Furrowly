@@ -11,7 +11,9 @@ Honored: `query` (required), `max_results` (default 10), `chunks_per_source` (de
 `include_domains`, `exclude_domains`, `time_range`/`start_date`/`end_date`, `country`,
 `language`, `topic` (`news` → news category; `general` default), `include_answer`
 (true/`"basic"`/`"advanced"`), `include_raw_content`, `include_favicon`,
-`include_published_date`, `exact_match`, `include_usage`, `api_key`.
+`include_published_date`, `exact_match`, `include_usage`, `api_key`, `timeout` (D2,
+additive: seconds; a number is clamped to 1-60, never refused; a non-number is ignored and
+named in `X-Furrowly-Ignored`, as before D2 when /search ignored the field).
 Accepted but ignored (named in `X-Furrowly-Ignored`): unknown fields, non-basic
 `search_depth`, non-general/news `topic`, and non-default values of `auto_parameters`,
 `safe_search`, `max_age_hours`, `include_domains_mode`, `filter_by_published_date`,
@@ -21,8 +23,22 @@ Accepted but ignored (named in `X-Furrowly-Ignored`): unknown fields, non-basic
 ## /extract request
 
 Honored: `urls` (string or array), `query`, `chunks_per_source` (3), `extract_depth`,
-`format`, `timeout`, `include_favicon`, `include_usage`, `api_key`.
+`format`, `timeout` (seconds 1-60, else 422, as before D2), `include_favicon`,
+`include_usage`, `api_key`.
 Ignored (header): `include_images`, `include_published_date`, unknown fields.
+
+## Deadline (D2)
+
+`timeout`, when given, is the whole request's deadline, counted from when the request is
+read. `/search`: the provider search, local passages, `include_raw_content` fetches and the
+answer all stop at it; unfinished steps are cancelled and what finished is returned (200;
+results cut during the search are `[]`, `raw_content` of unfinished pages is absent, a cut
+answer is absent and `include_answer` is named in `X-Furrowly-Ignored`). `/extract`:
+`timeout` also bounds each page render, as before, and now the whole batch; URLs not done
+by then appear in `failed_results` with `status:"budget_exhausted"`, `retryable:true`.
+Either way `X-Furrowly-Notices` carries `deadline reached: partial results
+(budget_exhausted)`. Without `timeout` there is no request deadline beyond the server's
+fixed 150 s route ceiling.
 
 ## Responses (frozen)
 

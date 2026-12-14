@@ -61,6 +61,32 @@ impl ScrapeStatus {
     }
 }
 
+/// Shortest and longest end-to-end deadline a caller may ask for (MCP/native `deadline_ms`,
+/// Firecrawl `timeout`); values outside are clamped, never refused.
+pub const MIN_DEADLINE: Duration = Duration::from_millis(100);
+pub const MAX_DEADLINE: Duration = Duration::from_secs(120);
+
+/// The notice every surface adds when a caller's deadline cut a multi-step call short. The
+/// results that finished in time are still returned.
+pub const DEADLINE_NOTICE: &str = "deadline reached: partial results (budget_exhausted)";
+
+/// A caller's deadline in milliseconds, clamped to [`MIN_DEADLINE`]..=[`MAX_DEADLINE`].
+pub fn deadline_from_ms(ms: u64) -> Duration {
+    Duration::from_millis(ms).clamp(MIN_DEADLINE, MAX_DEADLINE)
+}
+
+/// Runs `work` to the end, or until `deadline`; `None` means the deadline passed and `work`
+/// was dropped (cancelled).
+pub async fn within<F: Future>(
+    deadline: Option<tokio::time::Instant>,
+    work: F,
+) -> Option<F::Output> {
+    match deadline {
+        Some(at) => tokio::time::timeout_at(at, work).await.ok(),
+        None => Some(work.await),
+    }
+}
+
 /// A status with its retry advice, as a surface reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct StatusInfo {

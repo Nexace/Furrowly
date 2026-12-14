@@ -18,11 +18,13 @@ use furrowly_core::fetch::FetchError;
 use furrowly_core::map::{MAP_MAX_LIMIT, MapOptions, SitemapMode};
 use furrowly_core::research::sanitize;
 use furrowly_core::scrape::{Formats, RenderMode, ScrapeOptions, ScrapeOutput, ScreenshotOpts};
+use furrowly_core::status::DEADLINE_NOTICE;
 use furrowly_core::structured::extract::{ExtractRequest, ExtractTargets};
 use furrowly_core::structured::jschema::ExtractSchema;
 use furrowly_core::team::{Caller, restrict_scrape};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use tokio::time::{Instant, timeout_at};
 
 use super::dto::{
     ActionSpec, DocumentDto, FormatSpec, MapLinkDto, MapRequestDto, MapResponseDto, MetadataDto,
@@ -36,6 +38,8 @@ const MAX_URL_BYTES: usize = 4096;
 const MAX_ACTIONS: usize = 50;
 const MAX_WAIT_MS: u64 = 30_000;
 const MAX_ERROR_ECHO: usize = 160;
+/// The 408 body when `timeout` passes before the page itself arrives.
+const SCRAPE_TIMED_OUT: &str = "Scrape timed out (budget_exhausted)";
 
 pub fn routes() -> Router<ApiState> {
     Router::new()
@@ -272,7 +276,8 @@ pub(crate) fn to_document(
     }
 }
 
-/// Scrapes `url` with Firecrawl options (shared by the v1 mappers, crawl and batch jobs).
+/// Scrapes `url` with Firecrawl options for `/v1/scrape` and `/v2/scrape` (the v1 mappers),
+/// with `timeout` as the end-to-end deadline. Crawl and batch jobs do not use it.
 pub(crate) async fn scrape_document(
     engine: &Engine,
     url: &str,
@@ -295,24 +300,48 @@ pub(crate) async fn scrape_document(
     if json_spec.is_some() && opts.profile.is_some() {
         return Err(bad("Unsupported by Furrowly: json format with a profile"));
     }
-    let out = engine
-        .scrape(url, &opts)
+    // `timeout` is the whole request's deadline: page and JSON extraction together. An
+    // unfinished step is dropped (cancelled) when it passes.
+    let deadline = Instant::now() + Duration::from_millis(dto.timeout.clamp(1_000, 120_000));
+    let out = timeout_at(deadline, engine.scrape(url, &opts))
         .await
+        .map_err(|_| Fail(StatusCode::REQUEST_TIMEOUT, SCRAPE_TIMED_OUT.into()))?
         .map_err(|e| engine_fail(&e, caller.remote))?;
+    let mut late = false;
     let json = match json_spec {
-        Some((schema, prompt)) => Some(
-            extract_json(engine, url, schema, prompt, (opts.render, opts.index), caller.remote)
-                .await?,
-        ),
+        Some((schema, prompt)) => {
+            let run = extract_json(
+                engine,
+                url,
+                schema,
+                prompt,
+                (opts.render, opts.index),
+                caller.remote,
+            );
+            match timeout_at(deadline, run).await {
+                Ok(json) => Some(json?),
+                // The page is kept; the caller is told the extraction ran out of time.
+                Err(_) => {
+                    late = true;
+                    None
+                }
+            }
+        }
         None => None,
     };
     let mut warning =
         (!ignored.is_empty()).then(|| format!("Ignored by Furrowly: {}", join(&ignored)));
-    if out.notices.iter().any(|n| n == NOT_FOUND_MESSAGE) {
-        warning = Some(match warning {
-            Some(w) => format!("{w}. {NOT_FOUND_MESSAGE}"),
-            None => NOT_FOUND_MESSAGE.to_owned(),
+    let mut warn = |text: &str| {
+        warning = Some(match warning.take() {
+            Some(w) => format!("{w}. {text}"),
+            None => text.to_owned(),
         });
+    };
+    if out.notices.iter().any(|n| n == NOT_FOUND_MESSAGE) {
+        warn(NOT_FOUND_MESSAGE);
+    }
+    if late {
+        warn(&format!("json extraction skipped; {DEADLINE_NOTICE}"));
     }
     Ok(to_document(&out, &dto.formats, json, warning))
 }

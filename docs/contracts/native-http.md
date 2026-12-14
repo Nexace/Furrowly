@@ -25,6 +25,10 @@ response carries `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`,
   rate limited → 429. Invalid JSON body → 400 "request body is not valid JSON".
 - Unknown argument fields are ignored; unsupported option values use the same errors as
   MCP (e.g. `sources` > 6 → 400). Arguments are clamped to the documented maxima.
+- Deadline (D2, additive): the optional `deadline_ms` argument of `research`, `web_search`
+  and `search_passages` works exactly as in mcp.md (partial result, 200, notice
+  `deadline reached: partial results (budget_exhausted)`). The route itself still has its
+  fixed 150 s ceiling.
 - Team keys: `Scope::Search` may run search/get_passage-class tools but never indexes;
   browser tools are local-only. `tools.call` scope rules live in `team/mod.rs`.
 

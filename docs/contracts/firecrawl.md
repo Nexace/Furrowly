@@ -3,6 +3,8 @@
 Routes (`crates/furrowly-http/src/firecrawl/{v1,v2,jobs}.rs`, DTOs in `dto.rs`).
 Auth: bearer token guard (401 `{"success":false,"error":"missing or invalid API token"}`).
 Request body ceiling: 1 MiB (413). In-flight cap 16 (503 "too many requests in flight").
+`/v1/scrape` and `/v2/scrape` answer 408 `{"success":false,"error":"Scrape timed out
+(budget_exhausted)"}` when the page is not done within `timeout` (behaviour change D2, below).
 
 | route | purpose |
 |---|---|
@@ -26,6 +28,20 @@ There is no /v1/batch/scrape or /v1/extract; unknown paths → 404
   `maxAge`, `storeInCache`, `removeBase64Images`, `actions`, `profile`,
   `skipTlsVerification`, `includeTags`, `excludeTags`). Defaults match Firecrawl's
   (`formats:["markdown"]`, `timeout:60000`, `maxAge:172800000`).
+- Behaviour change in v1 (D2, ruling R25; not additive): `timeout` is now end-to-end,
+  matching upstream Firecrawl, which treats it as the whole-request timeout and answers 408.
+  Because `timeout` defaults to 60000, this applies to every client, including those that
+  never send it: a scrape that used to return 200 after more than `timeout` (render retries,
+  slow fetches, `json` extraction) now gets 408, or 200 without `json`.
+  `timeout` (ms, clamped to 1000..120000) is the end-to-end deadline of one scrape
+  on `/v1/scrape` and `/v2/scrape`: page fetch or render and
+  `json` extraction together. If the page itself is not done in time the scrape fails
+  with 408 `{"success":false,"error":"Scrape timed out (budget_exhausted)"}`; if only the
+  `json` extraction runs late, the page is returned without `json` and `data.warning`
+  ends with `json extraction skipped; deadline reached: partial results (budget_exhausted)`.
+  In-flight work is cancelled at the deadline. `/v2/map` keeps its own `timeout` (504).
+  Crawl, batch-scrape and extract jobs are unchanged: there `timeout` still bounds browser
+  renders only (jobs have their own limits and cancel).
 - Unknown fields are accepted and named in `data.warning` ("ignored fields: …").
 - Unsupported option values are a 400 error naming them, e.g.
   `{"success":false,"error":"Unsupported by Furrowly: summary"}` for an unknown format,
