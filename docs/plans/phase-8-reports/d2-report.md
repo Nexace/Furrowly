@@ -86,3 +86,52 @@ Commands (Linux x86_64, CARGO_TARGET_DIR=/home/user/cargo-target, CARGO_INCREMEN
 - Research now always adds the deadline notice when the time limit hit, including the old
   `max_seconds` path (additive text in `notices[]`).
 - Timing tests use 1 s slack over the deadline; a very loaded CI box could flake them.
+
+## Fix round 1
+
+Review: /home/user/sdd/d2-review.md (Spec PASS; 2 Important, 6 Minor). Commits 7dc2920, ef859a3,
+679f0bd, 8aeb4fc (and this report).
+
+### Important
+1. Firecrawl `timeout` (coordinator ruling: accepted, matches upstream). docs/contracts/firecrawl.md
+   now says plainly that it is a v1 behaviour change (not additive), applies under the 60 s
+   default to every client, and lists 408 with the error statuses at the top. Ledger ruling R25
+   records it. The H5 checklist row names the behaviour change and the 408.
+2. Tavily `/search` `timeout` never refuses now. `TavilySearchDto.timeout` is a JSON `Value`: a
+   finite number is clamped to 1..60 s (`search_timeout`), anything else (string, bool, object,
+   array) is ignored and named in `X-Furrowly-Ignored`, as before D2. `/extract` keeps its 422
+   (it validated `timeout` before D2). Tests (red first: both 422):
+   `search_out_of_range_timeout_is_clamped_not_refused` (120, 61, 0, -5, 0.25 → 200, nothing
+   ignored; `timeout: 0` against a 3 s provider is cut at ≥ 0.9 s and < 2 s with the
+   `budget_exhausted` notice) and `search_non_numeric_timeout_is_ignored_not_refused`
+   ("x", true, {}, [] → 200, `timeout` in `X-Furrowly-Ignored`, no notice).
+
+### Minors
+- mcp.md `deadline_ms` wording: fixed (non-negative integer, clamped; negative/fractional is
+  invalid arguments). Code unchanged.
+- Tavily early return dropped finished-but-unjoined tasks: fixed in `fill_raw` and `scrape_all`
+  with a `try_join_next` drain before returning. No dedicated test: the window is a race and a
+  deterministic test would need a hook; existing deadline tests still pass.
+- Weak core tests: the clamp test now asserts no deadline notice for 0 and 10,000,000 ms; new
+  `zero_deadline_is_raised_to_the_100ms_floor` (web_search, slow provider, `deadline_ms: 0` →
+  elapsed ≥ 90 ms, < 1.1 s, notice) fails without D2. Left: the search_passages cut path and the
+  web_search/Tavily answer-cut paths stay without an integration test (no way to slow the local
+  store or the answer without a new test hook).
+- Stale `scrape_document` comment in firecrawl/v2.rs: fixed.
+- Left as documented: web_search cut during the search returns `results:[]` (needs per-provider
+  partials in `search_with_discovery`; larger change), and the triple signal on a cut Tavily
+  answer (harmless, documented).
+
+### Commands (Linux x86_64, CARGO_TARGET_DIR=/home/user/cargo-target, CARGO_INCREMENTAL=0)
+- `scripts/noproxy.sh cargo test -p furrowly-http`: all suites green (lib 61, extension 26,
+  firecrawl 19, firecrawl_jobs 19, firecrawl_v1 11, guard 18, h5_contract 4, native 6, pages 37,
+  session 9, tavily 21, team 53).
+- `scripts/noproxy.sh cargo test -p furrowly-core --test deadline`: 6/6.
+- `cargo clippy -p furrowly-http -p furrowly-core --all-targets -- -D warnings`: clean.
+- Note: `cargo fmt -p` reformatted unrelated files (pre-existing drift on the base); those
+  changes were undone (8aeb4fc), only this task's files are formatted.
+
+### Size
+`cargo build --release -p furrowly-cli`, stripped copy: 22,323,056 B (base bb85e94 22,284,784 B,
++38,272 B; +1,792 B over the first round). The 18,000,000 B cap is a macOS figure; this is the
+Linux number.
