@@ -2698,7 +2698,10 @@ impl Engine {
         let mut signals_of_html = HtmlSignals::default();
         let job = match body {
             Body::Html(html) => {
-                signals_of_html = HtmlSignals::of(&html);
+                let (html, signals) = crate::quality::signals_off_thread(html)
+                    .await
+                    .map_err(|e| EngineError::Join(e.to_string()))?;
+                signals_of_html = signals;
                 Job::ExtractHtml {
                     html,
                     base: base.clone(),

@@ -108,6 +108,29 @@ impl HtmlSignals {
     }
 }
 
+/// [`HtmlSignals::of`] on Tokio's blocking pool: the scan (a lowercase copy and byte searches
+/// over up to 256 KiB, about 1-3 ms on a large page) stays off the runtime thread. The page is
+/// handed back unchanged, so it is not copied.
+pub async fn signals_off_thread(
+    html: String,
+) -> Result<(String, HtmlSignals), tokio::task::JoinError> {
+    tokio::task::spawn_blocking(move || {
+        let signals = HtmlSignals::of(&html);
+        #[cfg(test)]
+        SCANNERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((html.len(), std::thread::current().id()));
+        (html, signals)
+    })
+    .await
+}
+
+/// The page length and thread of each off-thread scan (tests only).
+#[cfg(test)]
+static SCANNERS: std::sync::Mutex<Vec<(usize, std::thread::ThreadId)>> =
+    std::sync::Mutex::new(Vec::new());
+
 /// Whether the HTML has a `<script>` that runs code. Data blocks (JSON-LD, JSON, import maps,
 /// templates) do not build a page.
 fn runs_code(lower: &[u8]) -> bool {
@@ -260,6 +283,28 @@ pub fn assess(title: &str, text: &str, kind: ContentKind, signals: &HtmlSignals)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The scan runs on the blocking pool, returns the page unchanged and the same signals
+    /// as the inline scan.
+    #[tokio::test]
+    async fn signals_off_thread_matches_the_inline_scan_and_leaves_the_runtime_thread() {
+        let html = format!(
+            "<html><script>go()</script><input type=password>{}</html>",
+            "x".repeat(300_000)
+        );
+        let (back, signals) = signals_off_thread(html.clone()).await.unwrap();
+        assert_eq!(back, html);
+        assert_eq!(signals, HtmlSignals::of(&html));
+        assert!(signals.scripted && signals.password_input);
+        let scanned_on = SCANNERS
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(len, _)| *len == html.len())
+            .map(|(_, t)| *t);
+        assert!(scanned_on.is_some());
+        assert_ne!(scanned_on, Some(std::thread::current().id()));
+    }
 
     const NONE: HtmlSignals = HtmlSignals {
         html_bytes: 0,
