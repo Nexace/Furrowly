@@ -10,7 +10,7 @@ use serde_json::Value;
 use super::webhook::WebhookTarget;
 use super::{ItemResult, JobKind, JobPage, JobRow, JobStatus, NewJob};
 use crate::dataset::{DEFAULT_MAX_FETCHES, DatasetError, DatasetSpec};
-use crate::engine::{Engine, EngineError, Mode, indexable};
+use crate::engine::{Engine, EngineError, Mode, indexable, public_text_for};
 use crate::filters::host_matches;
 use crate::map::{MapOptions, SitemapMode};
 use crate::scrape::ScrapeOptions;
@@ -721,8 +721,6 @@ fn hide_exclusions(remote: bool, items: &mut [ItemResult]) {
         return;
     }
     for error in items.iter_mut().filter_map(|i| i.error.as_mut()) {
-        if error.contains("excluded domain") {
-            *error = "the URL is refused by this server's policy".to_owned();
-        }
+        *error = public_text_for(remote, std::mem::take(error));
     }
 }

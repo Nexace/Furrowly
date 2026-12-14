@@ -111,7 +111,7 @@ async fn index(State(st): State<ApiState>, body: Result<Bytes, BytesRejection>) 
     match st.engine.index_url(&url).await {
         Ok(outcome) => Json(dto(&outcome)).into_response(),
         Err(e) => {
-            let Fail(status, msg) = engine_fail(&e);
+            let Fail(status, msg) = engine_fail(&e, false);
             fail(status, &msg)
         }
     }
@@ -150,7 +150,7 @@ async fn visit(
             return fail(StatusCode::FORBIDDEN, "excluded domain");
         }
         Err(e) => {
-            let Fail(status, msg) = engine_fail(&e);
+            let Fail(status, msg) = engine_fail(&e, false);
             return fail(status, &msg);
         }
         _ => {}

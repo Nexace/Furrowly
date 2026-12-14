@@ -23,7 +23,7 @@ use crate::browser::{BrowserError, Screenshot, Target, WaitFor};
 use crate::dataset::DatasetSpec;
 use crate::dataset::rows::Dataset;
 use crate::docs::{Ecosystem, PackageSpec, validate_package_name};
-use crate::engine::{Changes, Engine, EngineError, IndexOutcome, Mode};
+use crate::engine::{Changes, Engine, EngineError, IndexOutcome, Mode, public_text_for};
 use crate::fetch::{Body, Validators};
 use crate::filters::{Category, SearchFilters};
 use crate::jobs::{JobKind, JobRow, JobsError};
@@ -869,18 +869,12 @@ pub async fn call_tool_as(
         // The exclusion list is the owner's private browsing exclusions: a remote caller
         // gets the same generic text as any other URL policy refusal, so it cannot probe
         // which hosts are excluded.
-        Err(ToolError::Failed(message)) if caller.remote && message.contains(EXCLUDED_TEXT) => {
-            Err(ToolError::Failed(REMOTE_POLICY_REFUSAL.to_owned()))
+        Err(ToolError::Failed(message)) => {
+            Err(ToolError::Failed(public_text_for(caller.remote, message)))
         }
         other => other,
     }
 }
-
-/// What a refusal for an excluded domain says to the owner (it is also in engine and fetch
-/// errors, which `call_tool_as` maps for remote callers).
-const EXCLUDED_TEXT: &str = "excluded domain";
-/// The text a remote caller reads for a URL the policy refuses, whatever the reason.
-const REMOTE_POLICY_REFUSAL: &str = "the URL is refused by this server's policy";
 
 async fn call_tool_inner(
     engine: &Engine,
@@ -970,7 +964,7 @@ async fn call_tool_inner(
             search_docs(engine, args).await
         }
         "index_docs" => index_docs(engine, parse(args)?).await,
-        "index_url" => index_url(engine, parse(args)?).await,
+        "index_url" => index_url(engine, parse(args)?, caller.remote).await,
         "page_changes" => page_changes(engine, parse(args)?).await,
         "related_pages" => related_pages(engine, parse(args)?).await,
         "research" => research(engine, parse(args)?, index).await,
@@ -1935,9 +1929,18 @@ async fn index_docs(engine: &Engine, args: IndexDocsArgs) -> Result<ToolOutput, 
     ))
 }
 
-async fn index_url(engine: &Engine, args: IndexUrlArgs) -> Result<ToolOutput, ToolError> {
+async fn index_url(
+    engine: &Engine,
+    args: IndexUrlArgs,
+    remote: bool,
+) -> Result<ToolOutput, ToolError> {
     let done = engine.index_url(&args.url).await.map_err(failed)?;
-    Ok(output(Vec::new(), json!({"indexed": index_outcome(&done)})))
+    // A skip is an answer, not an error, so `call_tool_as` does not see it.
+    let indexed = match index_outcome(&done) {
+        Value::String(text) => Value::String(public_text_for(remote, text)),
+        other => other,
+    };
+    Ok(output(Vec::new(), json!({"indexed": indexed})))
 }
 
 async fn page_changes(engine: &Engine, args: PageChangesArgs) -> Result<ToolOutput, ToolError> {
@@ -3025,6 +3028,15 @@ mod tests {
             assert!(!message.contains("exclu"), "{tool}: {message}");
             assert!(!message.contains("private-bank"), "{tool}: {message}");
         }
+        // `index_url` answers a skip, not an error: the key reads the generic text there too.
+        let skipped = call_tool_as(&engine, "index_url", args.clone(), &key)
+            .await
+            .unwrap();
+        let indexed = skipped.structured["indexed"].as_str().unwrap().to_owned();
+        assert!(!indexed.contains("exclu"), "{indexed}");
+        assert!(indexed.contains("refused by this server's policy"), "{indexed}");
+        let own = call_tool(&engine, "index_url", args.clone()).await.unwrap();
+        assert_eq!(own.structured["indexed"], "skipped: excluded domain");
         // The owner still reads the reason.
         let Err(ToolError::Failed(message)) = call_tool(&engine, "fetch_page", args).await else {
             panic!("refused for the owner too");

@@ -230,6 +230,31 @@ impl EngineError {
             .take(300)
             .collect()
     }
+
+    /// [`EngineError::public_message`] as a caller that is `remote` may read it
+    /// ([`public_text_for`]).
+    pub fn public_message_for(&self, remote: bool) -> String {
+        public_text_for(remote, self.public_message())
+    }
+}
+
+/// What a refusal for an excluded domain says to the owner; engine, fetch and index-skip texts
+/// carry it.
+pub const EXCLUDED_TEXT: &str = "excluded domain";
+/// The text a remote (team key) caller reads instead of any text that names the exclusion
+/// list: the list is the owner's private browsing exclusions, and a key must not be able to
+/// probe which hosts are on it.
+pub const REMOTE_POLICY_REFUSAL: &str = "the URL is refused by this server's policy";
+
+/// `message` as `remote` may read it: unchanged for the owner, the generic policy refusal for
+/// a remote caller when it names the exclusion list. The one mapping every route that shows
+/// an error to a team key uses.
+pub fn public_text_for(remote: bool, message: String) -> String {
+    if remote && message.contains(EXCLUDED_TEXT) {
+        REMOTE_POLICY_REFUSAL.to_owned()
+    } else {
+        message
+    }
 }
 
 /// Replaces every whitespace-separated word holding `://` with `[url]`, so text that quotes
