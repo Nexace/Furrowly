@@ -426,6 +426,9 @@ fn take_lock(engine: &Engine) -> Result<File, JobsError> {
 }
 
 async fn main_loop(ctx: Arc<Ctx>, notify: Arc<Notify>, _lock: File) {
+    // First, so work of a key that expired while no runner ran is cancelled, not recovered
+    // (or failed by the recovery limit, with a webhook event) and replayed.
+    let _ = ctx.engine.expire_api_keys().await;
     let _ = ctx.engine.with_store(|s| s.recover_jobs()).await;
     if let Ok(rows) = ctx.engine.with_store(|s| s.unsent_final_events()).await {
         for row in rows {
