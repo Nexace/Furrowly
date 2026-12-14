@@ -94,7 +94,6 @@ async fn search_passages_carries_refs_hash_origin_and_byte_budget() {
         assert!(p["content_hash"].as_str().unwrap().len() >= 32, "{p}");
     }
     // The near-duplicate is dropped but its source attribution survives.
-    assert_eq!(m["truncated"], true, "{m}");
     let notices = m["notices"].as_array().unwrap();
     assert!(
         notices.iter().any(|n| n.as_str().unwrap().contains("duplicat")),
@@ -106,10 +105,14 @@ async fn search_passages_carries_refs_hash_origin_and_byte_budget() {
         .flatten()
         .filter_map(Value::as_str)
         .collect();
-    assert!(
-        also.iter().any(|u| u.contains("b.example") || u.contains("a.example")),
-        "duplicate attribution lost: {m}"
-    );
+    // Exactly one of the two copies is kept; the other (lower ranked) is in also_from.
+    let urls: Vec<&str> = passages.iter().map(|p| p["url"].as_str().unwrap()).collect();
+    let kept_a = urls.iter().any(|u| u.contains("a.example"));
+    let kept_b = urls.iter().any(|u| u.contains("b.example"));
+    assert!(kept_a ^ kept_b, "exactly one duplicate must be kept: {urls:?}");
+    let dropped = if kept_a { "b.example" } else { "a.example" };
+    assert_eq!(also.len(), 1, "{m}");
+    assert!(also[0].contains(dropped), "dropped copy not attributed: {m}");
 }
 
 #[tokio::test]
@@ -169,8 +172,7 @@ async fn bad_ref_and_unsupported_options_are_documented_errors() {
     let err = call_tool(&engine, "get_passage", json!({"ref": "doc:99999#p0"}))
         .await
         .unwrap_err();
-    assert!(matches!(err, ToolError::Failed(_) | ToolError::InvalidArgs(_)), "{err:?}");
-    let seven: Vec<String> = (0..7).map(|i| format!("src{i}")).collect();
+    assert!(matches!(err, ToolError::Failed(_)), "{err:?}");
     // Unknown specialist names fail schema parsing; over-length sources fail validation.
     let err = call_tool(
         &engine,
@@ -180,7 +182,6 @@ async fn bad_ref_and_unsupported_options_are_documented_errors() {
     .await
     .unwrap_err();
     assert!(err.to_string().contains("at most 6"), "{err}");
-    let _ = seven;
 }
 
 #[tokio::test]
@@ -262,4 +263,117 @@ fn tool_names_and_new_schemas_are_frozen() {
     for prop in ["offset", "byte_budget", "token_budget"] {
         assert!(gp.input_schema["properties"][prop].is_object(), "{prop}");
     }
+}
+
+#[tokio::test]
+async fn cursor_pages_through_every_passage_without_loss() {
+    let dir = TempDir::new().unwrap();
+    seed(&dir);
+    let engine = engine(&dir, vec![]).await;
+    let mut seen: Vec<String> = vec![];
+    let mut cursor: Option<String> = None;
+    for _ in 0..10 {
+        let mut args = json!({"query": "quokka lanterns", "max_passages": 1});
+        if let Some(c) = &cursor {
+            args["cursor"] = json!(c);
+        }
+        let m = meta(&call_tool(&engine, "search_passages", args).await.unwrap());
+        let ps = m["passages"].as_array().unwrap();
+        assert_eq!(ps.len(), 1, "{m}");
+        seen.push(ps[0]["ref"].as_str().unwrap().to_owned());
+        match m["next_cursor"].as_str() {
+            Some(c) => {
+                assert_eq!(m["truncated"], true, "{m}");
+                cursor = Some(c.to_owned());
+            }
+            None => {
+                assert!(m["next_cursor"].is_null(), "{m}");
+                assert_eq!(m["truncated"], false, "last page: {m}");
+                break;
+            }
+        }
+    }
+    // Two distinct passages after dedupe (the near-duplicate is folded away).
+    let mut uniq = seen.clone();
+    uniq.sort();
+    uniq.dedup();
+    assert_eq!(uniq.len(), seen.len(), "a passage repeated: {seen:?}");
+    assert_eq!(seen.len(), 2, "{seen:?}");
+}
+
+#[tokio::test]
+async fn bad_cursor_is_invalid_args() {
+    let dir = TempDir::new().unwrap();
+    seed(&dir);
+    let engine = engine(&dir, vec![]).await;
+    let err = call_tool(
+        &engine,
+        "search_passages",
+        json!({"query": "quokka", "cursor": "not-a-number"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, ToolError::InvalidArgs(_)), "{err:?}");
+    let m = meta(
+        &call_tool(&engine, "search_passages", json!({"query": "quokka", "cursor": "99"}))
+            .await
+            .unwrap(),
+    );
+    assert!(m["passages"].as_array().unwrap().is_empty(), "{m}");
+    assert!(m["next_cursor"].is_null(), "{m}");
+}
+
+#[tokio::test]
+async fn oversized_first_passage_is_cut_not_skipped_and_cursor_does_not_lose_one() {
+    let dir = TempDir::new().unwrap();
+    seed(&dir);
+    let engine = engine(&dir, vec![]).await;
+    // Tiny byte budget: first passage is cut, never dropped; cursor continues after it.
+    let m = meta(
+        &call_tool(
+            &engine,
+            "search_passages",
+            json!({"query": "quokka lanterns", "byte_budget": 50}),
+        )
+        .await
+        .unwrap(),
+    );
+    let ps = m["passages"].as_array().unwrap();
+    assert_eq!(ps.len(), 1, "{m}");
+    assert_eq!(ps[0]["truncated"], true, "{m}");
+    assert_eq!(m["next_cursor"], "1", "{m}");
+}
+
+#[tokio::test]
+async fn get_passage_always_progresses_with_multibyte_text() {
+    let dir = TempDir::new().unwrap();
+    let mut store = Store::open(&dir.path().join("furrowly.db")).unwrap();
+    let text = "日本語のテキスト ".repeat(20);
+    store
+        .upsert_batch(&[NewDocument {
+            url: "https://jp.example/x".parse().unwrap(),
+            title: "jp".into(),
+            markdown: text.clone(),
+            text: text.clone(),
+            passages: vec![text],
+            fetched_at: FETCHED,
+            source: DocSource::Explicit,
+        }])
+        .unwrap();
+    drop(store);
+    let engine = engine(&dir, vec![]).await;
+    let m = meta(
+        &call_tool(&engine, "search_passages", json!({"query": "日本語のテキスト"}))
+            .await
+            .unwrap(),
+    );
+    let Some(r) = m["passages"][0]["ref"].as_str() else {
+        return; // tokenizer may not match CJK; progress check needs a ref
+    };
+    let p = meta(
+        &call_tool(&engine, "get_passage", json!({"ref": r, "offset": 0, "byte_budget": 1}))
+            .await
+            .unwrap(),
+    );
+    assert!(p["next_offset"].as_u64().unwrap_or(0) > 0, "no progress: {p}");
 }

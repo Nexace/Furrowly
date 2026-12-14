@@ -1624,7 +1624,7 @@ async fn search_passages(
     // Fetch the widest pool the tool allows, then apply this call's budgets, dedupe and
     // cursor here so every front end agrees and truncation is reported, never silent.
     let (pool, notice) = engine
-        .search_passages_notice(&args.query, 8000, 20, touch)
+        .search_passages_notice(&args.query, 8000, 20, touch && offset == 0)
         .await
         .map_err(failed)?;
     let (pool, dropped) = crate::local::dedupe_passages(pool);
@@ -1632,22 +1632,28 @@ async fn search_passages(
     let mut blocks: Vec<String> = vec![];
     let mut passages: Vec<Value> = vec![];
     let (mut tokens_left, mut bytes_left) = (token_budget, byte_budget);
-    let mut truncated = dropped > 0 || offset > 0;
+    let mut truncated = false;
     let mut last_taken: Option<usize> = None;
     for (idx, h) in pool.iter().enumerate().skip(offset) {
         if passages.len() >= max {
             truncated = true;
             break;
         }
+        // Never skip a passage: stop at the first one that does not fit so the cursor
+        // points at it. A first passage larger than the whole budget is cut, not dropped.
+        let mut allowed = bytes_left;
         if h.est_tokens > tokens_left {
-            truncated = true;
-            continue;
+            if !passages.is_empty() {
+                truncated = true;
+                break;
+            }
+            allowed = allowed.min(tokens_left.saturating_mul(4));
         }
-        if bytes_left == 0 {
+        if allowed == 0 {
             truncated = true;
             break;
         }
-        let slice = byte_slice(&h.text, bytes_left);
+        let slice = byte_slice(&h.text, allowed);
         let cut = slice.len() < h.text.len();
         truncated |= cut;
         tokens_left -= est_tokens(slice).min(tokens_left);
@@ -1691,7 +1697,7 @@ async fn search_passages(
     }
     if truncated {
         notices.push(
-            "results truncated by token/byte budget or cursor; use next_cursor or get_passage to continue"
+            "results truncated by token/byte budget; use next_cursor or get_passage to continue"
                 .to_owned(),
         );
     }
@@ -1755,6 +1761,13 @@ async fn get_passage(engine: &Engine, args: GetPassageArgs) -> Result<ToolOutput
         byte_slice(&window, byte_budget)
     } else {
         &window
+    };
+    // Always make progress: if the byte budget is below the first char, emit that char.
+    let text: &str = if text.is_empty() && start < chars.len() {
+        let n = window.chars().next().map_or(0, char::len_utf8);
+        &window[..n]
+    } else {
+        text
     };
     let consumed = text.chars().count();
     let truncated = start + consumed < chars.len();

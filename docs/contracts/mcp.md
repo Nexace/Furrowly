@@ -53,7 +53,15 @@ Each tool result is content blocks plus structured metadata (also the last text 
   ordinal,est_tokens,bytes,truncated,also_from}], notices, truncated, next_cursor}`.
   `ref` is `doc:<doc_id>#p<ordinal>` (ordinal 0-based), stable across restarts for unchanged
   content; `content_hash` is the document hash, so a changed page is detectable by mismatch.
-  `next_cursor` is an opaque decimal offset into the ranked, deduplicated list.
+  `next_cursor` is an opaque decimal offset into the ranked, deduplicated list; it always
+  points at the first passage not returned (nothing is skipped). The ranking is recomputed
+  per call (best-effort, may shift if the index changes) and only the first page counts as
+  an access. `truncated` means a budget cut or a pending `next_cursor`; deduplication alone
+  is reported in `notices`. `also_from` lists source URLs (not refs) of dropped duplicates.
+- Units: `get_passage.offset` is in characters; `bytes`/`byte_budget` are UTF-8 bytes. Each
+  call returns at least one character of progress.
+- Deadlines: there is no end-to-end request deadline in contract v1; only per-tool budgets
+  (`token_budget`, `byte_budget`, `max_passages`, and `research` max_tokens/max_seconds).
 - `get_passage {ref, offset?, byte_budget?, token_budget?}` → metadata `{ref,url,
   origin:"local",fetched_at,content_hash,ordinal,text,offset,next_offset,truncated,
   est_tokens,bytes}`. Follow-up: repeat with `offset = next_offset`; `next_offset:null` and
