@@ -95,11 +95,19 @@ impl ProviderOutcome {
 }
 
 impl ProviderError {
+    /// A SearXNG redirect the policy refused: a configuration problem, not a network one.
+    pub fn is_redirect_refused(&self) -> bool {
+        matches!(self, ProviderError::Network(m)
+            if m == searxng::REDIRECT_REFUSED || m == searxng::REDIRECT_LIMIT)
+    }
+
     /// The text that may leave the process: `Display` without the reqwest text (which carries
     /// the request URL) and without whatever the provider's page said.
     pub fn public_message(&self) -> String {
         match self {
             ProviderError::Parse(_) => "failed to parse results".to_owned(),
+            // Fixed text with no URL or query: safe to show, and it names the fix.
+            ProviderError::Network(m) if self.is_redirect_refused() => m.clone(),
             ProviderError::Network(_) => "network error".to_owned(),
             other => other.to_string(),
         }
@@ -112,6 +120,9 @@ impl ProviderError {
                 retry_after: *retry_after,
             },
             ProviderError::AuthFailed => ProviderOutcome::AuthFailed,
+            // A refused redirect is the configured URL, not a passing outage: retrying
+            // cannot help, so the breaker does not count it.
+            error if error.is_redirect_refused() => ProviderOutcome::Unavailable,
             ProviderError::Network(_) | ProviderError::Parse(_) => ProviderOutcome::Outage,
             ProviderError::Http(408 | 500..=599) => ProviderOutcome::Outage,
             ProviderError::Http(_) | ProviderError::NotConfigured | ProviderError::CircuitOpen => {
@@ -826,7 +837,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn searxng_cross_origin_redirect_is_an_outage_and_falls_through() {
+    async fn searxng_cross_origin_redirect_is_unavailable_and_falls_through() {
         let target = MockServer::start().await;
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(200).set_body_raw(SEARX_BODY, "application/json"))
@@ -851,7 +862,7 @@ mod tests {
 
         let result = chain.search("rust", 5).await;
         assert_eq!(result.results.len(), 1, "the next provider answers");
-        assert_eq!(result.failures, [("searxng", ProviderOutcome::Outage)]);
+        assert_eq!(result.failures, [("searxng", ProviderOutcome::Unavailable)]);
         match &result.errors[0].1 {
             ProviderError::Network(message) => {
                 assert_eq!(message, searxng::REDIRECT_REFUSED);

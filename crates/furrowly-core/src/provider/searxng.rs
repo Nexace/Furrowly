@@ -13,9 +13,12 @@ use crate::filters::{Category, FilterKind, SearchFilters};
 /// Redirect hops a SearXNG request may take, all within the configured origin.
 pub(crate) const MAX_REDIRECTS: usize = 5;
 
-/// The provider error text for a refused hop. Fixed so it carries no URL or query.
-pub(crate) const REDIRECT_REFUSED: &str =
-    "redirect refused: SearXNG may only redirect within its configured scheme, host and port";
+/// The provider error text for a hop off the configured origin (or one carrying userinfo).
+/// Fixed so it carries no URL or query; shown to the user as the provider's reason.
+pub const REDIRECT_REFUSED: &str = "redirect refused: set the SearXNG URL to its final scheme, host and port (redirects may not leave them)";
+
+/// The provider error text for a same-origin chain longer than [`MAX_REDIRECTS`].
+pub const REDIRECT_LIMIT: &str = "too many redirects (more than 5)";
 
 pub struct Searxng {
     client: reqwest::Client,
@@ -55,7 +58,16 @@ impl Searxng {
         let resp = self.client.get(url).send().await.map_err(|error| {
             // A refused hop gets fixed text: reqwest's message would carry the URL.
             if error.is_redirect() {
-                ProviderError::Network(REDIRECT_REFUSED.to_owned())
+                // The policy's own text is the source; anything else (none expected) is
+                // treated as an off-origin refusal.
+                let limit = std::error::Error::source(&error)
+                    .is_some_and(|source| source.to_string() == REDIRECT_LIMIT);
+                let text = if limit {
+                    REDIRECT_LIMIT
+                } else {
+                    REDIRECT_REFUSED
+                };
+                ProviderError::Network(text.to_owned())
             } else {
                 ProviderError::Network(error.to_string())
             }
@@ -173,17 +185,21 @@ fn searxng_params(
 /// the SSRF-guarded fetcher client. A user-configured base is trusted; locked down
 /// where it can be: no proxy, no cookies (`cookies` feature is off), no referer, and
 /// redirects only within the origin (scheme, host and port) of the first request, which
-/// is the configured base, at most [`MAX_REDIRECTS`] hops. Any other hop is refused before
-/// it is sent, so a redirect cannot reach another host, a private or metadata address,
-/// or the same host over another scheme or port.
+/// is the configured base, without userinfo, at most [`MAX_REDIRECTS`] hops. Any other hop
+/// is refused before it is sent, so a redirect cannot reach another host, a private or
+/// metadata address, or the same host over another scheme or port.
 pub(crate) fn trusted_client() -> reqwest::Client {
     let policy = reqwest::redirect::Policy::custom(|attempt| {
+        let hop = attempt.url();
         let same_origin = attempt
             .previous()
             .first()
-            .is_some_and(|first| first.origin() == attempt.url().origin());
-        if !same_origin || attempt.previous().len() > MAX_REDIRECTS {
+            .is_some_and(|first| first.origin() == hop.origin());
+        let no_userinfo = hop.username().is_empty() && hop.password().is_none();
+        if !same_origin || !no_userinfo {
             attempt.error(REDIRECT_REFUSED)
+        } else if attempt.previous().len() > MAX_REDIRECTS {
+            attempt.error(REDIRECT_LIMIT)
         } else {
             attempt.follow()
         }
@@ -221,6 +237,7 @@ struct SearxItem {
 mod tests {
     use super::*;
     use crate::filters::{Category, FilterKind, SearchFilters};
+    use crate::provider::ProviderOutcome;
     use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -346,12 +363,37 @@ mod tests {
     }
 
     fn assert_redirect_refused(result: Result<Vec<WebResult>, ProviderError>) {
+        assert_refused_with(result, REDIRECT_REFUSED);
+    }
+
+    fn assert_refused_with(result: Result<Vec<WebResult>, ProviderError>, text: &str) {
         match result {
-            Err(ProviderError::Network(message)) => {
-                assert_eq!(message, REDIRECT_REFUSED, "fixed, non-secret text");
+            Err(error @ ProviderError::Network(_)) => {
+                assert!(error.is_redirect_refused(), "{error:?}");
+                assert_eq!(error.public_message(), text, "fixed, non-secret text");
+                assert_eq!(error.outcome(), ProviderOutcome::Unavailable);
             }
             other => panic!("expected a refused redirect, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn same_origin_redirect_with_userinfo_is_refused() {
+        let server = MockServer::start().await;
+        let port = server.address().port();
+        Mock::given(method("GET"))
+            .and(path("/search"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", format!("http://u:p@127.0.0.1:{port}/moved")),
+            )
+            .mount(&server)
+            .await;
+        let result = Searxng::new(trusted_client(), server.uri())
+            .search("rust", 10)
+            .await;
+        assert_redirect_refused(result);
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -379,7 +421,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cross_host_redirect_is_refused_before_any_request() {
+    /// Both mocks listen on 127.0.0.1, so this is a port change; a host change is
+    /// `same_port_other_host_name_is_refused` and `private_address_redirect_is_refused`.
+    async fn other_port_redirect_is_refused_before_any_request() {
         let target = MockServer::start().await;
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(200).set_body_raw(BODY, "application/json"))
@@ -458,7 +502,7 @@ mod tests {
         let result = Searxng::new(trusted_client(), server.uri())
             .search("rust", 10)
             .await;
-        assert_redirect_refused(result);
+        assert_refused_with(result, REDIRECT_LIMIT);
         assert_eq!(
             server.received_requests().await.unwrap().len(),
             MAX_REDIRECTS + 1
