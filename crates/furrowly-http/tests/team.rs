@@ -2114,8 +2114,10 @@ async fn a_tool_the_listener_never_serves_looks_like_an_unknown_one() {
     );
 }
 
-/// A team key cannot learn from the Firecrawl or Tavily routes that a host is excluded: it
-/// reads the same generic policy refusal everywhere. The owner (local token) keeps the reason.
+/// A team key does not read from the Firecrawl or Tavily routes that a host is excluded: it
+/// gets the same generic policy refusal everywhere (it can still infer an exclusion by
+/// elimination for a URL it guesses; accepted risk R23). The owner (local token) keeps the
+/// reason.
 #[tokio::test]
 async fn compat_routes_do_not_reveal_exclusions_to_a_key() {
     let t = team().await;

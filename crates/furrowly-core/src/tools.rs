@@ -881,8 +881,9 @@ pub async fn call_tool_as(
     let result = call_tool_inner(engine, name, args, caller).await;
     match result {
         // The exclusion list is the owner's private browsing exclusions: a remote caller
-        // gets the same generic text as any other URL policy refusal, so it cannot probe
-        // which hosts are excluded.
+        // gets the same generic text as any other URL policy refusal, so the list and its
+        // reasons stay private. A caller that guesses a URL can still infer by elimination
+        // that its host is excluded (accepted risk R23, docs/security.md).
         Err(ToolError::Failed(message)) => {
             Err(ToolError::Failed(public_text_for(caller.remote, message)))
         }
