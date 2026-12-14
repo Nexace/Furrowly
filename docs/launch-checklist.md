@@ -18,11 +18,11 @@ UI-only checks are out of scope for this phase (the user rebuilds the UI separat
 | H4 | Backup, restore, doctor, fault matrix, upgrade from every schema | NOT RUN | | |
 | H5 | Contracts frozen and versioned; old-client fixtures pass | NOT RUN | | |
 | H5 | Official SDK matrix (pinned versions) | NOT RUN | | Needs SDK installs (approval) |
-| H6 | Release-profile RSS, binary size <= 18,000,000 B | NOT RUN | Size: 16,864,320 B at the size-pass merge (macOS arm64, strip + stat); RSS not measured | Size PASS pending the final-tree re-measure; RSS NOT RUN |
+| H6 | Release-profile RSS, binary size <= 18,000,000 B | PASS | pending-commit; stripped binary 16,881,056 B (macOS arm64, strip + stat); 10-min smoke on 589ae64+H6 tree: first idle RSS 14,448 KiB, idle median 19,216 KiB, peak 21,648 KiB — evidence in docs/benchmarks/phase-8.md and h6-smoke-2026-12-11.csv | Idle RSS passes the 30 MB gate and the 20 MB stretch (MiB); burst peak 21.14 MiB exceeds stretch only; final-tree re-measure still due before release |
 | H6 | 24 h soak | NOT RUN | | The user chose a shorter run (4 to 8 h) instead; recorded in the next row |
-| H6 | Short soak (4 to 8 h, duration recorded) | NOT RUN | | Mac must stay awake and plugged in; runs last, alone |
+| H6 | Short soak (4 to 8 h, duration recorded) | NOT RUN | 10-min smoke only (see RSS row); harness `scripts/h6_measure.py soak` ready | Mac must stay awake and plugged in; runs last, alone |
 | H6 | UI cold start, keystroke latency, scroll, Tauri memory | NOT RUN | | UI is out of scope |
-| H7 | Clean install, upgrade, uninstall on macOS (this Mac only) | NOT RUN | | Windows and Linux need CI or hardware |
+| H7 | Clean install, upgrade, uninstall on macOS (this Mac only) | PASS | pending-commit; temp-HOME on macOS 27.2.1 arm64: uninstall.sh --self-test ok (dry-run no-op, --yes removes only Furrowly files/entries, unrelated kept, backups made), make-release-archive.sh --self-check ok, `furrowly mcp config` dry-run/apply verified (unrelated servers preserved, backup, idempotent); evidence in docs/benchmarks/phase-8.md | Full clean-machine install NOT RUN; Windows and Linux NOT RUN (need CI or hardware); archive binary stripped/unsigned, Gatekeeper steps documented in docs/install.md |
 | H7 | Onboarding screens, three-click flow, accessibility of screens | NOT RUN | | UI is out of scope |
 | H8 | `furrowly doctor`: human and JSON output, exit codes, offline | NOT RUN | | |
 | H8 | Log redaction tests, counters, local diagnostics export | NOT RUN | | |

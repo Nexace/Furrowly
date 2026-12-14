@@ -61,3 +61,34 @@ Every artifact carries `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE` and `THIRD_PART
 ## The reranking model and the worker
 
 Release downloads ship the `furrowly-rerank` worker next to `furrowly`; the model is not bundled. Install it with `furrowly models install minilm-l6-int8` (downloads and checksums the model), then set `[rerank] enabled = true`. Because the worker is already present, the install does not need `--no-worker-check`. `furrowly models list` shows whether the worker is found. On macOS the worker is Apple Silicon only.
+
+## macOS CLI release archive
+
+The archive contains `furrowly`, `uninstall.sh`, `manifest.txt` and `SHA256SUMS`. Extract it, run `shasum -a 256 -c SHA256SUMS` inside the extracted directory, then copy `furrowly` to `~/.local/bin/furrowly`. Add that directory to your PATH. The archive binary is stripped and not signed or notarized, so Gatekeeper blocks it on first run: right-click it and choose **Open**, or use **Privacy & Security > Open Anyway** after the first attempt. Do not disable Gatekeeper globally.
+
+For an upgrade, back up first with `furrowly backup` (see `furrowly backup --help`), then replace the binary. You do not need the uninstall script for upgrades.
+
+Run `uninstall.sh` to preview removal; add `--yes` to remove Furrowly's launch agents, data and config directories, local binary, and its MCP client entries. MCP config files are backed up before editing. Unrelated client entries and system-installed binaries are not removed.
+
+### MCP clients
+
+GUI clients may have a minimal PATH. Use the absolute binary path. Preview with `furrowly mcp config --client claude --dry-run` (also `cursor`, `opencode`, `codex`, or `generic`); use `--apply` to merge, with a backup first. Existing conflicting entries are not overwritten.
+
+Claude and Cursor (`mcpServers`):
+```json
+{"furrowly":{"command":"/Users/YOU/.local/bin/furrowly","args":["mcp"]}}
+```
+
+OpenCode (`mcp`):
+```json
+{"furrowly":{"type":"local","command":["/Users/YOU/.local/bin/furrowly","mcp"]}}
+```
+
+Codex (`~/.codex/config.toml`):
+```toml
+# furrowly:begin
+[mcp_servers.furrowly]
+command = "/Users/YOU/.local/bin/furrowly"
+args = ["mcp"]
+# furrowly:end
+```
