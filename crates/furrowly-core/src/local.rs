@@ -71,13 +71,97 @@ impl LocalFilter {
 }
 
 /// A matching passage, largest score first.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, Clone)]
 pub struct PassageHit {
     pub url: Url,
     pub title: String,
     pub text: String,
     pub fetched_at: i64,
     pub est_tokens: usize,
+    /// A document dropped as a near-duplicate of this kept hit (its URL).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also_from: Vec<String>,
+    pub doc_id: i64,
+    pub ordinal: usize,
+    /// The document's content hash when the hit was produced.
+    pub content_hash: String,
+}
+
+/// Stable citation ref for one passage: `doc:{doc_id}#p{ordinal}` (ordinal 0-based).
+pub fn passage_ref(doc_id: i64, ordinal: usize) -> String {
+    format!("doc:{doc_id}#p{ordinal}")
+}
+
+fn normalized_words(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Near-duplicate test: equal normalized text, or word 3-gram Jaccard >= 0.85.
+fn near_duplicate(a: &str, b: &str) -> bool {
+    let (wa, wb) = (normalized_words(a), normalized_words(b));
+    if wa == wb {
+        return true;
+    }
+    if wa.len() < 3 || wb.len() < 3 {
+        return false;
+    }
+    let grams = |w: &[String]| {
+        w.windows(3)
+            .map(|g| g.join(" "))
+            .collect::<std::collections::HashSet<_>>()
+    };
+    let (ga, gb) = (grams(&wa), grams(&wb));
+    let inter = ga.intersection(&gb).count();
+    let union = ga.union(&gb).count();
+    union > 0 && inter * 100 >= union * 85
+}
+
+/// Drop near-duplicate hits, keeping the first (highest ranked) and recording each dropped
+/// hit's URL in the kept hit's `also_from`. Returns (kept, dropped count).
+pub fn dedupe_passages(hits: Vec<PassageHit>) -> (Vec<PassageHit>, usize) {
+    let mut kept: Vec<PassageHit> = Vec::new();
+    let mut dropped = 0;
+    for hit in hits {
+        match kept.iter_mut().find(|k| near_duplicate(&k.text, &hit.text)) {
+            Some(k) => {
+                k.also_from.push(hit.url.to_string());
+                dropped += 1;
+            }
+            None => kept.push(hit),
+        }
+    }
+    (kept, dropped)
+}
+
+/// One stored passage by stable ref parts.
+pub fn passage_at(
+    store: &Store,
+    doc_id: i64,
+    ordinal: usize,
+) -> Result<Option<PassageHit>, StoreError> {
+    let mut stmt = store.conn().prepare(
+        "SELECT d.url, d.title, p.text, d.fetched_at, d.content_hash FROM passages p \
+         JOIN documents d ON d.id = p.doc_id WHERE p.doc_id = ?1 AND p.ordinal = ?2",
+    )?;
+    let mut rows = stmt.query(rusqlite::params![doc_id, ordinal as i64])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let text: String = row.get(2)?;
+    Ok(Some(PassageHit {
+        url: Url::parse(&row.get::<_, String>(0)?)?,
+        title: row.get(1)?,
+        est_tokens: est_tokens(&text),
+        fetched_at: row.get(3)?,
+        content_hash: row.get(4)?,
+        text,
+        also_from: Vec::new(),
+        doc_id,
+        ordinal,
+    }))
 }
 
 /// Build an FTS5 query from user text: every token with a letter or digit
@@ -572,6 +656,10 @@ fn passage_hits(
             text: row.text,
             fetched_at: row.fetched_at,
             est_tokens,
+            also_from: Vec::new(),
+            doc_id: row.doc_id,
+            ordinal: row.ordinal,
+            content_hash: row.content_hash,
         });
     }
     let hits = take_within_budget(hits, token_budget, max_passages);
@@ -624,6 +712,8 @@ struct Ranked {
     lang: Option<String>,
     text: String,
     score: f64,
+    ordinal: usize,
+    content_hash: String,
 }
 
 /// Quoted phrases for every token that has a letter or digit, with inner `"`
@@ -662,7 +752,7 @@ fn ranked(
     let (conditions, filter_args) = filter_sql(filter);
     let mut sql = String::from(
         "SELECT p.doc_id, d.url, d.title, d.fetched_at, d.published_at, d.lang, p.text,
-                bm25(passages_fts, 5.0, 1.0) AS rank
+                bm25(passages_fts, 5.0, 1.0) AS rank, p.ordinal, d.content_hash
          FROM passages_fts
          JOIN passages p ON p.id = passages_fts.rowid
          JOIN documents d ON d.id = p.doc_id
@@ -696,6 +786,8 @@ fn ranked(
                 text: row.get(6)?,
                 // bm25 is more negative for better matches.
                 score: -row.get::<_, f64>(7)?,
+                ordinal: row.get::<_, i64>(8)? as usize,
+                content_hash: row.get(9)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -1477,6 +1569,10 @@ mod tests {
             text: text.to_owned(),
             fetched_at: 1,
             est_tokens: est_tokens(text),
+            also_from: Vec::new(),
+            doc_id: 1,
+            ordinal: 0,
+            content_hash: String::new(),
         }
     }
 

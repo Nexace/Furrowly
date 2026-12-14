@@ -95,7 +95,7 @@ pub mod capability {
 }
 
 /// The core tools `tools.call` runs; any other name is refused.
-pub const TOOLS_CALL_ALLOWED: [&str; 9] = [
+pub const TOOLS_CALL_ALLOWED: [&str; 10] = [
     "monitor_add",
     "monitor_check",
     "monitor_list",
@@ -105,6 +105,7 @@ pub const TOOLS_CALL_ALLOWED: [&str; 9] = [
     "dataset_get",
     "dataset_cancel",
     "find_similar",
+    "get_passage",
 ];
 
 // Envelope ------------------------------------------------------------------
