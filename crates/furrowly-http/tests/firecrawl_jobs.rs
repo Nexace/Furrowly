@@ -859,3 +859,42 @@ async fn unfinished_job_status_carries_expires_at() {
         }
     }
 }
+
+/// An interrupted crawl reads as still running; one that ran out of recoveries reads as
+/// failed and carries the reason and the count, additively under `furrowly`.
+#[tokio::test]
+async fn recovery_states_are_visible_in_the_status_body() {
+    let e = env(false).await;
+    let (_, v) = post(&e, "/v2/crawl", json!({"url": e.url("/")})).await;
+    let id = v["id"].as_str().unwrap().to_owned();
+    let uri = format!("/v2/crawl/{id}");
+    let (_, _, v) = get(&e, &uri).await;
+    assert!(v.get("furrowly").is_none(), "a plain job adds nothing: {v}");
+
+    let mut store = furrowly_core::store::Store::open(&e.dir.path().join("furrowly.db")).unwrap();
+    let crash = |store: &mut furrowly_core::store::Store| {
+        store
+            .set_job_status(&id, furrowly_core::jobs::JobStatus::Running, None, 1, 60)
+            .unwrap();
+        store.recover_jobs().unwrap();
+    };
+    crash(&mut store);
+    let (_, _, v) = get(&e, &uri).await;
+    assert_eq!(v["status"], "scraping", "{v}");
+    assert_eq!(v["furrowly"]["state"], "interrupted", "{v}");
+    assert_eq!(v["furrowly"]["recoveries"], 1, "{v}");
+    assert_eq!(v["furrowly"]["maxRecoveries"], 3, "{v}");
+
+    crash(&mut store);
+    crash(&mut store);
+    crash(&mut store);
+    let (_, _, v) = get(&e, &uri).await;
+    assert_eq!(v["status"], "failed", "{v}");
+    assert_eq!(v["furrowly"]["state"], "failed", "{v}");
+    assert_eq!(v["furrowly"]["recoveries"], 3, "{v}");
+    assert_eq!(
+        v["furrowly"]["error"], "interrupted: exceeded 3 recoveries",
+        "{v}"
+    );
+    assert_eq!(v["success"], true, "the status call itself worked: {v}");
+}

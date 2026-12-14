@@ -3,7 +3,9 @@
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde_json::Value;
 
-use super::{ItemCounts, ItemResult, ItemStatus, JobItem, JobPage, JobRow, JobStatus, NewJob};
+use super::{
+    ItemCounts, ItemResult, ItemStatus, JobItem, JobPage, JobRow, JobStatus, MAX_RECOVERIES, NewJob,
+};
 use crate::store::{ParseEnumError, Store, StoreError};
 use crate::team::keys::inactive_key_ids_sql;
 use crate::urlnorm::{Url, canonicalize};
@@ -13,7 +15,6 @@ const STALE_QUEUED_SECS: i64 = 7 * 86_400;
 
 /// How long a job failed as `expired` stays visible before it is deleted.
 const EXPIRED_RETENTION_SECS: i64 = 86_400;
-const MAX_RECOVERIES: i64 = 3;
 
 /// Job columns plus per-status item counts, selected by every job reader.
 const JOB_FIELDS: &str = "\
@@ -24,7 +25,7 @@ j.result_bytes, j.created_at, j.updated_at, j.finished_at, j.expires_at, \
 (SELECT COUNT(*) FROM job_items i WHERE i.job_id = j.id AND i.status = 'done'), \
 (SELECT COUNT(*) FROM job_items i WHERE i.job_id = j.id AND i.status = 'failed'), \
 (SELECT COUNT(*) FROM job_items i WHERE i.job_id = j.id AND i.status = 'skipped'), \
-j.owner";
+j.owner, j.recoveries";
 
 fn to_limit(n: usize) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
@@ -53,6 +54,7 @@ struct RawJob {
     expires_at: Option<i64>,
     counts: [i64; 5],
     owner: Option<String>,
+    recoveries: i64,
 }
 
 fn raw_job(row: &Row<'_>) -> rusqlite::Result<RawJob> {
@@ -78,6 +80,7 @@ fn raw_job(row: &Row<'_>) -> rusqlite::Result<RawJob> {
             row.get(17)?,
         ],
         owner: row.get(18)?,
+        recoveries: row.get(19)?,
     })
 }
 
@@ -110,6 +113,7 @@ impl RawJob {
                 skipped: count(self.counts[4]),
             },
             owner: self.owner,
+            recoveries: count(self.recoveries),
         })
     }
 }
@@ -495,22 +499,33 @@ impl Store {
     }
 
     /// Recovers jobs that were running, returning their count, including exhausted jobs.
+    ///
+    /// A job found `running` (its runner died or was stopped) goes to `interrupted` and its
+    /// leased items back to `pending`; finished items stay finished, so a resumed job only
+    /// does the remaining work. A job already recovered [`MAX_RECOVERIES`] times fails instead,
+    /// with its unfinished items settled (`failed` for the leased ones, `skipped` for the
+    /// pending ones). Anything the job had already recorded in `error` (a dataset's stop
+    /// reason) is kept in the new message.
     pub fn recover_jobs(&mut self) -> Result<u32, StoreError> {
         let tx = self
             .conn_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let failed = tx.execute(
-            "UPDATE jobs SET status = 'failed', error = 'interrupted: exceeded 3 recoveries',
-             finished_at = unixepoch(), expires_at = unixepoch() + ?2, updated_at = unixepoch()
-             WHERE status = 'running' AND recoveries >= ?1",
-            params![MAX_RECOVERIES, EXPIRED_RETENTION_SECS],
-        )?;
         tx.execute(
             "UPDATE job_items SET status = CASE status WHEN 'running' THEN 'failed' ELSE 'skipped' END,
              error = CASE WHEN status = 'running' THEN 'interrupted: recovery limit' ELSE error END
              WHERE status IN ('running', 'pending') AND job_id IN
-             (SELECT id FROM jobs WHERE status = 'failed' AND error = 'interrupted: exceeded 3 recoveries')",
-            [],
+             (SELECT id FROM jobs WHERE status = 'running' AND recoveries >= ?1)",
+            params![MAX_RECOVERIES],
+        )?;
+        let failed = tx.execute(
+            &format!(
+                "UPDATE jobs SET status = 'failed',
+                 error = 'interrupted: exceeded {MAX_RECOVERIES} recoveries'
+                         || CASE WHEN error IS NULL THEN '' ELSE ' (' || error || ')' END,
+                 finished_at = unixepoch(), expires_at = unixepoch() + ?2, updated_at = unixepoch()
+                 WHERE status = 'running' AND recoveries >= ?1"
+            ),
+            params![MAX_RECOVERIES, EXPIRED_RETENTION_SECS],
         )?;
         let jobs = tx.execute(
             "UPDATE jobs SET status = 'interrupted', recoveries = recoveries + 1,
@@ -818,13 +833,67 @@ mod tests {
         let id = create(&mut store, 2);
         add(&mut store, &id, &["https://a.test/1", "https://a.test/2"]);
         store.next_job_items(&id, 1).unwrap();
-        store.conn().execute("UPDATE jobs SET status='running', recoveries=3 WHERE id=?1", [&id]).unwrap();
+        store
+            .conn()
+            .execute(
+                "UPDATE jobs SET status='running', recoveries=3 WHERE id=?1",
+                [&id],
+            )
+            .unwrap();
         assert_eq!(store.recover_jobs().unwrap(), 1);
         let job = store.job(&id).unwrap().unwrap();
         assert_eq!(job.status, JobStatus::Failed);
-        assert_eq!(job.error.as_deref(), Some("interrupted: exceeded 3 recoveries"));
+        assert_eq!(
+            job.error.as_deref(),
+            Some("interrupted: exceeded 3 recoveries")
+        );
         assert_eq!((job.counts.failed, job.counts.skipped), (1, 1));
-        assert_eq!(store.job_errors(&id).unwrap()[0].error.as_deref(), Some("interrupted: recovery limit"));
+        assert_eq!(
+            store.job_errors(&id).unwrap()[0].error.as_deref(),
+            Some("interrupted: recovery limit")
+        );
+    }
+
+    /// The bound is a visible number and the final message keeps what the job had recorded.
+    #[test]
+    fn exhausted_recovery_keeps_the_stop_reason_and_counts_recoveries() {
+        let (_dir, mut store) = open();
+        let id = create(&mut store, 4);
+        add(
+            &mut store,
+            &id,
+            &["https://a.test/1", "https://a.test/2", "https://a.test/3"],
+        );
+        for round in 1..=3u32 {
+            store
+                .conn()
+                .execute(
+                    "UPDATE jobs SET status = 'running', error = 'stopped: max_rows reached' WHERE id = ?1",
+                    [&id],
+                )
+                .unwrap();
+            assert_eq!(store.recover_jobs().unwrap(), 1);
+            let row = store.job(&id).unwrap().unwrap();
+            assert_eq!(row.status, JobStatus::Interrupted);
+            assert_eq!(row.recoveries, round);
+            assert_eq!(row.error.as_deref(), Some("stopped: max_rows reached"));
+        }
+        store
+            .conn()
+            .execute("UPDATE jobs SET status = 'running' WHERE id = ?1", [&id])
+            .unwrap();
+        assert_eq!(store.recover_jobs().unwrap(), 1);
+        let row = store.job(&id).unwrap().unwrap();
+        assert_eq!(row.status, JobStatus::Failed);
+        assert_eq!(row.recoveries, 3);
+        assert_eq!(
+            row.error.as_deref(),
+            Some("interrupted: exceeded 3 recoveries (stopped: max_rows reached)")
+        );
+        assert!(row.finished_at.is_some() && row.expires_at.is_some());
+        assert_eq!(row.counts.pending, 0);
+        // A failed job is final: a later recovery pass leaves it alone.
+        assert_eq!(store.recover_jobs().unwrap(), 0);
     }
 
     #[test]

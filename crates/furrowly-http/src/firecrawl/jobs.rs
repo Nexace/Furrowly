@@ -15,6 +15,7 @@ use chrono::{DateTime, SecondsFormat};
 use furrowly_core::jobs::webhook::{WebhookEvent, WebhookTarget};
 use furrowly_core::jobs::{
     BatchSpec, CrawlSpec, ExtractJobSpec, ItemStatus, JobKind, JobRow, JobStatus, JobsError,
+    MAX_RECOVERIES,
 };
 use furrowly_core::map::SitemapMode;
 use furrowly_core::structured::extract::{ExtractRequest, ExtractTargets, PageExtraction};
@@ -459,6 +460,19 @@ pub(crate) async fn status_json(
             .next_skip
             .map(|n| format!("{}?skip={n}", link(base, which.path(), &row.id)));
         o.insert("next".into(), next.map_or(Value::Null, Value::String));
+        // Additive, and only when there is something to say: how often restarts interrupted the
+        // job and why it failed, since `status` alone cannot tell the two apart.
+        if row.recoveries > 0 || row.error.is_some() || row.status == JobStatus::Interrupted {
+            o.insert(
+                "furrowly".into(),
+                json!({
+                    "state": row.status.as_str(),
+                    "recoveries": row.recoveries,
+                    "maxRecoveries": MAX_RECOVERIES,
+                    "error": row.error.as_deref().map(cap),
+                }),
+            );
+        }
     }
     sanitize_json(&mut v);
     Ok(v)
@@ -611,7 +625,10 @@ async fn extract_status(
         .ok_or_else(not_found)?;
     let spec: ExtractJobSpec =
         serde_json::from_value(row.request.clone()).map_err(|_| internal())?;
-    let running = matches!(row.status, JobStatus::Queued | JobStatus::Running | JobStatus::Interrupted);
+    let running = matches!(
+        row.status,
+        JobStatus::Queued | JobStatus::Running | JobStatus::Interrupted
+    );
     let dto = ExtractStatusDto {
         success: true,
         status: match row.status {
