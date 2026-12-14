@@ -905,8 +905,9 @@ impl Engine {
     /// stores a document or 10 minutes have passed (a document another process stored is found
     /// then); [`Engine::embed_backlog_manual`] always scans.
     ///
-    /// A document whose embedding fails with a timeout, a crash or a bad reply is skipped for the
-    /// rest of this process, so one poison document cannot stall the backlog. A bad reply
+    /// A document whose embedding fails with a timeout, a crash or a bad reply is skipped while
+    /// its text stays the same (until it changes, is deleted or embedded, or the vectors are
+    /// cleared), so one poison document cannot stall the backlog. A bad reply
     /// (`Protocol`) is about that text alone and the tick goes on with the next document (it
     /// fails with the last one only if nothing at all was stored); a timeout or crash ends the
     /// tick with the error. Any other error ends it too. Documents
