@@ -937,7 +937,7 @@ async fn call_tool_inner(
         "extract" => {
             let mut args: ExtractArgs = parse(args)?;
             no_browser(caller, &mut args.render);
-            extract(engine, args, index).await
+            extract(engine, args, index, caller.remote).await
         }
         "browser_open" => browser_open(engine, parse(args)?).await,
         "browser_snapshot" => browser_snapshot(engine, parse(args)?).await,
@@ -1218,6 +1218,7 @@ async fn extract(
     engine: &Engine,
     args: ExtractArgs,
     may_index: bool,
+    remote: bool,
 ) -> Result<ToolOutput, ToolError> {
     let targets = match (args.urls, args.query) {
         (Some(urls), None) => {
@@ -1301,9 +1302,10 @@ async fn extract(
             json!({
                 "url": p.url,
                 "missing": p.missing,
-                "error": p.error,
+                // A per-page error is an answer, not an error, so `call_tool_as` does not see it.
+                "error": p.error.clone().map(|e| public_text_for(remote, e)),
                 "untrusted": p.untrusted,
-                "notices": p.notices,
+                "notices": public_texts(remote, &p.notices),
             })
         })
         .collect();
@@ -1328,10 +1330,18 @@ async fn extract(
             "error_count": response.errors.len(),
             "provenance": provenance,
             "pages": pages,
-            "notices": response.notices,
+            "notices": public_texts(remote, &response.notices),
             "untrusted": response.untrusted,
         }),
     ))
+}
+
+/// Each of `texts` as `remote` may read it ([`public_text_for`]).
+fn public_texts(remote: bool, texts: &[String]) -> Vec<String> {
+    texts
+        .iter()
+        .map(|t| public_text_for(remote, t.clone()))
+        .collect()
 }
 
 async fn browser_open(engine: &Engine, args: BrowserOpenArgs) -> Result<ToolOutput, ToolError> {
@@ -3037,6 +3047,20 @@ mod tests {
         assert!(indexed.contains("refused by this server's policy"), "{indexed}");
         let own = call_tool(&engine, "index_url", args.clone()).await.unwrap();
         assert_eq!(own.structured["indexed"], "skipped: excluded domain");
+        // `extract` answers per-page errors in an `Ok` output, for a URL and for a glob.
+        let schema = json!({"type": "object", "properties": {"title": {"type": "string"}}});
+        for target in ["https://private-bank.example/x", "https://private-bank.example/*"] {
+            let extract = json!({"urls": [target], "schema": schema, "render": "never"});
+            let out = call_tool_as(&engine, "extract", extract.clone(), &key)
+                .await
+                .unwrap();
+            let error = out.structured["pages"][0]["error"].as_str().unwrap();
+            assert!(!error.contains("exclu"), "{target}: {error}");
+            assert!(error.contains("refused by this server's policy"), "{target}: {error}");
+            let own = call_tool(&engine, "extract", extract).await.unwrap();
+            let error = own.structured["pages"][0]["error"].as_str().unwrap();
+            assert!(error.contains("excluded domain"), "owner {target}: {error}");
+        }
         // The owner still reads the reason.
         let Err(ToolError::Failed(message)) = call_tool(&engine, "fetch_page", args).await else {
             panic!("refused for the owner too");
