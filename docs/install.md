@@ -64,15 +64,15 @@ Release downloads ship the `furrowly-rerank` worker next to `furrowly`; the mode
 
 ## macOS CLI release archive
 
-The archive contains `furrowly`, `uninstall.sh`, `manifest.txt` and `SHA256SUMS`. Extract it, run `shasum -a 256 -c SHA256SUMS` inside the extracted directory, then copy `furrowly` to `~/.local/bin/furrowly`. Add that directory to your PATH. The archive binary is stripped and not signed or notarized, so Gatekeeper blocks it on first run: right-click it and choose **Open**, or use **Privacy & Security > Open Anyway** after the first attempt. Do not disable Gatekeeper globally.
+`scripts/macos/make-release-archive.sh <binary> <outdir> [worker]` writes a directory and a `.tar.gz` (with a `.sha256` file). The directory holds `furrowly`, `furrowly-rerank` when a worker is supplied or sits next to the binary, `uninstall.sh`, `manifest.txt`, `SHA256SUMS`, and the licence files (`LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE`, `THIRD_PARTY_LICENSES.md`). Check the `.tar.gz` against its `.sha256` file, extract it, run `shasum -a 256 -c SHA256SUMS` inside, then copy `furrowly` to `~/.local/bin/furrowly` and add that directory to your PATH. The binaries are stripped and ad-hoc signed when `codesign` is available; they are not Developer ID signed and not notarized, so Gatekeeper blocks them on first run: right-click and choose **Open**, or use **Privacy & Security > Open Anyway** after the first attempt. Do not disable Gatekeeper globally.
 
-For an upgrade, back up first with `furrowly backup` (see `furrowly backup --help`), then replace the binary. You do not need the uninstall script for upgrades.
+For an upgrade, back up first with `furrowly backup` (see `furrowly backup --help`), then replace the binary. You do not need the uninstall script for upgrades. The upgrade path has not been tested end to end.
 
-Run `uninstall.sh` to preview removal; add `--yes` to remove Furrowly's launch agents, data and config directories, local binary, and its MCP client entries. MCP config files are backed up before editing. Unrelated client entries and system-installed binaries are not removed.
+Run `uninstall.sh` to preview removal. `--yes` removes Furrowly's launch agents, the local binary and its MCP client entries (only entries that look like Furrowly's); MCP config files are backed up first with their original permissions, and every file is validated before anything is changed. Your data and config directory (index, models, provider keys) is kept unless you also pass `--delete-data` (which requires `--yes`); run `furrowly backup` first if you want a copy. Unrelated client entries and system-installed binaries are not removed.
 
 ### MCP clients
 
-GUI clients may have a minimal PATH. Use the absolute binary path. Preview with `furrowly mcp config --client claude --dry-run` (also `cursor`, `opencode`, `codex`, or `generic`); use `--apply` to merge, with a backup first. Existing conflicting entries are not overwritten.
+GUI clients may have a minimal PATH. Use the absolute binary path. Preview with `furrowly mcp config --client claude --dry-run` (also `cursor`, `opencode`, `codex`, or `generic`); use `--apply` to merge, with a backup first. The file is edited in place: existing content, key order and formatting are kept, and the preview is a line diff. Existing conflicting entries are not overwritten. JSON with comments (for example a JSONC `opencode.json`) is refused rather than rewritten; add the entry by hand.
 
 Claude and Cursor (`mcpServers`):
 ```json

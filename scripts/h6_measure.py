@@ -232,7 +232,8 @@ class Harness:
 
     def fail(self, text):
         self.failures.append(text)
-        self.errors += 1
+        with self.lock:
+            self.errors += 1
 
     def setup(self):
         p = command([self.binary, "--config", self.config, "status"], env=self.env)
@@ -246,7 +247,14 @@ class Harness:
         self.url = "http://127.0.0.1:%d/p1" % self.server.server_port
         self.file = open(self.args.out, "w", newline="", encoding="utf-8")
         binary_hash = hashlib.sha256(Path(self.binary).read_bytes()).hexdigest()
-        metadata = {"commit": output(["git", "rev-parse", "HEAD"]), "sw_vers": output(["sw_vers"]),
+        stripped = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            copy = Path(tmp) / "furrowly"
+            shutil.copy2(self.binary, copy)
+            if subprocess.run(["strip", str(copy)], capture_output=True).returncode == 0:
+                stripped = {"stripped_binary_bytes": copy.stat().st_size,
+                            "stripped_binary_sha256": hashlib.sha256(copy.read_bytes()).hexdigest()}
+        metadata = {"dirty_tree": bool(output(["git", "status", "--porcelain"]).strip()), **stripped, "commit": output(["git", "rev-parse", "HEAD"]), "sw_vers": output(["sw_vers"]),
                     "cpu": output(["sysctl", "-n", "machdep.cpu.brand_string"]),
                     "mem_bytes": output(["sysctl", "-n", "hw.memsize"]), "arch": platform.machine(),
                     "uname": platform.uname(), "binary_bytes": os.path.getsize(self.binary),
@@ -306,7 +314,8 @@ class Harness:
         try:
             p = command([self.binary, "--config", self.config, "fetch", self.url], env=self.env)
             text = " ".join(p.stderr.split())[:120]
-            outcome = "policy_refused" if p.returncode or any(x in text.lower() for x in ("policy", "private", "ssrf")) else "ok"
+            refused = any(x in text.lower() for x in ("policy", "private", "ssrf", "loopback", "refus"))
+            outcome = "ok" if not p.returncode else ("policy_refused" if refused else "failed")
             self.sample("crawl", note="status=%s exit=%d stderr=%s" % (outcome, p.returncode, text))
         except subprocess.TimeoutExpired:
             outcome = "timeout"
@@ -326,7 +335,8 @@ class Harness:
                 try:
                     session.query(WORDS[i % len(WORDS)])
                 except (OSError, RuntimeError, TimeoutError) as e:
-                    self.errors += 1
+                    with self.lock:
+                        self.errors += 1
                     self.sample("search_error", session.proc.pid, str(e)[:120])
                     if session.proc.poll() is not None:
                         break
