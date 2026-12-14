@@ -35,6 +35,7 @@ pub mod method {
     pub const INDEX_ADD: &str = "index.add";
     pub const INDEX_STATUS: &str = "index.status";
     pub const INDEX_DOMAINS: &str = "index.domains";
+    pub const INDEX_EXCLUDED_DOMAINS: &str = "index.excluded_domains";
     pub const INDEX_CLEAR: &str = "index.clear";
     pub const FEEDBACK_SET: &str = "feedback.set";
     pub const FEEDBACK_RESET: &str = "feedback.reset";
@@ -78,7 +79,13 @@ pub mod method {
     ];
 
     /// Methods added to v1 later; an older core answers them `-32601`.
-    pub const ADDED: &[&str] = &[TOOLS_CALL, PROVIDERS_TEST, MODELS_STATUS, MODELS_INSTALL];
+    pub const ADDED: &[&str] = &[
+        TOOLS_CALL,
+        PROVIDERS_TEST,
+        MODELS_STATUS,
+        MODELS_INSTALL,
+        INDEX_EXCLUDED_DOMAINS,
+    ];
 }
 
 /// Capability names a core lists in `hello` for the later additions to v1.
@@ -92,6 +99,8 @@ pub mod capability {
     /// `semantic_enabled`, `reranker_status` and `team` in the settings, and
     /// `semantic_enabled` in a settings patch.
     pub const SETTINGS_EXTENDED: &str = "settings_extended";
+    /// `index.excluded_domains`.
+    pub const EXCLUSIONS: &str = "exclusions";
 }
 
 /// The core tools `tools.call` runs; any other name is refused.

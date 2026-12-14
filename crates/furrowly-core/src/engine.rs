@@ -1581,11 +1581,15 @@ impl Engine {
             Err(EngineError::Refused(why)) => return Ok((IndexOutcome::Skipped(why), None)),
             Err(other) => return Err(other),
         };
+        let prefs = self.prefs().await?;
+        if prefs.is_excluded_url(&url) {
+            return Ok((IndexOutcome::Skipped("excluded domain".into()), None));
+        }
         if !self.robots.allowed(&self.fetcher, &url).await {
             return Ok((IndexOutcome::Skipped("robots.txt".into()), None));
         }
         let (final_url, page) = self.fetch_raw(&url).await?;
-        if !final_indexable(&page, &final_url) {
+        if !final_indexable(&page, &final_url) || prefs.is_excluded_url(&final_url) {
             return Ok((IndexOutcome::Skipped(REDIRECT_REFUSED.into()), None));
         }
         if final_url != url && !self.robots.allowed(&self.fetcher, &final_url).await {
@@ -2255,6 +2259,23 @@ impl Engine {
     }
 
     // ---- preferences and crawl domains ---------------------------------------------------
+
+    pub async fn add_excluded_domain(&self, domain: &str) -> Result<String, EngineError> {
+        let domain = domain.to_owned();
+        let now = self.clock.now();
+        self.with_store(move |store| store.add_excluded_domain(&domain, now))
+            .await
+    }
+
+    pub async fn remove_excluded_domain(&self, domain: &str) -> Result<bool, EngineError> {
+        let domain = domain.to_owned();
+        self.with_store(move |store| store.remove_excluded_domain(&domain))
+            .await
+    }
+
+    pub async fn excluded_domains(&self) -> Result<Vec<String>, EngineError> {
+        self.with_store(|store| store.list_excluded_domains()).await
+    }
 
     pub async fn set_rule(&self, domain: &str, action: RuleAction) -> Result<(), EngineError> {
         let domain = domain.to_owned();

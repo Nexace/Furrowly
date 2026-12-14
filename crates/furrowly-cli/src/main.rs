@@ -4,6 +4,7 @@ mod activation;
 mod api_cmd;
 mod dataset_cmd;
 mod docs_pack;
+mod exclude_cmd;
 mod imports;
 mod manage;
 mod mcp;
@@ -301,6 +302,11 @@ enum Command {
     Prefs {
         #[command(subcommand)]
         action: Option<PrefsAction>,
+    },
+    /// Manage domains excluded from fetching and results.
+    Exclude {
+        #[command(subcommand)]
+        action: exclude_cmd::ExcludeAction,
     },
     /// Install the background crawl job.
     Service {
@@ -737,6 +743,7 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
         },
         Command::Topic { action } => manage::topic(&engine, action).await?,
         Command::Prefs { action } => manage::prefs(&engine, action).await?,
+        Command::Exclude { action } => exclude_cmd::run(&engine, action).await?,
         Command::Status { json } => {
             let status = engine.status().await?;
             let crawl = engine.crawl_status().await?;

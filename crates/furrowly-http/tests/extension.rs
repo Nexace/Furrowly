@@ -321,6 +321,31 @@ async fn visit_refused_when_browsing_integration_off() {
 }
 
 #[tokio::test]
+async fn visit_refused_for_excluded_domain() {
+    let (st, _d) = state_with(PORT, true, false).await;
+    st.engine
+        .add_excluded_domain("excluded.example")
+        .await
+        .unwrap();
+    let app = router(st);
+    let r = json_body(
+        authed("POST", "/api/v1/visit"),
+        serde_json::json!({"url": "https://sub.excluded.example/page"}),
+    );
+    let resp = send(&app, r).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        json(resp).await,
+        serde_json::json!({"error": "excluded domain"})
+    );
+    let r = json_body(
+        authed("POST", "/api/v1/visit"),
+        serde_json::json!({"url": "https://allowed.example/page"}),
+    );
+    assert_eq!(send(&app, r).await.status(), StatusCode::ACCEPTED);
+}
+
+#[tokio::test]
 async fn visit_ignores_non_http_urls() {
     let (st, _d) = state_with(PORT, true, false).await;
     let app = router(st);

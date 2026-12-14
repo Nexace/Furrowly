@@ -321,6 +321,9 @@ impl Engine {
         } else {
             canonicalize(url)?
         };
+        if self.prefs().await?.is_excluded_url(&url) {
+            return Err(EngineError::Refused("excluded domain".into()));
+        }
         let f = &opts.formats;
         let cacheable = f.markdown
             && !(f.html || f.raw_html || f.links)
@@ -595,6 +598,9 @@ impl Engine {
             }
             page
         };
+        if self.prefs().await?.is_excluded_url(&page.final_url) {
+            return Err(EngineError::Refused("excluded domain".into()));
+        }
         if forced {
             final_ok = final_url_indexable(&page.final_url);
             allowed = index && self.robots.allowed(&self.fetcher, &page.final_url).await;

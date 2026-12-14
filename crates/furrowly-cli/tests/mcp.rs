@@ -214,6 +214,7 @@ async fn lists_docs_tools_and_no_pack_tools() {
             "dataset_cancel",
             "dataset_get",
             "dataset_start",
+            "excluded_domains",
             "extract",
             "fetch_page",
             "find_similar",

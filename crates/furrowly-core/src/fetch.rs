@@ -428,6 +428,13 @@ impl Fetcher {
         allow_office: bool,
     ) -> Result<FetchOutcome, FetchError> {
         let url = self.guarded_url(url)?;
+        if opts
+            .crawl_prefs
+            .as_ref()
+            .is_some_and(|prefs| prefs.is_excluded_url(&url))
+        {
+            return Err(FetchError::Blocked("excluded domain".into()));
+        }
 
         let request_origin = url.origin();
         let request_path = url.path().to_owned();
@@ -451,7 +458,23 @@ impl Fetcher {
                  application/x-gzip"
                 .to_owned(),
         };
-        let mut req = self.client.get(url).header(ACCEPT, accept);
+        let scoped_client = if let Some(prefs) = &opts.crawl_prefs {
+            Some(
+                guarded_builder_with_prefs(&self.limits, Some(Arc::clone(prefs)))
+                    .gzip(true)
+                    .brotli(true)
+                    .timeout(self.limits.timeout)
+                    .build()
+                    .map_err(|e| FetchError::Network(e.to_string()))?,
+            )
+        } else {
+            None
+        };
+        let mut req = scoped_client
+            .as_ref()
+            .unwrap_or(&self.client)
+            .get(url)
+            .header(ACCEPT, accept);
         let mut conditional = false;
         for (name, value) in [
             (IF_NONE_MATCH, &opts.validators.etag),
@@ -588,11 +611,24 @@ impl Fetcher {
 /// Client settings every fetch path shares: user agent, redirect policy, no cookies or proxy
 /// and the guarded resolver.
 fn guarded_builder(limits: &FetchLimits) -> reqwest::ClientBuilder {
+    guarded_builder_with_prefs(limits, None)
+}
+
+fn guarded_builder_with_prefs(
+    limits: &FetchLimits,
+    prefs: Option<Arc<Prefs>>,
+) -> reqwest::ClientBuilder {
     let max_redirects = limits.max_redirects;
     let allow_private = limits.allow_private;
     let policy = redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() > max_redirects {
             return attempt.error("too many redirects");
+        }
+        if prefs
+            .as_ref()
+            .is_some_and(|prefs| prefs.is_excluded_url(attempt.url()))
+        {
+            return attempt.error(Blocked("excluded domain".into()));
         }
         match check_target(attempt.url(), allow_private) {
             Ok(()) => attempt.follow(),
