@@ -1401,10 +1401,10 @@ impl Engine {
                 offline = !reached
                     && chain.provider.is_none()
                     && !chain.errors.is_empty()
-                    && chain
-                        .errors
-                        .iter()
-                        .all(|(_, err)| matches!(err, ProviderError::Network(_)));
+                    && chain.errors.iter().all(|(_, err)| {
+                        // A refused redirect reached the server: not offline.
+                        matches!(err, ProviderError::Network(_)) && !err.is_redirect_refused()
+                    });
                 if offline {
                     notices.push(OFFLINE_NOTICE.to_owned());
                 }

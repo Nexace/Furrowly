@@ -807,6 +807,8 @@ fn provider_error_class(error: &ProviderError) -> ProviderErrorClass {
     match error {
         ProviderError::AuthFailed | ProviderError::NotConfigured => ProviderErrorClass::Auth,
         ProviderError::RateLimited { .. } => ProviderErrorClass::RateLimited,
+        // A refused SearXNG redirect: the URL needs changing, the network is fine.
+        error if error.is_redirect_refused() => ProviderErrorClass::Other,
         ProviderError::Network(_) => ProviderErrorClass::Network,
         ProviderError::CircuitOpen | ProviderError::Http(_) | ProviderError::Parse(_) => {
             ProviderErrorClass::Other
@@ -1384,6 +1386,16 @@ mod tests {
             class(ProviderError::Network("x".into())),
             ProviderErrorClass::Network
         );
+        // A refused SearXNG redirect is the configured URL, not the network.
+        for text in [
+            furrowly_core::provider::searxng::REDIRECT_REFUSED,
+            furrowly_core::provider::searxng::REDIRECT_LIMIT,
+        ] {
+            assert_eq!(
+                class(ProviderError::Network(text.into())),
+                ProviderErrorClass::Other
+            );
+        }
         assert_eq!(class(ProviderError::Http(500)), ProviderErrorClass::Other);
         assert_eq!(
             class(ProviderError::Parse("x".into())),

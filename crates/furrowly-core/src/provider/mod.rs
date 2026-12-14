@@ -95,11 +95,19 @@ impl ProviderOutcome {
 }
 
 impl ProviderError {
+    /// A SearXNG redirect the policy refused: a configuration problem, not a network one.
+    pub fn is_redirect_refused(&self) -> bool {
+        matches!(self, ProviderError::Network(m)
+            if m == searxng::REDIRECT_REFUSED || m == searxng::REDIRECT_LIMIT)
+    }
+
     /// The text that may leave the process: `Display` without the reqwest text (which carries
     /// the request URL) and without whatever the provider's page said.
     pub fn public_message(&self) -> String {
         match self {
             ProviderError::Parse(_) => "failed to parse results".to_owned(),
+            // Fixed text with no URL or query: safe to show, and it names the fix.
+            ProviderError::Network(m) if self.is_redirect_refused() => m.clone(),
             ProviderError::Network(_) => "network error".to_owned(),
             other => other.to_string(),
         }
@@ -112,6 +120,9 @@ impl ProviderError {
                 retry_after: *retry_after,
             },
             ProviderError::AuthFailed => ProviderOutcome::AuthFailed,
+            // A refused redirect is the configured URL, not a passing outage: retrying
+            // cannot help, so the breaker does not count it.
+            error if error.is_redirect_refused() => ProviderOutcome::Unavailable,
             ProviderError::Network(_) | ProviderError::Parse(_) => ProviderOutcome::Outage,
             ProviderError::Http(408 | 500..=599) => ProviderOutcome::Outage,
             ProviderError::Http(_) | ProviderError::NotConfigured | ProviderError::CircuitOpen => {
@@ -823,6 +834,43 @@ mod tests {
         assert!(matches!(result.errors[0].1, ProviderError::CircuitOpen));
         clock.advance(3600);
         assert_eq!(chain.breaker_states()[0].state, "half_open");
+    }
+
+    #[tokio::test]
+    async fn searxng_cross_origin_redirect_is_unavailable_and_falls_through() {
+        let target = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(SEARX_BODY, "application/json"))
+            .mount(&target)
+            .await;
+        let base = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", format!("{}/search", target.uri())),
+            )
+            .mount(&base)
+            .await;
+        let ok = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(SEARX_BODY, "application/json"))
+            .mount(&ok)
+            .await;
+        let redirected = Provider::Searxng(Searxng::new(searxng::trusted_client(), base.uri()));
+        let clock = Arc::new(ManualClock::new(1_700_000_000));
+        let chain = manual_chain(vec![redirected, searxng(&ok)], &clock);
+
+        let result = chain.search("rust", 5).await;
+        assert_eq!(result.results.len(), 1, "the next provider answers");
+        assert_eq!(result.failures, [("searxng", ProviderOutcome::Unavailable)]);
+        match &result.errors[0].1 {
+            ProviderError::Network(message) => {
+                assert_eq!(message, searxng::REDIRECT_REFUSED);
+                assert!(!message.contains(&target.uri()), "no URL in the error");
+            }
+            other => panic!("expected Network, got {other:?}"),
+        }
+        assert!(target.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]
