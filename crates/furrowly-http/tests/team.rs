@@ -211,7 +211,7 @@ impl Team {
     async fn key_with(&self, scope: Scope, rate: Option<u32>) -> String {
         self.st
             .engine
-            .create_api_key("test".to_owned(), scope, rate)
+            .create_api_key("test".to_owned(), scope, rate, None)
             .await
             .unwrap()
             .key
@@ -1068,7 +1068,7 @@ async fn ipv6_peer_in_the_failure_window() {
     let _server = tokio::spawn(serve_team_on(st.clone(), cfg, listener, shutdown.clone()));
     let good = st
         .engine
-        .create_api_key("v6".to_owned(), Scope::Search, None)
+        .create_api_key("v6".to_owned(), Scope::Search, None, None)
         .await
         .unwrap()
         .key;
@@ -2058,7 +2058,7 @@ async fn a_revoked_key_is_refused_on_its_next_request() {
     let (key, id) = {
         let k =
             t.st.engine
-                .create_api_key("doomed".to_owned(), Scope::Search, None)
+                .create_api_key("doomed".to_owned(), Scope::Search, None, None)
                 .await
                 .unwrap();
         (k.key, k.id)

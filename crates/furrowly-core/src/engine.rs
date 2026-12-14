@@ -602,6 +602,7 @@ impl Engine {
         }))
         .await??;
         let doc_writes = store.doc_writes();
+        fetcher.set_exclusions(store.list_excluded_domains()?);
         let browser = BrowserManager::new(
             config.browser.clone(),
             config.data_dir.clone(),
@@ -1602,11 +1603,15 @@ impl Engine {
             Err(EngineError::Refused(why)) => return Ok((IndexOutcome::Skipped(why), None)),
             Err(other) => return Err(other),
         };
+        let prefs = self.prefs().await?;
+        if prefs.is_excluded_url(&url) {
+            return Ok((IndexOutcome::Skipped("excluded domain".into()), None));
+        }
         if !self.robots.allowed(&self.fetcher, &url).await {
             return Ok((IndexOutcome::Skipped("robots.txt".into()), None));
         }
         let (final_url, page) = self.fetch_raw(&url).await?;
-        if !final_indexable(&page, &final_url) {
+        if !final_indexable(&page, &final_url) || prefs.is_excluded_url(&final_url) {
             return Ok((IndexOutcome::Skipped(REDIRECT_REFUSED.into()), None));
         }
         if final_url != url && !self.robots.allowed(&self.fetcher, &final_url).await {
@@ -2316,6 +2321,37 @@ impl Engine {
 
     // ---- preferences and crawl domains ---------------------------------------------------
 
+    pub async fn add_excluded_domain(&self, domain: &str) -> Result<String, EngineError> {
+        let domain = domain.to_owned();
+        let now = self.clock.now();
+        let added = self
+            .with_store(move |store| store.add_excluded_domain(&domain, now))
+            .await?;
+        self.refresh_exclusions().await?;
+        Ok(added)
+    }
+
+    /// Re-reads the excluded domains into the fetcher, so a change made here or by another
+    /// process stops requests (redirect hops included) from the next one on.
+    pub(crate) async fn refresh_exclusions(&self) -> Result<(), EngineError> {
+        let domains = self.excluded_domains().await?;
+        self.fetcher.set_exclusions(domains);
+        Ok(())
+    }
+
+    pub async fn remove_excluded_domain(&self, domain: &str) -> Result<bool, EngineError> {
+        let domain = domain.to_owned();
+        let removed = self
+            .with_store(move |store| store.remove_excluded_domain(&domain))
+            .await?;
+        self.refresh_exclusions().await?;
+        Ok(removed)
+    }
+
+    pub async fn excluded_domains(&self) -> Result<Vec<String>, EngineError> {
+        self.with_store(|store| store.list_excluded_domains()).await
+    }
+
     pub async fn set_rule(&self, domain: &str, action: RuleAction) -> Result<(), EngineError> {
         let domain = domain.to_owned();
         self.with_store(move |store| store.set_rule(&domain, action))
@@ -2340,8 +2376,12 @@ impl Engine {
 
     pub async fn prefs(&self) -> Result<Prefs, EngineError> {
         let personalize = self.config.ranking.personalize;
-        self.with_store(move |store| store.load_prefs(personalize))
-            .await
+        let prefs = self
+            .with_store(move |store| store.load_prefs(personalize))
+            .await?;
+        // Every fetch starts from these preferences, so the fetcher follows them.
+        self.fetcher.set_exclusions(prefs.excluded.clone());
+        Ok(prefs)
     }
 
     pub async fn reset_prefs(&self) -> Result<(), EngineError> {

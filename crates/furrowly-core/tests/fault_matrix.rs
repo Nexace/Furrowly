@@ -9,15 +9,28 @@
 mod common;
 
 use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use common::{doc, index_with, stored};
+use furrowly_core::config::Config;
 use furrowly_core::doctor::{self, Options, Report, Status};
+use furrowly_core::engine::{Engine, EngineOptions};
+use furrowly_core::fetch::FetchLimits;
+use furrowly_core::jobs::runner::JobRunner;
+use furrowly_core::jobs::{BatchSpec, ItemStatus, JobKind, JobStatus, NewJob};
 use furrowly_core::store::{Store, StoreError};
+use furrowly_core::team::Caller;
+use furrowly_core::urlnorm::Url;
 use rusqlite::{Connection, ErrorCode};
+use serde_json::json;
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 const CHILD: &str = "FURROWLY_FAULT_CHILD";
 const DB: &str = "FURROWLY_FAULT_DB";
@@ -103,6 +116,53 @@ fn fault_child() {
     let path = PathBuf::from(std::env::var_os(DB).unwrap());
     let arg = std::env::var(ARG).unwrap_or_default();
     match mode.to_str().unwrap() {
+        "job" => {
+            let mut store = Store::open(&path).unwrap();
+            let urls: Vec<Url> = ["/one", "/two"]
+                .iter()
+                .map(|p| Url::parse(&format!("http://127.0.0.1:{arg}{p}")).unwrap())
+                .collect();
+            let spec = BatchSpec::new(urls.clone());
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64;
+            let id = store
+                .create_job(
+                    &NewJob {
+                        kind: JobKind::BatchScrape,
+                        request: serde_json::to_value(&spec).unwrap(),
+                        webhook: None,
+                        max_items: 2,
+                        owner: None,
+                    },
+                    now,
+                )
+                .unwrap();
+            store
+                .add_job_items(&id, &urls.into_iter().map(|u| (u, 0)).collect::<Vec<_>>())
+                .unwrap();
+            store
+                .set_job_status(&id, JobStatus::Running, None, now, 60)
+                .unwrap();
+            let first = store.next_job_items(&id, 1).unwrap();
+            store
+                .finish_item(
+                    &id,
+                    first[0].seq,
+                    ItemStatus::Done,
+                    Some(&json!({"original": true})),
+                    None,
+                )
+                .unwrap();
+            assert_eq!(store.next_job_items(&id, 1).unwrap().len(), 1);
+            println!("READY");
+            std::io::stdout().flush().unwrap();
+            // The stdin watcher above exits when the parent closes its pipe.
+            loop {
+                std::thread::park();
+            }
+        }
         // Upserts documents numbered from `arg`, announcing each committed one.
         "upsert" => {
             let mut store = Store::open(&path).unwrap();
@@ -234,6 +294,134 @@ fn kill(mut kid: Kid) {
 }
 
 // ---- the matrix ----
+
+#[tokio::test]
+async fn import_rerun_after_reopen_skips_duplicates() {
+    use furrowly_core::imports::{ImportItem, ImportKind};
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        data_dir: dir.path().to_path_buf(),
+        ..Config::default()
+    };
+    let item = ImportItem {
+        url: "https://example.org/reopen".into(),
+        title: None,
+        tags: vec![],
+        added_at: None,
+        kind: ImportKind::Bookmark,
+    };
+    let engine = Engine::open(config.clone()).await.unwrap();
+    assert_eq!(engine.import(vec![item.clone()]).await.unwrap().enqueued, 1);
+    drop(engine);
+    let engine = Engine::open(config).await.unwrap();
+    let report = engine.import(vec![item]).await.unwrap();
+    assert_eq!(report.enqueued, 0);
+    assert_eq!(report.duplicates, 1);
+    assert_eq!(engine.crawl_queue(10).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn kill_mid_job_recovers_without_duplicates() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config {
+        data_dir: dir.path().to_path_buf(),
+        ..Config::default()
+    };
+    config.providers.clear();
+    config.crawl.per_host_delay_ms = 0;
+    let path = config.db_path();
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut child = spawn("job", &path, &port.to_string());
+    read_until(&mut child, |line| line.ends_with("READY"));
+    kill(child);
+
+    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop_server = Arc::new(AtomicBool::new(false));
+    let server_stop = Arc::clone(&stop_server);
+    let server = std::thread::spawn(move || {
+        while !server_stop.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let mut buf = [0; 4096];
+                    let _ = stream.read(&mut buf);
+                    let body = "<html><body><article><h1>Second page</h1><p>Second page content has many useful words. This page contains enough text to index reliably. The reader can find this document after recovery.</p></article></body></html>";
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Err(e) => panic!("server: {e}"),
+            }
+        }
+    });
+    let mut store = Store::open(&path).unwrap();
+    let id = store.jobs(1, None).unwrap()[0].id.clone();
+    assert_eq!(store.recover_jobs().unwrap(), 1);
+    let row = store.job(&id).unwrap().unwrap();
+    assert_eq!(row.status, JobStatus::Interrupted);
+    assert_eq!(
+        (row.counts.done, row.counts.pending, row.counts.running),
+        (1, 1, 0)
+    );
+    assert_eq!(
+        store.job_results(&id, 0, 10, 10000).unwrap().items[0].result,
+        Some(json!({"original": true}))
+    );
+    assert_eq!(count(&path, "SELECT recoveries FROM jobs"), 1);
+    drop(store);
+
+    let options = EngineOptions {
+        limits: FetchLimits {
+            allow_private: true,
+            timeout: Duration::from_secs(5),
+            ..FetchLimits::default()
+        },
+        ..EngineOptions::default()
+    };
+    let engine = Arc::new(Engine::open_with_options(config, options).await.unwrap());
+    let stop = CancellationToken::new();
+    let notify = Arc::new(Notify::new());
+    let runner = JobRunner::start(Arc::clone(&engine), Arc::clone(&notify), stop.clone()).unwrap();
+    notify.notify_one();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let job = engine.job(&id, &Caller::local()).await.unwrap().unwrap();
+        if job.status == JobStatus::Completed {
+            break;
+        }
+        assert_ne!(job.status, JobStatus::Failed, "job failed: {:?}", job.error);
+        assert!(Instant::now() < deadline, "job timed out: {job:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    stop.cancel();
+    runner.join().await;
+    stop_server.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+    let store = Store::open(&path).unwrap();
+    let row = store.job(&id).unwrap().unwrap();
+    assert_eq!(row.counts.done, 2);
+    let results = store.job_results(&id, 0, 10, 100000).unwrap();
+    assert_eq!(results.items[0].result, Some(json!({"original": true})));
+    assert_eq!(results.items[1].status, ItemStatus::Done);
+    assert_eq!(count(&path, "SELECT recoveries FROM jobs"), 1);
+    let docs: i64 = raw(&path)
+        .query_row(
+            "SELECT count(*) FROM documents WHERE url=?1",
+            [format!("http://127.0.0.1:{port}/two")],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(docs, 1);
+}
 
 /// Kill during an upsert, three times in a row, restarting on the same index each time.
 #[test]

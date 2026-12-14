@@ -137,6 +137,35 @@ ALTER TABLE doc_vectors ADD COLUMN model_version TEXT NOT NULL DEFAULT '';
 ALTER TABLE doc_vectors ADD COLUMN chunker_version INTEGER NOT NULL DEFAULT 0;
 ";
 
+const V10: &str = "\
+ALTER TABLE api_keys ADD COLUMN expires_at INTEGER;
+CREATE TABLE excluded_domains (domain TEXT PRIMARY KEY, created_at INTEGER NOT NULL);
+CREATE TABLE jobs_m (id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL CHECK (kind IN ('crawl','batch_scrape','extract','dataset')),
+  status TEXT NOT NULL CHECK (status IN ('queued','running','interrupted','completed','failed','cancelled')),
+  request TEXT NOT NULL, webhook TEXT, max_items INTEGER NOT NULL, error TEXT,
+  webhook_seq INTEGER NOT NULL DEFAULT -1, result_bytes INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, finished_at INTEGER, expires_at INTEGER,
+  owner TEXT, recoveries INTEGER NOT NULL DEFAULT 0);
+INSERT INTO jobs_m (id, kind, status, request, webhook, max_items, error, webhook_seq, result_bytes,
+  created_at, updated_at, finished_at, expires_at, owner)
+  SELECT id, kind, status, request, webhook, max_items, error, webhook_seq, result_bytes,
+  created_at, updated_at, finished_at, expires_at, owner FROM jobs;
+CREATE TABLE job_items_m (job_id TEXT NOT NULL REFERENCES jobs_m(id) ON DELETE CASCADE, seq INTEGER NOT NULL,
+  url TEXT NOT NULL, depth INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL CHECK (status IN ('pending','running','done','failed','skipped')),
+  result TEXT, error TEXT, bytes INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (job_id, seq), UNIQUE (job_id, url));
+INSERT INTO job_items_m SELECT job_id, seq, url, depth, status, result, error, bytes FROM job_items;
+DROP TABLE job_items;
+DROP TABLE jobs;
+ALTER TABLE jobs_m RENAME TO jobs;
+ALTER TABLE job_items_m RENAME TO job_items;
+CREATE INDEX jobs_status ON jobs(status, created_at);
+CREATE INDEX jobs_owner ON jobs(owner);
+CREATE INDEX job_items_status ON job_items(job_id, status, seq);
+";
+
 const V8: &str = "\
 CREATE TABLE jobs_m (id TEXT PRIMARY KEY,
   kind TEXT NOT NULL CHECK (kind IN ('crawl','batch_scrape','extract','dataset')),
@@ -230,7 +259,7 @@ impl Reporter<'_> {
 
 type Step = fn(&Transaction, &mut Reporter) -> Result<(), StoreError>;
 
-const STEPS: [(i64, &str, Step); 9] = [
+const STEPS: [(i64, &str, Step); 10] = [
     (1, "schema", step_v1),
     (2, "host backfill", step_v2),
     (3, "text re-index", step_v3),
@@ -240,6 +269,7 @@ const STEPS: [(i64, &str, Step); 9] = [
     (7, "link backfill", step_v7),
     (8, "schema", step_v8),
     (9, "schema", step_v9),
+    (10, "schema", step_v10),
 ];
 
 /// The `user_version` of a database this build has fully migrated.
@@ -327,6 +357,10 @@ fn step_v8(tx: &Transaction, _: &mut Reporter) -> Result<(), StoreError> {
 
 fn step_v9(tx: &Transaction, _: &mut Reporter) -> Result<(), StoreError> {
     Ok(tx.execute_batch(V9)?)
+}
+
+fn step_v10(tx: &Transaction, _: &mut Reporter) -> Result<(), StoreError> {
+    Ok(tx.execute_batch(V10)?)
 }
 
 /// Runs every step up to `max_version`, stopping there (tests build older databases with it).

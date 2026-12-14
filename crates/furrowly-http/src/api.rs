@@ -141,6 +141,20 @@ async fn visit(
             );
         }
     };
+    match st.engine.prefs().await {
+        Ok(prefs)
+            if canonicalize(&url)
+                .ok()
+                .is_some_and(|url| prefs.is_excluded_url(&url)) =>
+        {
+            return fail(StatusCode::FORBIDDEN, "excluded domain");
+        }
+        Err(e) => {
+            let Fail(status, msg) = engine_fail(&e);
+            return fail(status, &msg);
+        }
+        _ => {}
+    }
     let accepted = (StatusCode::ACCEPTED, Json(json!({"accepted": true})));
     let pending = {
         let mut set = visits

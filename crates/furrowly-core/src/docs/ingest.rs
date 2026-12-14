@@ -449,6 +449,9 @@ impl Engine {
         max_bytes: usize,
     ) -> Result<BytesResponse, EngineError> {
         let refused = || EngineError::Docs(DocsError::NotAvailable("robots.txt".into()));
+        if self.prefs().await?.is_excluded_url(url) {
+            return Err(EngineError::Refused("excluded domain".into()));
+        }
         if !self.robots.allowed(&self.fetcher, url).await {
             return Err(refused());
         }

@@ -12,7 +12,7 @@
 use std::error::Error as StdError;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use encoding_rs::{Encoding, UTF_8};
@@ -28,7 +28,7 @@ use url::{Host, Url};
 use crate::feeds::MAX_SITEMAP_DECOMPRESSED;
 use crate::office::OfficeKind;
 use crate::prefs::Prefs;
-use crate::urlpolicy::is_crawlable;
+use crate::urlpolicy::{host_in_domain, is_crawlable};
 
 const USER_AGENT: &str = "Furrowly/0.1";
 const META_SNIFF_BYTES: usize = 1024;
@@ -245,7 +245,25 @@ impl fmt::Display for Blocked {
 
 impl StdError for Blocked {}
 
+/// The browsing-domain exclusions every client of one [`Fetcher`] honours, shared with their
+/// redirect policies so a change takes effect on the next request without rebuilding a client.
+#[derive(Debug, Clone, Default)]
+struct Exclusions(Arc<RwLock<Vec<String>>>);
+
+impl Exclusions {
+    fn set(&self, domains: Vec<String>) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = domains;
+    }
+
+    fn contains(&self, url: &Url) -> bool {
+        let domains = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        url.host_str()
+            .is_some_and(|host| domains.iter().any(|d| host_in_domain(host, d)))
+    }
+}
+
 pub struct Fetcher {
+    exclusions: Exclusions,
     client: reqwest::Client,
     /// For [`Fetcher::fetch_bytes`]: same guards, but no transport decoding and a longer
     /// total timeout.
@@ -261,36 +279,46 @@ const BYTES_TOTAL_TIMEOUT: Duration = Duration::from_secs(120);
 
 impl Fetcher {
     pub fn new(limits: FetchLimits) -> Result<Fetcher, FetchError> {
+        let exclusions = Exclusions::default();
         let build = |builder: reqwest::ClientBuilder| {
             builder
                 .build()
                 .map_err(|e| FetchError::Network(e.to_string()))
         };
         let client = build(
-            guarded_builder(&limits)
+            guarded_builder(&limits, &exclusions)
                 .gzip(true)
                 .brotli(true)
                 .timeout(limits.timeout),
         )?;
         // Bytes are returned as sent, so an integrity hash over the stored file still holds.
         let bytes_client = build(
-            guarded_builder(&limits)
+            guarded_builder(&limits, &exclusions)
                 .gzip(false)
                 .brotli(false)
                 .timeout(limits.timeout.max(BYTES_TOTAL_TIMEOUT))
                 .read_timeout(limits.timeout),
         )?;
         let no_redirect_client = build(
-            guarded_builder(&limits)
+            guarded_builder(&limits, &exclusions)
                 .redirect(redirect::Policy::none())
                 .timeout(limits.timeout),
         )?;
         Ok(Fetcher {
+            exclusions,
             client,
             bytes_client,
             no_redirect_client,
             limits,
         })
+    }
+
+    /// Replaces the excluded browsing domains (normalized, as stored). Every request of every
+    /// client, the first URL and each redirect hop, is refused as `Blocked` before it is sent
+    /// when its host is one of these domains or under one. The engine refreshes this from the
+    /// stored preferences each time it reads them; there is one set per fetcher.
+    pub fn set_exclusions(&self, domains: Vec<String>) {
+        self.exclusions.set(domains);
     }
 
     /// The underlying client, for trusted fixed URLs that carry no secret (model downloads follow
@@ -417,6 +445,9 @@ impl Fetcher {
         let _ = url.set_username("");
         let _ = url.set_password(None);
         check_target(&url, self.limits.allow_private).map_err(|b| FetchError::Blocked(b.0))?;
+        if self.exclusions.contains(&url) {
+            return Err(FetchError::Blocked("excluded domain".into()));
+        }
         Ok(url)
     }
 
@@ -428,6 +459,13 @@ impl Fetcher {
         allow_office: bool,
     ) -> Result<FetchOutcome, FetchError> {
         let url = self.guarded_url(url)?;
+        if opts
+            .crawl_prefs
+            .as_ref()
+            .is_some_and(|prefs| prefs.is_excluded_url(&url))
+        {
+            return Err(FetchError::Blocked("excluded domain".into()));
+        }
 
         let request_origin = url.origin();
         let request_path = url.path().to_owned();
@@ -587,12 +625,16 @@ impl Fetcher {
 
 /// Client settings every fetch path shares: user agent, redirect policy, no cookies or proxy
 /// and the guarded resolver.
-fn guarded_builder(limits: &FetchLimits) -> reqwest::ClientBuilder {
+fn guarded_builder(limits: &FetchLimits, exclusions: &Exclusions) -> reqwest::ClientBuilder {
+    let exclusions = exclusions.clone();
     let max_redirects = limits.max_redirects;
     let allow_private = limits.allow_private;
     let policy = redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() > max_redirects {
             return attempt.error("too many redirects");
+        }
+        if exclusions.contains(attempt.url()) {
+            return attempt.error(Blocked("excluded domain".into()));
         }
         match check_target(attempt.url(), allow_private) {
             Ok(()) => attempt.follow(),
@@ -1175,6 +1217,7 @@ mod tests {
             calls: Default::default(),
         });
         let limits = FetchLimits::default();
+        let exclusions = Exclusions::default();
         let build = |b: reqwest::ClientBuilder| {
             b.dns_resolver(resolver.clone())
                 .timeout(Duration::from_secs(5))
@@ -1182,9 +1225,12 @@ mod tests {
                 .unwrap()
         };
         Fetcher {
-            client: build(guarded_builder(&limits)),
-            bytes_client: build(guarded_builder(&limits)),
-            no_redirect_client: build(guarded_builder(&limits).redirect(redirect::Policy::none())),
+            client: build(guarded_builder(&limits, &exclusions)),
+            bytes_client: build(guarded_builder(&limits, &exclusions)),
+            no_redirect_client: build(
+                guarded_builder(&limits, &exclusions).redirect(redirect::Policy::none()),
+            ),
+            exclusions,
             limits,
         }
     }

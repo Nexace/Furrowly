@@ -1866,7 +1866,7 @@ mod tests {
         let path = dir.path().join("store.db");
         drop(Store::open(&path).unwrap());
         let store = Store::open(&path).unwrap();
-        assert_eq!(user_version(&store), 9);
+        assert_eq!(user_version(&store), 10);
     }
 
     #[test]
@@ -1897,7 +1897,7 @@ mod tests {
 
         let store = Store::open(&path).unwrap();
 
-        assert_eq!(user_version(&store), 9);
+        assert_eq!(user_version(&store), 10);
         let hits = crate::local::search_docs(&store, "タワー", 10).unwrap();
         assert_eq!(hits.len(), 1);
     }
@@ -2315,7 +2315,7 @@ mod tests {
 
         let store = Store::open(&path).unwrap();
 
-        assert_eq!(user_version(&store), 9);
+        assert_eq!(user_version(&store), 10);
         assert_eq!(doc_count(&store), 1);
         let tables: i64 = store
             .conn()
@@ -2368,7 +2368,7 @@ mod tests {
 
         let mut store = Store::open(&path).unwrap();
 
-        assert_eq!(user_version(&store), 9);
+        assert_eq!(user_version(&store), 10);
         let row: (String, String, i64, i64, i64, Option<String>) = store
             .conn()
             .query_row(
@@ -2575,7 +2575,7 @@ mod tests {
 
         let store = Store::open(&path).unwrap();
 
-        assert_eq!(user_version(&store), 9);
+        assert_eq!(user_version(&store), 10);
         assert_eq!(doc_count(&store), 2);
         let tables: i64 = store
             .conn()

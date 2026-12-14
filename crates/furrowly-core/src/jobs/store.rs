@@ -5,6 +5,7 @@ use serde_json::Value;
 
 use super::{ItemCounts, ItemResult, ItemStatus, JobItem, JobPage, JobRow, JobStatus, NewJob};
 use crate::store::{ParseEnumError, Store, StoreError};
+use crate::team::keys::inactive_key_ids_sql;
 use crate::urlnorm::{Url, canonicalize};
 
 /// How long a queued job may wait before it fails as `expired`.
@@ -12,6 +13,7 @@ const STALE_QUEUED_SECS: i64 = 7 * 86_400;
 
 /// How long a job failed as `expired` stays visible before it is deleted.
 const EXPIRED_RETENTION_SECS: i64 = 86_400;
+const MAX_RECOVERIES: i64 = 3;
 
 /// Job columns plus per-status item counts, selected by every job reader.
 const JOB_FIELDS: &str = "\
@@ -471,46 +473,59 @@ impl Store {
         Ok(true)
     }
 
-    /// Returns queued or running jobs, oldest first, never one of a revoked key. A row that no longer decodes is failed as
+    /// Returns queued or running jobs, oldest first, never one of a revoked key or of a key
+    /// that has expired at `now`. A row that no longer decodes is failed as
     /// `corrupt job` so it cannot block the runner.
-    pub fn runnable_jobs(&self, limit: usize) -> Result<Vec<JobRow>, StoreError> {
+    pub fn runnable_jobs(&self, limit: usize, now: i64) -> Result<Vec<JobRow>, StoreError> {
         let sql = format!(
-            "SELECT {JOB_FIELDS} FROM jobs j WHERE j.status IN ('queued', 'running')
-             AND (j.owner IS NULL OR j.owner NOT IN
-                  (SELECT id FROM api_keys WHERE revoked_at IS NOT NULL))
-             ORDER BY j.created_at, j.rowid LIMIT ?1"
+            "SELECT {JOB_FIELDS} FROM jobs j WHERE j.status IN ('queued', 'running', 'interrupted')
+             AND (j.owner IS NULL OR j.owner NOT IN ({}))
+             ORDER BY j.created_at, j.rowid LIMIT ?1",
+            inactive_key_ids_sql("?2")
         );
-        let (rows, corrupt) = read_jobs_lossy(self.conn(), &sql, [to_limit(limit)])?;
+        let (rows, corrupt) = read_jobs_lossy(self.conn(), &sql, params![to_limit(limit), now])?;
         for id in corrupt {
             self.conn().execute(
                 "UPDATE jobs SET status = 'failed', error = 'corrupt job',
-                 finished_at = unixepoch(), updated_at = unixepoch(),
-                 expires_at = unixepoch() + ?2 WHERE id = ?1",
-                params![id, EXPIRED_RETENTION_SECS],
+                 finished_at = ?3, updated_at = ?3, expires_at = ?3 + ?2 WHERE id = ?1",
+                params![id, EXPIRED_RETENTION_SECS, now],
             )?;
         }
         Ok(rows)
     }
 
-    /// Requeues running jobs and their running items after a restart, returning the number of
-    /// jobs recovered. Running items of terminal jobs will never run, so they are skipped.
+    /// Recovers jobs that were running, returning their count, including exhausted jobs.
     pub fn recover_jobs(&mut self) -> Result<u32, StoreError> {
         let tx = self
             .conn_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let failed = tx.execute(
+            "UPDATE jobs SET status = 'failed', error = 'interrupted: exceeded 3 recoveries',
+             finished_at = unixepoch(), expires_at = unixepoch() + ?2, updated_at = unixepoch()
+             WHERE status = 'running' AND recoveries >= ?1",
+            params![MAX_RECOVERIES, EXPIRED_RETENTION_SECS],
+        )?;
         tx.execute(
-            "UPDATE job_items SET status = CASE
-                 WHEN (SELECT status FROM jobs WHERE id = job_items.job_id)
-                      IN ('queued', 'running') THEN 'pending' ELSE 'skipped' END
-             WHERE status = 'running'",
+            "UPDATE job_items SET status = CASE status WHEN 'running' THEN 'failed' ELSE 'skipped' END,
+             error = CASE WHEN status = 'running' THEN 'interrupted: recovery limit' ELSE error END
+             WHERE status IN ('running', 'pending') AND job_id IN
+             (SELECT id FROM jobs WHERE status = 'failed' AND error = 'interrupted: exceeded 3 recoveries')",
             [],
         )?;
         let jobs = tx.execute(
-            "UPDATE jobs SET status = 'queued', updated_at = unixepoch() WHERE status = 'running'",
+            "UPDATE jobs SET status = 'interrupted', recoveries = recoveries + 1,
+             updated_at = unixepoch() WHERE status = 'running'",
+            [],
+        )?;
+        tx.execute(
+            "UPDATE job_items SET status = CASE
+                 WHEN (SELECT status FROM jobs WHERE id = job_items.job_id)
+                       IN ('queued', 'interrupted') THEN 'pending' ELSE 'skipped' END
+             WHERE status = 'running'",
             [],
         )?;
         tx.commit()?;
-        Ok(u32::try_from(jobs).unwrap_or(u32::MAX))
+        Ok(u32::try_from(jobs + failed).unwrap_or(u32::MAX))
     }
 
     /// Completed and failed jobs with a webhook whose closing event (`max_items + 1`) was never
@@ -538,7 +553,7 @@ impl Store {
         )?;
         let failed = tx.execute(
             "UPDATE jobs SET status = 'failed', error = 'expired', finished_at = ?1,
-             expires_at = ?3, updated_at = ?1 WHERE status = 'queued' AND created_at <= ?2",
+             expires_at = ?3, updated_at = ?1 WHERE status IN ('queued', 'interrupted') AND created_at <= ?2",
             params![now, now - STALE_QUEUED_SECS, now + EXPIRED_RETENTION_SECS],
         )?;
         tx.commit()?;
@@ -553,7 +568,7 @@ impl Store {
     /// Number of queued and running jobs; `owner` counts one key's only.
     pub fn active_job_count(&self, owner: Option<&str>) -> Result<u32, StoreError> {
         let count: i64 = self.conn().query_row(
-            "SELECT COUNT(*) FROM jobs WHERE status IN ('queued', 'running')
+            "SELECT COUNT(*) FROM jobs WHERE status IN ('queued', 'running', 'interrupted')
                AND (?1 IS NULL OR owner = ?1)",
             [owner],
             |row| row.get(0),
@@ -561,11 +576,16 @@ impl Store {
         Ok(u32::try_from(count).unwrap_or(u32::MAX))
     }
 
-    /// Number of queued and running jobs that belong to a key (any key).
-    pub fn active_remote_job_count(&self) -> Result<u32, StoreError> {
+    /// Number of queued and running jobs that belong to a key that is neither revoked nor
+    /// expired at `now`.
+    pub fn active_remote_job_count(&self, now: i64) -> Result<u32, StoreError> {
         let count: i64 = self.conn().query_row(
-            "SELECT COUNT(*) FROM jobs WHERE status IN ('queued', 'running') AND owner IS NOT NULL",
-            [],
+            &format!(
+                "SELECT COUNT(*) FROM jobs WHERE status IN ('queued', 'running', 'interrupted')
+                 AND owner IS NOT NULL AND owner NOT IN ({})",
+                inactive_key_ids_sql("?1")
+            ),
+            [now],
             |row| row.get(0),
         )?;
         Ok(u32::try_from(count).unwrap_or(u32::MAX))
@@ -749,7 +769,7 @@ mod tests {
         assert_eq!(store.recover_jobs().unwrap(), 1);
 
         let row = store.job(&id).unwrap().unwrap();
-        assert_eq!(row.status, JobStatus::Queued);
+        assert_eq!(row.status, JobStatus::Interrupted);
         assert_eq!(row.max_items, 10);
         assert_eq!(row.webhook, Some(json!({ "url": "https://hook.test/" })));
         assert_eq!(row.webhook_seq, 5);
@@ -765,6 +785,46 @@ mod tests {
             vec![0, 1]
         );
         assert_eq!(add(&mut store, &id, &urls), 0);
+    }
+
+    /// A dataset job keeps its first stop reason in `error`; recovery must not overwrite it,
+    /// and must not invent an error for a job that has none.
+    #[test]
+    fn recover_keeps_a_datasets_saved_stop_reason() {
+        let (_dir, mut store) = open();
+        let stopped = create(&mut store, 5);
+        let clean = create(&mut store, 5);
+        store
+            .conn()
+            .execute(
+                "UPDATE jobs SET status = 'running', error = 'result size cap reached' WHERE id = ?1",
+                [&stopped],
+            )
+            .unwrap();
+        store
+            .conn()
+            .execute("UPDATE jobs SET status = 'running' WHERE id = ?1", [&clean])
+            .unwrap();
+        assert_eq!(store.recover_jobs().unwrap(), 2);
+        let row = store.job(&stopped).unwrap().unwrap();
+        assert_eq!(row.status, JobStatus::Interrupted);
+        assert_eq!(row.error.as_deref(), Some("result size cap reached"));
+        assert_eq!(store.job(&clean).unwrap().unwrap().error, None);
+    }
+
+    #[test]
+    fn recovery_limit_fails_job() {
+        let (_dir, mut store) = open();
+        let id = create(&mut store, 2);
+        add(&mut store, &id, &["https://a.test/1", "https://a.test/2"]);
+        store.next_job_items(&id, 1).unwrap();
+        store.conn().execute("UPDATE jobs SET status='running', recoveries=3 WHERE id=?1", [&id]).unwrap();
+        assert_eq!(store.recover_jobs().unwrap(), 1);
+        let job = store.job(&id).unwrap().unwrap();
+        assert_eq!(job.status, JobStatus::Failed);
+        assert_eq!(job.error.as_deref(), Some("interrupted: exceeded 3 recoveries"));
+        assert_eq!((job.counts.failed, job.counts.skipped), (1, 1));
+        assert_eq!(store.job_errors(&id).unwrap()[0].error.as_deref(), Some("interrupted: recovery limit"));
     }
 
     #[test]
@@ -918,7 +978,7 @@ mod tests {
             .collect();
         assert_eq!(listed, vec![good.clone()]);
 
-        let runnable = store.runnable_jobs(10).unwrap();
+        let runnable = store.runnable_jobs(10, NOW).unwrap();
         assert_eq!(runnable.len(), 1);
         assert_eq!(runnable[0].id, good);
         for id in [&bad_json, &bad_webhook] {

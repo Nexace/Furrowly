@@ -360,6 +360,9 @@ impl Engine {
         } else {
             canonicalize(url)?
         };
+        if self.prefs().await?.is_excluded_url(&url) {
+            return Err(EngineError::Refused("excluded domain".into()));
+        }
         let f = &opts.formats;
         let cacheable = f.markdown
             && !(f.html || f.raw_html || f.links)
@@ -625,6 +628,11 @@ impl Engine {
             if page.parsed.verdict.is_thin() && opts.render == RenderMode::Never {
                 notices.push(THIN_NOTICE.to_owned());
             } else if wants_render && opts.render == RenderMode::Auto {
+                // The fetch refuses excluded redirect hops; this covers a URL it reports that
+                // the browser would load anyway.
+                if self.prefs().await?.is_excluded_url(&page.final_url) {
+                    return Err(EngineError::Refused("excluded domain".into()));
+                }
                 match self.render(&page.final_url, opts, index).await {
                     Ok(r) => page = self.page_from_render(r, keep_html).await?,
                     Err(EngineError::Browser(BrowserError::NotFound)) => {
@@ -640,6 +648,9 @@ impl Engine {
             }
             page
         };
+        if self.prefs().await?.is_excluded_url(&page.final_url) {
+            return Err(EngineError::Refused("excluded domain".into()));
+        }
         if forced {
             final_ok = final_url_indexable(&page.final_url);
             allowed = index && self.robots.allowed(&self.fetcher, &page.final_url).await;

@@ -138,6 +138,11 @@ impl Engine {
                 "the URL carries credentials or is not crawlable".into(),
             ));
         }
+        // Reading the preferences also points the fetcher at the current exclusions, which
+        // then refuse every robots, sitemap and page request (and redirect hop) to them.
+        if self.prefs().await?.is_excluded_url(&seed) {
+            return Err(EngineError::Refused("excluded domain".into()));
+        }
         let mut out = MapResult::default();
         let limit = opts.limit.min(MAP_MAX_LIMIT);
         if opts.limit > MAP_MAX_LIMIT {

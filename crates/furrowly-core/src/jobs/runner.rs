@@ -442,10 +442,12 @@ async fn main_loop(ctx: Arc<Ctx>, notify: Arc<Notify>, _lock: File) {
             last_expire = now;
             let _ = ctx.engine.with_store(move |s| s.expire_jobs(now)).await;
         }
+        // A key that has expired loses its jobs, running ones included, like a revoked key.
+        let _ = ctx.engine.expire_api_keys().await;
         if ctx.active_count() < max_running
             && let Ok(rows) = ctx
                 .engine
-                .with_store(|s| s.runnable_jobs(RUNNABLE_PEEK))
+                .with_store(move |s| s.runnable_jobs(RUNNABLE_PEEK, now))
                 .await
         {
             for row in rows {

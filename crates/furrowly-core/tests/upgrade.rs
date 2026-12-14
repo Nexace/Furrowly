@@ -11,7 +11,7 @@ use furrowly_core::store::{DocSource, NewDocument, Store};
 use furrowly_core::urlnorm::Url;
 use rusqlite::Connection;
 
-const CURRENT_VERSION: i64 = 9;
+const CURRENT_VERSION: i64 = 10;
 const ALPHA: &str = "https://docs.synth.test/alpha";
 const FIXTURE_DOCS: i64 = 5;
 const FIXTURE_PASSAGES: i64 = 11;
@@ -352,6 +352,30 @@ upgrade_tests! {
     opens_v8_database: 8,
 }
 
+#[test]
+fn upgrade_v9_to_v10_preserves_keys_and_jobs() {
+    let (_dir, path) = fixture(8);
+    let conn = raw(&path);
+    conn.execute_batch("ALTER TABLE doc_vectors ADD COLUMN model_version TEXT NOT NULL DEFAULT '';
+        ALTER TABLE doc_vectors ADD COLUMN chunker_version INTEGER NOT NULL DEFAULT 0;
+        PRAGMA user_version=9;
+        INSERT INTO api_keys (id,name,key_hash,scopes,created_at) VALUES ('key','test',x'01','search',1);
+        INSERT INTO jobs (id,kind,status,request,max_items,created_at,updated_at,owner)
+          VALUES ('job','batch_scrape','running','{}',2,1,1,'key');
+        INSERT INTO job_items (job_id,seq,url,status) VALUES
+          ('job',0,'https://example.test/one','pending'), ('job',1,'https://example.test/two','running');").unwrap();
+    drop(conn);
+    let _store = Store::open(&path).unwrap();
+    let conn = raw(&path);
+    assert_eq!(user_version(&conn), 10);
+    let key: (String, Option<i64>) = conn.query_row("SELECT name,expires_at FROM api_keys WHERE id='key'", [], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+    assert_eq!(key, ("test".into(), None));
+    let job: (String, i64, String) = conn.query_row("SELECT status,recoveries,owner FROM jobs WHERE id='job'", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+    assert_eq!(job, ("running".into(), 0, "key".into()));
+    assert_eq!(conn.query_row("SELECT count(*) FROM job_items WHERE job_id='job'", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+    assert_eq!(conn.query_row("SELECT count(*) FROM excluded_domains", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+}
+
 /// Documents in the generated database for the timing test.
 const TIMING_DOCS: i64 = 20_000;
 /// The migration of [`TIMING_DOCS`] documents must finish within this; see the measured figures
@@ -470,7 +494,7 @@ fn v8_vectors_survive_as_stale() {
     }
     let store = Store::open(&path).unwrap();
     let conn = raw(&path);
-    assert_eq!(user_version(&conn), 9);
+    assert_eq!(user_version(&conn), 10);
     let rows = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
     assert_eq!(rows("SELECT count(*) FROM doc_vectors"), FIXTURE_DOCS);
     assert_eq!(

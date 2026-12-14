@@ -406,7 +406,7 @@ async fn start_extract(
 
 fn status_word(s: JobStatus) -> &'static str {
     match s {
-        JobStatus::Queued | JobStatus::Running => "scraping",
+        JobStatus::Queued | JobStatus::Running | JobStatus::Interrupted => "scraping",
         JobStatus::Completed => "completed",
         JobStatus::Failed => "failed",
         JobStatus::Cancelled => "cancelled",
@@ -607,11 +607,11 @@ async fn extract_status(
         .ok_or_else(not_found)?;
     let spec: ExtractJobSpec =
         serde_json::from_value(row.request.clone()).map_err(|_| internal())?;
-    let running = matches!(row.status, JobStatus::Queued | JobStatus::Running);
+    let running = matches!(row.status, JobStatus::Queued | JobStatus::Running | JobStatus::Interrupted);
     let dto = ExtractStatusDto {
         success: true,
         status: match row.status {
-            JobStatus::Queued | JobStatus::Running => "processing",
+            JobStatus::Queued | JobStatus::Running | JobStatus::Interrupted => "processing",
             JobStatus::Completed => "completed",
             JobStatus::Failed => "failed",
             JobStatus::Cancelled => "cancelled",

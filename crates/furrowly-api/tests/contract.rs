@@ -329,6 +329,7 @@ fn added_method_fixtures_roundtrip_and_parse() {
             method::TOOLS_CALL => roundtrip::<ToolsCallParams>(params),
             method::PROVIDERS_TEST => roundtrip::<ProviderTestParams>(params),
             method::MODELS_STATUS => roundtrip::<Empty>(params),
+            method::INDEX_EXCLUDED_DOMAINS => roundtrip::<Empty>(params),
             method::MODELS_INSTALL => roundtrip::<ModelNameParams>(params),
             other => panic!("no params type for {other}"),
         };
@@ -350,6 +351,9 @@ fn added_method_fixtures_roundtrip_and_parse() {
             }
             method::MODELS_INSTALL => {
                 serde_json::from_value::<Empty>(result).expect("models.install result");
+            }
+            method::INDEX_EXCLUDED_DOMAINS => {
+                serde_json::from_value::<Vec<String>>(result).expect("excluded domains");
             }
             other => panic!("no result type for {other}"),
         }

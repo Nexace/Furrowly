@@ -34,6 +34,15 @@ fn key_shape_ok(key: &str) -> bool {
         .is_match(key)
 }
 
+#[test]
+fn verify_expired_key_refused() {
+    let (mut store, _, _dir) = store();
+    let key = store.create_api_key("expiring", Scope::Search, None, Some(NOW + 100), NOW).unwrap();
+    assert!(store.verify_api_key(&key.key, NOW + 99).unwrap().is_some());
+    assert!(store.verify_api_key(&key.key, NOW + 100).unwrap().is_none());
+    assert!(store.create_api_key("expired", Scope::Search, None, Some(NOW), NOW).is_err());
+}
+
 /// Replaces the byte at `at` with a different base64url character.
 fn flip(key: &str, at: usize) -> String {
     let mut bytes = key.as_bytes().to_vec();
@@ -45,7 +54,7 @@ fn flip(key: &str, at: usize) -> String {
 fn key_format_and_hash_only_stored() {
     let (mut store, db, _dir) = store();
     let new = store
-        .create_api_key("ci bot", Scope::Search, None, NOW)
+        .create_api_key("ci bot", Scope::Search, None, None, NOW)
         .unwrap();
     assert!(key_shape_ok(&new.key), "{}", new.key);
     assert_eq!(&new.key[4..12], new.id);
@@ -84,9 +93,9 @@ fn key_format_and_hash_only_stored() {
 fn ids_are_distinct() {
     let (mut store, _db, _dir) = store();
     let a = store
-        .create_api_key("a", Scope::Index, Some(30), NOW)
+        .create_api_key("a", Scope::Index, Some(30), None, NOW)
         .unwrap();
-    let b = store.create_api_key("b", Scope::Index, None, NOW).unwrap();
+    let b = store.create_api_key("b", Scope::Index, None, None, NOW).unwrap();
     assert_ne!(a.id, b.id);
     assert_ne!(a.key[13..], b.key[13..]);
 }
@@ -95,7 +104,7 @@ fn ids_are_distinct() {
 fn verify_good_bad_revoked() {
     let (mut store, _db, _dir) = store();
     let new = store
-        .create_api_key("agent", Scope::Index, Some(30), NOW)
+        .create_api_key("agent", Scope::Index, Some(30), None, NOW)
         .unwrap();
     let info = store.verify_api_key(&new.key, NOW).unwrap().unwrap();
     assert_eq!(info.id, new.id);
@@ -120,14 +129,14 @@ fn verify_good_bad_revoked() {
 #[test]
 fn keys_differing_only_in_secret_are_refused() {
     let (mut store, _db, _dir) = store();
-    let new = store.create_api_key("k", Scope::Search, None, NOW).unwrap();
+    let new = store.create_api_key("k", Scope::Search, None, None, NOW).unwrap();
     for at in [13, 30, new.key.len() - 1] {
         let forged = flip(&new.key, at);
         assert!(key_shape_ok(&forged));
         assert_eq!(store.verify_api_key(&forged, NOW).unwrap(), None, "{at}");
     }
     // A second key's secret does not open the first key's id.
-    let other = store.create_api_key("o", Scope::Admin, None, NOW).unwrap();
+    let other = store.create_api_key("o", Scope::Admin, None, None, NOW).unwrap();
     let mixed = format!("fwk_{}_{}", new.id, &other.key[13..]);
     assert_eq!(store.verify_api_key(&mixed, NOW).unwrap(), None);
 }
@@ -135,7 +144,7 @@ fn keys_differing_only_in_secret_are_refused() {
 #[test]
 fn malformed_keys_rejected_without_lookup() {
     let (mut store, db, _dir) = store();
-    let new = store.create_api_key("k", Scope::Search, None, NOW).unwrap();
+    let new = store.create_api_key("k", Scope::Search, None, None, NOW).unwrap();
     let local_token = URL_SAFE_NO_PAD.encode([7u8; 32]);
     let malformed = [
         String::new(),
@@ -172,7 +181,7 @@ fn malformed_keys_rejected_without_lookup() {
 #[test]
 fn last_used_written_at_most_once_a_minute() {
     let (mut store, _db, _dir) = store();
-    let new = store.create_api_key("k", Scope::Search, None, NOW).unwrap();
+    let new = store.create_api_key("k", Scope::Search, None, None, NOW).unwrap();
     let used = |store: &Store| store.list_api_keys().unwrap()[0].last_used_at;
     store.verify_api_key(&new.key, NOW).unwrap().unwrap();
     assert_eq!(used(&store), Some(NOW));
@@ -205,7 +214,7 @@ fn key_names_checked() {
     ] {
         assert!(
             matches!(
-                store.create_api_key(bad, Scope::Search, None, NOW),
+                store.create_api_key(bad, Scope::Search, None, None, NOW),
                 Err(StoreError::Invalid(_))
             ),
             "{bad:?}"
@@ -214,10 +223,10 @@ fn key_names_checked() {
     assert!(store.list_api_keys().unwrap().is_empty());
     let printable: String = (0x20u8..=0x7e).map(char::from).take(64).collect();
     store
-        .create_api_key(&printable, Scope::Search, None, NOW)
+        .create_api_key(&printable, Scope::Search, None, None, NOW)
         .unwrap();
     store
-        .create_api_key("x", Scope::Search, None, NOW + 1)
+        .create_api_key("x", Scope::Search, None, None, NOW + 1)
         .unwrap();
     assert_eq!(store.list_api_keys().unwrap()[0].name, printable);
 }
@@ -265,6 +274,7 @@ fn scope_matrix() {
         ("monitor_list", Some(Scope::Search)),
         ("monitor_log", Some(Scope::Search)),
         ("dataset_get", Some(Scope::Search)),
+        ("excluded_domains", None),
         ("fetch_page", Some(Scope::Search)),
         ("extract", Some(Scope::Search)),
         ("index_url", Some(Scope::Index)),
@@ -629,7 +639,7 @@ async fn revoking_a_key_stops_its_monitors_and_jobs() {
     let e = env(None).await;
     let key = e
         .engine
-        .create_api_key("k".into(), Scope::Index, None)
+        .create_api_key("k".into(), Scope::Index, None, None)
         .await
         .unwrap();
     let caller = Caller {
@@ -675,7 +685,112 @@ async fn revoking_a_key_stops_its_monitors_and_jobs() {
     let store = Store::open(&db).unwrap();
     let due = store.due_monitors(i64::MAX / 2, 10).unwrap();
     assert_eq!(due.len(), 1, "only the local monitor is due");
-    assert!(store.runnable_jobs(10).unwrap().is_empty());
+    assert!(store.runnable_jobs(10, NOW).unwrap().is_empty());
+}
+
+/// A key that has expired holds no work: its monitors and jobs stop at the expiry second,
+/// the sweep tears them down like a revoke, and they stop counting toward the remote caps.
+#[test]
+fn an_expired_keys_monitors_and_jobs_stop_at_expiry() {
+    use furrowly_core::jobs::{JobKind, JobStatus, NewJob};
+    use furrowly_core::monitor::store::Owner;
+    let (mut store, _db, _dir) = store();
+    let exp = NOW + 100;
+    let key = store
+        .create_api_key("expiring", Scope::Index, None, Some(exp), NOW)
+        .unwrap()
+        .id;
+    let forever = store
+        .create_api_key("forever", Scope::Index, None, None, NOW)
+        .unwrap()
+        .id;
+    let mut monitor = |owner: &str, url: &str| {
+        store
+            .add_monitor(&monitor_spec(url), Some(owner), false, 1000, NOW)
+            .unwrap()
+            .id
+    };
+    let (m_exp, m_live) = (
+        monitor(&key, "https://a.example/"),
+        monitor(&forever, "https://b.example/"),
+    );
+    let mut job = |owner: &str| {
+        store
+            .create_job(
+                &NewJob {
+                    kind: JobKind::Crawl,
+                    request: json!({ "url": "https://a.example/" }),
+                    webhook: None,
+                    max_items: 1,
+                    owner: Some(owner.to_owned()),
+                },
+                NOW,
+            )
+            .unwrap()
+    };
+    let (j_exp, j_live) = (job(&key), job(&forever));
+    store
+        .set_job_status(&j_exp, JobStatus::Running, None, NOW, 60)
+        .unwrap();
+
+    // Before expiry both owners' work is runnable and counted.
+    let mut due = store.due_monitors(exp - 1, 10).unwrap();
+    due.sort();
+    let mut both = vec![m_exp.clone(), m_live.clone()];
+    both.sort();
+    assert_eq!(due, both);
+    assert_eq!(store.runnable_jobs(10, exp - 1).unwrap().len(), 2);
+    assert_eq!(store.active_remote_job_count(exp - 1).unwrap(), 2);
+
+    // At the expiry second the expired key's work is neither due nor counted, even before
+    // any sweep has run.
+    assert_eq!(store.due_monitors(exp, 10).unwrap(), vec![m_live.clone()]);
+    let runnable = store.runnable_jobs(10, exp).unwrap();
+    assert_eq!(runnable.iter().map(|j| j.id.as_str()).collect::<Vec<_>>(), vec![j_live.as_str()]);
+    assert_eq!(store.active_remote_job_count(exp).unwrap(), 1);
+
+    // The sweep applies the revoke teardown, once.
+    assert_eq!(store.expire_api_keys(exp - 1, 60).unwrap(), 0);
+    assert_eq!(store.expire_api_keys(exp, 60).unwrap(), 1);
+    assert_eq!(store.expire_api_keys(exp + 1, 60).unwrap(), 0);
+    let job = store.job(&j_exp).unwrap().unwrap();
+    assert_eq!(job.status, JobStatus::Cancelled);
+    assert_eq!(store.job(&j_live).unwrap().unwrap().status, JobStatus::Queued);
+    let monitors = store.monitors(Owner::All).unwrap();
+    for m in &monitors {
+        assert_eq!(m.enabled, m.id == m_live);
+    }
+    // The key itself stays listed as expired, not revoked.
+    let info = store.list_api_keys().unwrap().into_iter().find(|k| k.id == key).unwrap();
+    assert_eq!((info.revoked_at, info.expires_at), (None, Some(exp)));
+}
+
+/// An expired key's monitors do not fill the remote monitor cap.
+#[test]
+fn expired_keys_do_not_count_toward_the_remote_monitor_cap() {
+    use furrowly_core::team::{KEY_MAX_MONITORS, REMOTE_MAX_MONITORS};
+    let (mut store, _db, _dir) = store();
+    let exp = NOW + 100;
+    let per_key = REMOTE_MAX_MONITORS / KEY_MAX_MONITORS;
+    let mut expiring = Vec::new();
+    for i in 0..per_key {
+        let id = store
+            .create_api_key(&format!("e{i}"), Scope::Index, None, Some(exp), NOW)
+            .unwrap()
+            .id;
+        for n in 0..KEY_MAX_MONITORS {
+            let spec = monitor_spec(&format!("https://e{i}-{n}.example/"));
+            store.add_monitor(&spec, Some(&id), false, 1000, NOW).unwrap();
+        }
+        expiring.push(id);
+    }
+    let fresh = store
+        .create_api_key("fresh", Scope::Index, None, None, NOW)
+        .unwrap()
+        .id;
+    let spec = monitor_spec("https://over.example/");
+    assert!(store.add_monitor(&spec, Some(&fresh), false, 1000, exp - 1).is_err());
+    store.add_monitor(&spec, Some(&fresh), false, 1000, exp).unwrap();
 }
 
 #[test]
@@ -686,7 +801,7 @@ fn remote_monitors_capped_across_keys() {
     let keys: Vec<String> = (0..4)
         .map(|i| {
             store
-                .create_api_key(&format!("k{i}"), Scope::Index, None, NOW)
+                .create_api_key(&format!("k{i}"), Scope::Index, None, None, NOW)
                 .unwrap()
                 .id
         })
