@@ -832,3 +832,23 @@ async fn cancelled_job_status_still_carries_success() {
     assert_eq!(v["status"], "cancelled", "{v}");
     assert_eq!(v["success"], true, "{v}");
 }
+
+/// firecrawl-py's v1 client validates `expiresAt` as a required datetime on every crawl status
+/// body, so a job that has not finished (no stored expiry yet) must still carry an ISO one.
+#[tokio::test]
+async fn unfinished_job_status_carries_expires_at() {
+    let e = env(false).await;
+    for (family, body) in [
+        ("crawl", json!({"url": e.url("/never"), "limit": 1})),
+        ("batch/scrape", json!({"urls": [e.url("/never")]})),
+    ] {
+        let (_, started) = post(&e, &format!("/v2/{family}"), body).await;
+        let uri = format!("/v2/{family}/{}", started["id"].as_str().unwrap());
+        let (_, _, v) = get(&e, &uri).await;
+        assert_ne!(v["status"], "completed", "{family}: {v}");
+        assert!(
+            v["expiresAt"].as_str().is_some_and(|t| t.ends_with('Z')),
+            "{family} unfinished: {v}"
+        );
+    }
+}

@@ -154,6 +154,9 @@ fn skip_param(query: Option<&str>) -> Result<u64, Fail> {
     }
 }
 
+/// Default job expiry reported before a job finishes, as Firecrawl does.
+const JOB_TTL_SECS: i64 = 86_400;
+
 fn iso(secs: i64) -> Option<String> {
     DateTime::from_timestamp(secs, 0).map(|d| d.to_rfc3339_opts(SecondsFormat::Secs, true))
 }
@@ -437,7 +440,8 @@ pub(crate) async fn status_json(
         total: u64::from(c.pending + c.running + c.done + c.skipped),
         completed: u64::from(c.done),
         credits_used: u64::from(c.done),
-        expires_at: row.expires_at.and_then(iso),
+        // Firecrawl always sends `expiresAt` (24 h after creation); the SDKs require it.
+        expires_at: iso(row.expires_at.unwrap_or(row.created_at + JOB_TTL_SECS)),
         created_at: iso(row.created_at),
         completed_at: row.finished_at.and_then(iso),
         duration: row
