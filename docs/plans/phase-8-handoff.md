@@ -1,41 +1,35 @@
-# Phase 8 handoff (2026-12-14)
+# Phase 8 handoff (updated 2026-12-14, cloud container)
 
-Non-UI production hardening. The UI is built separately (branch `ui-nebula`); never touch `apps/`, SwiftUI, Tauri or icons.
-Read first, in this order: this file, `docs/plans/phase-8-ledger.md` (rulings R1-R13, task log, approvals), `docs/plans/phase-8-production-hardening.md` (H1-H9), `docs/launch-checklist.md`.
-
-## Branches (all on origin)
-
-| Branch | State |
-| --- | --- |
-| `phase-8` | Integration branch, reviewed and merged work: H1-A, H1-B, H2-A, H3-A, H3-B, H3-deps, H4-A, H4-B, H6-size. Tests: 99 suites, 2497 passed, 0 failed (macOS). Clippy clean. |
-| `phase-8-h3c` | WIP, UNREVIEWED: team key `expires_at` (schema v10) and domain exclusions. |
-| `phase-8-h5` | WIP, UNREVIEWED: frozen contracts (`docs/contracts/`), budgeted retrieval, contract tests. |
-| `phase-8-h6` | WIP, UNREVIEWED: macOS release archive, uninstall script, MCP config, `scripts/h6_measure.py`. |
-| `phase-8-h8` | WIP, UNREVIEWED: observability counters, doctor rows, troubleshooting docs. |
-| `phase-8-wip-merged` | `phase-8` plus the four WIP branches merged (7322242). The merges and the `docs/launch-checklist.md` conflict resolution were made by a process outside the ledger, not reviewed. Use it only to see how the four fit together; the reviewed line is `phase-8`. |
-| `plan/phase-8` | The original plan (H1-H9) and parent plan. |
-
-The four WIP branches each start at `phase-8` 589ae64 and hold one `wip(...)` commit. They are not in the ledger. They are probably output of OpenCode runs started before a context reset. Review each diff against its plan item, run its tests, then merge into `phase-8` with `git merge --no-ff`. Schema ownership: v9 is merged (H2-A); H3-C owns v10; check for migration number clashes between branches.
+Non-UI production hardening. Never touch `apps/`, SwiftUI, Tauri or icons. Read first: this file, `docs/plans/phase-8-ledger.md` (rulings R1-R20, task log, "Step 1 result", "Step 2 progress"), `docs/plans/phase-8-production-hardening.md` (H1-H9), `docs/launch-checklist.md`. Review and fix reports are in `docs/plans/phase-8-reports/`.
 
 ## Rules that still bind
 
-- Build with one shared target dir: `CARGO_TARGET_DIR=~/projects/.cargo-target` (on a cloud box use one dir for all worktrees). Never a per-worktree target dir. Workspace crates share artifact hashes across worktrees, so a shared dir can run another tree's test binary: give each crate a unique profile override (`--config 'profile.dev.package.<crate>.debug="line-tables-only"'`) and check the new tests appear in the output.
-- Release binary cap 18,000,000 B (last measured 16,880,992 B on macOS arm64). No new dependency without asking.
-- Licence MIT OR Apache-2.0. Ad-hoc signed macOS DMG, no paid signing, no auto-update.
-- Mark results PASS/FAIL/NOT RUN in `docs/launch-checklist.md`; never claim a gate that was not measured. Benchmarks: record commit, OS, hardware, corpus, run counts in `docs/benchmarks/phase-8.md`.
-- Review every diff; each merge needs a clean scoped re-review. Security-sensitive reviews (untrusted input, auth, unsafe) on the strongest model.
-- Push, PRs, force operations, deleting data, live fetching, model downloads, scale runs and soaks need the user's approval in the chat that runs them.
+- No push, PR, force operation, data deletion or live fetch without asking the user in the chat that runs it. Nothing has been pushed from this container; `phase-8` is ahead of `origin/phase-8`.
+- Release binary under 18,000,000 B. No new dependencies. PASS/FAIL/NOT RUN only from measurements.
+- Subagent-driven: implementers Sonnet, reviewers Sonnet, Opus for security-sensitive review and the final whole-branch review; at most 4 agents; set model and effort on every agent. Review every diff; merge into `phase-8` with `git merge --no-ff` after a clean scoped re-review; clippy `-D warnings` and workspace tests after each merge.
+- Do NOT run on the cloud box: idle memory, 10K latency, 300-URL live fetch, 100K scale run, soak, clean macOS install. They need the user's Mac.
 
-## Open work, in order
+## Environment facts (Linux container)
 
-1. Review and merge `phase-8-h3c`, then `-h5`, `-h6`, `-h8` (see above). Re-run clippy and the workspace tests after each merge.
-2. H4 job-state recovery (interrupted crawl, monitor and dataset resume, bounded attempts).
-3. H5 SDK compat matrix (pinned official Firecrawl and Tavily SDKs in a temp dir) and setup docs for Codex, Claude Code, OpenCode, Cursor.
-4. H7 non-UI: macOS clean install, upgrade, uninstall docs. Windows and Linux stay NOT RUN unless run on those systems.
-5. Deferred minors listed in the ledger (H1-A N4/N5/O1-O3/m6-m8; H2-A embed_skip, eligible-id cap; H4-A N1-N4; SearXNG redirects R26).
-6. Whole-branch review on the strongest model.
-7. Measured runs, last: models (embedding and reranker, SHA-256 checked), 10K latency and idle RSS, 300-URL live fetch, 100K scale run, short soak (4-8 h). These need the user's Mac (Apple M5 numbers are the reference) and stay NOT RUN anywhere else. Firecrawl Local comparison needs Docker: NOT RUN. No 1M scale. No paid API.
+- Build: `CARGO_TARGET_DIR=/home/user/cargo-target CARGO_INCREMENTAL=0`; never build `furrowly-rerank` (ort-sys download blocked by the proxy); use `--workspace --exclude furrowly-rerank`.
+- Run tests as `scripts/noproxy.sh cargo test ...` (sandbox proxy variables break the team TLS tests).
+- Two tests fail here for environment reasons, also on the base commit: core `fetch_bytes_respects_cap_without_content_length`, core proxy `mixed_dns_answer_uses_only_public` (no IPv6 loopback).
+- `graphify` and `opencode` are not installed.
 
-## Not verified yet
+## State
 
-Idle RSS, 10K p95 latency, 100K scale, relevance (nDCG/MRR), live 300-URL fetch, soak, clean-macOS install, SDK matrix, Windows and Linux CI results for Phase 8 code, CI `audit` job on GitHub.
+Merged into `phase-8` (local): H1-A, H1-B, H2-A, H3-A, H3-B, H3-deps, H3-C (h3c), H4-A, H4-B, H5 contracts/budgeted retrieval (h5), H5 SDK matrix (sdk), H5/H7 docs (h7d), H6 (h6), H6-size, H8 (h8). Tests on the merged tree: clippy clean; 99 suites, 2531 passed, 2 failed (environmental).
+
+Not merged: `phase-8-h4r` (H4 job recovery, f14b8ce, review pending) and `phase-8-h8f` (H8 follow-ups, 5a11086, Opus review pending). Review them against their briefs, fix, re-review, merge.
+
+## Left to do, in order
+
+1. Review and merge h4r and h8f (above).
+2. Deferred items in the ledger not yet done: H1-A N4/N5/O1-O3/m6-m8; H2-A embed_skip, eligible-id cap; H4-A N1-N4; SearXNG redirects R26; open Minors from the h5/h6/h8/h3c re-reviews; end-to-end deadline for budgeted retrieval (H5, not implemented).
+3. Final whole-branch review on Opus.
+4. Update `docs/launch-checklist.md` and `docs/benchmarks/phase-8.md` with measured results only; unmeasured stays NOT RUN. Re-measure the release binary size on the final tree.
+5. User's Mac, last: models, 10K latency and idle RSS, 300-URL live fetch, 100K scale run, short soak (4-8 h), clean macOS install, OpenCode config-shape check. Firecrawl Local comparison needs Docker (not approved).
+
+## Needs the user
+
+Push/PR decisions; R19 (should a clean shutdown count as a job recovery?); the OpenCode config shape; every Mac run above.

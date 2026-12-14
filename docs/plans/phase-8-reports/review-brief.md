@@ -1,0 +1,5 @@
+# Review brief (read-only review)
+Repo worktree given in your prompt. Compare `git diff phase-8...HEAD` (one wip commit) against the plan item in docs/plans/phase-8-production-hardening.md and rulings in docs/plans/phase-8-ledger.md (R1-R13, deferred items).
+Rules: never touch apps/, SwiftUI, Tauri, icons. No new dependency (check Cargo.toml/Cargo.lock diffs). Do NOT run cargo (shared target dir; coordinator runs build/tests). Do not edit files, commit, push.
+Check: spec coverage vs plan item; correctness; error paths; tests that really assert the behaviour (not tautologies, not weakened existing tests); schema/migration clashes (v9 merged, v10 owned by H3-C); docs claims that code does not back; secrets/URLs leaking into logs; anything marked "done" that is stubbed.
+Output: write full report to the report path in your prompt. Format: Spec PASS/FAIL, Quality APPROVE/CHANGES, findings as `Critical|Important|Minor: file:line - problem - fix`. Return to me only: verdict line + count of findings per severity + report path (max 6 lines).
