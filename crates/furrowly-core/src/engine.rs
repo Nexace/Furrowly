@@ -1,6 +1,6 @@
 //! The engine: hybrid search, robots-aware fetching, agent-fed indexing and index management.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -476,8 +476,10 @@ pub struct Engine {
     reranker: Mutex<RerankerSlot>,
     /// The embedding client; see [`Engine::embedder`].
     embedder: Mutex<EmbedderSlot>,
-    /// Documents whose embedding failed in this process; see [`Engine::embed_backlog_tick`].
-    embed_skip: Mutex<HashSet<i64>>,
+    /// Documents whose embedding failed in this process, with the content hash that failed; see
+    /// [`Engine::embed_backlog_tick`]. An entry ends when the document changes, is deleted or is
+    /// embedded, and on [`Engine::clear_vectors`].
+    embed_skip: Mutex<HashMap<i64, String>>,
     /// The embedding backlog size and when it was taken (a document write does not end its
     /// life: counting is O(documents) under the store lock, so a count is reused for
     /// [`BACKLOG_COUNT_TTL`]); see [`Engine::backlog_count`].
@@ -662,7 +664,7 @@ impl Engine {
             docs_endpoints: DocsEndpoints::default(),
             reranker: Mutex::new(reranker),
             embedder: Mutex::new(embedder),
-            embed_skip: Mutex::new(HashSet::new()),
+            embed_skip: Mutex::new(HashMap::new()),
             backlog_count: Mutex::new(None),
             backlog_idle: Mutex::new(None),
             doc_writes,
@@ -865,15 +867,18 @@ impl Engine {
                 let Some(doc) = s.doc_by_url(&url)? else {
                     return Ok(None);
                 };
-                Ok(s.vector_state(doc.id, &model)?.map(|st| (doc.id, st)))
+                Ok(s.vector_state(doc.id, &model)?
+                    .map(|st| (doc.id, doc.content_hash, st)))
             })
             .await?;
-        Ok(found.map(|(id, state)| {
+        Ok(found.map(|(id, hash, state)| {
+            // Failed only for the text that failed: a changed page is pending again.
             let failed = self
                 .embed_skip
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .contains(&id);
+                .get(&id)
+                == Some(&hash);
             match state {
                 VectorState::Ready => DocVectorState::Ready,
                 _ if failed => DocVectorState::Failed,
@@ -926,7 +931,11 @@ impl Engine {
             .backlog_count
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = None;
-        // Every document is back in the backlog.
+        // Every document is back in the backlog, and a rebuild tries failed ones again.
+        self.embed_skip
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         *self
             .backlog_idle
             .lock()
@@ -979,7 +988,8 @@ impl Engine {
         let listed = backlog.len();
         let todo: Vec<_> = backlog
             .into_iter()
-            .filter(|(id, _, _)| !skipped.contains(id))
+            // Skipped only while the text is the one that failed.
+            .filter(|(id, _, hash)| skipped.get(id) != Some(hash))
             .take(max_docs)
             .collect();
         // Nothing to embed (or only documents that failed): trust that until something is written.
@@ -1003,12 +1013,12 @@ impl Engine {
                 match embedder.embed_documents(&passages).await {
                     Ok(vectors) => vectors,
                     Err(error @ SemanticError::Protocol(_)) => {
-                        self.skip_embedding(doc_id);
+                        self.skip_embedding(doc_id, hash);
                         bad_reply = Some(error);
                         continue;
                     }
                     Err(error @ (SemanticError::Timeout | SemanticError::Crashed(_))) => {
-                        self.skip_embedding(doc_id);
+                        self.skip_embedding(doc_id, hash);
                         return Err(error.into());
                     }
                     Err(error) => return Err(error.into()),
@@ -1021,6 +1031,10 @@ impl Engine {
                 .await?;
             if stored {
                 done += 1;
+                self.embed_skip
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&doc_id);
             }
         }
         // A listing shorter than asked for was the whole backlog: its size is known without a
@@ -1062,11 +1076,50 @@ impl Engine {
         Ok(n)
     }
 
-    fn skip_embedding(&self, doc_id: i64) {
+    fn skip_embedding(&self, doc_id: i64, hash: String) {
         self.embed_skip
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(doc_id);
+            .insert(doc_id, hash);
+    }
+
+    /// Documents this process gave up on that still wait with the text that failed. Entries for
+    /// documents changed, deleted or embedded since (here or by another process) are dropped
+    /// first; if that check fails, the set is counted as it stands.
+    async fn failed_count(&self, model: &str) -> u64 {
+        let failed: Vec<(i64, String)> = self
+            .embed_skip
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(id, hash)| (*id, hash.clone()))
+            .collect();
+        if !failed.is_empty() {
+            let model = model.to_owned();
+            let check = failed.clone();
+            if let Ok(gone) = self
+                .with_store(move |s| s.failures_resolved(&model, &check))
+                .await
+            {
+                let mut skip = self
+                    .embed_skip
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                for id in gone {
+                    // Unless it failed again, with other text, meanwhile.
+                    if failed
+                        .iter()
+                        .any(|(i, h)| *i == id && skip.get(&id) == Some(h))
+                    {
+                        skip.remove(&id);
+                    }
+                }
+            }
+        }
+        self.embed_skip
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len() as u64
     }
 
     /// Points docs indexing at other docs.rs, sparse-index and npm registry hosts (tests).
@@ -1317,11 +1370,7 @@ impl Engine {
                     // Never embedded here: a search only reports the documents still waiting.
                     // Documents this process gave up on are left out: a build cannot fix them.
                     if let Ok(pending) = self.backlog_count(&self.config.semantic.model).await {
-                        let failed = self
-                            .embed_skip
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .len() as u64;
+                        let failed = self.failed_count(&self.config.semantic.model).await;
                         if pending > failed {
                             notices.push(pending_notice(pending - failed));
                         }
@@ -1823,6 +1872,7 @@ impl Engine {
                 self.with_store(move |s| s.vector_stats(&model)).await?
             };
             let backlog = self.backlog_count(&model).await?;
+            let failed = self.failed_count(&model).await;
             let state = match self.embedder().map(|e| e.state()) {
                 Ok(RerankerState::Idle) => "idle".to_owned(),
                 Ok(RerankerState::Running { .. }) => "running".to_owned(),
@@ -1837,11 +1887,7 @@ impl Engine {
                 backlog,
                 state,
                 ready: status.documents.saturating_sub(backlog),
-                failed: self
-                    .embed_skip
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .len() as u64,
+                failed,
             });
         }
         let rerank = &self.config.rerank;

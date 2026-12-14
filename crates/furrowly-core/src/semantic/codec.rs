@@ -556,6 +556,29 @@ impl Store {
         Ok(n.unsigned_abs())
     }
 
+    /// Of `failed` (`(doc_id, content_hash)` when its embedding failed), the ids that no longer
+    /// stand that way: the document is gone, its text changed, or its vectors for `model` are
+    /// ready.
+    pub fn failures_resolved(
+        &self,
+        model: &str,
+        failed: &[(i64, String)],
+    ) -> Result<Vec<i64>, StoreError> {
+        let mut stmt = self
+            .conn()
+            .prepare_cached("SELECT content_hash FROM documents WHERE id = ?1")?;
+        let mut gone = Vec::new();
+        for (id, hash) in failed {
+            let now: Option<String> = stmt.query_row([id], |r| r.get(0)).optional()?;
+            if now.as_ref() != Some(hash)
+                || self.vector_state(*id, model)? == Some(VectorState::Ready)
+            {
+                gone.push(*id);
+            }
+        }
+        Ok(gone)
+    }
+
     /// Top `k` documents by best-passage cosine, best first; ties go to the lower doc id. Streams
     /// rows and keeps a size-`k` min-heap, so memory stays O(k) however many vectors are stored.
     /// A large table on a file-backed store is scanned by up to four threads, each with its own
