@@ -141,7 +141,7 @@ Run `furrowly doctor` (add `--deep` for the full check). It is read-only and say
 
 - `interrupted`: the core stopped while the job ran. It resumes by itself the next time a core runs (`furrowly serve` or an app) and only fetches the pages it had not finished. Nothing to do.
 - `failed` with `interrupted: exceeded 3 recoveries`: the core crashed or was killed while the job ran, more than three times. The pages it finished stay in the index, and search still finds them. The job's results stay readable for 24 hours, then the failed job is deleted. A new job does not resume the failed one: it fetches its pages again.
-- `failed` with `expired`: it waited more than 7 days without a runner.
+- `failed` with `expired`: it was still `queued` or `interrupted` 7 days after it was created, because no core ran it to the end in that time. Clean stops do not count as crashes, but they do not stop this clock.
 
 See [backup-and-recovery.md](backup-and-recovery.md#background-jobs-after-a-restart) for every state and what is guaranteed.
 
