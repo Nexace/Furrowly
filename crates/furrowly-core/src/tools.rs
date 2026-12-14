@@ -899,7 +899,7 @@ async fn call_tool_inner(
     let index = caller.may_index();
     match name {
         // An Advanced answer indexes the pages it fetches only for a caller that may index.
-        "web_search" => web_search(engine, parse(args)?, index).await,
+        "web_search" => web_search(engine, parse(args)?, index, caller.remote).await,
         "fetch_page" => {
             let mut args: FetchPageArgs = parse(args)?;
             if caller.remote && args.screenshot == Some(true) {
@@ -970,7 +970,7 @@ async fn call_tool_inner(
         "index_url" => index_url(engine, parse(args)?, caller.remote).await,
         "page_changes" => page_changes(engine, parse(args)?).await,
         "related_pages" => related_pages(engine, parse(args)?).await,
-        "research" => research(engine, parse(args)?, index).await,
+        "research" => research(engine, parse(args)?, index, caller.remote).await,
         "index_inspect" => index_inspect(engine, parse(args)?, caller.remote).await,
         "index_status" => index_status(engine, parse::<NoArgs>(args)?).await,
         other => Err(ToolError::UnknownTool(other.to_owned())),
@@ -981,6 +981,7 @@ async fn web_search(
     engine: &Engine,
     args: WebSearchArgs,
     index: bool,
+    remote: bool,
 ) -> Result<ToolOutput, ToolError> {
     let limit = clamp(args.limit, 10, 20);
     let mode = match args.mode.unwrap_or(SearchMode::Hybrid) {
@@ -1019,7 +1020,7 @@ async fn web_search(
             .unwrap_or_else(|e| {
                 (
                     None,
-                    vec![format!("answer skipped: {}", e.public_message())],
+                    vec![format!("answer skipped: {}", e.public_message_for(remote))],
                 )
             }),
         None => (None, Vec::new()),
@@ -1038,7 +1039,7 @@ async fn web_search(
             "published_at": r.published_at,
         }));
     }
-    let notices = [response.notices, answer_notices].concat();
+    let notices = public_texts(remote, &[response.notices, answer_notices].concat());
     let mut meta = json!({
         "results": results,
         "notices": notices,
@@ -1337,6 +1338,16 @@ async fn extract(
             "untrusted": response.untrusted,
         }),
     ))
+}
+
+/// Research source failures as `remote` may read them: a fetch that a redirect took into an
+/// excluded host names the exclusion.
+fn hide_source_exclusions(remote: bool, sources: &mut [crate::research::Source]) {
+    for source in sources {
+        if let crate::research::SourceStatus::Failed(message) = &mut source.status {
+            *message = public_text_for(remote, std::mem::take(message));
+        }
+    }
 }
 
 /// Each of `texts` as `remote` may read it ([`public_text_for`]).
@@ -2348,13 +2359,14 @@ async fn research(
     engine: &Engine,
     args: ResearchArgs,
     may_index: bool,
+    remote: bool,
 ) -> Result<ToolOutput, ToolError> {
     let budget = ResearchBudget {
         max_fetches: args.max_fetches,
         max_tokens: args.max_tokens,
         max_seconds: args.max_seconds,
     };
-    let bundle = engine
+    let mut bundle = engine
         .research(ResearchRequest {
             query: args.query,
             subqueries: args.subqueries,
@@ -2366,6 +2378,7 @@ async fn research(
             EngineError::InvalidInput(_) => ToolError::InvalidArgs(error.public_message()),
             other => failed(other),
         })?;
+    hide_source_exclusions(remote, &mut bundle.sources);
     let text = bundle.to_agent_text();
     let structured = serde_json::to_value(&bundle).unwrap_or_else(|_| json!({}));
     Ok(ToolOutput {
@@ -3069,6 +3082,32 @@ mod tests {
             panic!("refused for the owner too");
         };
         assert!(message.contains("excluded domain"), "{message}");
+    }
+
+    #[test]
+    fn research_source_failures_hide_exclusions_from_a_remote_caller() {
+        use crate::research::{Source, SourceFrom, SourceStatus};
+        let source = |status| Source {
+            id: "S1".into(),
+            url: Url::parse("https://a.example/").unwrap(),
+            title: String::new(),
+            origin_key: "a.example".into(),
+            rank: 1,
+            fetched_at: None,
+            from: SourceFrom::Fetched,
+            status,
+        };
+        let failed = || SourceStatus::Failed("blocked: excluded domain".into());
+        let mut sources = vec![source(failed()), source(SourceStatus::Failed("timeout".into()))];
+        hide_source_exclusions(true, &mut sources);
+        assert_eq!(
+            sources[0].status,
+            SourceStatus::Failed(crate::engine::REMOTE_POLICY_REFUSAL.into())
+        );
+        assert_eq!(sources[1].status, SourceStatus::Failed("timeout".into()));
+        let mut own = vec![source(failed())];
+        hide_source_exclusions(false, &mut own);
+        assert_eq!(own[0].status, failed());
     }
 
     #[tokio::test]
