@@ -32,6 +32,7 @@ str_enum! {
     JobStatus {
         Queued => "queued",
         Running => "running",
+        Interrupted => "interrupted",
         Completed => "completed",
         Failed => "failed",
         Cancelled => "cancelled",

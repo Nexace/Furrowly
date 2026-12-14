@@ -403,7 +403,37 @@ async fn job_resumes_after_restart_without_duplicates() {
     let mid = a.job(&id, &Caller::local()).await.unwrap().unwrap();
     assert!(mid.counts.done < 10, "the first runner stopped early");
     assert!(mid.counts.running >= 1, "an item was leased at shutdown");
+    let done_before = a
+        .job_results(&id, 0, 100, 1 << 20, &Caller::local())
+        .await
+        .unwrap()
+        .items;
+    let hits_before = hits(&site, done_before[0].url.path()).await;
     drop(a);
+
+    let db_path = config(&dir, 200).db_path();
+    let mut store = furrowly_core::store::Store::open(&db_path).unwrap();
+    assert_eq!(store.recover_jobs().unwrap(), 1);
+    let recovered = store.job(&id).unwrap().unwrap();
+    assert_eq!(recovered.status, JobStatus::Interrupted);
+    assert_eq!(recovered.counts.running, 0);
+    assert!(recovered.counts.pending >= mid.counts.running);
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let recoveries: i64 = conn
+        .query_row("SELECT recoveries FROM jobs WHERE id=?1", [&id], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(recoveries, 1);
+    let pending_url: String = conn
+        .query_row(
+            "SELECT url FROM job_items WHERE job_id=?1 AND status='pending' ORDER BY seq LIMIT 1",
+            [&id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    drop(conn);
+    drop(store);
 
     let b = engine_with(&dir, config(&dir, 200)).await;
     let second = Running::start(&b);
@@ -414,6 +444,37 @@ async fn job_resumes_after_restart_without_duplicates() {
     let mut unique = done.clone();
     unique.dedup();
     assert_eq!(unique.len(), 10);
+    let done_after = b
+        .job_results(&id, 0, 100, 1 << 20, &Caller::local())
+        .await
+        .unwrap()
+        .items;
+    for item in &done_before {
+        assert_eq!(
+            done_after
+                .iter()
+                .find(|other| other.seq == item.seq)
+                .unwrap()
+                .result,
+            item.result
+        );
+    }
+    assert_eq!(hits(&site, done_before[0].url.path()).await, hits_before);
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let recoveries: i64 = conn
+        .query_row("SELECT recoveries FROM jobs WHERE id=?1", [&id], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(recoveries, 1);
+    let documents: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM documents WHERE url=?1",
+            [&pending_url],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(documents, 1);
     for i in 0..10 {
         assert!(hits(&site, &format!("/s{i}")).await <= 2, "/s{i}");
     }

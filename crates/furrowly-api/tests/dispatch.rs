@@ -1222,7 +1222,7 @@ async fn extended_settings_show_semantic_reranker_and_team_without_secrets() {
 
     let key = env
         .engine
-        .create_api_key("ci".into(), furrowly_core::team::Scope::Search, None)
+        .create_api_key("ci".into(), furrowly_core::team::Scope::Search, None, None)
         .await
         .unwrap();
     let got = env.ok(method::SETTINGS_GET, json!({})).await;

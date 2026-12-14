@@ -96,9 +96,10 @@ impl Engine {
         name: String,
         scope: Scope,
         rate_per_min: Option<u32>,
+        expires_at: Option<i64>,
     ) -> Result<NewKey, EngineError> {
         let now = self.clock.now();
-        self.with_store(move |s| s.create_api_key(&name, scope, rate_per_min, now))
+        self.with_store(move |s| s.create_api_key(&name, scope, rate_per_min, expires_at, now))
             .await
     }
 
@@ -198,7 +199,7 @@ pub fn tool_decision(tool: &str) -> Option<Option<Scope>> {
     Some(match tool {
         "web_search" | "search_local_index" | "search_passages" | "search_docs" | "map_site"
         | "find_similar" | "page_changes" | "related_pages" | "research" | "index_status"
-        | "index_inspect" | "monitor_list" | "monitor_log" | "dataset_get" => Some(Scope::Search),
+        | "index_inspect" | "monitor_list" | "monitor_log" | "dataset_get" | "excluded_domains" => Some(Scope::Search),
         // Search scope runs these with `index: false` forced (`call_tool_as`).
         "fetch_page" | "extract" => Some(Scope::Search),
         "index_url" | "index_docs" | "monitor_add" | "monitor_remove" | "monitor_check"

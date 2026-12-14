@@ -141,6 +141,7 @@ async fn lists_new_tools() {
             "dataset_cancel",
             "dataset_get",
             "dataset_start",
+            "excluded_domains",
             "extract",
             "fetch_page",
             "find_similar",

@@ -11,14 +11,14 @@ UI-only checks are out of scope for this phase (the user rebuilds the UI separat
 | H2 | Stale-vector, deleted-document and filter violations: zero in deterministic tests | NOT RUN | | |
 | H2 | 10K keyword p95 <= 30 ms, semantic p95 <= 50 ms (warm) | NOT RUN | | |
 | H2 | 100K scale run | NOT RUN | | Needs the user's approval; 1M skipped unless asked |
-| H3 | Threat model in docs/security.md with a regression test per boundary | NOT RUN | | |
+| H3 | Threat model in docs/security.md with a regression test per boundary | NOT RUN | H3-C measured (pending-commit): team-key expiry `verify_expired_key_refused`, domain exclusions `tests/exclusions.rs` (7) + `visit_refused_for_excluded_domain`; full row NOT RUN | Key-expiry and exclusion rows in security.md updated; other boundaries not re-measured in H3-C |
 | H3 | URL policy: private, link-local, metadata, rebinding, redirect cases | NOT RUN | | |
 | H3 | `cargo audit` / `cargo deny` clean | PASS with documented ignores | cargo deny check: all four sections ok; cargo audit: 0 vulnerabilities after the two documented rmcp ignores, 6 unmaintained-crate warnings (see ledger) | CI audit job has not run on GitHub; OS credential store not built |
 | H3 | OS credential store | NOT RUN | | No crate added (ruling R6) |
-| H4 | Backup, restore, doctor, fault matrix, upgrade from every schema | NOT RUN | | |
+| H4 | Backup, restore, doctor, fault matrix, upgrade from every schema | NOT RUN | H4 job recovery measured (pending-commit): fault harness `kill_mid_job_recovers_without_duplicates` (SIGKILL mid-job, interrupted+resume, no duplicates), v9→v10 upgrade test, recovery-limit test; full row NOT RUN | Linux disk-full, power loss, 500 MB fixture still NOT RUN (H4-B) |
 | H5 | Contracts frozen and versioned; old-client fixtures pass | NOT RUN | | |
 | H5 | Official SDK matrix (pinned versions) | NOT RUN | | Needs SDK installs (approval) |
-| H6 | Release-profile RSS, binary size <= 18,000,000 B | NOT RUN | Size: 16,864,320 B at the size-pass merge (macOS arm64, strip + stat); RSS not measured | Size PASS pending the final-tree re-measure; RSS NOT RUN |
+| H6 | Release-profile RSS, binary size <= 18,000,000 B | NOT RUN | Size: 16,914,152 B on phase-8-h3c after H3-C+H4 (macOS arm64, strip + stat, pending-commit); RSS not measured | Size PASS pending the final-tree re-measure; RSS NOT RUN |
 | H6 | 24 h soak | NOT RUN | | The user chose a shorter run (4 to 8 h) instead; recorded in the next row |
 | H6 | Short soak (4 to 8 h, duration recorded) | NOT RUN | | Mac must stay awake and plugged in; runs last, alone |
 | H6 | UI cold start, keystroke latency, scroll, Tauri memory | NOT RUN | | UI is out of scope |

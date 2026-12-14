@@ -39,9 +39,10 @@ pub struct ApiKeyInfo {
     pub created_at: i64,
     pub last_used_at: Option<i64>,
     pub revoked_at: Option<i64>,
+    pub expires_at: Option<i64>,
 }
 
-const INFO_FIELDS: &str = "id, name, scopes, rate_per_min, created_at, last_used_at, revoked_at";
+const INFO_FIELDS: &str = "id, name, scopes, rate_per_min, created_at, last_used_at, revoked_at, expires_at";
 
 fn row_to_info(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApiKeyInfo> {
     Ok(ApiKeyInfo {
@@ -52,6 +53,7 @@ fn row_to_info(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApiKeyInfo> {
         created_at: row.get(4)?,
         last_used_at: row.get(5)?,
         revoked_at: row.get(6)?,
+        expires_at: row.get(7)?,
     })
 }
 
@@ -102,6 +104,7 @@ impl Store {
         name: &str,
         scope: Scope,
         rate_per_min: Option<u32>,
+        expires_at: Option<i64>,
         now: i64,
     ) -> Result<NewKey, StoreError> {
         if !valid_name(name) {
@@ -109,15 +112,18 @@ impl Store {
                 "key name must be 1-{MAX_NAME_CHARS} printable ASCII characters"
             )));
         }
+        if expires_at.is_some_and(|e| e <= now) {
+            return Err(StoreError::Invalid("key expiry must be in the future".into()));
+        }
         let secret = URL_SAFE_NO_PAD.encode(random::<32>()?);
         let hash = Sha256::digest(secret.as_bytes());
         let mut attempt = 1;
         loop {
             let id = new_id()?;
             match self.conn().execute(
-                "INSERT INTO api_keys (id, name, key_hash, scopes, rate_per_min, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![id, name, hash.as_slice(), scope, rate_per_min, now],
+                "INSERT INTO api_keys (id, name, key_hash, scopes, rate_per_min, created_at, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![id, name, hash.as_slice(), scope, rate_per_min, now, expires_at],
             ) {
                 Ok(_) => {
                     let key = format!("fwk_{id}_{secret}");
@@ -152,7 +158,7 @@ impl Store {
             .query_row(
                 &format!("SELECT {INFO_FIELDS}, key_hash FROM api_keys WHERE id = ?1"),
                 [id],
-                |row| Ok((row_to_info(row)?, row.get::<_, Vec<u8>>(7)?)),
+                |row| Ok((row_to_info(row)?, row.get::<_, Vec<u8>>(8)?)),
             )
             .optional()?;
         let (info, stored) = match row {
@@ -160,7 +166,7 @@ impl Store {
             None => (None, DUMMY_HASH.to_vec()),
         };
         let matched: bool = presented_hash.as_slice().ct_eq(&stored).into();
-        let Some(mut info) = info.filter(|i| matched && i.revoked_at.is_none()) else {
+        let Some(mut info) = info.filter(|i| matched && i.revoked_at.is_none() && i.expires_at.is_none_or(|e| e > now)) else {
             return Ok(None);
         };
         if info
@@ -205,12 +211,12 @@ impl Store {
             tx.execute("UPDATE monitors SET enabled = 0 WHERE owner = ?1", [id])?;
             tx.execute(
                 "UPDATE job_items SET status = 'skipped' WHERE status = 'pending' AND job_id IN
-                 (SELECT id FROM jobs WHERE owner = ?1 AND status IN ('queued', 'running'))",
+                 (SELECT id FROM jobs WHERE owner = ?1 AND status IN ('queued', 'running', 'interrupted'))",
                 [id],
             )?;
             tx.execute(
                 "UPDATE jobs SET status = 'cancelled', finished_at = ?2, expires_at = ?3,
-                 updated_at = ?2 WHERE owner = ?1 AND status IN ('queued', 'running')",
+                 updated_at = ?2 WHERE owner = ?1 AND status IN ('queued', 'running', 'interrupted')",
                 params![id, now, now.saturating_add(job_retention_secs)],
             )?;
         }

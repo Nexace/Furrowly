@@ -121,6 +121,7 @@ impl Store {
                 rules: Vec::new(),
                 topics: policy.topics.clone(),
                 personalize: policy.personalize,
+                excluded: vec![],
             };
             let mut stmt = self.conn().prepare(
                 "SELECT id, title, source, last_accessed, access_count FROM documents

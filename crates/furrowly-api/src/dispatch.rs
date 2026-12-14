@@ -56,7 +56,7 @@ const PINS_LIMIT: usize = 200;
 /// Longest error or skip text relayed from the engine or from the HTTP listener.
 const MAX_TEXT: usize = 200;
 /// Capabilities this core advertises; each only when its method table is present.
-const CAPABILITIES: [&str; 7] = [
+const CAPABILITIES: [&str; 8] = [
     "pins",
     "crawl_queue",
     "resources_live",
@@ -64,6 +64,7 @@ const CAPABILITIES: [&str; 7] = [
     capability::PROVIDER_TEST,
     capability::MODELS,
     capability::SETTINGS_EXTENDED,
+    capability::EXCLUSIONS,
 ];
 /// How long `providers.test` waits for its one search.
 const PROVIDER_TEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -492,6 +493,7 @@ fn required_capability(name: &str) -> Option<&'static str> {
         method::TOOLS_CALL => Some(capability::TOOLS),
         method::PROVIDERS_TEST => Some(capability::PROVIDER_TEST),
         method::MODELS_STATUS | method::MODELS_INSTALL => Some(capability::MODELS),
+        method::INDEX_EXCLUDED_DOMAINS => Some(capability::EXCLUSIONS),
         _ => None,
     }
 }
@@ -523,6 +525,9 @@ async fn call(inner: &Inner, name: &str, params: Value) -> Result<Value, RpcErro
                 .await
                 .map_err(engine_error)?;
             reply(rows.iter().map(DomainDto::from).collect::<Vec<_>>())
+        }
+        method::INDEX_EXCLUDED_DOMAINS => {
+            reply(engine.excluded_domains().await.map_err(engine_error)?)
         }
         method::INDEX_CLEAR => {
             let scope = match parse(params)? {
