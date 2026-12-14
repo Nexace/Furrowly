@@ -8,6 +8,7 @@ mod exclude_cmd;
 mod imports;
 mod manage;
 mod mcp;
+mod mcp_config;
 mod models_cmd;
 mod monitor_cmd;
 mod ops_cmd;
@@ -397,7 +398,10 @@ enum Command {
         action: api_cmd::BrowserAction,
     },
     /// Serve the MCP interface.
-    Mcp,
+    Mcp {
+        #[command(subcommand)]
+        action: Option<mcp_config::McpAction>,
+    },
     /// Run the core: the local API socket, the background crawl, and exit when idle.
     Serve {
         /// Start the core in the background and return once it answers.
@@ -548,6 +552,12 @@ async fn run_main(cli: Cli, inherited: Option<std::net::TcpListener>) -> ExitCod
 
 async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Result<()> {
     // Commands that must not open the database (or need no config at all) run first.
+    if let Command::Mcp {
+        action: Some(action),
+    } = &cli.command
+    {
+        return mcp_config::run(action);
+    }
     if let Command::Secret { action } = &cli.command {
         return manage::secret(action);
     }
@@ -821,7 +831,8 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
             dataset_cmd::run(&engine, &config, cli.config.as_deref(), action).await?;
         }
         Command::Browser { action } => api_cmd::browser(&engine, action).await?,
-        Command::Mcp => mcp::serve(engine).await?,
+        Command::Mcp { action: None } => mcp::serve(engine).await?,
+        Command::Mcp { action: Some(_) } => anyhow::bail!("dispatched before the engine opens"),
         Command::Serve { .. } => anyhow::bail!("serve is dispatched before the engine opens"),
         Command::Secret { .. }
         | Command::Doctor { .. }
