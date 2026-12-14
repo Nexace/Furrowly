@@ -20,11 +20,11 @@ Non-UI production hardening. Never touch `apps/`, SwiftUI, Tauri or icons. Read 
 
 Merged into `phase-8` (local): H1-A, H1-B, H2-A, H3-A, H3-B, H3-deps, H3-C (h3c), H4-A, H4-B, H5 contracts/budgeted retrieval (h5), H5 SDK matrix (sdk), H5/H7 docs (h7d), H6 (h6), H6-size, H8 (h8). Tests on the merged tree: clippy clean; 99 suites, 2531 passed, 2 failed (environmental).
 
-Not merged: `phase-8-h4r` (H4 job recovery, f14b8ce, review pending) and `phase-8-h8f` (H8 follow-ups, 5a11086, Opus review pending). Review them against their briefs, fix, re-review, merge.
+Not merged, both reviewed and both need a fix round (findings in the ledger and docs/plans/phase-8-reports/): `phase-8-h4r` (H4 job recovery, f14b8ce; 2 Important: flaky `fetched_at` comparison in the crawl-resume test, recovery counter counts every restart, R19) and `phase-8-h8f` (H8 follow-ups, 5a11086; 1 Important: excluded-domain text still reachable by Search-scope team keys on the scrape/map/extract compat routes, `index_url` output and monitor errors; monitor runner replays webhooks before its expiry sweep). Next: fix round, scoped re-review (Opus for h8f), merge, clippy and tests.
 
 ## Left to do, in order
 
-1. Review and merge h4r and h8f (above).
+1. Fix, re-review and merge h4r and h8f (above).
 2. Deferred items in the ledger not yet done: H1-A N4/N5/O1-O3/m6-m8; H2-A embed_skip, eligible-id cap; H4-A N1-N4; SearXNG redirects R26; open Minors from the h5/h6/h8/h3c re-reviews; end-to-end deadline for budgeted retrieval (H5, not implemented).
 3. Final whole-branch review on Opus.
 4. Update `docs/launch-checklist.md` and `docs/benchmarks/phase-8.md` with measured results only; unmeasured stays NOT RUN. Re-measure the release binary size on the final tree.
