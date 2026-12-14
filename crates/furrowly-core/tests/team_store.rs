@@ -253,6 +253,7 @@ fn scope_matrix() {
         ("web_search", Some(Scope::Search)),
         ("search_local_index", Some(Scope::Search)),
         ("search_passages", Some(Scope::Search)),
+        ("get_passage", Some(Scope::Search)),
         ("search_docs", Some(Scope::Search)),
         ("map_site", Some(Scope::Search)),
         ("find_similar", Some(Scope::Search)),

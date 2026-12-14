@@ -144,6 +144,7 @@ async fn lists_new_tools() {
             "extract",
             "fetch_page",
             "find_similar",
+            "get_passage",
             "index_docs",
             "index_inspect",
             "index_status",
