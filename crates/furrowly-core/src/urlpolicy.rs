@@ -82,7 +82,16 @@ pub fn normalize_domain(input: &str) -> Option<String> {
         return None;
     }
     let host = parsed.host_str()?.trim_end_matches('.');
-    (!host.is_empty()).then(|| normalize_host(host))
+    // `*.example.com` and `.example.com` mean "the domain and its subdomains", which is what an
+    // exclusion always covers; strip the marker instead of storing a name that matches nothing.
+    let host = host
+        .strip_prefix("*.")
+        .or_else(|| host.strip_prefix('.'))
+        .unwrap_or(host);
+    let valid = !host.is_empty()
+        && !host.contains('*')
+        && host.split('.').all(|label| !label.is_empty());
+    valid.then(|| normalize_host(host))
 }
 
 /// True when `host` equals `domain` or is a subdomain of it.
@@ -157,6 +166,17 @@ mod tests {
         );
         for input in ["", " ", "http://", "user@example.com"] {
             assert_eq!(normalize_domain(input), None);
+        }
+        assert_eq!(
+            normalize_domain("*.Bank.example").as_deref(),
+            Some("bank.example")
+        );
+        assert_eq!(
+            normalize_domain(".bank.example").as_deref(),
+            Some("bank.example")
+        );
+        for input in ["*", "*.", "a.*.b.example", "x*.example", "a..example", ".."] {
+            assert_eq!(normalize_domain(input), None, "{input:?}");
         }
     }
 

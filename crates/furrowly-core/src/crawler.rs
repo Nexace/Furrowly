@@ -303,6 +303,7 @@ impl Crawler {
         }
         let personalize = config.ranking.personalize;
         let prefs = blocking(&deps.store, move |s| s.load_prefs(personalize)).await?;
+        deps.fetcher.set_exclusions(prefs.excluded.clone());
         let ctx = Arc::new(Ctx {
             deps: deps.clone(),
             prefs: Arc::new(prefs),

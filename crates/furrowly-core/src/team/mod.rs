@@ -1,7 +1,7 @@
 //! Team mode: API keys, scopes, which tools a remote caller may use, and the audit log.
 
 mod audit;
-mod keys;
+pub(crate) mod keys;
 
 // Imported for `str_enum!`, which expands to `FromStr`, `ToSql` and `FromSql` impls.
 use std::str::FromStr;
@@ -116,10 +116,24 @@ impl Engine {
         self.with_store(|s| s.list_api_keys()).await
     }
 
+    /// Keys that can authenticate now: neither revoked nor expired.
+    pub async fn live_api_key_count(&self) -> Result<u64, EngineError> {
+        let now = self.clock.now();
+        let keys = self.list_api_keys().await?;
+        Ok(keys.iter().filter(|k| k.is_live(now)).count() as u64)
+    }
+
     pub async fn revoke_api_key(&self, id: String) -> Result<bool, EngineError> {
         let (now, keep) = (self.clock.now(), self.retention_secs());
         self.with_store(move |s| s.revoke_api_key(&id, now, keep))
             .await
+    }
+
+    /// Tears down the monitors and jobs of keys that have expired (as a revoke does). The
+    /// runners call it on every pass; it is cheap when there is nothing to do.
+    pub async fn expire_api_keys(&self) -> Result<u32, EngineError> {
+        let (now, keep) = (self.clock.now(), self.retention_secs());
+        self.with_store(move |s| s.expire_api_keys(now, keep)).await
     }
 
     /// Writes `entry` with `at` set to now.
@@ -199,7 +213,7 @@ pub fn tool_decision(tool: &str) -> Option<Option<Scope>> {
     Some(match tool {
         "web_search" | "search_local_index" | "search_passages" | "search_docs" | "map_site"
         | "find_similar" | "page_changes" | "related_pages" | "research" | "index_status"
-        | "index_inspect" | "monitor_list" | "monitor_log" | "dataset_get" | "excluded_domains" => Some(Scope::Search),
+        | "index_inspect" | "monitor_list" | "monitor_log" | "dataset_get" => Some(Scope::Search),
         // Search scope runs these with `index: false` forced (`call_tool_as`).
         "fetch_page" | "extract" => Some(Scope::Search),
         "index_url" | "index_docs" | "monitor_add" | "monitor_remove" | "monitor_check"
@@ -207,6 +221,8 @@ pub fn tool_decision(tool: &str) -> Option<Option<Scope>> {
         "browser_open" | "browser_snapshot" | "browser_click" | "browser_type"
         | "browser_select" | "browser_scroll" | "browser_press" | "browser_wait"
         | "browser_navigate" | "browser_screenshot" | "browser_read" | "browser_close" => None,
+        // The operator's private browsing configuration; no remote workflow needs it.
+        "excluded_domains" => None,
         _not_a_tool => return None,
     })
 }

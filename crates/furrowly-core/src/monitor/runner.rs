@@ -864,6 +864,7 @@ impl MonitorRunner {
 /// core's runner holds it.
 pub async fn check_due_once(engine: &Engine) -> Result<Vec<CheckReport>, MonitorError> {
     let _lock = take_lock(engine)?;
+    let _ = engine.expire_api_keys().await;
     let now = engine.clock.now();
     let due = engine
         .with_store(move |s| s.due_monitors(now, MAX_DUE_ONCE))
@@ -923,6 +924,7 @@ async fn main_loop(
     ));
     engine.replay_unsent(&shutdown).await;
     while !shutdown.is_cancelled() {
+        let _ = engine.expire_api_keys().await;
         let now = engine.clock.now();
         if let Ok(any) = engine.with_store(|s| s.has_enabled_monitor()).await {
             active.store(any, Ordering::Relaxed);

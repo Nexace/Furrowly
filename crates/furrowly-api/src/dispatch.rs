@@ -730,11 +730,7 @@ async fn settings(inner: &Inner, config: &Config) -> Result<SettingsDto, RpcErro
     if extended(inner) {
         // Status fields are extras: a failure to read one leaves it out, not the settings.
         let reranker = engine.status().await.ok().map(|s| s.reranker);
-        let live_keys = engine
-            .list_api_keys()
-            .await
-            .ok()
-            .map(|keys| keys.iter().filter(|k| k.revoked_at.is_none()).count() as u64);
+        let live_keys = engine.live_api_key_count().await.ok();
         extend_settings(&mut dto, config, reranker, live_keys);
     }
     Ok(dto)

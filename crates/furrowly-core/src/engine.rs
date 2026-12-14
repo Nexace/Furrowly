@@ -600,6 +600,7 @@ impl Engine {
         }))
         .await??;
         let doc_writes = store.doc_writes();
+        fetcher.set_exclusions(store.list_excluded_domains()?);
         let browser = BrowserManager::new(
             config.browser.clone(),
             config.data_dir.clone(),
@@ -2263,14 +2264,28 @@ impl Engine {
     pub async fn add_excluded_domain(&self, domain: &str) -> Result<String, EngineError> {
         let domain = domain.to_owned();
         let now = self.clock.now();
-        self.with_store(move |store| store.add_excluded_domain(&domain, now))
-            .await
+        let added = self
+            .with_store(move |store| store.add_excluded_domain(&domain, now))
+            .await?;
+        self.refresh_exclusions().await?;
+        Ok(added)
+    }
+
+    /// Re-reads the excluded domains into the fetcher, so a change made here or by another
+    /// process stops requests (redirect hops included) from the next one on.
+    pub(crate) async fn refresh_exclusions(&self) -> Result<(), EngineError> {
+        let domains = self.excluded_domains().await?;
+        self.fetcher.set_exclusions(domains);
+        Ok(())
     }
 
     pub async fn remove_excluded_domain(&self, domain: &str) -> Result<bool, EngineError> {
         let domain = domain.to_owned();
-        self.with_store(move |store| store.remove_excluded_domain(&domain))
-            .await
+        let removed = self
+            .with_store(move |store| store.remove_excluded_domain(&domain))
+            .await?;
+        self.refresh_exclusions().await?;
+        Ok(removed)
     }
 
     pub async fn excluded_domains(&self) -> Result<Vec<String>, EngineError> {
@@ -2301,8 +2316,12 @@ impl Engine {
 
     pub async fn prefs(&self) -> Result<Prefs, EngineError> {
         let personalize = self.config.ranking.personalize;
-        self.with_store(move |store| store.load_prefs(personalize))
-            .await
+        let prefs = self
+            .with_store(move |store| store.load_prefs(personalize))
+            .await?;
+        // Every fetch starts from these preferences, so the fetcher follows them.
+        self.fetcher.set_exclusions(prefs.excluded.clone());
+        Ok(prefs)
     }
 
     pub async fn reset_prefs(&self) -> Result<(), EngineError> {

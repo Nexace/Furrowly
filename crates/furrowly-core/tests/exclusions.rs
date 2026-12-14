@@ -63,9 +63,45 @@ fn exclusions_round_trip_and_match_subdomains() {
 fn invalid_exclusions_are_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(&dir.path().join("index.db")).unwrap();
-    for input in ["", " ", "http://", "user@example.com"] {
+    for input in [
+        "",
+        " ",
+        "http://",
+        "user@example.com",
+        "*",
+        "*.",
+        "a.*.example.com",
+        "foo*.example.com",
+        "..example.com",
+        "a..example.com",
+        ".",
+    ] {
         assert!(store.add_excluded_domain(input, 1).is_err(), "{input:?}");
     }
+}
+
+#[test]
+fn wildcard_and_cookie_style_exclusions_cover_apex_and_subdomains() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("index.db")).unwrap();
+    for input in ["*.bank.example", ".card.example", "https://*.loan.example/x"] {
+        store.add_excluded_domain(input, 1).unwrap();
+    }
+    assert_eq!(
+        store.list_excluded_domains().unwrap(),
+        vec!["bank.example", "card.example", "loan.example"]
+    );
+    let prefs = store.load_prefs(true).unwrap();
+    for host in [
+        "bank.example",
+        "www.bank.example",
+        "card.example",
+        "a.b.card.example",
+        "loan.example",
+    ] {
+        assert!(prefs.is_blocked(host), "{host}");
+    }
+    assert!(!prefs.is_blocked("notbank.example"));
 }
 
 #[test]
@@ -185,15 +221,17 @@ async fn redirect_to_excluded_is_refused_before_request() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(&dir.path().join("index.db")).unwrap();
     store.add_excluded_domain("127.0.0.1", 1).unwrap();
-    let opts = FetchOptions {
-        crawl_prefs: Some(Arc::new(store.load_prefs(true).unwrap())),
-        ..FetchOptions::default()
-    };
+    let prefs = store.load_prefs(true).unwrap();
     let fetcher = Fetcher::new(FetchLimits {
         allow_private: true,
         ..FetchLimits::default()
     })
     .unwrap();
+    fetcher.set_exclusions(prefs.excluded.clone());
+    let opts = FetchOptions {
+        crawl_prefs: Some(Arc::new(prefs)),
+        ..FetchOptions::default()
+    };
     let start = format!("http://localhost:{}/start", server.address().port())
         .parse()
         .unwrap();
@@ -204,4 +242,126 @@ async fn redirect_to_excluded_is_refused_before_request() {
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].url.path(), "/start");
+}
+
+/// A server whose `/start` redirects to `localhost/final` (the same server), with the
+/// `localhost` name excluded; `127.0.0.1` stays allowed.
+async fn redirecting_site() -> wiremock::MockServer {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+    let server = MockServer::start().await;
+    let port = server.address().port();
+    Mock::given(path("/start"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("Location", format!("http://localhost:{port}/final")),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(path("/final"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw("<html><body>secret</body></html>", "text/html"),
+        )
+        .mount(&server)
+        .await;
+    server
+}
+
+async fn assert_final_was_never_requested(server: &wiremock::MockServer) {
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        requests.iter().any(|r| r.url.path() == "/start"),
+        "the start URL was never requested: {requests:?}"
+    );
+    assert!(
+        requests.iter().all(|r| r.url.path() != "/final"),
+        "the excluded redirect target was requested"
+    );
+}
+
+async fn engine_excluding(domain: &str) -> (furrowly_core::engine::Engine, tempfile::TempDir) {
+    use furrowly_core::config::Config;
+    use furrowly_core::engine::Engine;
+    use furrowly_core::fetch::FetchLimits;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config {
+        data_dir: dir.path().to_path_buf(),
+        ..Config::default()
+    };
+    config.crawl.per_host_delay_ms = 0;
+    let limits = FetchLimits {
+        allow_private: true,
+        ..FetchLimits::default()
+    };
+    let engine = Engine::open_with(config, limits).await.unwrap();
+    engine.add_excluded_domain(domain).await.unwrap();
+    (engine, dir)
+}
+
+#[tokio::test]
+async fn shared_exclusions_guard_every_fetcher_client_and_removal_reallows() {
+    use furrowly_core::fetch::{FetchError, FetchLimits, FetchOptions, Fetcher};
+    let server = redirecting_site().await;
+    let fetcher = Fetcher::new(FetchLimits {
+        allow_private: true,
+        ..FetchLimits::default()
+    })
+    .unwrap();
+    fetcher.set_exclusions(vec!["localhost".into()]);
+    let start: furrowly_core::urlnorm::Url = format!("http://127.0.0.1:{}/start", server.address().port())
+        .parse()
+        .unwrap();
+    // No crawl_prefs here: the guard is on the clients themselves.
+    assert!(matches!(
+        fetcher.fetch_with(&start, &FetchOptions::default()).await,
+        Err(FetchError::Blocked(_))
+    ));
+    assert!(matches!(
+        fetcher.fetch_bytes(&start, 1 << 20).await,
+        Err(FetchError::Blocked(_))
+    ));
+    assert!(
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.url.path() != "/final"),
+        "the excluded redirect target was requested"
+    );
+    fetcher.set_exclusions(Vec::new());
+    assert!(fetcher.fetch_with(&start, &FetchOptions::default()).await.is_ok());
+}
+
+#[tokio::test]
+async fn index_url_never_requests_an_excluded_redirect_target() {
+    let server = redirecting_site().await;
+    let (engine, _dir) = engine_excluding("localhost").await;
+    let url = format!("http://127.0.0.1:{}/start", server.address().port());
+    assert!(engine.index_url(&url).await.is_err());
+    assert_final_was_never_requested(&server).await;
+}
+
+#[tokio::test]
+async fn scrape_never_requests_an_excluded_redirect_target() {
+    use furrowly_core::scrape::{RenderMode, ScrapeOptions};
+    let server = redirecting_site().await;
+    let (engine, _dir) = engine_excluding("localhost").await;
+    let url = format!("http://127.0.0.1:{}/start", server.address().port());
+    let opts = ScrapeOptions {
+        render: RenderMode::Never,
+        ..ScrapeOptions::default()
+    };
+    assert!(engine.scrape(&url, &opts).await.is_err());
+    assert_final_was_never_requested(&server).await;
+}
+
+#[tokio::test]
+async fn map_site_refuses_an_excluded_seed_without_any_request() {
+    use furrowly_core::map::MapOptions;
+    let server = redirecting_site().await;
+    let (engine, _dir) = engine_excluding("127.0.0.1").await;
+    let seed = format!("http://127.0.0.1:{}/start", server.address().port());
+    assert!(engine.map_site(&seed, &MapOptions::default()).await.is_err());
+    assert!(server.received_requests().await.unwrap().is_empty());
 }

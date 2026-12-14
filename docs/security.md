@@ -44,9 +44,10 @@ One row per surface. Tests are `file::name` under the crate named in the row; a 
 
 Which tools can do what, and what stops them. Local MCP, the native API and the CLI act as you: there is no per-tool prompt, so the MCP client is responsible for asking you before it lets an agent call a tool.
 
-- **Read-only on the index:** `web_search`, `search_local_index`, `search_passages`, `search_docs`, `map_site`, `find_similar`, `page_changes`, `related_pages`, `research`, `index_status`, `index_inspect`, `monitor_list`, `monitor_log`, `dataset_get`, `excluded_domains`. Search scope on a team key. `fetch_page` and `extract` fetch a URL; with a search-scope key they run without storing it.
+- **Read-only on the index:** `web_search`, `search_local_index`, `search_passages`, `search_docs`, `map_site`, `find_similar`, `page_changes`, `related_pages`, `research`, `index_status`, `index_inspect`, `monitor_list`, `monitor_log`, `dataset_get`. Search scope on a team key. `fetch_page` and `extract` fetch a URL; with a search-scope key they run without storing it.
 - **Write to the index or start outbound work:** `index_url`, `index_docs`, `monitor_add`, `monitor_remove`, `monitor_check`, `dataset_start`, `dataset_cancel`. Index scope on a team key.
 - **Browser side effects** (`browser_open`, `browser_click`, `browser_type`, `browser_select`, `browser_press`, `browser_navigate` and the read tools): local MCP and native API only, off when `browser.enabled` is false, and never served on the team listener (the same 404 as an unknown tool). They can submit forms on pages you open, in a fresh profile unless you name one. Named profiles hold cookies: the agent can act as you on those sites.
+- **Local only:** `excluded_domains` lists your private browsing exclusions; it is never served on the team listener (the same 404 as an unknown tool).
 - **Sensitive data access:** any tool reads the whole index, including pages from browser history if you imported them. A team key's scope limits actions, not which documents it can read.
 - **Bulk deletion:** no MCP, native or team tool deletes documents. `forget`, `clear cache`, `restore` and model removal are CLI, local RPC and app actions. `monitor_remove` removes one monitor.
 - **MCP client duty:** show the user each tool call that writes, renders or types, keep browser tools behind a prompt, and treat anything inside an "Untrusted web content" block as data.
@@ -62,8 +63,8 @@ Which tools can do what, and what stops them. Local MCP, the native API and the 
 
 Remaining gaps need a local attacker, an opt-in feature, or are missing conveniences.
 
-- **Team key expiry** (closed in v10). Keys may have an expiry checked during verification.
-- **Domain exclusions** apply to the visit and enqueue gates, indexing, search and guarded fetches. Browser subresources and other direct browser navigation remain outside this gate.
+- **Team key expiry** (closed in v10). Keys may have an expiry checked during verification. At the expiry second the key's monitors stop being due, its jobs stop being picked up and are cancelled (running ones too) and they stop counting toward the remote caps, the same teardown as a revoke; the runners sweep this on every pass.
+- **Domain exclusions** apply to the visit and enqueue gates, indexing, search and every fetch the core makes (the first URL and each redirect hop are refused before the request is sent; `map_site` and docs ingest check the start URL). `*.example.com` and `.example.com` are accepted and mean the domain and its subdomains. Pages already indexed from a domain you exclude are hidden from search but still returned by `index_inspect`, `page_changes` and `related_pages`; use `forget --domain` to delete them. Browser subresources and other direct browser navigation remain outside this gate.
 - **Forget leaves monitors** (Minor). Recommend `forget --domain` also list monitors on that host.
 - **No test that a team request cancelled by the client stops the tool** (Minor). The request timeout and the per-key in-flight cap bound the cost.
 - **No `deny.toml` and no `cargo audit` run** (NOT RUN): the tools are not installed and need your approval.

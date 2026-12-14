@@ -273,8 +273,11 @@ async fn status(config: &Config) -> Result<()> {
     };
     match keys {
         Ok(keys) => {
-            let live = keys.iter().filter(|k| k.revoked_at.is_none()).count();
-            println!("keys: {live} ({} revoked)", keys.len() - live);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+            let live = keys.iter().filter(|k| k.is_live(now)).count();
+            println!("keys: {live} ({} revoked or expired)", keys.len() - live);
         }
         Err(error) => {
             println!("keys: unavailable");

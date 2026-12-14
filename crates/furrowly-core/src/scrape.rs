@@ -583,6 +583,11 @@ impl Engine {
             if page.parsed.verdict.is_thin() && opts.render == RenderMode::Never {
                 notices.push(THIN_NOTICE.to_owned());
             } else if wants_render && opts.render == RenderMode::Auto {
+                // The fetch refuses excluded redirect hops; this covers a URL it reports that
+                // the browser would load anyway.
+                if self.prefs().await?.is_excluded_url(&page.final_url) {
+                    return Err(EngineError::Refused("excluded domain".into()));
+                }
                 match self.render(&page.final_url, opts, index).await {
                     Ok(r) => page = self.page_from_render(r, keep_html).await?,
                     Err(EngineError::Browser(BrowserError::NotFound)) => {

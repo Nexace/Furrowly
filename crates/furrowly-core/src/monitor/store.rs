@@ -16,6 +16,7 @@ use crate::scrape::RenderMode;
 use crate::store::{
     LEDGER_TTL_SECS, Ledgers, ParseEnumError, Store, StoreError, now as wall_now, str_enum,
 };
+use crate::team::keys::inactive_key_ids_sql;
 use crate::team::{KEY_MAX_MONITORS, REMOTE_MAX_MONITORS};
 use crate::urlnorm::{Url, canonicalize};
 use std::sync::atomic::Ordering;
@@ -485,9 +486,12 @@ impl Store {
             }
             let remote: i64 = tx
                 .query_row(
-                    "SELECT count(*) FROM monitors WHERE owner IS NOT NULL
-                       AND owner NOT IN (SELECT id FROM api_keys WHERE revoked_at IS NOT NULL)",
-                    [],
+                    &format!(
+                        "SELECT count(*) FROM monitors WHERE owner IS NOT NULL
+                           AND owner NOT IN ({})",
+                        inactive_key_ids_sql("?1")
+                    ),
+                    [now],
                     |r| r.get(0),
                 )
                 .map_err(StoreError::from)?;
@@ -646,19 +650,19 @@ impl Store {
     }
 
     /// Ids of enabled, unmuted monitors due at `now`, most overdue first, never one of a
-    /// revoked key. A time further out than a monitor could have scheduled (its interval
+    /// revoked key or of a key that has expired at `now`. A time further out than a monitor could have scheduled (its interval
     /// plus a mute) came from a clock that was wrong at the time: that monitor is due, not
     /// stalled.
     pub fn due_monitors(&self, now: i64, limit: usize) -> Result<Vec<String>, StoreError> {
-        let mut stmt = self.conn().prepare(
+        let mut stmt = self.conn().prepare(&format!(
             "SELECT id FROM monitors
              WHERE enabled = 1
                AND (next_check_at <= ?1 OR next_check_at > ?1 + interval_secs + ?3)
                AND (muted_until IS NULL OR muted_until <= ?1 OR muted_until > ?1 + ?3)
-               AND (owner IS NULL OR owner NOT IN
-                    (SELECT id FROM api_keys WHERE revoked_at IS NOT NULL))
+               AND (owner IS NULL OR owner NOT IN ({}))
              ORDER BY next_check_at, id LIMIT ?2",
-        )?;
+            inactive_key_ids_sql("?1")
+        ))?;
         let ids = stmt
             .query_map(
                 params![

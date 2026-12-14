@@ -42,6 +42,13 @@ pub struct ApiKeyInfo {
     pub expires_at: Option<i64>,
 }
 
+impl ApiKeyInfo {
+    /// True while the key can authenticate at `now`: not revoked and not past `expires_at`.
+    pub fn is_live(&self, now: i64) -> bool {
+        self.revoked_at.is_none() && self.expires_at.is_none_or(|e| e > now)
+    }
+}
+
 const INFO_FIELDS: &str = "id, name, scopes, rate_per_min, created_at, last_used_at, revoked_at, expires_at";
 
 fn row_to_info(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApiKeyInfo> {
@@ -166,7 +173,7 @@ impl Store {
             None => (None, DUMMY_HASH.to_vec()),
         };
         let matched: bool = presented_hash.as_slice().ct_eq(&stored).into();
-        let Some(mut info) = info.filter(|i| matched && i.revoked_at.is_none() && i.expires_at.is_none_or(|e| e > now)) else {
+        let Some(mut info) = info.filter(|i| matched && i.is_live(now)) else {
             return Ok(None);
         };
         if info
@@ -208,21 +215,73 @@ impl Store {
             params![id, now],
         )?;
         if changed > 0 {
-            tx.execute("UPDATE monitors SET enabled = 0 WHERE owner = ?1", [id])?;
-            tx.execute(
-                "UPDATE job_items SET status = 'skipped' WHERE status = 'pending' AND job_id IN
-                 (SELECT id FROM jobs WHERE owner = ?1 AND status IN ('queued', 'running', 'interrupted'))",
-                [id],
-            )?;
-            tx.execute(
-                "UPDATE jobs SET status = 'cancelled', finished_at = ?2, expires_at = ?3,
-                 updated_at = ?2 WHERE owner = ?1 AND status IN ('queued', 'running', 'interrupted')",
-                params![id, now, now.saturating_add(job_retention_secs)],
-            )?;
+            tear_down_work(&tx, id, now, job_retention_secs)?;
         }
         tx.commit()?;
         Ok(changed > 0)
     }
+
+    /// Applies the revoke teardown (monitors off, active jobs cancelled) to every key whose
+    /// `expires_at` has passed at `now` and that still has work, and returns how many keys had
+    /// some. The key row is left as it is: it reads as expired, not revoked. Idempotent, so a
+    /// runner can call it on every pass.
+    pub fn expire_api_keys(
+        &mut self,
+        now: i64,
+        job_retention_secs: i64,
+    ) -> Result<u32, StoreError> {
+        let tx = self
+            .conn_mut()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let ids = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM api_keys WHERE revoked_at IS NULL
+                   AND expires_at IS NOT NULL AND expires_at <= ?1
+                   AND (EXISTS (SELECT 1 FROM monitors WHERE owner = api_keys.id AND enabled = 1)
+                        OR EXISTS (SELECT 1 FROM jobs WHERE owner = api_keys.id
+                                   AND status IN ('queued', 'running', 'interrupted')))",
+            )?;
+            stmt.query_map([now], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        for id in &ids {
+            tear_down_work(&tx, id, now, job_retention_secs)?;
+        }
+        tx.commit()?;
+        Ok(u32::try_from(ids.len()).unwrap_or(u32::MAX))
+    }
+}
+
+/// SQL for the ids of keys that can no longer act at the time bound to `now_param` (such as
+/// `?1`): revoked, or past `expires_at`. The one definition every "never a dead key's work"
+/// filter uses, so a runner agrees with the auth gate; `now` is the engine clock's.
+pub(crate) fn inactive_key_ids_sql(now_param: &str) -> String {
+    format!(
+        "SELECT id FROM api_keys WHERE revoked_at IS NOT NULL
+         OR (expires_at IS NOT NULL AND expires_at <= {now_param})"
+    )
+}
+
+/// Disables a key's monitors and cancels its active jobs (pending items skipped, kept for
+/// `job_retention_secs`).
+fn tear_down_work(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    now: i64,
+    job_retention_secs: i64,
+) -> Result<(), StoreError> {
+    tx.execute("UPDATE monitors SET enabled = 0 WHERE owner = ?1", [id])?;
+    tx.execute(
+        "UPDATE job_items SET status = 'skipped' WHERE status = 'pending' AND job_id IN
+         (SELECT id FROM jobs WHERE owner = ?1 AND status IN ('queued', 'running', 'interrupted'))",
+        [id],
+    )?;
+    tx.execute(
+        "UPDATE jobs SET status = 'cancelled', finished_at = ?2, expires_at = ?3,
+         updated_at = ?2 WHERE owner = ?1 AND status IN ('queued', 'running', 'interrupted')",
+        params![id, now, now.saturating_add(job_retention_secs)],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
