@@ -131,8 +131,8 @@ Crawl, batch scrape, extract and dataset jobs share one job table in the index; 
 | State | Meaning | What happens next |
 |---|---|---|
 | `queued` | Waiting for a runner | Runs when a core is up. Fails as `expired` after 7 days. |
-| `running` | A runner is working on it | If the core stops, the next start moves it to `interrupted`. |
-| `interrupted` | A restart found it running. Its leased pages went back to the queue; finished pages stay finished | Resumes by itself at the next runner pass and only does the remaining pages. Reads as still in progress (`scraping` in the Firecrawl status). |
+| `running` | A runner is working on it | A clean stop of the core (Ctrl-C, SIGTERM or SIGHUP) moves it to `interrupted` when the runner stops. If the core crashes or is killed, the next start finds it `running` and moves it to `interrupted`, counting one recovery. |
+| `interrupted` | The core stopped while it ran (a clean stop, or a restart after a crash). Its leased pages went back to the queue; finished pages stay finished | Resumes by itself at the next runner pass and only does the remaining pages. Reads as still in progress (`scraping` in the Firecrawl status). |
 | `completed` | Done. A dataset's stop reason (`stopped: max_rows reached` and so on) stays in `error` | Kept for the retention period, then deleted. |
 | `failed` | A job error (for example `invalid job request`, `expired`, a store error), or the recovery limit | Final. |
 | `cancelled` | You cancelled it. Pending pages are skipped | Final. |
@@ -140,10 +140,10 @@ Crawl, batch scrape, extract and dataset jobs share one job table in the index; 
 Each page of a job has its own state (`pending`, `running`, `done`, `failed`, `skipped`). A page's result is committed when it is marked `done`; a crawl stores the links it found on a page before it marks the page done, so a crash costs one page fetched again, not its subtree.
 
 **Bounded attempts.**
-- A job found `running` after a restart is recovered at most 3 times. Every restart that stops a running job counts, including a clean shutdown. The 4th time, the job is failed with `interrupted: exceeded 3 recoveries`; its leased pages fail with `interrupted: recovery limit` and its pending pages are skipped. Start the job again to redo the rest.
+- A clean stop is not a crash: it pauses the job as `interrupted` without counting a recovery, so stopping and restarting the core cleanly any number of times never fails a job. A second signal during the shutdown drain ends the process at once, which counts like a crash. Only a job still found `running` when a core starts (a crash, a kill or a power loss) counts as a recovery, and that count never resets. Such a job is recovered at most 3 times. The 4th time, the job is failed with `interrupted: exceeded 3 recoveries`; its leased pages fail with `interrupted: recovery limit` and its pending pages are skipped. Start the job again to redo the rest.
 - A job that already recorded a reason keeps it: a dataset that had stopped at `max_rows` and then runs out of recoveries reads `interrupted: exceeded 3 recoveries (stopped: max_rows reached)`.
 - A page that fails with a timeout, 429 or 502 to 504 is tried up to 4 times within 5 minutes (backoff, `Retry-After` honored) and then fails with the server's reason. A busy browser gets 20 tries.
-- A page that was being fetched when the process died is fetched again, once per recovery; that is at-least-once, not exactly-once.
+- A page that was being fetched when the process stopped (crash or clean stop) is fetched again when the job resumes; that is at-least-once, not exactly-once.
 
 **Duplicates and merging.** A document is identified by its canonical URL (lowercase host, no default port, no fragment, no tracking parameters such as `utm_*` or `gclid`, query sorted; path case and trailing slashes are kept). A crawl queues each canonical URL once, so `/a`, `/a#top` and `/a?utm_source=x` are one page and one document. Saving a document again with the same text changes nothing (same content hash, no new passages, no new embeddings); changed text replaces the passages. The content hash is never used to merge two documents: two URLs with identical text stay two documents with their own source URL. Tests: `jobs.rs` (`a_resumed_crawl_dedups_by_canonical_url_and_keeps_distinct_sources`).
 

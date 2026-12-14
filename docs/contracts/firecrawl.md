@@ -44,7 +44,13 @@ There is no /v1/batch/scrape or /v1/extract; unknown paths → 404
   createdAt?,completedAt?,duration?,next,data?}`. Pagination: `data` is one page;
   `next` is `"<status-url>?skip=<n>"` or `null`; follow it with GET. Unknown id → 404
   `{"success":false,"error":…}`. Cancel of a finished job returns its status, not an error.
-- Extract status: `{"success":true,"status",data?,expiresAt?,sources?}`.
+  Additive Furrowly extension (H4): crawl and batch status (v1 and v2) may carry
+  `furrowly:{state,recoveries,maxRecoveries,error}` (`state` is the Furrowly job state, e.g.
+  `interrupted`; `error` a short generic reason or `null`). It is present only when the job
+  has been recovered at least once, has an error (including a finished dataset's stop
+  reason) or is `interrupted`; a plain job's body is unchanged. Clients may ignore it.
+- Extract status: `{"success":true,"status",data?,expiresAt?,sources?}`, plus the additive
+  extension `furrowly:{valid,errors,notices,untrusted}` when a schema result is checked.
 
 Goldens: `crates/furrowly-http/tests/h5_contract.rs`, `firecrawl.rs`, `firecrawl_v1.rs`,
 `firecrawl_jobs.rs`, DTO unit tests in `dto.rs`. Partial SDK compatibility is **not**
