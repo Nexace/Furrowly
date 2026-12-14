@@ -826,6 +826,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn searxng_cross_origin_redirect_is_an_outage_and_falls_through() {
+        let target = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(SEARX_BODY, "application/json"))
+            .mount(&target)
+            .await;
+        let base = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", format!("{}/search", target.uri())),
+            )
+            .mount(&base)
+            .await;
+        let ok = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(SEARX_BODY, "application/json"))
+            .mount(&ok)
+            .await;
+        let redirected = Provider::Searxng(Searxng::new(searxng::trusted_client(), base.uri()));
+        let clock = Arc::new(ManualClock::new(1_700_000_000));
+        let chain = manual_chain(vec![redirected, searxng(&ok)], &clock);
+
+        let result = chain.search("rust", 5).await;
+        assert_eq!(result.results.len(), 1, "the next provider answers");
+        assert_eq!(result.failures, [("searxng", ProviderOutcome::Outage)]);
+        match &result.errors[0].1 {
+            ProviderError::Network(message) => {
+                assert_eq!(message, searxng::REDIRECT_REFUSED);
+                assert!(!message.contains(&target.uri()), "no URL in the error");
+            }
+            other => panic!("expected Network, got {other:?}"),
+        }
+        assert!(target.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn half_open_probe_after_the_cooldown_closes_on_success() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))

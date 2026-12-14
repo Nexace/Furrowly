@@ -10,6 +10,13 @@ use super::{
 };
 use crate::filters::{Category, FilterKind, SearchFilters};
 
+/// Redirect hops a SearXNG request may take, all within the configured origin.
+pub(crate) const MAX_REDIRECTS: usize = 5;
+
+/// The provider error text for a refused hop. Fixed so it carries no URL or query.
+pub(crate) const REDIRECT_REFUSED: &str =
+    "redirect refused: SearXNG may only redirect within its configured scheme, host and port";
+
 pub struct Searxng {
     client: reqwest::Client,
     base_url: String,
@@ -50,7 +57,14 @@ impl Searxng {
             .get(url)
             .send()
             .await
-            .map_err(|error| ProviderError::Network(error.to_string()))?;
+            .map_err(|error| {
+                // A refused hop gets fixed text: reqwest's message would carry the URL.
+                if error.is_redirect() {
+                    ProviderError::Network(REDIRECT_REFUSED.to_owned())
+                } else {
+                    ProviderError::Network(error.to_string())
+                }
+            })?;
         if let Some(error) = api_error(resp.status().as_u16(), resp.headers()) {
             return Err(error);
         }
@@ -162,13 +176,29 @@ fn searxng_params(
 
 /// SearXNG is typically local (`http://localhost:8888`), so it must not go through
 /// the SSRF-guarded fetcher client. A user-configured base is trusted; locked down
-/// where it can be: no proxy, no cookies (`cookies` feature is off), bounded hops.
+/// where it can be: no proxy, no cookies (`cookies` feature is off), no referer, and
+/// redirects only within the origin (scheme, host and port) of the first request, which
+/// is the configured base, at most [`MAX_REDIRECTS`] hops. Any other hop is refused before
+/// it is sent, so a redirect cannot reach another host, a private or metadata address,
+/// or the same host over another scheme or port.
 pub(crate) fn trusted_client() -> reqwest::Client {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        let same_origin = attempt
+            .previous()
+            .first()
+            .is_some_and(|first| first.origin() == attempt.url().origin());
+        if !same_origin || attempt.previous().len() > MAX_REDIRECTS {
+            attempt.error(REDIRECT_REFUSED)
+        } else {
+            attempt.follow()
+        }
+    });
     reqwest::Client::builder()
         .user_agent("Furrowly/0.1")
         .timeout(Duration::from_secs(15))
         .no_proxy()
-        .redirect(reqwest::redirect::Policy::limited(5))
+        .referer(false)
+        .redirect(policy)
         .build()
         // Only fails when the TLS backend cannot initialise (`Client::default()` would panic too,
         // and would read proxy variables).
@@ -307,6 +337,137 @@ mod tests {
 
         let result = Searxng::new(client(), server.uri()).search("rust", 5).await;
         assert!(matches!(result, Err(ProviderError::Parse(_))));
+    }
+
+    /// A answers `/search` with a redirect to `location`; records what arrives.
+    async fn redirecting(location: &str) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/search"))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", location))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn assert_redirect_refused(result: Result<Vec<WebResult>, ProviderError>) {
+        match result {
+            Err(ProviderError::Network(message)) => {
+                assert_eq!(message, REDIRECT_REFUSED, "fixed, non-secret text");
+            }
+            other => panic!("expected a refused redirect, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn same_origin_redirect_is_followed() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/search"))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", "/moved"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/moved"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(BODY, "application/json"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let results = Searxng::new(trusted_client(), server.uri())
+            .search("rust", 10)
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 2);
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn cross_host_redirect_is_refused_before_any_request() {
+        let target = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(BODY, "application/json"))
+            .mount(&target)
+            .await;
+        let base = redirecting(&format!("{}/stolen", target.uri())).await;
+
+        let result = Searxng::new(trusted_client(), base.uri())
+            .search("rust", 10)
+            .await;
+        assert_redirect_refused(result);
+        assert_eq!(base.received_requests().await.unwrap().len(), 1);
+        assert!(target.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn same_port_other_host_name_is_refused() {
+        // Base is reached as `localhost`; the hop names 127.0.0.1 on the same port, which
+        // is another host to the origin check even though it is the same socket.
+        let server = MockServer::start().await;
+        let port = server.address().port();
+        Mock::given(method("GET"))
+            .and(path("/search"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", format!("http://127.0.0.1:{port}/stolen")),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/stolen"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(BODY, "application/json"))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let result = Searxng::new(trusted_client(), format!("http://localhost:{port}"))
+            .search("rust", 10)
+            .await;
+        assert_redirect_refused(result);
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn private_address_redirect_is_refused() {
+        let base = redirecting("http://169.254.169.254/latest/meta-data/").await;
+        let result = Searxng::new(trusted_client(), base.uri())
+            .search("rust", 10)
+            .await;
+        assert_redirect_refused(result);
+        assert_eq!(base.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn scheme_change_redirect_is_refused() {
+        let server = MockServer::start().await;
+        let port = server.address().port();
+        Mock::given(method("GET"))
+            .and(path("/search"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", format!("https://127.0.0.1:{port}/search")),
+            )
+            .mount(&server)
+            .await;
+        let result = Searxng::new(trusted_client(), server.uri())
+            .search("rust", 10)
+            .await;
+        assert_redirect_refused(result);
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn same_origin_redirect_loop_stops_at_the_hop_limit() {
+        let server = redirecting("/search").await;
+        let result = Searxng::new(trusted_client(), server.uri())
+            .search("rust", 10)
+            .await;
+        assert_redirect_refused(result);
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            MAX_REDIRECTS + 1
+        );
     }
 
     #[tokio::test]
