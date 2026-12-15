@@ -129,3 +129,60 @@ Commits on top of e82d664: 4d564b2 (N1), a344350 (N2), a1c8c77 (N3), 8da5885 (N4
 - `scripts/noproxy.sh cargo test --workspace --exclude furrowly-rerank --no-fail-fast`: 100 suites, 2606 passed, 2 failed, 6 ignored; the 2 are the known environmental ones (`fetch_bytes_respects_cap_without_content_length`, `mixed_dns_answer_uses_only_public`).
 - Release size (`cargo build --release -p furrowly-cli`, copy, `strip`, `stat -c %s`): 22,430,960 B (+6,016 B over bb6e5a2); over the 18,000,000 B cap as on base (R27, Linux).
 - rustfmt was checked per touched file and applied only to the new hunks; pre-existing format drift in tools.rs, keys.rs and ops_cmd.rs is left as it was.
+
+## Fix round 3 (re-review /home/user/sdd/f1-rereview2.md)
+
+Commits on top of c5f17a1: 131e3b7 (N5), bd70d42 (N6), a699b7d (nits), then this report.
+
+### N5 map_site (131e3b7)
+- `map_finish` (`map.rs`) drops every entry whose host `prefs.is_blocked` (block rule or exclusion) before the robots check, the origin cap and the `limit`, so index, sitemap and walk entries are all covered, for every caller (MCP tool, `/v1/map`, `/v2/map`, `extract` globs, the crawl job's sitemap seeding). It reads the preferences, not the robots cache, whose 24 h allow verdicts outlive a new exclusion.
+- A start URL on a block-ruled host is refused like an excluded one: `EngineError::Refused(BLOCKED_TEXT)` (`"the domain is blocked by a domain rule"`, so the owner reads `refused: the domain is blocked by a domain rule`, HTTP 400). `public_text_for` now maps `BLOCKED_TEXT` as well as `EXCLUDED_TEXT` to the generic policy refusal for a remote caller. Every in-scope host of such a seed is a subdomain of it, which the rule covers, so nothing could be listed anyway. A crawl job ignores a failed sitemap map, as before.
+- Decision: for every caller, the owner included, as search does (as N1/N2 did).
+- Test: the I1 test `a_remote_caller_cannot_read_pages_of_an_excluded_domain_indexed_earlier` gains two stored pages, on `hidden.public.example` (excluded) and `blk.public.example` (block-ruled), and primes the robots cache with allow verdicts for them and the parent (new `#[cfg(test)] RobotsCache::allow_all_for_test`), so it runs inside the robots-cache window. For a key and the owner: `map_site` of `https://public.example/` lists exactly the three public pages (`from_index: 3`), and neither hidden subdomain appears anywhere in the output; a start URL on `blk.public.example` or `blocked.example` is refused, and for the key the refusal equals the excluded seed's; an `extract` glob on either subdomain is one failed entry (the generic policy text for the key) naming no stored page. Red before the fix (the map listed both hidden pages). There is no HTTP-level test of `/v1/map` and `/v2/map`; they call `Engine::map_site` and map errors through `public_message_for`, as the tool does.
+- Docs: security.md :67 and R23 (:87), team-mode.md, mcp.md and firecrawl.md (no shape change).
+
+### Audit: what a search-scope team key reaches (team/mod.rs `tool_decision`, furrowly-http `route_need`)
+Question per surface: can it return a URL, title, host or text of a blocked or excluded host without the caller supplying that page's own URL? "Hidden" below means a host under a block rule or an exclusion.
+
+| surface | how a key reaches it | answer | why |
+|---|---|---|---|
+| `web_search` | MCP, `/api/v1/tools/{name}` | no | local candidates and provider results filtered with `is_blocked` (`engine.rs` search pool, `prefs.rs` merge); the answer is built from those results |
+| `search_local_index` | same | no | same filtered pool |
+| `search_passages` | same | no | `is_blocked` filter (`engine.rs` passage search) |
+| `get_passage` | same | no | hidden ref answers as a missing ref (I1) |
+| `search_docs` | same | no | `search_package_passages_except` (N2) |
+| `map_site` | same | no (fixed here, N5) | `map_finish` drops hidden hosts; hidden seed refused |
+| `find_similar` | same | no | results filtered; given a hidden page's own URL it compares against its stored text (by URL) |
+| `related_pages` | same | no | lists filtered; a hidden URL answers as unknown (N1) |
+| `page_changes` | same | no | url-less list filtered for a key (I1); by URL answers for that page (by URL) |
+| `index_inspect` | same | no | url-less host list filtered, no `rule`, for a key (I1); `crawl` block is counts only; by URL answers for that page (by URL) |
+| `index_status` | same | no | counts and sizes only (they include hidden pages) |
+| `research` | same | no | sources are filtered search results, then live `fetch_page` of those URLs (a page's own redirects are followed; every hop to an excluded host is refused) |
+| `monitor_list`, `monitor_log` | same | no | the key's own monitors only, on URLs it gave |
+| `dataset_get` | same | no | the key's own dataset: its seed URLs, same-host list links of those pages, and its queries' search results, filtered when the job ran |
+| `fetch_page` | same (`index: false`) | by URL only | excluded: refused; block-ruled: live, or the stored copy when the live fetch fails |
+| `extract` | same (`index: false`) | by URL only | URLs: as `fetch_page`; globs: through `map_site` (now filtered, hidden seed is a failed entry); `query`: filtered search results |
+| `GET /api/v1/tools` | HTTP | no | static tool list |
+| `POST /v1/scrape`, `/v2/scrape` | HTTP | by URL only | excluded: refused; block-ruled: live, or the stored copy within `maxAge`; `links` lists that page's own links |
+| `POST /v1/map`, `/v2/map` | HTTP | no (fixed here, N5) | `Engine::map_site` |
+| Tavily `POST /search` | HTTP | no | `search_with_discovery` and `search_passages_as` filtered; raw content and answer fetch the filtered result URLs live |
+| Tavily `POST /extract` | HTTP | by URL only | as scrape |
+
+Result: one further leak path, `extract` globs, which expand through `map_site`, so the N5 fix closes it; it has its own assertions in the I1 test. Nothing else returns hidden-host data that the caller did not name. The table's limits are what security.md :67 and R23 now say: by own URL, `index_inspect`, `page_changes` and `find_similar` (as comparison source) answer for any hidden page, and, because a block rule does not stop fetching, `fetch_page`, `extract`, the scrape routes and Tavily `/extract` also answer for a block-ruled page (live or from the stored copy). Live content of a page the caller named or that search returned (its text, links, redirects) is that page's own content and may name any host.
+- New residual signal (documented in R23): a refused map together with a working fetch tells a key that a guessed host is block-ruled rather than excluded, one answer per guessed host.
+- Not changed: the sitemap and walk steps still fetch sitemaps and pages of a block-ruled subdomain under a mapped parent (a block rule does not stop fetching); their entries are dropped. Excluded hosts are refused by the fetcher as before.
+
+### N6 journal mode after the carry (bd70d42)
+- `carry_staged` keeps the carry's result apart from the `PRAGMA journal_mode = DELETE` result, which runs only after a committed carry and must answer `delete`. A failed carry is still `Failed` ("no key was revoked", true: nothing committed). A committed carry whose copy could not be set back to journal mode DELETE (an error, or another mode) is `NotOneFile`: `stage_verdict` stops the restore before any rename with "the restored copy's team keys were updated, but it could not be set back to one file (…); nothing was changed", and the copy and its sidecars are removed as on every pre-rename error. The sidecar check is in `stage_verdict` too, unchanged.
+- Test: `backup::tests::a_journal_mode_failure_after_the_carry_is_not_reported_as_nothing_revoked` (mode error and mode `wal` stop the restore with that text; `delete` gives `Carried`; a failed carry is `Failed` and the pragma is not run). It did not compile before the fix. No fault hook makes SQLite fail the pragma in a real restore, so the end-to-end path is untested.
+
+### Nits (a699b7d)
+- `key_outcome`'s `Unreadable` reason names the kept `pre-restore` path ("the index being replaced (now kept at …) could not be read"), not the live name. `tests/backup.rs::restore_without_a_readable_previous_index_says_keys_were_not_checked` asserts it (red before).
+- backup-and-recovery.md, Windows note: a `team key revoke` committed between the carry's read and the rename lands in `pre-restore` and is not carried (run it again after the restore).
+- backup-and-recovery.md step 5 and a comment in `stage_key_carry`: opening the copy migrates an older backup while the live index is locked (harmless, `open_index` would migrate it anyway; a large old backup holds the lock longer).
+
+### Verification (Linux x86_64, CARGO_TARGET_DIR=/home/user/cargo-target, CARGO_INCREMENTAL=0, HEAD a699b7d)
+- `cargo clippy --workspace --exclude furrowly-rerank --all-targets -- -D warnings`: clean.
+- `scripts/noproxy.sh cargo test --workspace --exclude furrowly-rerank --no-fail-fast`: 100 suites, 2607 passed, 2 failed, 6 ignored; the 2 are the known environmental ones (`fetch_bytes_respects_cap_without_content_length`, `mixed_dns_answer_uses_only_public`).
+- Release size (`cargo build --release -p furrowly-cli`, copy, `strip`, `stat -c %s`): 22,434,160 B (+3,200 B over fix round 2); over the 18,000,000 B cap as on base (R27, Linux).
+- rustfmt was checked per touched file: map.rs, robots.rs, engine.rs, backup.rs and tests/backup.rs are clean; in tools.rs only the new hunks were formatted (pre-existing drift left as it was).
