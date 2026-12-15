@@ -48,6 +48,45 @@ There is no /v1/batch/scrape or /v1/extract; unknown paths → 404
   `executeJavascript` action, or `skipTlsVerification:true`; `ignoreRobotsTxt:true` on crawl
   is likewise rejected (robots are never bypassed). `skipTlsVerification:false` is only ignored.
 
+## Unusable pages (H1, ruling R28; v1 behaviour change, not additive)
+
+Since Phase 8 a scrape judges the page it got. A page that arrived but cannot be used is a
+failure, not a 200 with its text, and it is never stored (nor does it replace a stored copy).
+Phase 7 returned such pages as 200 with whatever text they had. This applies to every client,
+including those that never changed a request.
+
+| verdict | when (HTML only, after any browser render) | `scrape_status` | message (fixed text) |
+|---|---|---|---|
+| empty | no extractable text | `extraction_failed` | `the page has no extractable text` |
+| soft 404 | a not-found title (or "404") over a short body (under 400 characters, or any length with scripts) | `extraction_failed` | `the page looks like a not-found page` |
+| login wall | under 400 characters with a password field and a sign-in prompt | `access_denied` | `the page is a login wall` |
+| bot check | under 600 characters with a challenge phrase or widget, plus a challenge title or under 200 characters | `access_denied` | `the page is a bot check or access interstitial` |
+| JavaScript shell | still a script shell after the browser step, or when the browser is not allowed (`render: never`): under 80 characters with scripts, or a "needs JavaScript" prompt, under 200 characters | `extraction_failed` | `the page needs JavaScript to show its content` |
+
+All of them are `retryable:false`. Empty also applies to PDF, Office and text files; the
+others are judged on HTML only.
+
+What each Firecrawl route returns for one:
+
+- `/v1/scrape` and `/v2/scrape`: **502** `{"success":false,"error":"<message>"}`, e.g.
+  `{"success":false,"error":"the page is a login wall"}` (golden:
+  `tests/firecrawl.rs::a_login_wall_is_a_502_with_the_documented_body`). A stored copy still
+  within `maxAge` is returned as before, with no new fetch.
+- Crawl and batch scrape: the item fails; the page is missing from `data` and listed by the
+  job's `/errors` route with the message.
+- `/v2/extract`: the page is a failed page with the message as its error and gives no data.
+
+Not judged (returned as before): requests with a `screenshot` format, `actions` or a `profile`
+(they ask for the browser's output, not the page text; such pages are never stored either).
+A short page in heavy markup with scripts (`Sparse`) is only rendered when allowed, never failed.
+
+Known false positives: honest short pages can be judged unusable, for example a short page
+that holds a sign-in form, a short page titled "not found" or "404", a page of under 80
+characters built by scripts that the browser could not fill in, or a short page quoting a
+bot-check phrase. Such a page that returned 200 in Phase 7 now gets 502. A client that needs
+the raw page can ask for a `screenshot` format or `actions` (not judged); there is no opt-out
+flag in v1.
+
 ## Response shapes (frozen)
 
 - Scrape: `{"success":true,"data":{markdown?,html?,rawHtml?,links?,screenshot?,json?,

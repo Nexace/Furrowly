@@ -98,6 +98,37 @@ Each tool result is content blocks plus structured metadata (also the last text 
   result with the same text block, plus `structuredContent: {"kind":"not_found"}`. A client
   that ignores `structuredContent` sees no change.
 
+## Unusable pages (H1, ruling R28; v1 behaviour change, not additive)
+
+Since Phase 8 a scrape judges the page it got; a page that arrived but cannot be used is a
+failure, not a success with its text, and it is never stored. Phase 7 returned such pages as
+successes. The verdicts (the same on every surface; full text and the false-positive edges in
+[firecrawl.md](firecrawl.md#unusable-pages-h1-ruling-r28-v1-behaviour-change-not-additive)):
+
+| verdict | when (HTML only, after any browser render) | `scrape_status` | message (fixed text) |
+|---|---|---|---|
+| empty | no extractable text | `extraction_failed` | `the page has no extractable text` |
+| soft 404 | a not-found title (or "404") over a short body (under 400 characters, or any length with scripts) | `extraction_failed` | `the page looks like a not-found page` |
+| login wall | under 400 characters with a password field and a sign-in prompt | `access_denied` | `the page is a login wall` |
+| bot check | under 600 characters with a challenge phrase or widget, plus a challenge title or under 200 characters | `access_denied` | `the page is a bot check or access interstitial` |
+| JavaScript shell | still a script shell after the browser step, or when the browser is not allowed (`render: never`): under 80 characters with scripts, or a "needs JavaScript" prompt, under 200 characters | `extraction_failed` | `the page needs JavaScript to show its content` |
+
+All of them are `retryable:false`. Empty also applies to PDF, Office and text files; the
+others are judged on HTML only.
+
+In MCP tools:
+
+- `fetch_page`: a tool error (`isError:true`, the message as its text block) when there is no
+  stored copy; with a stored copy (it asks for stale copies), that copy is returned with
+  `scrape_status` `access_denied` or `extraction_failed` and a "refresh failed" notice.
+- `extract`: that page's entry carries `error: "<message>"` instead of data.
+- Crawl-backed tools (`dataset_start`, jobs): the page is skipped like any failed fetch.
+
+Not judged: requests that take a screenshot, run actions or use a browser profile. Known false
+positives: short honest pages (a short page with a sign-in form, a short page titled "not
+found" or "404", a tiny script-built page the browser could not fill, a short page quoting a
+bot-check phrase) can be judged unusable; there is no opt-out in v1.
+
 ## Response size
 
 There is no single ceiling on an MCP result: neither Furrowly nor rmcp limits the size of a

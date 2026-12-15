@@ -493,6 +493,33 @@ async fn browser_launch_failure_hides_path_and_os_text() {
     assert!(!msg.contains("/bin/false"), "{msg}");
 }
 
+/// R28 golden (I3): a login wall is an unusable page, answered 502 with the fixed verdict
+/// text on both scrape routes, never 200 with the wall's text (docs/contracts/firecrawl.md).
+#[tokio::test]
+async fn a_login_wall_is_a_502_with_the_documented_body() {
+    let e = env().await;
+    let wall = "<html><head><title>Sign in</title></head><body><form>Please sign in \
+                to continue. <input type=\"password\" name=\"p\"></form></body></html>";
+    Mock::given(method("GET"))
+        .and(path("/login"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(wall.as_bytes().to_vec(), "text/html; charset=utf-8"),
+        )
+        .mount(&e.site)
+        .await;
+    let url = format!("{}/login", e.site.uri());
+    for route in ["/v1/scrape", "/v2/scrape"] {
+        let (status, resp) = call(&e.app, route, json!({"url": url})).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{route}");
+        assert_eq!(
+            body_json(resp).await,
+            json!({"success": false, "error": "the page is a login wall"}),
+            "{route}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn timeout_is_end_to_end_for_a_slow_page() {
     let e = env().await;
