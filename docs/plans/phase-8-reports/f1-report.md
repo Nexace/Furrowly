@@ -220,4 +220,7 @@ Commits on top of ca28679: f034890 (N9), 25fde2a (nits 2), 7f2b65c (N10, nit 1),
 - Nit 2 (25fde2a): `count_matches` takes `Option<&dyn Fn(&str) -> bool>`; `None` runs the single `count(DISTINCT doc_id)` with no join to `documents` and no host grouping. `Engine::coverage` and `find_similar`'s `ranked_terms` pass `None` when `prefs.hides_anything()` is false. A key's url-less `page_changes` reads the list up to the engine's cap only when something is hidden; otherwise it reads `limit`, as the owner does. Tests: the two `count_matches` tests now cover `None` and `Some(|_| false)` (same counts).
 
 ### Verification (Linux x86_64, CARGO_TARGET_DIR=/home/user/cargo-target, CARGO_INCREMENTAL=0)
-- PENDING (filled in below once run).
+- `cargo clippy --workspace --exclude furrowly-rerank --all-targets -- -D warnings`: clean.
+- `scripts/noproxy.sh cargo test --workspace --exclude furrowly-rerank --no-fail-fast`: 100 suites, 2613 passed, 2 failed, 6 ignored; the 2 are the known environmental ones (`fetch_bytes_respects_cap_without_content_length`, `mixed_dns_answer_uses_only_public`).
+- Release size (`cargo build --release -p furrowly-cli`, copy, `strip`, `stat -c %s`): 22,456,560 B (-1,536 B against fix round 4); over the 18,000,000 B cap as on base (R27, Linux).
+- rustfmt (edition 2024) was checked per touched file; every diff it reported was in this round's hunks and was applied; no other drift touched.
