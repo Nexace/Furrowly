@@ -2200,7 +2200,8 @@ impl Engine {
     ///
     /// Pages on a blocked or excluded host (the same check search makes) are dropped from
     /// every list, and such a `url` answers exactly as an unknown one (`indexed: false`, empty
-    /// lists). The cap applies before the drop, so a list can come back shorter than `limit`.
+    /// lists). The cap applies after the drop, and a co-citation counts only citing pages that
+    /// are not hidden, so no part of the answer comes from a hidden page's links.
     pub async fn related(&self, url: &str, limit: usize) -> Result<Related, EngineError> {
         let url = canonicalize(url)?;
         let prefs = self.prefs().await?;
@@ -2214,13 +2215,8 @@ impl Engine {
                 cocited: Vec::new(),
             });
         }
-        let mut related = self
-            .with_store(move |store| store.related(&url, limit))
-            .await?;
-        related.outbound.retain(|link| !hidden(&link.url));
-        related.inbound.retain(|link| !hidden(&link.url));
-        related.cocited.retain(|page| !hidden(&page.url));
-        Ok(related)
+        self.with_store(move |store| store.related_visible(&url, limit, &hidden))
+            .await
     }
 
     /// Rebuilds the link graph from every stored document. Returns the links written.

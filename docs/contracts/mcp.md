@@ -92,7 +92,9 @@ Each tool result is content blocks plus structured metadata (also the last text 
   on a host that is blocked by a rule or excluded are left out (the check search makes):
   `related_pages` drops them from `outbound`, `inbound` and `cocited`, and a `url` on such a
   host answers as an unknown URL (`indexed:false`, empty lists); `search_docs` drops such
-  passages. A list can therefore come back shorter than its `limit`.
+  passages. F1 round 4 (N7 sweep): `limit` applies after those entries are left out, and
+  `cocited` counts only citing pages that are not hidden (`shared_citers` counts visible
+  citers; a page co-cited with `url` only by hidden pages is not listed).
 - `map_site`, F1 (N5; no shape change): for every caller, a link on a host that is blocked
   by a rule or excluded is left out, whether it came from the index, a sitemap or the walk
   (read from the exclusion list and rules, not from robots verdicts). A `url` on a

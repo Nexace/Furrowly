@@ -3417,6 +3417,41 @@ mod tests {
             assert_eq!(hits, [public_url], "{}", out.structured);
         }
 
+        // related_pages (N7 sweep): a page co-cited with the public page only by hidden pages
+        // is no co-citation, and the cap applies after the hidden entries are dropped.
+        for caller in [key.clone(), Caller::local()] {
+            let related = call_tool_as(
+                &engine,
+                "related_pages",
+                json!({"url": public_url}),
+                &caller,
+            )
+            .await
+            .unwrap();
+            let cocited = related.structured["cocited"].to_string();
+            assert!(!cocited.contains(cocited_z), "{cocited}");
+            let capped = call_tool_as(
+                &engine,
+                "related_pages",
+                json!({"url": public_url, "limit": 2}),
+                &caller,
+            )
+            .await
+            .unwrap();
+            let inbound: Vec<&str> = capped.structured["inbound"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|l| l["url"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                inbound,
+                ["https://public.example/b", "https://public.example/c"],
+                "{}",
+                capped.structured
+            );
+        }
+
         // map_site (N5): stored pages on an excluded and a block-ruled subdomain of the mapped
         // parent are dropped, for a key and the owner, even while the robots cache still holds
         // the allow verdict a crawl made before the exclusion and the rule (its 24 h window).
