@@ -55,14 +55,18 @@ fn every_step_reports_and_the_slow_ones_report_percentages() {
 fn a_second_opener_during_a_long_step_is_told_the_index_is_being_upgraded() {
     let (_dir, path) = fixture(6);
     let (started_tx, started_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel::<()>();
     let first = {
         let path = path.clone();
         std::thread::spawn(move || {
-            // The callback is the delay seam: it runs inside the step's write transaction.
+            // The callback is the delay seam: it runs inside the step's write transaction. It holds
+            // the lock until the second open has returned, not for a fixed time: SQLite counts its
+            // 5 s busy timeout in requested sleeps, and a slow-timer CI runner stretches that past
+            // any fixed hold.
             Store::open_with_progress(&path, &mut |p| {
                 if p.version == 7 && p.percent == 0 {
                     started_tx.send(()).unwrap();
-                    std::thread::sleep(Duration::from_secs(7));
+                    let _ = done_rx.recv_timeout(Duration::from_secs(60));
                 }
             })
             .map(|_| ())
@@ -70,7 +74,13 @@ fn a_second_opener_during_a_long_step_is_told_the_index_is_being_upgraded() {
     };
     started_rx.recv_timeout(Duration::from_secs(20)).unwrap();
     // The 5 s busy timeout expires while the first process still holds the lock.
-    let error = Store::open(&path).err().expect("the second open must fail");
+    let started = std::time::Instant::now();
+    let second = Store::open(&path);
+    let waited = started.elapsed();
+    done_tx.send(()).unwrap();
+    let error = second
+        .err()
+        .unwrap_or_else(|| panic!("the second open must fail (waited {waited:?})"));
     assert!(matches!(error, StoreError::Upgrading), "{error:?}");
     assert!(
         error
