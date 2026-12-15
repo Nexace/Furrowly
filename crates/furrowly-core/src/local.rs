@@ -525,27 +525,53 @@ fn touch(store: &Store, ids: &[i64], count_access: bool) {
     }
 }
 
-/// Distinct documents matching `query` (same AND-then-OR fallback as the search).
-pub fn count_matches(store: &Store, query: &str) -> Result<u64, StoreError> {
+/// Distinct documents matching `query` (same AND-then-OR fallback as the search), leaving out
+/// every document on a host for which `blocked` is true (the hosts search hides), so the count
+/// says nothing about the text of hidden pages.
+pub fn count_matches(
+    store: &Store,
+    query: &str,
+    blocked: &dyn Fn(&str) -> bool,
+) -> Result<u64, StoreError> {
     let terms = terms(query);
     if terms.is_empty() {
         return Ok(0);
     }
     let count = |fts: &str| -> Result<u64, StoreError> {
-        let n: i64 = store.conn().query_row(
-            "SELECT count(DISTINCT p.doc_id) FROM passages_fts
+        let mut stmt = store.conn().prepare(
+            "SELECT d.host, count(DISTINCT p.doc_id) FROM passages_fts
              JOIN passages p ON p.id = passages_fts.rowid
-             WHERE passages_fts MATCH ?1",
-            [fts],
-            |row| row.get(0),
+             JOIN documents d ON d.id = p.doc_id
+             WHERE passages_fts MATCH ?1
+             GROUP BY d.host",
         )?;
-        Ok(u64::try_from(n).unwrap_or(0))
+        let rows = stmt.query_map([fts], |row| {
+            Ok((row.get::<_, Option<String>>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut total = 0u64;
+        for row in rows {
+            let (host, n) = row?;
+            if host.as_deref().is_some_and(|h| blocked(bare_host(h))) {
+                continue;
+            }
+            total += u64::try_from(n).unwrap_or(0);
+        }
+        Ok(total)
     };
     let all = count(&terms.join(" "))?;
     if all == 0 && terms.len() > 1 {
         return count(&terms.join(" OR "));
     }
     Ok(all)
+}
+
+/// The host of a `documents.host` value (`host_key`: the URL's host, then `:port` when the
+/// URL has one), as `Url::host_str` gives it and `Prefs::is_blocked` takes it.
+fn bare_host(key: &str) -> &str {
+    match key.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => host,
+        _ => key,
+    }
 }
 
 /// Search passages by BM25 (title weighted 5x), taking hits in rank order
@@ -1391,12 +1417,35 @@ mod tests {
     #[test]
     fn count_matches_counts_distinct_documents_with_or_fallback() {
         let store = seeded_store();
-        assert_eq!(count_matches(&store, "tokio").unwrap(), 2);
-        assert_eq!(count_matches(&store, "runtime").unwrap(), 1);
+        assert_eq!(count_matches(&store, "tokio", &|_| false).unwrap(), 2);
+        assert_eq!(count_matches(&store, "runtime", &|_| false).unwrap(), 1);
         // AND finds nothing, so the OR fallback counts both documents.
-        assert_eq!(count_matches(&store, "runtime notes").unwrap(), 2);
-        assert_eq!(count_matches(&store, "zzz").unwrap(), 0);
-        assert_eq!(count_matches(&store, "  ").unwrap(), 0);
+        assert_eq!(
+            count_matches(&store, "runtime notes", &|_| false).unwrap(),
+            2
+        );
+        assert_eq!(count_matches(&store, "zzz", &|_| false).unwrap(), 0);
+        assert_eq!(count_matches(&store, "  ", &|_| false).unwrap(), 0);
+    }
+
+    #[test]
+    fn count_matches_leaves_out_hidden_hosts_with_or_without_a_port() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        for url in [
+            "https://seen.example/a",
+            "https://hidden.example/a",
+            "https://hidden.example:8443/b",
+        ] {
+            add_doc(&mut store, url, "rare", &["rare quokka"], 100);
+        }
+        let hidden = |h: &str| h == "hidden.example";
+        assert_eq!(count_matches(&store, "quokka", &|_| false).unwrap(), 3);
+        assert_eq!(count_matches(&store, "quokka", &hidden).unwrap(), 1);
+        assert_eq!(count_matches(&store, "rare quokka", &|_| true).unwrap(), 0);
+        assert_eq!(bare_host("a.example:8080"), "a.example");
+        assert_eq!(bare_host("[::1]:80"), "[::1]");
+        assert_eq!(bare_host("[::1]"), "[::1]");
+        assert_eq!(bare_host("a.example"), "a.example");
     }
 
     fn sorted_urls(hits: &[LocalHit]) -> Vec<&str> {

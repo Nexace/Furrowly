@@ -303,7 +303,9 @@ pub struct SearchResponse {
 }
 
 /// How much of the index backs a search. Ages and `stale_results` describe the local results
-/// returned; `local_matches` counts every matching document, blocked hosts included.
+/// returned; `local_matches` counts the matching documents search could return, so no document
+/// on a blocked or excluded host (for every caller); `index_documents` counts every stored
+/// document, hidden ones included (a total that says nothing about their text).
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
 pub struct Coverage {
     pub local_matches: u64,
@@ -1606,8 +1608,10 @@ impl Engine {
             .filter(|r| !matches!(r.origin, Origin::Live { .. }))
             .map(|r| r.url.as_str().to_owned())
             .collect();
+        let prefs = self.prefs().await?;
         self.with_store(move |store| {
-            let local_matches = local::count_matches(store, &query)?;
+            let local_matches =
+                local::count_matches(store, &query, &|host| prefs.is_blocked(host))?;
             let documents: i64 =
                 store
                     .conn()

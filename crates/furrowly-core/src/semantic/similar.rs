@@ -353,7 +353,7 @@ fn ranked_terms(
     let mut scored = Vec::with_capacity(tokens.len());
     let started = Instant::now();
     for (token, tf) in tokens {
-        let df = local::count_matches(store, &token)?;
+        let df = local::count_matches(store, &token, &|_| false)?;
         let weight = f64::from(tf) * (n / df.max(1) as f64).ln();
         scored.push((weight, token, df));
         if started.elapsed() > budget {

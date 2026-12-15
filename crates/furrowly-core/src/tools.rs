@@ -3205,11 +3205,13 @@ mod tests {
             "https://blocked.example/x",
             "https://public.example/a",
         );
+        let cocited_z = "https://public.example/z";
         let mut store = Store::open(&dir.path().join("furrowly.db")).unwrap();
         store
             .upsert_batch(&[
-                linked(private_url, "secret balance", &[public_url]),
-                linked(blocked_url, "blocked words", &[public_url]),
+                // Both hidden pages also cite `z`, which no visible page cites.
+                linked(private_url, "secret balance", &[public_url, cocited_z]),
+                linked(blocked_url, "blocked words", &[public_url, cocited_z]),
                 linked(public_url, "public words", &[private_url, blocked_url]),
                 linked(
                     "https://public.example/b",
@@ -3376,6 +3378,31 @@ mod tests {
                 shape["url"] = hidden.structured["url"].clone();
                 assert_eq!(hidden.structured, shape);
                 assert_eq!(hidden.structured["indexed"], false);
+            }
+        }
+
+        // web_search coverage (N7): `local_matches` counts no document on a hidden host, so a
+        // word found only on the excluded or the block-ruled page counts 0, for a key and the
+        // owner.
+        let search = |caller: Caller, tool: &'static str, query: &'static str| {
+            let engine = &engine;
+            async move {
+                let args = if tool == "web_search" {
+                    json!({"query": query, "mode": "local"})
+                } else {
+                    json!({"query": query})
+                };
+                call_tool_as(engine, tool, args, &caller).await.unwrap()
+            }
+        };
+        for caller in [key.clone(), Caller::local()] {
+            for word in ["balance", "secret", "blocked"] {
+                let out = search(caller.clone(), "web_search", word).await;
+                assert_eq!(
+                    out.structured["coverage"]["local_matches"], 0,
+                    "{word}: {}",
+                    out.structured
+                );
             }
         }
 
