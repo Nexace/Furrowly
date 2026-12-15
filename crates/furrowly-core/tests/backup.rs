@@ -449,9 +449,9 @@ fn restore_carries_key_revocations_over_from_the_replaced_index() {
     else {
         panic!("{:?}", outcome.keys);
     };
-    assert_eq!(revoked, [leaked_id.clone()]);
+    assert_eq!(revoked, std::slice::from_ref(&leaked_id));
     assert_eq!(expiry_carried, [expiring_id]);
-    assert_eq!(live_ids, [kept_id.clone()]);
+    assert_eq!(live_ids, std::slice::from_ref(&kept_id));
 
     // Restoring the same backup over an index that never had these keys revokes them all.
     let other = dir.path().join("other");
@@ -483,7 +483,7 @@ fn restore_without_a_readable_previous_index_says_keys_were_not_checked() {
         panic!("{:?}", outcome.keys);
     };
     assert!(reason.contains("no previous index"), "{reason}");
-    assert_eq!(live, [kept_id.clone()]);
+    assert_eq!(live, std::slice::from_ref(&kept_id));
     assert!(verifies(&fresh, &kept));
 
     // A previous index that is not a database: restore still works, nothing is revoked, and
