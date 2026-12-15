@@ -332,10 +332,10 @@ pub fn touch_candidates(store: &Store, candidates: &[Candidate], count_access: b
 
 /// Like [`candidates_matching`] but a document matches when it holds any one of the words of
 /// `query` (no all-words attempt first): the shape a "more like this" query needs, where the
-/// source page itself would otherwise be the only all-words match. Reads passage rows in pages
-/// of `8 * limit` until `limit` documents the caller may see are found (rows of hidden hosts
-/// do not use up the page) and does not refresh `last_accessed`: "more like this" is no
-/// access signal.
+/// source page itself would otherwise be the only all-words match. Steps the ranked passage
+/// rows once, lazily, and stops at `limit` distinct documents the caller may see: rows of
+/// hidden hosts neither use up the limit nor are kept, and later rows of a document already
+/// taken are dropped. Does not refresh `last_accessed`: "more like this" is no access signal.
 pub fn candidates_any_term(
     store: &Store,
     query: &str,
@@ -347,23 +347,14 @@ pub fn candidates_any_term(
     if terms.is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
-    let page = limit.saturating_mul(8);
     let mut rows = Vec::new();
-    let mut offset = 0usize;
-    loop {
-        let got = ranked(store, &terms.join(" OR "), None, f, Some((page, offset)))?;
-        let (n, done) = (got.len(), got.len() < page);
-        rows.extend(got);
-        let mut seen = HashSet::new();
-        let visible = rows
-            .iter()
-            .filter(|row| !row_hidden(row, blocked) && seen.insert(row.doc_id))
-            .count();
-        if done || visible >= limit {
-            break;
+    let mut seen = HashSet::new();
+    ranked_each(store, &terms.join(" OR "), None, f, &mut |row| {
+        if !row_hidden(&row, blocked) && seen.insert(row.doc_id) {
+            rows.push(row);
         }
-        offset += n;
-    }
+        rows.len() < limit
+    })?;
     take_candidates(rows, limit, blocked)
 }
 
@@ -822,9 +813,9 @@ fn ranked_hits(
     if terms.is_empty() {
         return Ok(Vec::new());
     }
-    let rows = ranked(store, &terms.join(" "), package_id, filter, None)?;
+    let rows = ranked(store, &terms.join(" "), package_id, filter)?;
     if terms.len() > 1 && rows.iter().all(|row| row_hidden(row, blocked)) {
-        return ranked(store, &terms.join(" OR "), package_id, filter, None);
+        return ranked(store, &terms.join(" OR "), package_id, filter);
     }
     Ok(rows)
 }
@@ -843,8 +834,24 @@ fn ranked(
     fts: &str,
     package_id: Option<i64>,
     filter: &LocalFilter,
-    page: Option<(usize, usize)>,
 ) -> Result<Vec<Ranked>, StoreError> {
+    let mut rows = Vec::new();
+    ranked_each(store, fts, package_id, filter, &mut |row| {
+        rows.push(row);
+        true
+    })?;
+    Ok(rows)
+}
+
+/// The ranked passage rows of [`ranked`], read one at a time: `visit` gets each row in rank
+/// order and returns whether to go on. One query and one sort, however early it stops.
+fn ranked_each(
+    store: &Store,
+    fts: &str,
+    package_id: Option<i64>,
+    filter: &LocalFilter,
+    visit: &mut dyn FnMut(Ranked) -> bool,
+) -> Result<(), StoreError> {
     let (conditions, filter_args) = filter_sql(filter);
     let mut sql = String::from(
         "SELECT p.doc_id, d.url, d.title, d.fetched_at, d.published_at, d.lang, p.text,
@@ -861,34 +868,32 @@ fn ranked(
         sql.push_str(&conditions.join(" AND "));
     }
     sql.push_str(" ORDER BY rank");
-    if let Some((limit, offset)) = page {
-        // A total order, so consecutive pages neither repeat nor skip tied rows.
-        sql.push_str(&format!(", p.id LIMIT {limit} OFFSET {offset}"));
-    }
     let mut stmt = store.conn().prepare(&sql)?;
     let mut args = vec![
         Value::Text(fts.to_owned()),
         package_id.map_or(Value::Null, Value::Integer),
     ];
     args.extend(filter_args);
-    let rows = stmt
-        .query_map(rusqlite::params_from_iter(args), |row| {
-            Ok(Ranked {
-                doc_id: row.get(0)?,
-                url: row.get(1)?,
-                title: row.get(2)?,
-                fetched_at: row.get(3)?,
-                published_at: row.get(4)?,
-                lang: row.get(5)?,
-                text: row.get(6)?,
-                // bm25 is more negative for better matches.
-                score: -row.get::<_, f64>(7)?,
-                ordinal: row.get::<_, i64>(8)? as usize,
-                content_hash: row.get(9)?,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
+    while let Some(row) = rows.next()? {
+        let ranked = Ranked {
+            doc_id: row.get(0)?,
+            url: row.get(1)?,
+            title: row.get(2)?,
+            fetched_at: row.get(3)?,
+            published_at: row.get(4)?,
+            lang: row.get(5)?,
+            text: row.get(6)?,
+            // bm25 is more negative for better matches.
+            score: -row.get::<_, f64>(7)?,
+            ordinal: row.get::<_, i64>(8)? as usize,
+            content_hash: row.get(9)?,
+        };
+        if !visit(ranked) {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// SQL predicates over `documents` for `filter`, with values bound as `?3`, `?4`, …
@@ -1555,6 +1560,53 @@ mod tests {
         assert_eq!(
             urls(candidates_any_term(&store, "quokka", 1, &f, &hidden).unwrap()),
             ["https://seen.example/q"]
+        );
+    }
+
+    /// N9: the "any word" query takes distinct visible documents in rank order however many
+    /// passages of one document come first, and stops at `limit`.
+    #[test]
+    fn any_term_takes_distinct_documents_past_many_passages_of_one() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let many = vec!["wombat wombat wombat"; 30];
+        add_doc(
+            &mut store,
+            "https://seen.example/many",
+            "wombat",
+            &many,
+            100,
+        );
+        add_doc(
+            &mut store,
+            "https://hidden.example/w",
+            "wombat",
+            &["wombat wombat"],
+            100,
+        );
+        add_doc(
+            &mut store,
+            "https://seen.example/one",
+            "notes",
+            &["one wombat among many other words here"],
+            100,
+        );
+        add_doc(
+            &mut store,
+            "https://seen.example/two",
+            "notes",
+            &["a single wombat in a much longer passage of other words here"],
+            100,
+        );
+        let hidden = |h: &str| h == "hidden.example";
+        let f = LocalFilter::default();
+        let got: Vec<String> = candidates_any_term(&store, "wombat", 2, &f, &hidden)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.hit.url.to_string())
+            .collect();
+        assert_eq!(
+            got,
+            ["https://seen.example/many", "https://seen.example/one"]
         );
     }
 
