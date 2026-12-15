@@ -30,7 +30,8 @@ record them) and `provider_breakers` (name, `state` of `closed`, `open`, `half_o
 additive and optional. Counters cover scrapes made through the core only (see
 docs/troubleshooting.md). A scrape that a caller's deadline cuts off (Firecrawl `timeout`, Tavily
 `timeout`, `deadline_ms`) is counted and logged as `budget_exhausted`; one dropped for any other
-reason (the client went away, a job was stopped) as `cancelled`. A half-open provider probe that
+reason (the client went away, a job was stopped or shut down, or a job item ran past its
+per-item timeout, which the job itself records as `timed out`) as `cancelled`. A half-open provider probe that
 a deadline cuts off frees the probe slot, so the next search probes again.
 
 `tools.call` runs one of `monitor_add`, `monitor_check`, `monitor_list`, `monitor_log`,

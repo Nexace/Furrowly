@@ -54,10 +54,13 @@ retries|null, budget_exhausted, queue_depth|null, search_latency_ms, scrape_late
 each latency `{bounds_ms[8], counts[9], count}`), always sent by a Phase 8 core; and
 `provider_breakers` `[{name, state: "closed"|"open"|"half_open", cooldown_remaining_secs,
 auth_failed}]`, left out when no live provider is configured. See local-api.md.
-`providers.test` `error_class`: a rejected key (`AuthFailed`) or a provider that is not set up
-(`NotConfigured`) is `"auth"`; rate limiting `"rate_limited"`; network `"network"`; an open
-circuit breaker (`CircuitOpen`), an HTTP status, a parse failure or a refused SearXNG redirect
-is `"other"` (Phase 8 H8). Unknown classes from a newer core read as `Unknown`.
+`providers.test` `error_class` has three distinct sources. Before any search, a Brave or
+Tavily provider with no API key (empty, or missing from a candidate) is `"not_configured"`, and a
+provider URL that is not http or https with a host is `"bad_url"`; neither sends a request. When
+the test search itself fails, a rejected key (`AuthFailed`) or a provider the search reports as
+not set up (the search error `NotConfigured`) is `"auth"`; rate limiting `"rate_limited"`; network
+`"network"`; an open circuit breaker (`CircuitOpen`), an HTTP status, a parse failure or a refused
+SearXNG redirect is `"other"` (Phase 8 H8). Unknown classes from a newer core read as `Unknown`.
 `settings_extended` capability gates `semantic_enabled`/`reranker_status`/`team` fields.
 
 Golden fixtures (old-client compatibility): `crates/furrowly-api/tests/fixtures/v1/`

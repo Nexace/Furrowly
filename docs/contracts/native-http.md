@@ -49,7 +49,7 @@ successes. The verdicts (the same on every surface; full text and the false-posi
 | verdict | when (HTML only, after any browser render) | `scrape_status` | message (fixed text) |
 |---|---|---|---|
 | empty | no extractable text | `extraction_failed` | `the page has no extractable text` |
-| soft 404 | a not-found title (or "404") over a short body (under 400 characters, or any length with scripts) | `extraction_failed` | `the page looks like a not-found page` |
+| soft 404 | an HTML page under 600 characters with a not-found title (or "404") and a body under 400 characters or with scripts, or a body under 200 characters that holds "404" and a not-found phrase | `extraction_failed` | `the page looks like a not-found page` |
 | login wall | under 400 characters with a password field and a sign-in prompt | `access_denied` | `the page is a login wall` |
 | bot check | under 600 characters with a challenge phrase or widget, plus a challenge title or under 200 characters | `access_denied` | `the page is a bot check or access interstitial` |
 | JavaScript shell | still a script shell after the browser step, or when the browser is not allowed (`render: never`): under 80 characters with scripts, or a "needs JavaScript" prompt, under 200 characters | `extraction_failed` | `the page needs JavaScript to show its content` |
