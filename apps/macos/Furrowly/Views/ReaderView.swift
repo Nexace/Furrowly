@@ -160,10 +160,11 @@ struct ReaderView: View {
             VStack(alignment: .leading, spacing: 14) {
                 NebulaEyebrow(text: "SAVED COPY  /  \(host(page.url).uppercased())")
                 Text(verbatim: page.title)
-                    .font(Nebula.display(40))
-                    .tracking(-1.1)
+                    .font(Nebula.display(34))
+                    .tracking(-0.9)
                     .foregroundStyle(Nebula.text)
                     .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .textSelection(.enabled)
                     .accessibilityAddTraits(.isHeader)
                 HStack(spacing: 8) {
