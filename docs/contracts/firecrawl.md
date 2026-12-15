@@ -51,6 +51,19 @@ There is no /v1/batch/scrape or /v1/extract; unknown paths → 404
   that is blocked by a rule or excluded, for every caller. A `url` on such a host is 400
   (`refused: the domain is blocked by a domain rule` or `refused: excluded domain` for the owner, the generic
   policy refusal for a team key).
+- Crawl jobs and `/v2/extract`, F1 (N5, written down in round 4; no shape change): both read
+  the site through the same map, so the same hosts are left out for every caller.
+  - Crawl (`/v1/crawl`, `/v2/crawl`): sitemap seeding leaves out URLs on a blocked or excluded
+    host. Links found while crawling are still followed within the crawl's own scope (a block
+    rule only hides a host from search and listings and does not stop fetching; an excluded
+    host is refused on every request). A crawl whose seed is on a block-ruled host reads no
+    sitemap at all and is crawled from the seed page only, so with `sitemap: "only"` (v1
+    `sitemapOnly: true`) it queues nothing and completes with no pages, no error entry and no
+    notice: a crawl ignores a sitemap it could not read. A seed on an excluded host is refused
+    by the fetcher.
+  - `/v2/extract` URL globs (`https://host/path/*`) expand through the map: entries on a blocked
+    or excluded host are left out, and a glob whose own host is blocked or excluded fails the
+    whole request with 400 (the owner reads the refusal, a team key the generic policy text).
 
 ## Unusable pages (H1, ruling R28; v1 behaviour change, not additive)
 

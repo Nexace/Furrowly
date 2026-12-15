@@ -100,7 +100,9 @@ Each tool result is content blocks plus structured metadata (also the last text 
   (read from the exclusion list and rules, not from robots verdicts). A `url` on a
   block-ruled host is refused like one on an excluded host: `isError` "refused: the domain
   is blocked by a domain rule" for the owner, the generic policy refusal for a team key.
-  `extract` globs expand through `map_site` and get the same per-entry error.
+  `extract` globs expand through `map_site` and get the same per-entry error; so a glob on
+  such a host lists nothing, and entries on such hosts are left out of a glob on another.
+  Firecrawl crawl jobs seed their sitemap URLs through the same map (see firecrawl.md).
 
 ## Errors
 
