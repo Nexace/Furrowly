@@ -2178,10 +2178,30 @@ impl Engine {
     }
 
     /// Outbound links, backlinks and co-cited pages of `url`, each capped at `limit`.
+    ///
+    /// Pages on a blocked or excluded host (the same check search makes) are dropped from
+    /// every list, and such a `url` answers exactly as an unknown one (`indexed: false`, empty
+    /// lists). The cap applies before the drop, so a list can come back shorter than `limit`.
     pub async fn related(&self, url: &str, limit: usize) -> Result<Related, EngineError> {
         let url = canonicalize(url)?;
-        self.with_store(move |store| store.related(&url, limit))
-            .await
+        let prefs = self.prefs().await?;
+        let hidden = move |url: &Url| prefs.is_blocked(url.host_str().unwrap_or_default());
+        if hidden(&url) {
+            return Ok(Related {
+                url,
+                indexed: false,
+                outbound: Vec::new(),
+                inbound: Vec::new(),
+                cocited: Vec::new(),
+            });
+        }
+        let mut related = self
+            .with_store(move |store| store.related(&url, limit))
+            .await?;
+        related.outbound.retain(|link| !hidden(&link.url));
+        related.inbound.retain(|link| !hidden(&link.url));
+        related.cocited.retain(|page| !hidden(&page.url));
+        Ok(related)
     }
 
     /// Rebuilds the link graph from every stored document. Returns the links written.

@@ -88,6 +88,10 @@ Each tool result is content blocks plus structured metadata (also the last text 
   `search_passages` or an earlier `get_passage`). When it is given, metadata adds
   `content_changed` (`true` when the page's current hash differs); the passage is returned
   either way, from the current text. Without it the result is unchanged.
+- `related_pages`, F1 (N1; no shape change): for every caller, entries on a host that is
+  blocked by a rule or excluded are left out (the check search makes): they are dropped from
+  `outbound`, `inbound` and `cocited`, and a `url` on such a host answers as an unknown URL
+  (`indexed:false`, empty lists). A list can therefore come back shorter than its `limit`.
 
 ## Errors
 

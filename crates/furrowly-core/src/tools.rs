@@ -3190,15 +3190,40 @@ mod tests {
             fetched_at: 1_700_000_000,
             source: DocSource::Explicit,
         };
+        // Links: both hidden pages cite the public page, and two more public pages cite it
+        // and the hidden ones, so every list of `related_pages` would name a hidden host.
+        let linked = |url: &str, words: &str, to: &[&str]| {
+            let mut doc = page(url, words);
+            for target in to {
+                doc.markdown
+                    .push_str(&format!("\n\n[link {target}]({target})"));
+            }
+            doc
+        };
+        let (private_url, blocked_url, public_url) = (
+            "https://private-bank.example/acct",
+            "https://blocked.example/x",
+            "https://public.example/a",
+        );
         let mut store = Store::open(&dir.path().join("furrowly.db")).unwrap();
         store
             .upsert_batch(&[
-                page("https://private-bank.example/acct", "secret balance"),
-                page("https://blocked.example/x", "blocked words"),
-                page("https://public.example/a", "public words"),
+                linked(private_url, "secret balance", &[public_url]),
+                linked(blocked_url, "blocked words", &[public_url]),
+                linked(public_url, "public words", &[private_url, blocked_url]),
+                linked(
+                    "https://public.example/b",
+                    "public b",
+                    &[public_url, private_url, blocked_url],
+                ),
+                linked(
+                    "https://public.example/c",
+                    "public c",
+                    &[public_url, private_url, blocked_url],
+                ),
             ])
             .unwrap();
-        // Every page changed just now, so the url-less change list names all three.
+        // Every page changed just now, so the url-less change list names all five.
         store
             .conn()
             .execute("UPDATE documents SET changed_at = ?1", [unix_now()])
@@ -3292,14 +3317,67 @@ mod tests {
             .unwrap();
         let pages = changes.structured["pages"].as_array().unwrap();
         let urls: Vec<&str> = pages.iter().map(|p| p["url"].as_str().unwrap()).collect();
-        assert_eq!(urls, ["https://public.example/a"], "{pages:?}");
+        assert_eq!(
+            urls.iter().copied().collect::<BTreeSet<_>>(),
+            BTreeSet::from([
+                "https://public.example/a",
+                "https://public.example/b",
+                "https://public.example/c"
+            ]),
+            "{pages:?}"
+        );
         let all = texts(&changes).concat();
         assert!(
             !all.contains("private-bank") && !all.contains("blocked.example"),
             "{all}"
         );
         let own = call_tool(&engine, "page_changes", json!({})).await.unwrap();
-        assert_eq!(own.structured["pages"].as_array().unwrap().len(), 3);
+        assert_eq!(own.structured["pages"].as_array().unwrap().len(), 5);
+
+        // related_pages (N1): no inbound, outbound or co-cited entry on a hidden host, for a
+        // key or the owner (search hides these pages from both).
+        assert!(engine.rebuild_links().await.unwrap() > 0);
+        let hidden_in = |out: &ToolOutput| {
+            let raw = format!("{}{}", out.structured, texts(out).concat());
+            raw.contains("private-bank") || raw.contains("blocked.example")
+        };
+        for caller in [key.clone(), Caller::local()] {
+            for url in [public_url, "https://public.example/b"] {
+                let related = call_tool_as(&engine, "related_pages", json!({"url": url}), &caller)
+                    .await
+                    .unwrap();
+                assert!(!hidden_in(&related), "{}", related.structured);
+                assert_eq!(related.structured["indexed"], true);
+            }
+            // The public page still lists its public backlinks and co-cited pages.
+            let related = call_tool_as(
+                &engine,
+                "related_pages",
+                json!({"url": public_url}),
+                &caller,
+            )
+            .await
+            .unwrap();
+            assert_eq!(related.structured["inbound"].as_array().unwrap().len(), 2);
+            // A hidden page asked for by its own URL answers exactly as an unknown URL.
+            for url in [private_url, blocked_url] {
+                let hidden = call_tool_as(&engine, "related_pages", json!({"url": url}), &caller)
+                    .await
+                    .unwrap();
+                let unknown = call_tool_as(
+                    &engine,
+                    "related_pages",
+                    json!({"url": url.replace("/acct", "/none").replace("/x", "/none")}),
+                    &caller,
+                )
+                .await
+                .unwrap();
+                let mut shape = unknown.structured.clone();
+                shape["url"] = hidden.structured["url"].clone();
+                assert_eq!(hidden.structured, shape);
+                assert_eq!(hidden.structured["indexed"], false);
+            }
+        }
     }
 
     #[test]
