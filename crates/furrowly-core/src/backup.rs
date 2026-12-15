@@ -283,7 +283,8 @@ fn create_in(
         sha256: sha256_file(tmp)?,
         exclusions: EXCLUSIONS.iter().map(|s| (*s).to_owned()).collect(),
     };
-    File::open(tmp)?.sync_all()?;
+    // Windows refuses FlushFileBuffers on a read-only handle (access denied), so open to write.
+    OpenOptions::new().write(true).open(tmp)?.sync_all()?;
     manifest_handle.write_all(&serde_json::to_vec_pretty(&manifest).map_err(io::Error::other)?)?;
     manifest_handle.write_all(b"\n")?;
     manifest_handle.sync_all()?;
