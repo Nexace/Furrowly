@@ -545,6 +545,8 @@ fn stage_key_carry(
         Ok(_) => {}
         Err(e) => return Staged::Failed(e.to_string()),
     }
+    // Store::open migrates an older backup here, under the live index's lock; `open_index`
+    // would migrate it after the swap anyway, so only the lock is held a little longer.
     match Store::open(copy) {
         Err(e) => Staged::Failed(e.to_string()),
         Ok(mut store) => {
@@ -560,7 +562,8 @@ fn stage_key_carry(
 }
 
 /// The outcome of the staged carry, with the keys that can authenticate in `db` now.
-fn key_outcome(db: &Path, staged: Staged) -> KeyCarry {
+/// `previous` is where the replaced index is kept since the swap.
+fn key_outcome(db: &Path, previous: &Path, staged: Staged) -> KeyCarry {
     let at = now();
     let unchecked = |reason: String| {
         let (reason, live) = match live_keys(db, at) {
@@ -577,8 +580,8 @@ fn key_outcome(db: &Path, staged: Staged) -> KeyCarry {
             "there was no previous index to compare with, so no key was revoked".to_owned(),
         ),
         Staged::Unreadable(e) => unchecked(format!(
-            "the index being replaced ({}) could not be read ({e}), so no key was revoked",
-            db.display()
+            "the index being replaced (now kept at {}) could not be read ({e}), so no key was revoked",
+            previous.display()
         )),
         Staged::Failed(e) => unchecked(format!(
             "updating the restored keys failed ({e}), so no key was revoked"
@@ -819,7 +822,7 @@ pub(crate) fn restore_with(
         return Err(error);
     }
     // The swap succeeded and the restored index opened, already carried; the locks are held.
-    let keys = key_outcome(db, staged.unwrap_or(Staged::NoPrevious));
+    let keys = key_outcome(db, &previous_path, staged.unwrap_or(Staged::NoPrevious));
     Ok(RestoreOutcome {
         manifest,
         dry_run: false,

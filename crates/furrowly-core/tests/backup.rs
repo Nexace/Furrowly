@@ -498,6 +498,14 @@ fn restore_without_a_readable_previous_index_says_keys_were_not_checked() {
         panic!("{:?}", outcome.keys);
     };
     assert!(reason.contains("could not be read"), "{reason}");
+    // The reason names where the unreadable index is now (the kept `pre-restore` file), not
+    // the live name, which holds the restored index.
+    let kept_at = outcome.previous.clone().unwrap();
+    assert!(
+        reason.contains(&kept_at.display().to_string()),
+        "{reason} / {}",
+        kept_at.display()
+    );
     assert_eq!(live, [kept_id]);
     assert!(verifies(&damaged, &kept));
     // The damaged previous index is kept as it was.
