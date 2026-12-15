@@ -2022,7 +2022,8 @@ async fn index_url(
     Ok(output(Vec::new(), json!({"indexed": indexed})))
 }
 
-/// `remote`: the url-less list leaves out pages on blocked or excluded hosts (I1/M5).
+/// `remote`: the url-less list leaves out pages on blocked or excluded hosts (I1/M5), and its
+/// `limit` counts only the pages left.
 async fn page_changes(
     engine: &Engine,
     args: PageChangesArgs,
@@ -2036,8 +2037,11 @@ async fn page_changes(
     if args.url.as_deref().is_some_and(credentialed) {
         return no_change();
     }
+    // A key's `limit` is counted after pages of hidden hosts are dropped (below), so it reads
+    // the list up to the engine's cap and keeps the first `limit` it may see.
+    let read = if remote { usize::MAX } else { limit };
     match engine
-        .changes(args.url.as_deref(), Some(since), limit)
+        .changes(args.url.as_deref(), Some(since), read)
         .await
         .map_err(failed)?
     {
@@ -2062,6 +2066,7 @@ async fn page_changes(
             let list: Vec<_> = list
                 .iter()
                 .filter(|c| !has_credentials(&c.url) && !hidden(c.url.host_str().unwrap_or("")))
+                .take(limit)
                 .collect();
             let blocks = list
                 .iter()
@@ -2096,13 +2101,17 @@ async fn index_inspect(
     remote: bool,
 ) -> Result<ToolOutput, ToolError> {
     let Some(url) = args.url else {
-        let (crawl, domains) = tokio::join!(engine.crawl_status(), engine.domains(20, 0));
+        // A key's 20 are counted after the hidden hosts are dropped, so it reads the whole
+        // list (at most the engine's list cap) and keeps the first 20 it may see.
+        let want = if remote { usize::MAX } else { 20 };
+        let (crawl, domains) = tokio::join!(engine.crawl_status(), engine.domains(want, 0));
         let (crawl, domains) = (crawl.map_err(failed)?, domains.map_err(failed)?);
         let mut domains = json!(domains);
         if remote && let Some(list) = domains.as_array_mut() {
             // A key reads neither the owner's rules nor the hosts they block or exclude.
             let hidden = hidden_hosts(engine, remote).await?;
             list.retain(|d| !hidden(split_host_key(d["host"].as_str().unwrap_or_default()).0));
+            list.truncate(20);
             for d in list.iter_mut().filter_map(Value::as_object_mut) {
                 d.remove("rule");
             }
@@ -3174,6 +3183,46 @@ mod tests {
         assert!(message.contains("excluded domain"), "{message}");
     }
 
+    /// N7 sweep: the url-less host list a key reads is the 20 largest hosts it may see, so a
+    /// large hidden host does not shorten it.
+    #[tokio::test]
+    async fn a_hidden_host_does_not_shorten_the_host_list_of_a_key() {
+        use crate::team::Scope;
+        let dir = tempfile::tempdir().unwrap();
+        let page = |url: String, words: String| NewDocument {
+            url: Url::parse(&url).unwrap(),
+            title: "t".to_owned(),
+            markdown: words.clone(),
+            text: words.clone(),
+            passages: vec![words],
+            fetched_at: 1_700_000_000,
+            source: DocSource::Explicit,
+        };
+        let mut docs: Vec<NewDocument> = (0..21)
+            .map(|i| page(format!("https://p{i}.example/"), "small".to_owned()))
+            .collect();
+        docs.push(page(
+            "https://big-hidden.example/".to_owned(),
+            "large ".repeat(500),
+        ));
+        let mut store = Store::open(&dir.path().join("furrowly.db")).unwrap();
+        store.upsert_batch(&docs).unwrap();
+        drop(store);
+        let engine = engine_in(&dir, false).await;
+        engine.add_excluded_domain("big-hidden.example").await.unwrap();
+        let key = Caller {
+            key_id: Some("k".to_owned()),
+            scope: Scope::Search,
+            remote: true,
+        };
+        let out = call_tool_as(&engine, "index_inspect", json!({}), &key)
+            .await
+            .unwrap();
+        let hosts = out.structured["domains"].as_array().unwrap();
+        assert_eq!(hosts.len(), 20, "{hosts:?}");
+        assert!(!out.structured.to_string().contains("big-hidden"));
+    }
+
     /// I1: a page indexed before its domain was excluded (or block-ruled) is gone for a team
     /// key on every url-less surface, and its passage ref reads like a missing one.
     #[tokio::test]
@@ -3335,6 +3384,17 @@ mod tests {
         );
         let own = call_tool(&engine, "page_changes", json!({})).await.unwrap();
         assert_eq!(own.structured["pages"].as_array().unwrap().len(), 5);
+        // The hidden pages sort first (lowest ids); the key's `limit` applies after they are
+        // dropped, so it still gets three pages (N7 sweep).
+        let capped = call_tool_as(&engine, "page_changes", json!({"limit": 3}), &key)
+            .await
+            .unwrap();
+        assert_eq!(
+            capped.structured["pages"].as_array().unwrap().len(),
+            3,
+            "{}",
+            capped.structured
+        );
 
         // related_pages (N1): no inbound, outbound or co-cited entry on a hidden host, for a
         // key or the owner (search hides these pages from both).
