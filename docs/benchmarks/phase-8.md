@@ -31,3 +31,43 @@ Allocation/duplicate-dependency profile: the size task (`opt-level = "z"` for ht
 ## H7 non-UI - macOS install mechanics (2026-12-11, updated after review)
 
 Not a benchmark; recorded as evidence for the checklist. Run on macOS 27.2.1 arm64 in a temp HOME by the implementer (not independently checkable from the repo): `scripts/macos/uninstall.sh --self-test` and `scripts/macos/make-release-archive.sh --self-check`, plus `furrowly mcp config --client claude` dry-run/apply by hand. After review, both scripts and `mcp_config.rs` were changed (uninstall keeps data unless `--yes --delete-data`; the archive adds licences, the worker, ad-hoc signing and a `.tar.gz`; the config writer edits the file text in place, keeps key order and permissions and writes atomically). The reviewed changes were verified on Linux only: the two script self-tests and the `furrowly-cli` unit tests passed there; they have NOT been re-run on macOS, `codesign` was not exercised, and the macOS binary was never run after strip. A full clean-machine install, an upgrade, and Windows/Linux installs are NOT RUN. Nothing is notarized.
+
+## Final tree, cloud container (2026-12-15)
+
+Commit 2c15617 (`phase-8`, after the final whole-branch review fixes). Linux x86_64, 4 cores, cloud container, running as root, proxy environment unset (`scripts/noproxy.sh`), `furrowly-rerank` excluded (its ONNX Runtime download is blocked here, R17). Build env: `CARGO_TARGET_DIR=/home/user/cargo-target CARGO_INCREMENTAL=0`. No live network fetch, model download or Mac-only run was made. Per R27 the size cap is a macOS arm64 gate, so every Linux size below is informational only.
+
+| suite | commit | OS | hardware | corpus | runs | metric | value | status |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| clippy | 2c15617 | Linux x86_64 | 4 cores, cloud container | n/a | 1 | `cargo clippy --workspace --exclude furrowly-rerank --all-targets -- -D warnings` | clean | measured (coordinator) |
+| workspace tests | 2c15617 | Linux x86_64 | 4 cores, cloud container | test fixtures | 1 | `scripts/noproxy.sh cargo test --workspace --exclude furrowly-rerank --no-fail-fast` | 96 suites (90 test executables + doc tests): 2613 passed, 2 failed, 6 ignored | measured (coordinator); the 2 failures are environmental and also fail on the base: `fetch_bytes_respects_cap_without_content_length` (decoding error in this sandbox), `mixed_dns_answer_uses_only_public` (needs IPv6 loopback). Root-skipped: `fault_matrix` and `doctor` read-only directory checks print `SKIPPED (root)` and count as passed (NOT RUN). furrowly-rerank tests NOT RUN |
+| targeted gate tests | 2c15617 | Linux x86_64 | 4 cores, cloud container | test fixtures | 1 | per-target runs behind the H1, H2, H3, H4, H5, H8 checklist rows (furrowly-core lib + 25 test targets, furrowly-http lib + 9, furrowly-api lib + 4, furrowly-cli bin + 9, `extensions/browser` `filter.test.js`) | core lib 1118 passed (1 ignored); every other target passed except the 2 environmental failures above; extension 3/3; per-target counts in docs/launch-checklist.md | measured |
+| release size (informational, R27) | 2c15617 | Linux x86_64 | 4 cores, cloud container | n/a | 1 | `cargo build --release -p furrowly-cli`, copy, `strip`, `stat -c %s` | 22,456,560 B stripped (29,291,496 B unstripped) | informational; not the 18,000,000 B gate |
+
+Linux x86_64 stripped size history on this branch (same method and machine; from docs/plans/phase-8-ledger.md Step 3 and docs/plans/phase-8-reports/; all informational, R27):
+
+| point | commit | stripped size | delta |
+| --- | --- | --- | --- |
+| R27 base | bb85e94 | 22,284,784 B | |
+| D1 SearXNG redirect guard (fix round 1 tip, b1fc31a..cd54559 per ledger) | not pinned in d1-report.md | 22,286,192 B | +1,408 B vs bb85e94 |
+| D2 end-to-end deadline (fix round 1 tip, 7dc2920..575324d per ledger) | not pinned in d2-report.md | 22,323,056 B | +38,272 B vs bb85e94 (before D1 merged) |
+| phase-8 before D3 | c9ca8b0 | 22,324,592 B | |
+| D3 embed_skip / eligible-id cap | a6b378d | 22,350,320 B | +25,728 B vs c9ca8b0 |
+| D4 restore (fix round 1) | 70e8ee4 | 22,334,192 B | +7,808 B vs 8d57d07 (22,326,384 B) |
+| D5 small fixes | 1382e7e | 22,382,960 B | about +48,768 B vs the D4 merge |
+| F1 final-review fixes, round 1 | bb6e5a2 | 22,424,944 B | +41,984 B vs 16cbea5 (22,382,960 B) |
+| F1 round 2 / 3 / 4 / 5 | per f1-report.md | 22,430,960 / 22,434,160 / 22,458,096 / 22,456,560 B | +6,016 / +3,200 / +23,936 / -1,536 B |
+| final tree (re-measured here) | 2c15617 | 22,456,560 B | 0 B vs F1 round 5 |
+
+NOT RUN, need the user's Mac (or approval):
+
+- Model downloads (embedding and rerank models); furrowly-rerank build and tests.
+- 10K keyword p95 <= 30 ms and semantic p95 <= 50 ms, warm engine (cold reported separately).
+- Idle RSS gate (30 MB required, 20 MB stretch): >= 3 runs on the final tree with the release profile.
+- 300-URL live fetch acceptance (>= 95% usable content among accessible pages).
+- 100K document scale run (1M skipped unless asked).
+- 4 to 8 h short soak.
+- Clean macOS install, upgrade and uninstall (and the archive, `codesign` and uninstall scripts on macOS).
+- Final macOS arm64 stripped size against 18,000,000 B on the final tree.
+- OpenCode MCP config shape check against a real OpenCode install.
+- Firecrawl Local comparison: needs Docker and the user's approval.
+- Token-savings agent evaluation: needs paid model runs and approval.
