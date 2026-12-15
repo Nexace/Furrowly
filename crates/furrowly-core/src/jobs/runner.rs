@@ -439,7 +439,11 @@ async fn main_loop(ctx: Arc<Ctx>, notify: Arc<Notify>, _lock: File) {
     }
     let _ = ctx.engine.with_store(|s| s.recover_jobs()).await;
     let now = ctx.engine.clock.now();
-    if let Ok(rows) = ctx.engine.with_store(move |s| s.unsent_final_events(now)).await {
+    if let Ok(rows) = ctx
+        .engine
+        .with_store(move |s| s.unsent_final_events(now))
+        .await
+    {
         for row in rows {
             let _ = replay_final(&ctx, &row).await;
         }

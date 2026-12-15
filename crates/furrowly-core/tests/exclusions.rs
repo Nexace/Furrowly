@@ -84,7 +84,11 @@ fn invalid_exclusions_are_rejected() {
 fn wildcard_and_cookie_style_exclusions_cover_apex_and_subdomains() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(&dir.path().join("index.db")).unwrap();
-    for input in ["*.bank.example", ".card.example", "https://*.loan.example/x"] {
+    for input in [
+        "*.bank.example",
+        ".card.example",
+        "https://*.loan.example/x",
+    ] {
         store.add_excluded_domain(input, 1).unwrap();
     }
     assert_eq!(
@@ -308,9 +312,10 @@ async fn shared_exclusions_guard_every_fetcher_client_and_removal_reallows() {
     })
     .unwrap();
     fetcher.set_exclusions(vec!["localhost".into()]);
-    let start: furrowly_core::urlnorm::Url = format!("http://127.0.0.1:{}/start", server.address().port())
-        .parse()
-        .unwrap();
+    let start: furrowly_core::urlnorm::Url =
+        format!("http://127.0.0.1:{}/start", server.address().port())
+            .parse()
+            .unwrap();
     // No crawl_prefs here: the guard is on the clients themselves.
     assert!(matches!(
         fetcher.fetch_with(&start, &FetchOptions::default()).await,
@@ -330,7 +335,12 @@ async fn shared_exclusions_guard_every_fetcher_client_and_removal_reallows() {
         "the excluded redirect target was requested"
     );
     fetcher.set_exclusions(Vec::new());
-    assert!(fetcher.fetch_with(&start, &FetchOptions::default()).await.is_ok());
+    assert!(
+        fetcher
+            .fetch_with(&start, &FetchOptions::default())
+            .await
+            .is_ok()
+    );
 }
 
 #[tokio::test]
@@ -362,7 +372,12 @@ async fn map_site_refuses_an_excluded_seed_without_any_request() {
     let server = redirecting_site().await;
     let (engine, _dir) = engine_excluding("127.0.0.1").await;
     let seed = format!("http://127.0.0.1:{}/start", server.address().port());
-    assert!(engine.map_site(&seed, &MapOptions::default()).await.is_err());
+    assert!(
+        engine
+            .map_site(&seed, &MapOptions::default())
+            .await
+            .is_err()
+    );
     assert!(server.received_requests().await.unwrap().is_empty());
 }
 
@@ -391,7 +406,10 @@ async fn a_refused_excluded_scrape_writes_no_host_or_path_to_the_log() {
         .await;
     assert!(matches!(result, Err(EngineError::Refused(_))), "{result:?}");
     let log = std::fs::read_to_string(log_path(dir.path())).unwrap();
-    assert!(log.contains("\"scrape\""), "the refusal is still counted: {log}");
+    assert!(
+        log.contains("\"scrape\""),
+        "the refusal is still counted: {log}"
+    );
     for needle in ["secret-bank", "accounts", "12345"] {
         assert!(!log.contains(needle), "{needle} leaked into the log: {log}");
     }
@@ -424,9 +442,15 @@ async fn an_excluded_host_refused_for_another_reason_writes_no_host_to_the_log()
         )
         .await;
     let error = result.unwrap_err().to_string();
-    assert!(!error.contains("excluded domain"), "refused before the list: {error}");
+    assert!(
+        !error.contains("excluded domain"),
+        "refused before the list: {error}"
+    );
     let log = std::fs::read_to_string(log_path(dir.path())).unwrap();
-    assert!(log.contains("\"scrape\""), "the refusal is still counted: {log}");
+    assert!(
+        log.contains("\"scrape\""),
+        "the refusal is still counted: {log}"
+    );
     for needle in ["secret-bank", "accounts", "12345"] {
         assert!(!log.contains(needle), "{needle} leaked into the log: {log}");
     }

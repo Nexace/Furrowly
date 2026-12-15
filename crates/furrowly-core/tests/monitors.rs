@@ -1049,23 +1049,24 @@ async fn a_keys_monitor_errors_do_not_reveal_exclusions() {
             .map(|e| e.summary)
             .unwrap_or_default()
     };
-    let owned_texts = [
-        last_error(&owned.id),
-        summary(events(&r, &owned.id).await),
-    ];
-    for text in owned_texts
-        .iter()
-        .chain(reasons.iter().filter(|(id, _)| *id == owned.id).map(|(_, t)| t))
-    {
+    let owned_texts = [last_error(&owned.id), summary(events(&r, &owned.id).await)];
+    for text in owned_texts.iter().chain(
+        reasons
+            .iter()
+            .filter(|(id, _)| *id == owned.id)
+            .map(|(_, t)| t),
+    ) {
         assert!(!text.is_empty());
         assert!(!text.contains("exclu"), "{text}");
         assert!(text.contains("refused by this server's policy"), "{text}");
     }
     let own_texts = [last_error(&own.id), summary(events(&r, &own.id).await)];
-    for text in own_texts
-        .iter()
-        .chain(reasons.iter().filter(|(id, _)| *id == own.id).map(|(_, t)| t))
-    {
+    for text in own_texts.iter().chain(
+        reasons
+            .iter()
+            .filter(|(id, _)| *id == own.id)
+            .map(|(_, t)| t),
+    ) {
         assert!(text.contains("excluded domain"), "{text}");
     }
 }

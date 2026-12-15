@@ -49,7 +49,8 @@ impl ApiKeyInfo {
     }
 }
 
-const INFO_FIELDS: &str = "id, name, scopes, rate_per_min, created_at, last_used_at, revoked_at, expires_at";
+const INFO_FIELDS: &str =
+    "id, name, scopes, rate_per_min, created_at, last_used_at, revoked_at, expires_at";
 
 fn row_to_info(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApiKeyInfo> {
     Ok(ApiKeyInfo {
@@ -120,7 +121,9 @@ impl Store {
             )));
         }
         if expires_at.is_some_and(|e| e <= now) {
-            return Err(StoreError::Invalid("key expiry must be in the future".into()));
+            return Err(StoreError::Invalid(
+                "key expiry must be in the future".into(),
+            ));
         }
         let secret = URL_SAFE_NO_PAD.encode(random::<32>()?);
         let hash = Sha256::digest(secret.as_bytes());

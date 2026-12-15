@@ -379,7 +379,8 @@ impl Engine {
             {
                 return Ok(Err(JobsError::TooManyForKey));
             }
-            if job.owner.is_some() && store.active_remote_job_count(now)? >= REMOTE_MAX_ACTIVE_JOBS {
+            if job.owner.is_some() && store.active_remote_job_count(now)? >= REMOTE_MAX_ACTIVE_JOBS
+            {
                 return Ok(Err(JobsError::TooManyRemote));
             }
             if store.active_job_count(None)? >= MAX_ACTIVE_JOBS {

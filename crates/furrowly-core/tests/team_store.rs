@@ -37,10 +37,16 @@ fn key_shape_ok(key: &str) -> bool {
 #[test]
 fn verify_expired_key_refused() {
     let (mut store, _, _dir) = store();
-    let key = store.create_api_key("expiring", Scope::Search, None, Some(NOW + 100), NOW).unwrap();
+    let key = store
+        .create_api_key("expiring", Scope::Search, None, Some(NOW + 100), NOW)
+        .unwrap();
     assert!(store.verify_api_key(&key.key, NOW + 99).unwrap().is_some());
     assert!(store.verify_api_key(&key.key, NOW + 100).unwrap().is_none());
-    assert!(store.create_api_key("expired", Scope::Search, None, Some(NOW), NOW).is_err());
+    assert!(
+        store
+            .create_api_key("expired", Scope::Search, None, Some(NOW), NOW)
+            .is_err()
+    );
 }
 
 /// Replaces the byte at `at` with a different base64url character.
@@ -95,7 +101,9 @@ fn ids_are_distinct() {
     let a = store
         .create_api_key("a", Scope::Index, Some(30), None, NOW)
         .unwrap();
-    let b = store.create_api_key("b", Scope::Index, None, None, NOW).unwrap();
+    let b = store
+        .create_api_key("b", Scope::Index, None, None, NOW)
+        .unwrap();
     assert_ne!(a.id, b.id);
     assert_ne!(a.key[13..], b.key[13..]);
 }
@@ -129,14 +137,18 @@ fn verify_good_bad_revoked() {
 #[test]
 fn keys_differing_only_in_secret_are_refused() {
     let (mut store, _db, _dir) = store();
-    let new = store.create_api_key("k", Scope::Search, None, None, NOW).unwrap();
+    let new = store
+        .create_api_key("k", Scope::Search, None, None, NOW)
+        .unwrap();
     for at in [13, 30, new.key.len() - 1] {
         let forged = flip(&new.key, at);
         assert!(key_shape_ok(&forged));
         assert_eq!(store.verify_api_key(&forged, NOW).unwrap(), None, "{at}");
     }
     // A second key's secret does not open the first key's id.
-    let other = store.create_api_key("o", Scope::Admin, None, None, NOW).unwrap();
+    let other = store
+        .create_api_key("o", Scope::Admin, None, None, NOW)
+        .unwrap();
     let mixed = format!("fwk_{}_{}", new.id, &other.key[13..]);
     assert_eq!(store.verify_api_key(&mixed, NOW).unwrap(), None);
 }
@@ -144,7 +156,9 @@ fn keys_differing_only_in_secret_are_refused() {
 #[test]
 fn malformed_keys_rejected_without_lookup() {
     let (mut store, db, _dir) = store();
-    let new = store.create_api_key("k", Scope::Search, None, None, NOW).unwrap();
+    let new = store
+        .create_api_key("k", Scope::Search, None, None, NOW)
+        .unwrap();
     let local_token = URL_SAFE_NO_PAD.encode([7u8; 32]);
     let malformed = [
         String::new(),
@@ -181,7 +195,9 @@ fn malformed_keys_rejected_without_lookup() {
 #[test]
 fn last_used_written_at_most_once_a_minute() {
     let (mut store, _db, _dir) = store();
-    let new = store.create_api_key("k", Scope::Search, None, None, NOW).unwrap();
+    let new = store
+        .create_api_key("k", Scope::Search, None, None, NOW)
+        .unwrap();
     let used = |store: &Store| store.list_api_keys().unwrap()[0].last_used_at;
     store.verify_api_key(&new.key, NOW).unwrap().unwrap();
     assert_eq!(used(&store), Some(NOW));
@@ -746,7 +762,10 @@ fn an_expired_keys_monitors_and_jobs_stop_at_expiry() {
     // any sweep has run.
     assert_eq!(store.due_monitors(exp, 10).unwrap(), vec![m_live.clone()]);
     let runnable = store.runnable_jobs(10, exp).unwrap();
-    assert_eq!(runnable.iter().map(|j| j.id.as_str()).collect::<Vec<_>>(), vec![j_live.as_str()]);
+    assert_eq!(
+        runnable.iter().map(|j| j.id.as_str()).collect::<Vec<_>>(),
+        vec![j_live.as_str()]
+    );
     assert_eq!(store.active_remote_job_count(exp).unwrap(), 1);
 
     // The sweep applies the revoke teardown, once.
@@ -755,13 +774,21 @@ fn an_expired_keys_monitors_and_jobs_stop_at_expiry() {
     assert_eq!(store.expire_api_keys(exp + 1, 60).unwrap(), 0);
     let job = store.job(&j_exp).unwrap().unwrap();
     assert_eq!(job.status, JobStatus::Cancelled);
-    assert_eq!(store.job(&j_live).unwrap().unwrap().status, JobStatus::Queued);
+    assert_eq!(
+        store.job(&j_live).unwrap().unwrap().status,
+        JobStatus::Queued
+    );
     let monitors = store.monitors(Owner::All).unwrap();
     for m in &monitors {
         assert_eq!(m.enabled, m.id == m_live);
     }
     // The key itself stays listed as expired, not revoked.
-    let info = store.list_api_keys().unwrap().into_iter().find(|k| k.id == key).unwrap();
+    let info = store
+        .list_api_keys()
+        .unwrap()
+        .into_iter()
+        .find(|k| k.id == key)
+        .unwrap();
     assert_eq!((info.revoked_at, info.expires_at), (None, Some(exp)));
 }
 
@@ -780,7 +807,9 @@ fn expired_keys_do_not_count_toward_the_remote_monitor_cap() {
             .id;
         for n in 0..KEY_MAX_MONITORS {
             let spec = monitor_spec(&format!("https://e{i}-{n}.example/"));
-            store.add_monitor(&spec, Some(&id), false, 1000, NOW).unwrap();
+            store
+                .add_monitor(&spec, Some(&id), false, 1000, NOW)
+                .unwrap();
         }
         expiring.push(id);
     }
@@ -789,8 +818,14 @@ fn expired_keys_do_not_count_toward_the_remote_monitor_cap() {
         .unwrap()
         .id;
     let spec = monitor_spec("https://over.example/");
-    assert!(store.add_monitor(&spec, Some(&fresh), false, 1000, exp - 1).is_err());
-    store.add_monitor(&spec, Some(&fresh), false, 1000, exp).unwrap();
+    assert!(
+        store
+            .add_monitor(&spec, Some(&fresh), false, 1000, exp - 1)
+            .is_err()
+    );
+    store
+        .add_monitor(&spec, Some(&fresh), false, 1000, exp)
+        .unwrap();
 }
 
 #[test]
@@ -866,7 +901,10 @@ fn replay_skips_events_of_owners_whose_keys_are_inactive() {
     let mut monitor = |owner: Option<&str>, url: &str| {
         let mut spec = monitor_spec(url);
         spec.webhook = Some(hook.clone());
-        store.add_monitor(&spec, owner, false, 1000, NOW).unwrap().id
+        store
+            .add_monitor(&spec, owner, false, 1000, NOW)
+            .unwrap()
+            .id
     };
     let m_dead = monitor(Some(&dead), "https://a.example/");
     let m_live = monitor(Some(&live), "https://b.example/");
@@ -935,8 +973,14 @@ fn replay_skips_events_of_owners_whose_keys_are_inactive() {
         sorted(vec![j_dead.clone(), j_live.clone(), j_own.clone()])
     );
     // From the expiry second on, the dead key's are skipped though nothing was swept.
-    assert_eq!(monitors_of(&store, exp), sorted(vec![m_live.clone(), m_own.clone()]));
-    assert_eq!(jobs_of(&store, exp), sorted(vec![j_live.clone(), j_own.clone()]));
+    assert_eq!(
+        monitors_of(&store, exp),
+        sorted(vec![m_live.clone(), m_own.clone()])
+    );
+    assert_eq!(
+        jobs_of(&store, exp),
+        sorted(vec![j_live.clone(), j_own.clone()])
+    );
     // A revoked key's too.
     store.revoke_api_key(&live, exp, 60).unwrap();
     assert_eq!(monitors_of(&store, exp), vec![m_own]);

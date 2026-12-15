@@ -2102,7 +2102,10 @@ async fn restart_sweeps_expired_keys_before_recovering_their_jobs() {
         scope: Scope::Index,
         remote: true,
     };
-    let id = engine.start_batch(batch(urls), None, &caller).await.unwrap();
+    let id = engine
+        .start_batch(batch(urls), None, &caller)
+        .await
+        .unwrap();
     let changed = rusqlite::Connection::open(dir.path().join("furrowly.db"))
         .unwrap()
         .execute(
@@ -2145,8 +2148,10 @@ async fn job_item_errors_do_not_reveal_exclusions_to_a_key() {
     wait_for(&engine, &id, finished).await;
     let own = engine.job_errors(&id, &Caller::local()).await.unwrap();
     assert!(
-        own.iter()
-            .any(|i| i.error.as_deref().is_some_and(|e| e.contains("excluded domain"))),
+        own.iter().any(|i| i
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("excluded domain"))),
         "{own:?}"
     );
     let seen = engine.job_errors(&id, &key).await.unwrap();
@@ -2156,6 +2161,10 @@ async fn job_item_errors_do_not_reveal_exclusions_to_a_key() {
         assert!(!e.contains("exclu"), "{e}");
     }
     let page = engine.job_results(&id, 0, 10, 1 << 20, &key).await.unwrap();
-    assert!(page.items.iter().all(|i| !i.error.as_deref().unwrap_or("").contains("exclu")));
+    assert!(
+        page.items
+            .iter()
+            .all(|i| !i.error.as_deref().unwrap_or("").contains("exclu"))
+    );
     running.shutdown().await;
 }

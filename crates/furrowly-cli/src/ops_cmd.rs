@@ -343,11 +343,7 @@ mod tests {
             json!({"provider_breakers": null}),
             json!({"provider_breakers": []}),
         ] {
-            assert_eq!(
-                breakers_from_diagnostics(&diag),
-                Some(Vec::new()),
-                "{diag}"
-            );
+            assert_eq!(breakers_from_diagnostics(&diag), Some(Vec::new()), "{diag}");
         }
     }
 

@@ -82,13 +82,17 @@ async fn search_passages_carries_refs_hash_origin_and_byte_budget() {
     let m = meta(&out);
     let passages = m["passages"].as_array().unwrap();
     assert!(!passages.is_empty(), "{m}");
-    let bytes: usize = passages.iter().map(|p| p["bytes"].as_u64().unwrap() as usize).sum();
+    let bytes: usize = passages
+        .iter()
+        .map(|p| p["bytes"].as_u64().unwrap() as usize)
+        .sum();
     assert!(bytes <= 200, "byte budget exceeded: {bytes} in {m}");
     for p in passages {
         let r = p["ref"].as_str().unwrap();
         assert!(r.starts_with("doc:"), "ref {r} in {p}");
         let (_, ord) = r.split_once("#p").unwrap();
-        ord.parse::<usize>().unwrap_or_else(|_| panic!("bad ref {r}"));
+        ord.parse::<usize>()
+            .unwrap_or_else(|_| panic!("bad ref {r}"));
         assert_eq!(p["origin"], "local", "{p}");
         assert_eq!(p["fetched_at"], FETCHED, "{p}");
         assert!(p["content_hash"].as_str().unwrap().len() >= 32, "{p}");
@@ -96,7 +100,9 @@ async fn search_passages_carries_refs_hash_origin_and_byte_budget() {
     // The near-duplicate is dropped but its source attribution survives.
     let notices = m["notices"].as_array().unwrap();
     assert!(
-        notices.iter().any(|n| n.as_str().unwrap().contains("duplicat")),
+        notices
+            .iter()
+            .any(|n| n.as_str().unwrap().contains("duplicat")),
         "dedupe notice missing: {m}"
     );
     let also: Vec<&str> = passages
@@ -106,13 +112,22 @@ async fn search_passages_carries_refs_hash_origin_and_byte_budget() {
         .filter_map(Value::as_str)
         .collect();
     // Exactly one of the two copies is kept; the other (lower ranked) is in also_from.
-    let urls: Vec<&str> = passages.iter().map(|p| p["url"].as_str().unwrap()).collect();
+    let urls: Vec<&str> = passages
+        .iter()
+        .map(|p| p["url"].as_str().unwrap())
+        .collect();
     let kept_a = urls.iter().any(|u| u.contains("a.example"));
     let kept_b = urls.iter().any(|u| u.contains("b.example"));
-    assert!(kept_a ^ kept_b, "exactly one duplicate must be kept: {urls:?}");
+    assert!(
+        kept_a ^ kept_b,
+        "exactly one duplicate must be kept: {urls:?}"
+    );
     let dropped = if kept_a { "b.example" } else { "a.example" };
     assert_eq!(also.len(), 1, "{m}");
-    assert!(also[0].contains(dropped), "dropped copy not attributed: {m}");
+    assert!(
+        also[0].contains(dropped),
+        "dropped copy not attributed: {m}"
+    );
 }
 
 #[tokio::test]
@@ -234,12 +249,13 @@ async fn provider_failure_is_a_notice_never_silent() {
     let notices = m["notices"].as_array().unwrap();
     assert!(!notices.is_empty(), "provider failure was silent: {m}");
     assert!(
-        notices
-            .iter()
-            .any(|n| {
-                let s = n.as_str().unwrap().to_lowercase();
-                s.contains("searxng") || s.contains("live") || s.contains("degrad") || s.contains("unavailable")
-            }),
+        notices.iter().any(|n| {
+            let s = n.as_str().unwrap().to_lowercase();
+            s.contains("searxng")
+                || s.contains("live")
+                || s.contains("degrad")
+                || s.contains("unavailable")
+        }),
         "notice does not name the failure: {m}"
     );
     assert!(!m["results"].as_array().unwrap().is_empty(), "{m}");
@@ -253,7 +269,11 @@ fn tool_names_and_new_schemas_are_frozen() {
     assert!(names.contains(&"search_passages"), "{names:?}");
     let sp = specs.iter().find(|s| s.name == "search_passages").unwrap();
     for prop in ["token_budget", "max_passages", "byte_budget", "cursor"] {
-        assert!(sp.input_schema["properties"][prop].is_object(), "{prop}: {}", sp.input_schema);
+        assert!(
+            sp.input_schema["properties"][prop].is_object(),
+            "{prop}: {}",
+            sp.input_schema
+        );
     }
     let gp = specs.iter().find(|s| s.name == "get_passage").unwrap();
     let required: Vec<&str> = gp.input_schema["required"]
@@ -318,9 +338,13 @@ async fn bad_cursor_is_invalid_args() {
     .unwrap_err();
     assert!(matches!(err, ToolError::InvalidArgs(_)), "{err:?}");
     let m = meta(
-        &call_tool(&engine, "search_passages", json!({"query": "quokka", "cursor": "99"}))
-            .await
-            .unwrap(),
+        &call_tool(
+            &engine,
+            "search_passages",
+            json!({"query": "quokka", "cursor": "99"}),
+        )
+        .await
+        .unwrap(),
     );
     assert!(m["passages"].as_array().unwrap().is_empty(), "{m}");
     assert!(m["next_cursor"].is_null(), "{m}");
@@ -366,19 +390,30 @@ async fn get_passage_always_progresses_with_multibyte_text() {
     drop(store);
     let engine = engine(&dir, vec![]).await;
     let m = meta(
-        &call_tool(&engine, "search_passages", json!({"query": "日本語のテキスト"}))
-            .await
-            .unwrap(),
+        &call_tool(
+            &engine,
+            "search_passages",
+            json!({"query": "日本語のテキスト"}),
+        )
+        .await
+        .unwrap(),
     );
     let Some(r) = m["passages"][0]["ref"].as_str() else {
         return; // tokenizer may not match CJK; progress check needs a ref
     };
     let p = meta(
-        &call_tool(&engine, "get_passage", json!({"ref": r, "offset": 0, "byte_budget": 1}))
-            .await
-            .unwrap(),
+        &call_tool(
+            &engine,
+            "get_passage",
+            json!({"ref": r, "offset": 0, "byte_budget": 1}),
+        )
+        .await
+        .unwrap(),
     );
-    assert!(p["next_offset"].as_u64().unwrap_or(0) > 0, "no progress: {p}");
+    assert!(
+        p["next_offset"].as_u64().unwrap_or(0) > 0,
+        "no progress: {p}"
+    );
 }
 
 #[tokio::test]

@@ -368,12 +368,37 @@ fn upgrade_v9_to_v10_preserves_keys_and_jobs() {
     let _store = Store::open(&path).unwrap();
     let conn = raw(&path);
     assert_eq!(user_version(&conn), 10);
-    let key: (String, Option<i64>) = conn.query_row("SELECT name,expires_at FROM api_keys WHERE id='key'", [], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+    let key: (String, Option<i64>) = conn
+        .query_row(
+            "SELECT name,expires_at FROM api_keys WHERE id='key'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
     assert_eq!(key, ("test".into(), None));
-    let job: (String, i64, String) = conn.query_row("SELECT status,recoveries,owner FROM jobs WHERE id='job'", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+    let job: (String, i64, String) = conn
+        .query_row(
+            "SELECT status,recoveries,owner FROM jobs WHERE id='job'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
     assert_eq!(job, ("running".into(), 0, "key".into()));
-    assert_eq!(conn.query_row("SELECT count(*) FROM job_items WHERE job_id='job'", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
-    assert_eq!(conn.query_row("SELECT count(*) FROM excluded_domains", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    assert_eq!(
+        conn.query_row(
+            "SELECT count(*) FROM job_items WHERE job_id='job'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        2
+    );
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM excluded_domains", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
 }
 
 /// Documents in the generated database for the timing test.

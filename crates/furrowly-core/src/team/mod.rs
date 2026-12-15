@@ -212,9 +212,10 @@ pub fn tool_scope(tool: &str) -> Option<Scope> {
 pub fn tool_decision(tool: &str) -> Option<Option<Scope>> {
     Some(match tool {
         "web_search" | "search_local_index" | "search_passages" | "get_passage" | "search_docs"
-        | "map_site"
-        | "find_similar" | "page_changes" | "related_pages" | "research" | "index_status"
-        | "index_inspect" | "monitor_list" | "monitor_log" | "dataset_get" => Some(Scope::Search),
+        | "map_site" | "find_similar" | "page_changes" | "related_pages" | "research"
+        | "index_status" | "index_inspect" | "monitor_list" | "monitor_log" | "dataset_get" => {
+            Some(Scope::Search)
+        }
         // Search scope runs these with `index: false` forced (`call_tool_as`).
         "fetch_page" | "extract" => Some(Scope::Search),
         "index_url" | "index_docs" | "monitor_add" | "monitor_remove" | "monitor_check"

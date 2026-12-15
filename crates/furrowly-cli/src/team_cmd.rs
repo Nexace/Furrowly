@@ -108,7 +108,13 @@ pub async fn run(config: &Config, action: TeamAction) -> Result<()> {
     let engine = &engine;
     match action {
         TeamAction::Key {
-            action: KeyAction::Add { name, scope, rate, expires_at },
+            action:
+                KeyAction::Add {
+                    name,
+                    scope,
+                    rate,
+                    expires_at,
+                },
         } => add(engine, name, scope.into(), rate, expires_at).await,
         TeamAction::Key {
             action: KeyAction::List,
@@ -127,7 +133,13 @@ pub async fn run(config: &Config, action: TeamAction) -> Result<()> {
     }
 }
 
-async fn add(engine: &Engine, name: String, scope: Scope, rate: Option<u32>, expires_at: Option<i64>) -> Result<()> {
+async fn add(
+    engine: &Engine,
+    name: String,
+    scope: Scope,
+    rate: Option<u32>,
+    expires_at: Option<i64>,
+) -> Result<()> {
     if name.is_empty()
         || name.len() > MAX_NAME_BYTES
         || !name.bytes().all(|b| (0x20..=0x7e).contains(&b))

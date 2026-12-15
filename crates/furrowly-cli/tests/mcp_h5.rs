@@ -96,8 +96,15 @@ async fn handshake(p: &mut Proc) {
     .await;
     let hello = recv(p).await;
     assert_eq!(hello["id"], 1, "{hello}");
-    assert!(hello["result"]["serverInfo"]["name"] == "furrowly", "{hello}");
-    send(p, json!({"jsonrpc":"2.0","method":"notifications/initialized"})).await;
+    assert!(
+        hello["result"]["serverInfo"]["name"] == "furrowly",
+        "{hello}"
+    );
+    send(
+        p,
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+    )
+    .await;
 }
 
 #[tokio::test]

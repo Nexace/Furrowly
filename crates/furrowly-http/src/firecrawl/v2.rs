@@ -457,7 +457,11 @@ mod tests {
     #[test]
     fn only_a_full_browser_pool_is_503() {
         let status = |what| {
-            engine_fail(&EngineError::Browser(BrowserError::LimitReached(what)), true).0
+            engine_fail(
+                &EngineError::Browser(BrowserError::LimitReached(what)),
+                true,
+            )
+            .0
         };
         assert_eq!(status("browser sessions"), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(status("sessions"), StatusCode::SERVICE_UNAVAILABLE);

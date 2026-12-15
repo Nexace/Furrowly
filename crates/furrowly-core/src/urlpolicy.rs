@@ -88,9 +88,8 @@ pub fn normalize_domain(input: &str) -> Option<String> {
         .strip_prefix("*.")
         .or_else(|| host.strip_prefix('.'))
         .unwrap_or(host);
-    let valid = !host.is_empty()
-        && !host.contains('*')
-        && host.split('.').all(|label| !label.is_empty());
+    let valid =
+        !host.is_empty() && !host.contains('*') && host.split('.').all(|label| !label.is_empty());
     valid.then(|| normalize_host(host))
 }
 

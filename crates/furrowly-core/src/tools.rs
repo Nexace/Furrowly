@@ -896,9 +896,10 @@ pub async fn call_tool_as(
         Err(ToolError::Failed(message)) => {
             Err(ToolError::Failed(public_text_for(caller.remote, message)))
         }
-        Err(ToolError::InvalidArgs(message)) => {
-            Err(ToolError::InvalidArgs(public_text_for(caller.remote, message)))
-        }
+        Err(ToolError::InvalidArgs(message)) => Err(ToolError::InvalidArgs(public_text_for(
+            caller.remote,
+            message,
+        ))),
         Err(ToolError::NotFound(message)) => {
             Err(ToolError::NotFound(public_text_for(caller.remote, message)))
         }
@@ -3147,7 +3148,10 @@ mod tests {
         use crate::team::Scope;
         let dir = tempfile::tempdir().unwrap();
         let engine = engine_in(&dir, false).await;
-        engine.add_excluded_domain("private-bank.example").await.unwrap();
+        engine
+            .add_excluded_domain("private-bank.example")
+            .await
+            .unwrap();
         let args = json!({"url": "https://private-bank.example/x"});
         let key = Caller {
             key_id: Some("k".to_owned()),
@@ -3169,19 +3173,28 @@ mod tests {
             .unwrap();
         let indexed = skipped.structured["indexed"].as_str().unwrap().to_owned();
         assert!(!indexed.contains("exclu"), "{indexed}");
-        assert!(indexed.contains("refused by this server's policy"), "{indexed}");
+        assert!(
+            indexed.contains("refused by this server's policy"),
+            "{indexed}"
+        );
         let own = call_tool(&engine, "index_url", args.clone()).await.unwrap();
         assert_eq!(own.structured["indexed"], "skipped: excluded domain");
         // `extract` answers per-page errors in an `Ok` output, for a URL and for a glob.
         let schema = json!({"type": "object", "properties": {"title": {"type": "string"}}});
-        for target in ["https://private-bank.example/x", "https://private-bank.example/*"] {
+        for target in [
+            "https://private-bank.example/x",
+            "https://private-bank.example/*",
+        ] {
             let extract = json!({"urls": [target], "schema": schema, "render": "never"});
             let out = call_tool_as(&engine, "extract", extract.clone(), &key)
                 .await
                 .unwrap();
             let error = out.structured["pages"][0]["error"].as_str().unwrap();
             assert!(!error.contains("exclu"), "{target}: {error}");
-            assert!(error.contains("refused by this server's policy"), "{target}: {error}");
+            assert!(
+                error.contains("refused by this server's policy"),
+                "{target}: {error}"
+            );
             let own = call_tool(&engine, "extract", extract).await.unwrap();
             let error = own.structured["pages"][0]["error"].as_str().unwrap();
             assert!(error.contains("excluded domain"), "owner {target}: {error}");
@@ -3219,7 +3232,10 @@ mod tests {
         store.upsert_batch(&docs).unwrap();
         drop(store);
         let engine = engine_in(&dir, false).await;
-        engine.add_excluded_domain("big-hidden.example").await.unwrap();
+        engine
+            .add_excluded_domain("big-hidden.example")
+            .await
+            .unwrap();
         let key = Caller {
             key_id: Some("k".to_owned()),
             scope: Scope::Search,
@@ -3476,7 +3492,11 @@ mod tests {
                 );
             }
             let out = search(caller.clone(), "web_search", "blocked words").await;
-            assert_eq!(out.structured["coverage"]["local_matches"], 1, "{}", out.structured);
+            assert_eq!(
+                out.structured["coverage"]["local_matches"], 1,
+                "{}",
+                out.structured
+            );
             let out = search(caller.clone(), "search_local_index", "blocked words").await;
             let hits: Vec<&str> = out.structured["hits"]
                 .as_array()
@@ -3709,7 +3729,10 @@ mod tests {
             status,
         };
         let failed = || SourceStatus::Failed("blocked: excluded domain".into());
-        let mut sources = vec![source(failed()), source(SourceStatus::Failed("timeout".into()))];
+        let mut sources = vec![
+            source(failed()),
+            source(SourceStatus::Failed("timeout".into())),
+        ];
         hide_source_exclusions(true, &mut sources);
         assert_eq!(
             sources[0].status,
