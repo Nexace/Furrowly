@@ -146,7 +146,9 @@ impl Engine {
             return Err(EngineError::Refused(crate::engine::EXCLUDED_TEXT.into()));
         }
         // A block rule hides the host from search for every caller, so its listing is refused
-        // too (every in-scope host is then a subdomain of it, which the rule covers).
+        // too. This can over-refuse: the longest rule wins, so a subdomain with its own Boost
+        // or Lower rule under a block-ruled seed is not hidden, and its entries would pass
+        // `map_finish`, but are not listed (the owner can map that subdomain directly).
         if seed.host_str().is_some_and(|host| prefs.is_blocked(host)) {
             return Err(EngineError::Refused(crate::engine::BLOCKED_TEXT.into()));
         }

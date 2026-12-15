@@ -479,7 +479,9 @@ enum Staged {
 
 /// The staged carry from its two separate steps: `carried`, the committed key update (or the
 /// error that committed nothing), then `delete_mode`, which sets the copy back to journal mode
-/// DELETE and answers the mode SQLite reports. It runs only after a carry that committed.
+/// DELETE and answers the mode SQLite reports. It runs only after a carry that committed, so
+/// after a failed carry the copy stays in the WAL mode `Store::open` set (harmless: a clean
+/// close leaves no sidecar, `stage_verdict` still checks that, and the live index runs in WAL).
 fn carry_staged(
     carried: Result<crate::team::CarriedKeys, crate::store::StoreError>,
     delete_mode: impl FnOnce() -> rusqlite::Result<String>,
