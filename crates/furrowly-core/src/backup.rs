@@ -470,7 +470,49 @@ enum Staged {
     NoPrevious,
     Unreadable(String),
     Failed(String),
+    /// The carry committed in the copy, but setting the copy back to journal mode DELETE
+    /// failed or left another mode, so it may not be one file: the restore stops before any
+    /// rename ([`stage_verdict`]), and the live index is unchanged.
+    NotOneFile(String),
     Carried(crate::team::CarriedKeys),
+}
+
+/// The staged carry from its two separate steps: `carried`, the committed key update (or the
+/// error that committed nothing), then `delete_mode`, which sets the copy back to journal mode
+/// DELETE and answers the mode SQLite reports. It runs only after a carry that committed.
+fn carry_staged(
+    carried: Result<crate::team::CarriedKeys, crate::store::StoreError>,
+    delete_mode: impl FnOnce() -> rusqlite::Result<String>,
+) -> Staged {
+    let carried = match carried {
+        Ok(carried) => carried,
+        Err(e) => return Staged::Failed(e.to_string()),
+    };
+    match delete_mode() {
+        Ok(mode) if mode.eq_ignore_ascii_case("delete") => Staged::Carried(carried),
+        Ok(mode) => Staged::NotOneFile(format!("its journal mode stayed {mode}")),
+        Err(e) => Staged::NotOneFile(e.to_string()),
+    }
+}
+
+/// Whether the staged `copy` may move in: it must be one file, as it was staged and verified.
+/// A copy the carry could not set back to journal mode DELETE, or that kept a sidecar, stops
+/// the restore here, before anything was renamed.
+fn stage_verdict(copy: &Path, staged: &Staged) -> Result<(), BackupError> {
+    if let Staged::NotOneFile(e) = staged {
+        return Err(BackupError::Io(io::Error::other(format!(
+            "the restored copy's team keys were updated, but it could not be set back to one file ({e}); nothing was changed"
+        ))));
+    }
+    match ["-wal", "-shm", "-journal"]
+        .iter()
+        .find(|s| sidecar(copy, s).exists())
+    {
+        Some(side) => Err(BackupError::Io(io::Error::other(format!(
+            "the restored copy kept a {side} file after its team keys were updated; nothing was changed"
+        )))),
+        None => Ok(()),
+    }
 }
 
 /// Applies the key state of the index being replaced to the staged `copy` (I2, N3), before the
@@ -503,19 +545,17 @@ fn stage_key_carry(
         Ok(_) => {}
         Err(e) => return Staged::Failed(e.to_string()),
     }
-    let carried = Store::open(copy).and_then(|mut store| {
-        let carried = store.carry_key_state(&prior, now(), job_retention_secs);
-        // One complete file again before it moves in (Store::open left it in WAL mode).
-        store
-            .conn()
-            .query_row("PRAGMA journal_mode = DELETE", [], |r| {
-                r.get::<_, String>(0)
-            })?;
-        carried
-    });
-    match carried {
-        Ok(carried) => Staged::Carried(carried),
+    match Store::open(copy) {
         Err(e) => Staged::Failed(e.to_string()),
+        Ok(mut store) => {
+            let carried = store.carry_key_state(&prior, now(), job_retention_secs);
+            // One complete file again before it moves in (Store::open left it in WAL mode).
+            carry_staged(carried, || {
+                store
+                    .conn()
+                    .query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))
+            })
+        }
     }
 }
 
@@ -542,6 +582,10 @@ fn key_outcome(db: &Path, staged: Staged) -> KeyCarry {
         )),
         Staged::Failed(e) => unchecked(format!(
             "updating the restored keys failed ({e}), so no key was revoked"
+        )),
+        // `stage_verdict` stops the restore before the swap for this one.
+        Staged::NotOneFile(e) => unchecked(format!(
+            "the restored keys were updated, but the copy could not be set back to one file ({e})"
         )),
         Staged::Carried(carried) => match live_keys(db, at) {
             Ok(live) => KeyCarry::Carried {
@@ -763,18 +807,9 @@ pub(crate) fn restore_with(
     let mut staged = None;
     let mut stage = |held: Option<&Connection>| {
         let carry = stage_key_carry(db, &copy, held, options.job_retention_secs);
+        let verdict = stage_verdict(&copy, &carry);
         staged = Some(carry);
-        // The copy must move in as one file; a sidecar left by the carry stops the restore
-        // here, before anything was renamed.
-        match ["-wal", "-shm", "-journal"]
-            .iter()
-            .find(|s| sidecar(&copy, s).exists())
-        {
-            Some(side) => Err(BackupError::Io(io::Error::other(format!(
-                "the restored copy kept a {side} file after its team keys were updated; nothing was changed"
-            )))),
-            None => Ok(()),
-        }
+        verdict
     };
     if let Err(error) = swap(db, &copy, &previous_path, fs, &mut stage) {
         // The copy and anything the carry left next to it are ours.
@@ -1059,6 +1094,42 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
+
+    /// N6: the carry's own result says what was committed; switching the copy back to one
+    /// file is judged on its own, and a failure there stops the restore with a true message.
+    #[test]
+    fn a_journal_mode_failure_after_the_carry_is_not_reported_as_nothing_revoked() {
+        let carried = || {
+            Ok(crate::team::CarriedKeys {
+                revoked: vec!["k1".to_owned()],
+                ..Default::default()
+            })
+        };
+        let copy = Path::new("/tmp/furrowly.db.restore-x.tmp");
+        for mode in [Err(rusqlite::Error::InvalidQuery), Ok("wal".to_owned())] {
+            let staged = carry_staged(carried(), || mode);
+            assert!(matches!(staged, Staged::NotOneFile(_)));
+            let Err(error) = stage_verdict(copy, &staged) else {
+                panic!("a copy that is not one file must stop the restore");
+            };
+            let text = error.to_string();
+            assert!(text.contains("were updated"), "{text}");
+            assert!(text.contains("nothing was changed"), "{text}");
+            assert!(!text.contains("no key was revoked"), "{text}");
+        }
+        let Staged::Carried(keys) = carry_staged(carried(), || Ok("delete".to_owned())) else {
+            panic!("a carried copy back in journal mode DELETE is carried");
+        };
+        assert_eq!(keys.revoked, ["k1"]);
+        // A failed carry committed nothing, and the journal mode is then not touched.
+        let failed = carry_staged(
+            Err(crate::store::StoreError::Database(
+                rusqlite::Error::InvalidQuery,
+            )),
+            || -> rusqlite::Result<String> { panic!("not asked after a failed carry") },
+        );
+        assert!(matches!(failed, Staged::Failed(_)));
+    }
 
     /// Fails the `n`th file operation (1-based; renames, links and unlinks count alike) or the
     /// open, so every step of the swap can be cut.
