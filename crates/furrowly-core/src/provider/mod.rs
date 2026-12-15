@@ -246,10 +246,11 @@ impl Default for Breaker {
     }
 }
 
-/// Whether a provider may be called now. `Probe` claims the single half-open slot.
+/// Whether a provider may be called now. `Probe` claims the single half-open slot and carries
+/// the lease (`probe_until`) it set.
 enum Admission {
     Go,
-    Probe,
+    Probe(i64),
     Skip(ProviderOutcome),
 }
 
@@ -341,7 +342,7 @@ impl ProviderChain {
         for (index, provider) in self.providers.iter().enumerate() {
             let lease = match self.admit(index) {
                 Admission::Go => ProbeLease::none(self, index),
-                Admission::Probe => ProbeLease::held(self, index),
+                Admission::Probe(lease) => ProbeLease::held(self, index, lease),
                 Admission::Skip(outcome) => {
                     errors.push((provider.name(), skipped_error(outcome)));
                     failures.push((provider.name(), outcome));
@@ -401,8 +402,9 @@ impl ProviderChain {
         if breaker.probe_until.is_some_and(|until| now < until) {
             return Admission::Skip(breaker.open_outcome);
         }
-        breaker.probe_until = Some(now + 60);
-        Admission::Probe
+        let lease = now + 60;
+        breaker.probe_until = Some(lease);
+        Admission::Probe(lease)
     }
 
     fn record(&self, index: usize, outcome: ProviderOutcome, probe: bool) {
@@ -467,12 +469,13 @@ impl<'a> ProbeLease<'a> {
         }
     }
 
-    fn held(chain: &'a ProviderChain, index: usize) -> Self {
-        let lease = lock(&chain.breakers[index]).probe_until;
+    /// The guard of a probe, built from the lease [`ProviderChain::admit`] returned (never
+    /// re-read, so an older call's `record` in between cannot turn it into a plain call).
+    fn held(chain: &'a ProviderChain, index: usize, lease: i64) -> Self {
         ProbeLease {
             chain,
             index,
-            lease,
+            lease: Some(lease),
         }
     }
 
@@ -975,7 +978,7 @@ mod tests {
         assert!(cut.is_err(), "the probe must still be in flight");
         assert_eq!(sent(&server).await, 4, "the probe was sent");
         assert!(
-            matches!(chain.admit(0), Admission::Probe),
+            matches!(chain.admit(0), Admission::Probe(_)),
             "a dropped probe frees the slot"
         );
         assert_eq!(chain.breaker_states()[0].state, "half_open");
@@ -998,8 +1001,36 @@ mod tests {
         // A failed probe re-opens the breaker; after that cooldown one claim is exclusive.
         chain.search("rust", 5).await;
         clock.advance(3600);
-        assert!(matches!(chain.admit(0), Admission::Probe));
+        assert!(matches!(chain.admit(0), Admission::Probe(_)));
         assert!(matches!(chain.admit(0), Admission::Skip(_)));
+    }
+
+    /// N4: the probe guard holds the lease `admit` set, even when an older call's `record`
+    /// cleared `probe_until` in between; a failed probe then still re-opens the breaker.
+    #[tokio::test]
+    async fn a_probe_keeps_its_lease_when_an_older_call_records_in_between() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let clock = Arc::new(ManualClock::new(1_700_000_000));
+        let chain = manual_chain(vec![searxng(&server)], &clock);
+        for _ in 0..3 {
+            chain.search("rust", 5).await;
+        }
+        clock.advance(3600);
+        let Admission::Probe(lease) = chain.admit(0) else {
+            panic!("the half-open slot is free");
+        };
+        assert_eq!(lease, clock.now() + 60);
+        // An older call that was admitted before the breaker opened finishes now.
+        chain.record(0, ProviderOutcome::Unavailable, false);
+        ProbeLease::held(&chain, 0, lease).settle(ProviderOutcome::Outage);
+        assert!(
+            matches!(chain.admit(0), Admission::Skip(ProviderOutcome::Outage)),
+            "a failed probe re-opens the breaker"
+        );
     }
 
     #[tokio::test]
@@ -1020,7 +1051,7 @@ mod tests {
             chain.search("rust", 5).await;
         }
         clock.advance(3600);
-        assert!(matches!(chain.admit(0), Admission::Probe));
+        assert!(matches!(chain.admit(0), Admission::Probe(_)));
 
         clock.advance(59);
         assert!(chain.search("rust", 5).await.results.is_empty());
