@@ -16,7 +16,7 @@ use crate::scrape::{RenderMode, ScrapeOptions};
 use crate::store::{ParseEnumError, str_enum};
 
 pub use audit::{AUDIT_LIMIT, AuditEntry};
-pub use keys::{ApiKeyInfo, NewKey};
+pub use keys::{ApiKeyInfo, CarriedKeys, NewKey, PriorKey};
 
 /// Queued or running jobs one key may hold at once.
 pub const KEY_MAX_ACTIVE_JOBS: u32 = 5;

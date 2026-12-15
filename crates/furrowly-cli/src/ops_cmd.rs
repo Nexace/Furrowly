@@ -246,7 +246,11 @@ pub async fn restore(config: &Config, file: PathBuf, dry_run: bool) -> Result<()
         .into());
     }
     let db = config.db_path();
-    let outcome = backup::restore(&file, &db, RestoreOptions { dry_run }).map_err(map)?;
+    let options = RestoreOptions {
+        dry_run,
+        job_retention_secs: i64::from(config.api.job_retention_hours) * 3600,
+    };
+    let outcome = backup::restore(&file, &db, options).map_err(map)?;
     let m = &outcome.manifest;
     if outcome.dry_run {
         println!(
@@ -268,8 +272,56 @@ pub async fn restore(config: &Config, file: PathBuf, dry_run: bool) -> Result<()
             ),
             None => println!("there was no previous index"),
         }
+        if let Some(keys) = &outcome.keys {
+            print_key_carry(keys);
+        }
+        println!(
+            "jobs and monitors resume from the backup at the next start, and webhooks it had not yet sent may be sent again (see docs/backup-and-recovery.md)"
+        );
     }
     Ok(())
+}
+
+/// What the restore did to team keys (I2), so the user can re-check them.
+fn print_key_carry(keys: &backup::KeyCarry) {
+    let ids = |ids: &[String]| {
+        if ids.is_empty() {
+            "none".to_owned()
+        } else {
+            ids.join(", ")
+        }
+    };
+    match keys {
+        backup::KeyCarry::Carried {
+            revoked,
+            expiry_carried,
+            live,
+        } => {
+            println!(
+                "team keys: revocations carried over from the previous index; revoked (revoked there, or not in it): {}",
+                ids(revoked)
+            );
+            if !expiry_carried.is_empty() {
+                println!(
+                    "team keys: earlier expiry carried over for: {}",
+                    ids(expiry_carried)
+                );
+            }
+            println!(
+                "team keys that work now: {} (check with `furrowly team key list`)",
+                ids(live)
+            );
+        }
+        backup::KeyCarry::Unchecked { reason, live } => {
+            eprintln!(
+                "warning: team key revocations were NOT carried over: {reason}. Keys revoked after this backup was made work again."
+            );
+            println!(
+                "team keys that work now: {}; revoke any that should not with `furrowly team key revoke <id>`",
+                ids(live)
+            );
+        }
+    }
 }
 
 #[cfg(test)]

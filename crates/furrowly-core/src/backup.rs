@@ -351,10 +351,21 @@ pub fn verify(file: &Path) -> Result<Manifest, BackupError> {
     Ok(manifest)
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct RestoreOptions {
     /// Verify and report; change nothing.
     pub dry_run: bool,
+    /// How long jobs cancelled by a carried-over key revocation are kept (`api.job_retention_hours`).
+    pub job_retention_secs: i64,
+}
+
+impl Default for RestoreOptions {
+    fn default() -> Self {
+        Self {
+            dry_run: false,
+            job_retention_secs: 24 * 3600,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -363,6 +374,141 @@ pub struct RestoreOutcome {
     pub dry_run: bool,
     /// Where the previous index is (or, for a dry run, would be) kept; `None` if there was none.
     pub previous: Option<PathBuf>,
+    /// Team key state carried over from the replaced index; `None` for a dry run.
+    pub keys: Option<KeyCarry>,
+}
+
+/// What a restore did to team keys after the swap (I2). A backup holds the key rows as they
+/// were then, so without this a key revoked since would authenticate again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyCarry {
+    /// Compared with the replaced index: `revoked` keys were revoked there or did not exist
+    /// there, `expiry_carried` keys took its earlier expiry; `live` keys can authenticate now.
+    Carried {
+        revoked: Vec<String>,
+        expiry_carried: Vec<String>,
+        live: Vec<String>,
+    },
+    /// Not compared (no previous index, or it could not be read, or the update failed):
+    /// nothing was revoked. `live` keys can authenticate now; `reason` says why.
+    Unchecked { reason: String, live: Vec<String> },
+}
+
+/// The key rows of the replaced index, read without writing to it. No `api_keys` table: no
+/// keys. Missing `expires_at` (an index older than v10): no expiries.
+///
+/// The kept index must stay exactly as it was (a damaged one is kept for inspection, sidecars
+/// included), so it is opened only when it is a plain SQLite file with no `-wal`, `-shm` or
+/// `-journal` next to it, which a read-only connection leaves untouched.
+fn read_prior_keys(previous: &Path) -> Result<Vec<crate::team::PriorKey>, String> {
+    let mut head = [0u8; 16];
+    let is_sqlite = File::open(previous)
+        .and_then(|mut f| f.read_exact(&mut head))
+        .is_ok()
+        && &head == b"SQLite format 3\0";
+    if !is_sqlite {
+        return Err("it is not a SQLite database".to_owned());
+    }
+    if let Some(side) = ["-wal", "-shm", "-journal"]
+        .iter()
+        .find(|s| sidecar(previous, s).exists())
+    {
+        return Err(format!(
+            "it has a {side} file next to it, so it was left untouched"
+        ));
+    }
+    let read = || -> rusqlite::Result<Vec<crate::team::PriorKey>> {
+        let conn = open_read_only(previous)?;
+        let has = |sql: &str| -> rusqlite::Result<bool> { conn.query_row(sql, [], |r| r.get(0)) };
+        if !has(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'api_keys')",
+        )? {
+            return Ok(Vec::new());
+        }
+        let expiry = if has(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('api_keys') WHERE name = 'expires_at')",
+        )? {
+            "expires_at"
+        } else {
+            "NULL"
+        };
+        let mut stmt = conn.prepare(&format!("SELECT id, revoked_at, {expiry} FROM api_keys"))?;
+        stmt.query_map([], |row| {
+            Ok(crate::team::PriorKey {
+                id: row.get(0)?,
+                revoked_at: row.get(1)?,
+                expires_at: row.get(2)?,
+            })
+        })?
+        .collect()
+    };
+    read().map_err(|e| e.to_string())
+}
+
+/// The ids of keys that can authenticate in `db` at `at`.
+fn live_keys(db: &Path, at: i64) -> Result<Vec<String>, String> {
+    let store = Store::open(db).map_err(|e| e.to_string())?;
+    let keys = store.list_api_keys().map_err(|e| e.to_string())?;
+    Ok(keys
+        .into_iter()
+        .filter(|k| k.is_live(at))
+        .map(|k| k.id)
+        .collect())
+}
+
+/// Runs only after the swap succeeded and the restored index opened.
+fn carry_keys(db: &Path, previous: Option<&Path>, job_retention_secs: i64) -> KeyCarry {
+    let at = now();
+    let unchecked = |reason: String| {
+        let (reason, live) = match live_keys(db, at) {
+            Ok(live) => (reason, live),
+            Err(e) => (
+                format!("{reason}; the live keys could not be listed either ({e})"),
+                Vec::new(),
+            ),
+        };
+        KeyCarry::Unchecked { reason, live }
+    };
+    let Some(previous) = previous else {
+        return unchecked(
+            "there was no previous index to compare with, so no key was revoked".to_owned(),
+        );
+    };
+    let prior = match read_prior_keys(previous) {
+        Ok(prior) => prior,
+        Err(e) => {
+            return unchecked(format!(
+                "the previous index {} could not be read ({e}), so no key was revoked",
+                previous.display()
+            ));
+        }
+    };
+    let carried = Store::open(db)
+        .map_err(|e| e.to_string())
+        .and_then(|mut store| {
+            store
+                .carry_key_state(&prior, at, job_retention_secs)
+                .map_err(|e| e.to_string())
+        });
+    match carried {
+        Ok(carried) => match live_keys(db, at) {
+            Ok(live) => KeyCarry::Carried {
+                revoked: carried.revoked,
+                expiry_carried: carried.expiry_carried,
+                live,
+            },
+            Err(e) => KeyCarry::Unchecked {
+                reason: format!(
+                    "revocations were carried over ({} revoked) but the live keys could not be listed ({e})",
+                    carried.revoked.len()
+                ),
+                live: Vec::new(),
+            },
+        },
+        Err(e) => unchecked(format!(
+            "updating the restored keys failed ({e}), so no key was revoked"
+        )),
+    }
 }
 
 /// Replaces the index at `db` with the backup `file`.
@@ -543,6 +689,7 @@ pub(crate) fn restore_with(
             manifest,
             dry_run: true,
             previous: db.exists().then(|| fresh_previous(dir, &name, at)),
+            keys: None,
         });
     }
     std::fs::create_dir_all(dir)?;
@@ -567,10 +714,13 @@ pub(crate) fn restore_with(
         let _ = std::fs::remove_file(&copy);
         return Err(error);
     }
+    // The swap succeeded and the restored index opened; the locks are still held.
+    let keys = carry_keys(db, previous.as_deref(), options.job_retention_secs);
     Ok(RestoreOutcome {
         manifest,
         dry_run: false,
         previous,
+        keys: Some(keys),
     })
 }
 
@@ -1171,8 +1321,15 @@ mod tests {
         .unwrap();
         assert!(refusal(verify(&hostile)).contains("WAL-mode"));
         assert!(
-            refusal(restore(&hostile, &live, RestoreOptions { dry_run: true }))
-                .contains("WAL-mode")
+            refusal(restore(
+                &hostile,
+                &live,
+                RestoreOptions {
+                    dry_run: true,
+                    ..RestoreOptions::default()
+                }
+            ))
+            .contains("WAL-mode")
         );
         for suffix in ["-wal", "-shm"] {
             assert!(!sidecar(&hostile, suffix).exists(), "{suffix}");

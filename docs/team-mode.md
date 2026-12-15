@@ -293,6 +293,13 @@ A revoked key stops working at its next request. Revoking also disables the key'
 cancels its queued and running jobs and datasets in the same step, and neither runner picks up
 work of a revoked key again.
 
+A backup holds the key rows as they were when it was made. `furrowly restore` carries revocations
+over: after the swap it revokes again every key that was revoked in the index it replaced, revokes
+keys that index did not have, and keeps an earlier expiry. When there was no previous index or it
+could not be read, it revokes nothing and prints a warning; it always prints the ids of the keys
+that work afterwards. Restore also resumes the backup's jobs and monitors at the next start and
+may resend webhooks (see [backup-and-recovery.md](backup-and-recovery.md)).
+
 The commands open the index database directly. If a running core holds it, they wait up to 5
 seconds; `key add` and `key revoke` can then fail with "could not open the index store (is another
 process holding it?)" while a core is writing heavily. Run the command again. `team status` still

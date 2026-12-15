@@ -9,10 +9,11 @@ use std::sync::{Arc, Mutex};
 
 use common::{doc, hash_of, index_with, stored};
 use furrowly_core::backup::{
-    self, BACKUP_FORMAT, BackupError, Manifest, RestoreOptions, manifest_path,
+    self, BACKUP_FORMAT, BackupError, KeyCarry, Manifest, RestoreOptions, manifest_path,
 };
 use furrowly_core::doctor::{self, Options, Status};
 use furrowly_core::store::Store;
+use furrowly_core::team::Scope;
 use rusqlite::Connection;
 
 fn refusal(result: Result<impl std::fmt::Debug, BackupError>) -> String {
@@ -249,7 +250,15 @@ fn restore_dry_run_changes_nothing_and_a_real_restore_keeps_the_old_index() {
         names
     };
     let files = listing(&data);
-    let dry = backup::restore(&file, &live, RestoreOptions { dry_run: true }).unwrap();
+    let dry = backup::restore(
+        &file,
+        &live,
+        RestoreOptions {
+            dry_run: true,
+            ..RestoreOptions::default()
+        },
+    )
+    .unwrap();
     assert!(dry.dry_run && dry.previous.is_some());
     assert_eq!(std::fs::read(&live).unwrap(), before);
     assert_eq!(listing(&data), files, "a dry run writes nothing");
@@ -340,4 +349,171 @@ fn restore_refuses_while_any_connection_has_the_index_open() {
     drop(other);
     backup::restore(&file, &live, RestoreOptions::default()).unwrap();
     assert_eq!(stored(&live).len(), 5);
+}
+
+/// A key in `index` (the time is the real clock, as restore uses it).
+fn key_in(index: &Path, name: &str) -> (String, String) {
+    let now = now_secs();
+    let new = Store::open(index)
+        .unwrap()
+        .create_api_key(name, Scope::Search, None, None, now)
+        .unwrap();
+    (new.id, new.key)
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+fn verifies(index: &Path, key: &str) -> bool {
+    Store::open(index)
+        .unwrap()
+        .verify_api_key(key, now_secs())
+        .unwrap()
+        .is_some()
+}
+
+fn enabled_monitors(index: &Path, owner: &str) -> i64 {
+    Connection::open(index)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM monitors WHERE owner = ?1 AND enabled = 1",
+            [owner],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// I2: a key revoked after the backup stays revoked after restoring it, its work stays torn
+/// down, an earlier expiry is kept, and a key the replaced index never had is revoked.
+#[test]
+fn restore_carries_key_revocations_over_from_the_replaced_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    let live = index_with(&data, "furrowly.db", 2);
+    let (leaked_id, leaked) = key_in(&live, "leaked");
+    let (kept_id, kept) = key_in(&live, "kept");
+    let (expiring_id, expiring) = key_in(&live, "expiring");
+    // The leaked key had a monitor; a revoke disables it.
+    Connection::open(&live)
+        .unwrap()
+        .execute(
+            "INSERT INTO monitors (id, owner, kind, url, interval_secs, min_change_chars,
+             notify_desktop, next_check_at, created_at)
+             VALUES ('m1', ?1, 'page', 'https://example.com/', 3600, 1, 0, 0, 0)",
+            [&leaked_id],
+        )
+        .unwrap();
+    let file = dir.path().join("keys.backup");
+    backup::create(&live, &file).unwrap();
+
+    // After the backup: revoke one, expire one early, and add one that the backup lacks.
+    let now = now_secs();
+    assert!(
+        Store::open(&live)
+            .unwrap()
+            .revoke_api_key(&leaked_id, now, 3600)
+            .unwrap()
+    );
+    Connection::open(&live)
+        .unwrap()
+        .execute(
+            "UPDATE api_keys SET expires_at = ?2 WHERE id = ?1",
+            rusqlite::params![expiring_id, now - 1],
+        )
+        .unwrap();
+    let (_, later) = key_in(&live, "later");
+    assert!(!verifies(&live, &leaked) && !verifies(&live, &expiring) && verifies(&live, &later));
+
+    let outcome = backup::restore(&file, &live, RestoreOptions::default()).unwrap();
+    assert!(!verifies(&live, &leaked), "a revoked key must stay revoked");
+    assert_eq!(enabled_monitors(&live, &leaked_id), 0, "its work stays off");
+    assert!(
+        !verifies(&live, &expiring),
+        "an earlier expiry is carried over"
+    );
+    assert!(
+        !verifies(&live, &later),
+        "a key made after the backup is absent"
+    );
+    assert!(verifies(&live, &kept), "an untouched key still works");
+    let Some(KeyCarry::Carried {
+        revoked,
+        expiry_carried,
+        live: live_ids,
+    }) = outcome.keys
+    else {
+        panic!("{:?}", outcome.keys);
+    };
+    assert_eq!(revoked, [leaked_id.clone()]);
+    assert_eq!(expiry_carried, [expiring_id]);
+    assert_eq!(live_ids, [kept_id.clone()]);
+
+    // Restoring the same backup over an index that never had these keys revokes them all.
+    let other = dir.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    let other_live = index_with(&other, "furrowly.db", 1);
+    let outcome = backup::restore(&file, &other_live, RestoreOptions::default()).unwrap();
+    assert!(!verifies(&other_live, &kept) && !verifies(&other_live, &leaked));
+    let Some(KeyCarry::Carried { revoked, live, .. }) = outcome.keys else {
+        panic!("{:?}", outcome.keys);
+    };
+    assert_eq!(revoked.len(), 3, "{revoked:?}");
+    assert!(live.is_empty(), "{live:?}");
+}
+
+/// I2: with no replaced index to compare with, or one that does not open, nothing is revoked
+/// and the outcome says so and lists the live keys.
+#[test]
+fn restore_without_a_readable_previous_index_says_keys_were_not_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = index_with(dir.path(), "src.db", 1);
+    let (kept_id, kept) = key_in(&source, "kept");
+    let file = dir.path().join("keys.backup");
+    backup::create(&source, &file).unwrap();
+
+    // No previous index (a fresh data folder).
+    let fresh = dir.path().join("fresh").join("furrowly.db");
+    let outcome = backup::restore(&file, &fresh, RestoreOptions::default()).unwrap();
+    let Some(KeyCarry::Unchecked { reason, live }) = outcome.keys else {
+        panic!("{:?}", outcome.keys);
+    };
+    assert!(reason.contains("no previous index"), "{reason}");
+    assert_eq!(live, [kept_id.clone()]);
+    assert!(verifies(&fresh, &kept));
+
+    // A previous index that is not a database: restore still works, nothing is revoked, and
+    // the outcome says the keys were not checked.
+    let damaged_dir = dir.path().join("damaged");
+    std::fs::create_dir(&damaged_dir).unwrap();
+    let damaged = damaged_dir.join("furrowly.db");
+    std::fs::write(&damaged, b"not a database at all, just bytes").unwrap();
+    let outcome = backup::restore(&file, &damaged, RestoreOptions::default()).unwrap();
+    let Some(KeyCarry::Unchecked { reason, live }) = outcome.keys else {
+        panic!("{:?}", outcome.keys);
+    };
+    assert!(reason.contains("could not be read"), "{reason}");
+    assert_eq!(live, [kept_id]);
+    assert!(verifies(&damaged, &kept));
+    // The damaged previous index is kept as it was.
+    assert_eq!(
+        std::fs::read(outcome.previous.unwrap()).unwrap(),
+        b"not a database at all, just bytes"
+    );
+
+    // A dry run checks nothing.
+    let dry = backup::restore(
+        &file,
+        &fresh,
+        RestoreOptions {
+            dry_run: true,
+            ..RestoreOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(dry.keys.is_none());
 }

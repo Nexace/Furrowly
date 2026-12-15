@@ -252,6 +252,84 @@ impl Store {
     }
 }
 
+/// One key's state in the index a restore replaced (I2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PriorKey {
+    pub id: String,
+    pub revoked_at: Option<i64>,
+    pub expires_at: Option<i64>,
+}
+
+/// What [`Store::carry_key_state`] changed.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CarriedKeys {
+    /// Keys revoked here: revoked in the replaced index, or not in it at all.
+    pub revoked: Vec<String>,
+    /// Keys whose earlier expiry was taken from the replaced index.
+    pub expiry_carried: Vec<String>,
+}
+
+impl Store {
+    /// After a restore: every key that was revoked in the replaced index (`prior`) is revoked
+    /// here too, at its original time, and a key `prior` does not have is revoked now; either
+    /// way its work is torn down as a revoke does. An earlier `expires_at` in `prior` replaces
+    /// a later or missing one here (the expiry sweep then tears its work down). One
+    /// transaction: all of it or nothing.
+    pub fn carry_key_state(
+        &mut self,
+        prior: &[PriorKey],
+        now: i64,
+        job_retention_secs: i64,
+    ) -> Result<CarriedKeys, StoreError> {
+        let tx = self
+            .conn_mut()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let restored = {
+            let mut stmt = tx.prepare(
+                "SELECT id, revoked_at, expires_at FROM api_keys ORDER BY created_at, id",
+            )?;
+            stmt.query_map([], |row| {
+                Ok(PriorKey {
+                    id: row.get(0)?,
+                    revoked_at: row.get(1)?,
+                    expires_at: row.get(2)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        let mut carried = CarriedKeys::default();
+        for key in &restored {
+            let before = prior.iter().find(|p| p.id == key.id);
+            let revoke_at = match before {
+                None => Some(now),
+                Some(p) => p.revoked_at,
+            };
+            if let Some(at) = revoke_at
+                && key.revoked_at.is_none()
+            {
+                tx.execute(
+                    "UPDATE api_keys SET revoked_at = ?2 WHERE id = ?1",
+                    params![key.id, at],
+                )?;
+                tear_down_work(&tx, &key.id, now, job_retention_secs)?;
+                carried.revoked.push(key.id.clone());
+            }
+            if let Some(earlier) = before.and_then(|p| p.expires_at)
+                && key.expires_at.is_none_or(|e| earlier < e)
+            {
+                tx.execute(
+                    "UPDATE api_keys SET expires_at = ?2 WHERE id = ?1",
+                    params![key.id, earlier],
+                )?;
+                carried.expiry_carried.push(key.id.clone());
+            }
+        }
+        tx.commit()?;
+        self.expire_api_keys(now, job_retention_secs)?;
+        Ok(carried)
+    }
+}
+
 /// SQL for the ids of keys that can no longer act at the time bound to `now_param` (such as
 /// `?1`): revoked, or past `expires_at`. The one definition every "never a dead key's work"
 /// filter uses, so a runner agrees with the auth gate; `now` is the engine clock's.
