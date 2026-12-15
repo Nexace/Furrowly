@@ -155,7 +155,7 @@ struct SetupFlowView: View {
         HStack(spacing: 6) {
             ForEach(1...3, id: \.self) { index in
                 RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous)
-                    .fill(index == step ? Nebula.action : (index < step ? Nebula.muted.opacity(0.5) : Nebula.line))
+                    .fill(index == step ? Nebula.action : (index < step ? Nebula.action.opacity(0.45) : Nebula.line))
                     .frame(height: 4)
                     .frame(maxWidth: .infinity)
             }

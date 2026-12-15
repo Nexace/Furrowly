@@ -80,18 +80,19 @@ struct ResultCard: View {
                 HStack(spacing: 10) {
                     Text(verbatim: result.title)
                         .font(Nebula.display(20))
+                        .foregroundStyle(hovering ? Nebula.accentText : Nebula.text)
                         .multilineTextAlignment(.leading)
                         .lineLimit(2)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     Image(systemName: "arrow.right")
                         .font(Nebula.body(13, .semibold))
+                        .foregroundStyle(Nebula.accentText)
                         .accessibilityHidden(true)
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .nebulaFocusRing()
-            .foregroundStyle(Nebula.accentText)
         } else {
             Text(verbatim: result.title)
                 .font(Nebula.display(20))
