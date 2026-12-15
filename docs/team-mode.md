@@ -294,8 +294,9 @@ cancels its queued and running jobs and datasets in the same step, and neither r
 work of a revoked key again.
 
 A backup holds the key rows as they were when it was made. `furrowly restore` carries revocations
-over: after the swap it revokes again every key that was revoked in the index it replaced, revokes
-keys that index did not have, and keeps an earlier expiry. When there was no previous index or it
+over: before the restored copy moves in, under the lock it holds on the index it replaces, it
+revokes again every key that was revoked in that index, revokes keys that index did not have, and
+keeps an earlier expiry, so the restored index is never in place with such a key live. When there was no previous index or it
 could not be read, it revokes nothing and prints a warning; it always prints the ids of the keys
 that work afterwards. Restore also resumes the backup's jobs and monitors at the next start and
 may resend webhooks (see [backup-and-recovery.md](backup-and-recovery.md)).

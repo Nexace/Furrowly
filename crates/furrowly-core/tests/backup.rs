@@ -445,6 +445,7 @@ fn restore_carries_key_revocations_over_from_the_replaced_index() {
         revoked,
         expiry_carried,
         live: live_ids,
+        expiry_sweep_failed: None,
     }) = outcome.keys
     else {
         panic!("{:?}", outcome.keys);

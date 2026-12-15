@@ -25,7 +25,7 @@ Branch `phase-8-f1`, cut from `phase-8` at 16cbea5. Linux x86_64 (root container
 - Note: the url-less lists are filtered after the SQL LIMIT, so a remote caller can get fewer rows than the limit.
 
 ### 2. I2 (17d473a)
-- Before the swap, restore reads the replaced index's `api_keys` read-only. After the swap, in one transaction:
+- (Wording corrected in fix round 2.) As committed in this round, the carry ran after the swap: restore read the `api_keys` of the kept `pre-restore` file read-only, then, in one transaction on the restored index:
   - keys absent from that index are revoked;
   - its `revoked_at` is carried over, and the key's work is torn down as `keys revoke` does;
   - an earlier `expires_at` wins.

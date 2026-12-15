@@ -267,6 +267,22 @@ pub struct CarriedKeys {
     pub revoked: Vec<String>,
     /// Keys whose earlier expiry was taken from the replaced index.
     pub expiry_carried: Vec<String>,
+    /// The changes above were committed, but the expiry sweep that follows them failed.
+    pub expiry_sweep_failed: Option<String>,
+}
+
+/// Whether [`Store::carry_key_state`] would change any of the `restored` key rows: a key
+/// revoked in `prior` or absent from it that is not revoked yet, or an earlier expiry in
+/// `prior`. Reads nothing, so a restore can leave a backup copy byte-exact when it is `false`.
+pub fn carry_needed(prior: &[PriorKey], restored: &[PriorKey]) -> bool {
+    restored.iter().any(|key| {
+        let before = prior.iter().find(|p| p.id == key.id);
+        let revoke = before.is_none_or(|p| p.revoked_at.is_some()) && key.revoked_at.is_none();
+        let expiry = before
+            .and_then(|p| p.expires_at)
+            .is_some_and(|earlier| key.expires_at.is_none_or(|e| earlier < e));
+        revoke || expiry
+    })
 }
 
 impl Store {
@@ -274,7 +290,8 @@ impl Store {
     /// here too, at its original time, and a key `prior` does not have is revoked now; either
     /// way its work is torn down as a revoke does. An earlier `expires_at` in `prior` replaces
     /// a later or missing one here (the expiry sweep then tears its work down). One
-    /// transaction: all of it or nothing.
+    /// transaction: all of it or nothing; the expiry sweep runs after it commits, and its
+    /// failure is reported in [`CarriedKeys::expiry_sweep_failed`], not as an error.
     pub fn carry_key_state(
         &mut self,
         prior: &[PriorKey],
@@ -325,7 +342,11 @@ impl Store {
             }
         }
         tx.commit()?;
-        self.expire_api_keys(now, job_retention_secs)?;
+        // The revocations stand either way; a failed sweep is reported, not an error.
+        carried.expiry_sweep_failed = self
+            .expire_api_keys(now, job_retention_secs)
+            .err()
+            .map(|e| e.to_string());
         Ok(carried)
     }
 }

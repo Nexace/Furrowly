@@ -296,6 +296,7 @@ fn print_key_carry(keys: &backup::KeyCarry) {
             revoked,
             expiry_carried,
             live,
+            expiry_sweep_failed,
         } => {
             println!(
                 "team keys: revocations carried over from the previous index; revoked (revoked there, or not in it): {}",
@@ -305,6 +306,11 @@ fn print_key_carry(keys: &backup::KeyCarry) {
                 println!(
                     "team keys: earlier expiry carried over for: {}",
                     ids(expiry_carried)
+                );
+            }
+            if let Some(error) = expiry_sweep_failed {
+                eprintln!(
+                    "warning: the revocations above were applied, but stopping the work of keys past their expiry failed ({error}); the job and monitor runners retry it on every pass, and such keys cannot authenticate either way."
                 );
             }
             println!(
