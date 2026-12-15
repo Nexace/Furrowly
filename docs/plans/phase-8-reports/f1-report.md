@@ -186,3 +186,18 @@ Result: one further leak path, `extract` globs, which expand through `map_site`,
 - `scripts/noproxy.sh cargo test --workspace --exclude furrowly-rerank --no-fail-fast`: 100 suites, 2607 passed, 2 failed, 6 ignored; the 2 are the known environmental ones (`fetch_bytes_respects_cap_without_content_length`, `mixed_dns_answer_uses_only_public`).
 - Release size (`cargo build --release -p furrowly-cli`, copy, `strip`, `stat -c %s`): 22,434,160 B (+3,200 B over fix round 2); over the 18,000,000 B cap as on base (R27, Linux).
 - rustfmt was checked per touched file: map.rs, robots.rs, engine.rs, backup.rs and tests/backup.rs are clean; in tools.rs only the new hunks were formatted (pre-existing drift left as it was).
+
+## Fix round 4 (re-review 3: N7 Important, N8 Minor, 2 nits)
+
+The implementer finished all commits but was stopped by a usage limit before its final checks and this section; the coordinator ran the checks and wrote this section from the commits.
+
+- N7 (b7e093c): `coverage.local_matches` leaves out documents on a blocked or excluded host, for every caller; the AND-then-OR fallback is decided on the visible count. Test extended (word only on an excluded and a block-ruled page gives 0 for a key and the owner).
+- N7 sweep, same kind of side channel on hidden content:
+  - 3266077: the all-words fallback, `find_similar` document frequency, the any-word row cap and the vector scan depth no longer depend on hidden pages.
+  - fa0e79a: `related_pages` caps after dropping hidden pages; co-citation counts only visible citers.
+  - 5e89c70: url-less `page_changes` and `index_inspect` for a key read to the engine's list cap and keep the first `limit` visible entries (the earlier "fewer rows than the limit" signal is gone).
+  - feeeeb6: docs/security.md says counts and list lengths leave hidden pages out and names the remaining BM25 residual.
+- N8 (099c8fb): docs/contracts/firecrawl.md documents that crawl sitemap seeding and extract globs leave out hidden hosts, a block-ruled seed is crawled from the seed page only, and `sitemap: "only"` then finds nothing; no crawl job notice exists, so it is documented, not signalled.
+- Nits (fb81fbf): seed-refusal comment covers the longest-rule case; `carry_staged` notes the copy stays in WAL mode after a failed carry.
+- Checks (coordinator, Linux x86_64, proxy env unset, rerank excluded): clippy `-D warnings` clean; workspace tests 96 suites, 2612 passed, 2 failed (the two environmental ones), 6 ignored.
+- Release size (`cargo build --release -p furrowly-cli`, copy, `strip`, `stat -c %s`): 22,458,096 B (+23,936 B over fix round 3); over the 18,000,000 B cap as on base (R27, Linux).
