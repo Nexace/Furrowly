@@ -4,6 +4,10 @@
 # restart `furrowly serve` after a change. The test in crates/furrowly-core/src/config.rs
 # loads this file, so it stays valid.
 
+# Windows named profiles expose a DevTools port that any local program can control.
+[browser]
+allow_devtools_port = false
+
 # Page and search monitors (`furrowly monitor ...`).
 [monitors]
 desktop_notifications = true   # a notification per change, unless a monitor opts out

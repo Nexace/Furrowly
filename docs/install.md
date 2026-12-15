@@ -56,7 +56,7 @@ Each file also has a single-line `<file>.sha256`. A checksum from the same relea
 
 ## Licences
 
-Every artifact carries `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE` and `THIRD_PARTY_LICENSES.md` (macOS: beside the app in the DMG; Windows zip: in the `furrowly` folder; Linux tarball: `usr/share/licenses/furrowly/`; AUR: `/usr/share/licenses/furrowly-bin/`; MSI, NSIS, deb and AppImage: a `licenses/` folder in the app's resources, which needs the bundle change described in [release-notes-for-desktop-bundles.md](release-notes-for-desktop-bundles.md)). The ONNX Runtime licence and third-party notices that `NOTICE` says must accompany the reranker worker are not included yet.
+Every artifact carries `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE` and `THIRD_PARTY_LICENSES.md` (macOS: beside the app in the DMG; Windows zip: in the `furrowly` folder; Linux tarball: `usr/share/licenses/furrowly/`; AUR: `/usr/share/licenses/furrowly-bin/`; MSI, NSIS, deb and AppImage: a `licenses/` folder in the app's resources, which needs the bundle change described in [release-notes-for-desktop-bundles.md](release-notes-for-desktop-bundles.md)). The ONNX Runtime 1.31.0 licence and third-party notices (`ONNXRUNTIME-LICENSE`, `ONNXRUNTIME-THIRD-PARTY-NOTICES.txt`, from `third_party/onnxruntime-1.31.0/`) sit next to them in the DMG, zip, tarball, deb and AUR package; the Tauri bundles still need the change in the desktop-bundles note.
 
 ## The reranking model and the worker
 

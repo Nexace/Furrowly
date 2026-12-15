@@ -55,7 +55,7 @@ There are two folders. Each can be moved with an environment variable.
 **In the config folder**
 
 - `furrowly.toml`: your settings, including provider keys if you set them there.
-- `credentials.toml`: tokens set with `furrowly secret set` (Raindrop, GitHub, LLM, OpenAlex) and the local API token. Created readable by your user only (mode 600) on macOS and Linux; Furrowly refuses to read it if other users can read it.
+- `credentials.toml`: tokens set with `furrowly secret set` and the local API token. Created readable by your user only (mode 600) on macOS and Linux; Furrowly refuses to read it if other users can read it.
 
 **In the data folder**
 
@@ -74,7 +74,7 @@ The HTTP API listens on `127.0.0.1` only (port 47615 by default) and needs the l
 
 ## Keys
 
-- Provider keys (Tavily, Brave, Marginalia) and the optional `[specialists] stackexchange_key` live in `furrowly.toml` as plain text. When the app or API writes the file on macOS or Linux, mode 0600 applies (readable only by your user); Windows has no equivalent, so the file relies on the permissions of your user profile folder. If you edit the file by hand on macOS or Linux, keep it at mode 0600 (`chmod 600 furrowly.toml`); Furrowly prints a one-time warning on start when it holds a key and other users can read it. The data directory is created with mode 0700 and the database files (`furrowly.db`, `-wal`, `-shm`) with mode 0600. They are not stored in the macOS Keychain, the Windows credential store or the Linux secret service in this version.
+- Provider and Stack Exchange keys live in `credentials.toml` as plain text, mode 0600 on macOS and Linux. Environment variables override stored credentials. Inline keys in `furrowly.toml` still work; Furrowly warns if that file is readable by others. Windows relies on your profile folder permissions. Keys are not stored in an OS credential store.
 - Other tokens live in `credentials.toml`, set by reading from standard input (`pbpaste | furrowly secret set raindrop`) so they never appear in your shell history or in a process list. They can also come from environment variables such as `FURROWLY_GITHUB_TOKEN`.
 - Keys and tokens are not written to the index, logs, error messages or the command line, and are shown as `<redacted>` in debug output.
 - Do not commit `furrowly.toml` or `credentials.toml` to a repository or put them in a backup you share.

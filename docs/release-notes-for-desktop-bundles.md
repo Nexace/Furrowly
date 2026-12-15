@@ -25,7 +25,7 @@ Where they land: the Windows install folder (`licenses\` beside the app), the de
 
 ## 2. furrowly-rerank and the ONNX Runtime licence
 
-The bundles ship `furrowly-rerank` as `externalBin` (already staged by `release-desktop.yml`; the `externalBin` entries are still to be written in `tauri.conf.json`). `NOTICE` says the ONNX Runtime licence and `ThirdPartyNotices.txt` must accompany any release that ships the worker, but their texts are not in this repository: the `ort` build downloads ONNX Runtime and the texts come from the upstream project (https://github.com/microsoft/onnxruntime). Before the first release, add both files (copied from the ONNX Runtime version `ort` pins, not retyped) under `licenses/onnxruntime/` in every artifact that ships the worker, using one more `resources` entry per file in the same form as above. This is an open item; Task 17 did not invent the texts.
+The bundles ship `furrowly-rerank` as `externalBin` (already staged by `release-desktop.yml`; the `externalBin` entries are still to be written in `tauri.conf.json`). `NOTICE` says the ONNX Runtime licence and `ThirdPartyNotices.txt` must accompany any release that ships the worker, and their texts are now vendored in `third_party/onnxruntime-1.31.0/` (copied from the ONNX Runtime version `ort` pins). Include both files (not retyped) under `licenses/onnxruntime/` in every artifact that ships the worker, using one more `resources` entry per file in the same form as above. This is an open item; Task 17 did not invent the texts.
 
 ## 3. Names the workflows rely on
 

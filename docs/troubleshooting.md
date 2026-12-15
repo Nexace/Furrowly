@@ -149,6 +149,12 @@ The apps talk to a local process started with `furrowly serve`. If an app says i
 
 The pages at `http://127.0.0.1:47615/` show your searches and saved pages, so each browser signs in once. Paste the token that `furrowly api token` prints (on macOS, the browser token in Furrowly › Settings). After `furrowly api token --rotate` or a rotate in Settings, sign in again. Links from other sites to these pages show the sign-in page, because the cookie is not sent across sites; open the page from the address bar instead. If address-bar suggestions from Furrowly stop appearing, your browser does not send the cookie with suggestion requests; searching still works.
 
+## A named browser profile will not open on Windows
+
+> named browser profiles are disabled on Windows because DevTools would listen on a local port; set browser.allow_devtools_port = true to allow it (any program on this PC could then control the browser)
+
+Set `browser.allow_devtools_port = true` in `furrowly.toml` and restart the core to opt in. Any local program or user can then control the browser through its loopback DevTools port. Alternatively, use an unnamed profile or headful login without opting in.
+
 ## Still stuck
 
 Run the command that fails with `--help`, and check the matching section of [configuration.md](configuration.md). If you report a bug, leave out API keys and the contents of `credentials.toml` and `furrowly.toml`.

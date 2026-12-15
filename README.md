@@ -36,7 +36,7 @@ Furrowly sends nothing anywhere you did not ask it to: no telemetry, no update c
 
 ## Documentation
 
-- [Install](docs/install.md) and [how it works](docs/how-it-works.md)
+- [Install](docs/install.md), [launch checklist](docs/launch-checklist.md), and [how it works](docs/how-it-works.md)
 - [Set up search providers](docs/providers.md)
 - [Privacy](docs/privacy.md): what stays on your machine and what leaves it
 - [Troubleshooting](docs/troubleshooting.md)
