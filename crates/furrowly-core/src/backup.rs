@@ -351,10 +351,21 @@ pub fn verify(file: &Path) -> Result<Manifest, BackupError> {
     Ok(manifest)
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct RestoreOptions {
     /// Verify and report; change nothing.
     pub dry_run: bool,
+    /// How long jobs cancelled by a carried-over key revocation are kept (`api.job_retention_hours`).
+    pub job_retention_secs: i64,
+}
+
+impl Default for RestoreOptions {
+    fn default() -> Self {
+        Self {
+            dry_run: false,
+            job_retention_secs: 24 * 3600,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -363,6 +374,240 @@ pub struct RestoreOutcome {
     pub dry_run: bool,
     /// Where the previous index is (or, for a dry run, would be) kept; `None` if there was none.
     pub previous: Option<PathBuf>,
+    /// Team key state carried over from the replaced index; `None` for a dry run.
+    pub keys: Option<KeyCarry>,
+}
+
+/// What a restore did to team keys after the swap (I2). A backup holds the key rows as they
+/// were then, so without this a key revoked since would authenticate again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyCarry {
+    /// Compared with the replaced index: `revoked` keys were revoked there or did not exist
+    /// there, `expiry_carried` keys took its earlier expiry; `live` keys can authenticate now.
+    /// `expiry_sweep_failed`: the revocations and expiries above were applied, but tearing
+    /// down the work of keys already past their expiry failed (the runners retry it on every
+    /// pass; such keys cannot authenticate either way).
+    Carried {
+        revoked: Vec<String>,
+        expiry_carried: Vec<String>,
+        live: Vec<String>,
+        expiry_sweep_failed: Option<String>,
+    },
+    /// Not compared (no previous index, or it could not be read, or the update failed):
+    /// nothing was revoked. `live` keys can authenticate now; `reason` says why.
+    Unchecked { reason: String, live: Vec<String> },
+}
+
+/// The key rows of the replaced index, read without writing to it. No `api_keys` table: no
+/// keys. Missing `expires_at` (an index older than v10): no expiries.
+///
+/// The kept index must stay exactly as it was (a damaged one is kept for inspection, sidecars
+/// included), so it is opened only when it is a plain SQLite file with no `-wal`, `-shm` or
+/// `-journal` next to it, which a read-only connection leaves untouched.
+fn read_prior_keys(previous: &Path) -> Result<Vec<crate::team::PriorKey>, String> {
+    let mut head = [0u8; 16];
+    let is_sqlite = File::open(previous)
+        .and_then(|mut f| f.read_exact(&mut head))
+        .is_ok()
+        && &head == b"SQLite format 3\0";
+    if !is_sqlite {
+        return Err("it is not a SQLite database".to_owned());
+    }
+    if let Some(side) = ["-wal", "-shm", "-journal"]
+        .iter()
+        .find(|s| sidecar(previous, s).exists())
+    {
+        return Err(format!(
+            "it has a {side} file next to it, so it was left untouched"
+        ));
+    }
+    open_read_only(previous)
+        .and_then(|conn| prior_keys_in(&conn))
+        .map_err(|e| e.to_string())
+}
+
+/// The key rows of the index `conn` is open on (see [`read_prior_keys`]); reads only.
+fn prior_keys_in(conn: &Connection) -> rusqlite::Result<Vec<crate::team::PriorKey>> {
+    {
+        let has = |sql: &str| -> rusqlite::Result<bool> { conn.query_row(sql, [], |r| r.get(0)) };
+        if !has(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'api_keys')",
+        )? {
+            return Ok(Vec::new());
+        }
+        let expiry = if has(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('api_keys') WHERE name = 'expires_at')",
+        )? {
+            "expires_at"
+        } else {
+            "NULL"
+        };
+        let mut stmt = conn.prepare(&format!("SELECT id, revoked_at, {expiry} FROM api_keys"))?;
+        stmt.query_map([], |row| {
+            Ok(crate::team::PriorKey {
+                id: row.get(0)?,
+                revoked_at: row.get(1)?,
+                expires_at: row.get(2)?,
+            })
+        })?
+        .collect()
+    }
+}
+
+/// The ids of keys that can authenticate in `db` at `at`.
+fn live_keys(db: &Path, at: i64) -> Result<Vec<String>, String> {
+    let store = Store::open(db).map_err(|e| e.to_string())?;
+    let keys = store.list_api_keys().map_err(|e| e.to_string())?;
+    Ok(keys
+        .into_iter()
+        .filter(|k| k.is_live(at))
+        .map(|k| k.id)
+        .collect())
+}
+
+/// What [`stage_key_carry`] did to the staged copy before the swap.
+enum Staged {
+    NoPrevious,
+    Unreadable(String),
+    Failed(String),
+    /// The carry committed in the copy, but setting the copy back to journal mode DELETE
+    /// failed or left another mode, so it may not be one file: the restore stops before any
+    /// rename ([`stage_verdict`]), and the live index is unchanged.
+    NotOneFile(String),
+    Carried(crate::team::CarriedKeys),
+}
+
+/// The staged carry from its two separate steps: `carried`, the committed key update (or the
+/// error that committed nothing), then `delete_mode`, which sets the copy back to journal mode
+/// DELETE and answers the mode SQLite reports. It runs only after a carry that committed, so
+/// after a failed carry the copy stays in the WAL mode `Store::open` set (harmless: a clean
+/// close leaves no sidecar, `stage_verdict` still checks that, and the live index runs in WAL).
+fn carry_staged(
+    carried: Result<crate::team::CarriedKeys, crate::store::StoreError>,
+    delete_mode: impl FnOnce() -> rusqlite::Result<String>,
+) -> Staged {
+    let carried = match carried {
+        Ok(carried) => carried,
+        Err(e) => return Staged::Failed(e.to_string()),
+    };
+    match delete_mode() {
+        Ok(mode) if mode.eq_ignore_ascii_case("delete") => Staged::Carried(carried),
+        Ok(mode) => Staged::NotOneFile(format!("its journal mode stayed {mode}")),
+        Err(e) => Staged::NotOneFile(e.to_string()),
+    }
+}
+
+/// Whether the staged `copy` may move in: it must be one file, as it was staged and verified.
+/// A copy the carry could not set back to journal mode DELETE, or that kept a sidecar, stops
+/// the restore here, before anything was renamed.
+fn stage_verdict(copy: &Path, staged: &Staged) -> Result<(), BackupError> {
+    if let Staged::NotOneFile(e) = staged {
+        return Err(BackupError::Io(io::Error::other(format!(
+            "the restored copy's team keys were updated, but it could not be set back to one file ({e}); nothing was changed"
+        ))));
+    }
+    match ["-wal", "-shm", "-journal"]
+        .iter()
+        .find(|s| sidecar(copy, s).exists())
+    {
+        Some(side) => Err(BackupError::Io(io::Error::other(format!(
+            "the restored copy kept a {side} file after its team keys were updated; nothing was changed"
+        )))),
+        None => Ok(()),
+    }
+}
+
+/// Applies the key state of the index being replaced to the staged `copy` (I2, N3), before the
+/// copy moves in, so the restored index never sits at the live name with a revoked key live.
+/// Called by [`swap`] right after it quiesced the live index: `held` is the connection holding
+/// its exclusive lock (`None`: no index, or one too damaged to open, read read-only as
+/// [`read_prior_keys`] does). Only the staged copy is written; the live index is only read.
+/// The copy is opened for writing only when a key row would change (otherwise it stays
+/// byte-exact), and is then left as one file (journal mode DELETE), as it was staged.
+fn stage_key_carry(
+    db: &Path,
+    copy: &Path,
+    held: Option<&Connection>,
+    job_retention_secs: i64,
+) -> Staged {
+    let prior = match held {
+        Some(conn) => prior_keys_in(conn).map_err(|e| e.to_string()),
+        None if !db.exists() => return Staged::NoPrevious,
+        None => read_prior_keys(db),
+    };
+    let prior = match prior {
+        Ok(prior) => prior,
+        Err(e) => return Staged::Unreadable(e),
+    };
+    // Nothing to change: the copy stays byte-exact as staged (and verified).
+    match open_read_only(copy).and_then(|conn| prior_keys_in(&conn)) {
+        Ok(restored) if !crate::team::carry_needed(&prior, &restored) => {
+            return Staged::Carried(crate::team::CarriedKeys::default());
+        }
+        Ok(_) => {}
+        Err(e) => return Staged::Failed(e.to_string()),
+    }
+    // Store::open migrates an older backup here, under the live index's lock; `open_index`
+    // would migrate it after the swap anyway, so only the lock is held a little longer.
+    match Store::open(copy) {
+        Err(e) => Staged::Failed(e.to_string()),
+        Ok(mut store) => {
+            let carried = store.carry_key_state(&prior, now(), job_retention_secs);
+            // One complete file again before it moves in (Store::open left it in WAL mode).
+            carry_staged(carried, || {
+                store
+                    .conn()
+                    .query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))
+            })
+        }
+    }
+}
+
+/// The outcome of the staged carry, with the keys that can authenticate in `db` now.
+/// `previous` is where the replaced index is kept since the swap.
+fn key_outcome(db: &Path, previous: &Path, staged: Staged) -> KeyCarry {
+    let at = now();
+    let unchecked = |reason: String| {
+        let (reason, live) = match live_keys(db, at) {
+            Ok(live) => (reason, live),
+            Err(e) => (
+                format!("{reason}; the live keys could not be listed either ({e})"),
+                Vec::new(),
+            ),
+        };
+        KeyCarry::Unchecked { reason, live }
+    };
+    match staged {
+        Staged::NoPrevious => unchecked(
+            "there was no previous index to compare with, so no key was revoked".to_owned(),
+        ),
+        Staged::Unreadable(e) => unchecked(format!(
+            "the index being replaced (now kept at {}) could not be read ({e}), so no key was revoked",
+            previous.display()
+        )),
+        Staged::Failed(e) => unchecked(format!(
+            "updating the restored keys failed ({e}), so no key was revoked"
+        )),
+        // `stage_verdict` stops the restore before the swap for this one.
+        Staged::NotOneFile(e) => unchecked(format!(
+            "the restored keys were updated, but the copy could not be set back to one file ({e})"
+        )),
+        Staged::Carried(carried) => match live_keys(db, at) {
+            Ok(live) => KeyCarry::Carried {
+                revoked: carried.revoked,
+                expiry_carried: carried.expiry_carried,
+                live,
+                expiry_sweep_failed: carried.expiry_sweep_failed,
+            },
+            Err(e) => KeyCarry::Unchecked {
+                reason: format!(
+                    "revocations were carried over ({} revoked) but the live keys could not be listed ({e})",
+                    carried.revoked.len()
+                ),
+                live: Vec::new(),
+            },
+        },
+    }
 }
 
 /// Replaces the index at `db` with the backup `file`.
@@ -543,6 +788,7 @@ pub(crate) fn restore_with(
             manifest,
             dry_run: true,
             previous: db.exists().then(|| fresh_previous(dir, &name, at)),
+            keys: None,
         });
     }
     std::fs::create_dir_all(dir)?;
@@ -563,14 +809,27 @@ pub(crate) fn restore_with(
         let _ = std::fs::remove_file(&copy);
         return Err(error);
     }
-    if let Err(error) = swap(db, &copy, &previous_path, fs) {
-        let _ = std::fs::remove_file(&copy);
+    let mut staged = None;
+    let mut stage = |held: Option<&Connection>| {
+        let carry = stage_key_carry(db, &copy, held, options.job_retention_secs);
+        let verdict = stage_verdict(&copy, &carry);
+        staged = Some(carry);
+        verdict
+    };
+    if let Err(error) = swap(db, &copy, &previous_path, fs, &mut stage) {
+        // The copy and anything the carry left next to it are ours.
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(sidecar(&copy, suffix));
+        }
         return Err(error);
     }
+    // The swap succeeded and the restored index opened, already carried; the locks are held.
+    let keys = key_outcome(db, &previous_path, staged.unwrap_or(Staged::NoPrevious));
     Ok(RestoreOutcome {
         manifest,
         dry_run: false,
         previous,
+        keys: Some(keys),
     })
 }
 
@@ -623,7 +882,9 @@ enum Kept {
     Renamed,
 }
 
-/// Sets the previous index aside as `previous`, moves `copy` in, opens it, and puts everything
+/// Quiesces the live index and, under its exclusive lock and before any rename, calls `stage`
+/// (which may change only `copy`; an error from it ends the swap with nothing changed).
+/// Then sets the previous index aside as `previous`, moves `copy` in, opens it, and puts everything
 /// back if any step fails. No data is ever deleted here: the only removal is of a second name
 /// of a file that still has its first one.
 ///
@@ -639,8 +900,16 @@ enum Kept {
 /// index put back; with no previous index the live name ends absent, as it started. When
 /// that cannot be done cleanly the restored file stays whole at the live name and the error
 /// says where the previous index is.
-fn swap(db: &Path, copy: &Path, previous: &Path, fs: &dyn Fs) -> Result<(), BackupError> {
+fn swap(
+    db: &Path,
+    copy: &Path,
+    previous: &Path,
+    fs: &dyn Fs,
+    stage: &mut dyn FnMut(Option<&Connection>) -> Result<(), BackupError>,
+) -> Result<(), BackupError> {
     let held = fs.quiesce(db)?;
+    // Under the exclusive lock and before any rename: an error here changes nothing.
+    stage(held.as_ref())?;
     // Windows cannot replace a file that is open (see docs/backup-and-recovery.md).
     let _held = if cfg!(windows) { None } else { held };
     let dir = db.parent().unwrap_or(Path::new("."));
@@ -830,6 +1099,42 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
+
+    /// N6: the carry's own result says what was committed; switching the copy back to one
+    /// file is judged on its own, and a failure there stops the restore with a true message.
+    #[test]
+    fn a_journal_mode_failure_after_the_carry_is_not_reported_as_nothing_revoked() {
+        let carried = || {
+            Ok(crate::team::CarriedKeys {
+                revoked: vec!["k1".to_owned()],
+                ..Default::default()
+            })
+        };
+        let copy = Path::new("/tmp/furrowly.db.restore-x.tmp");
+        for mode in [Err(rusqlite::Error::InvalidQuery), Ok("wal".to_owned())] {
+            let staged = carry_staged(carried(), || mode);
+            assert!(matches!(staged, Staged::NotOneFile(_)));
+            let Err(error) = stage_verdict(copy, &staged) else {
+                panic!("a copy that is not one file must stop the restore");
+            };
+            let text = error.to_string();
+            assert!(text.contains("were updated"), "{text}");
+            assert!(text.contains("nothing was changed"), "{text}");
+            assert!(!text.contains("no key was revoked"), "{text}");
+        }
+        let Staged::Carried(keys) = carry_staged(carried(), || Ok("delete".to_owned())) else {
+            panic!("a carried copy back in journal mode DELETE is carried");
+        };
+        assert_eq!(keys.revoked, ["k1"]);
+        // A failed carry committed nothing, and the journal mode is then not touched.
+        let failed = carry_staged(
+            Err(crate::store::StoreError::Database(
+                rusqlite::Error::InvalidQuery,
+            )),
+            || -> rusqlite::Result<String> { panic!("not asked after a failed carry") },
+        );
+        assert!(matches!(failed, Staged::Failed(_)));
+    }
 
     /// Fails the `n`th file operation (1-based; renames, links and unlinks count alike) or the
     /// open, so every step of the swap can be cut.
@@ -1171,8 +1476,15 @@ mod tests {
         .unwrap();
         assert!(refusal(verify(&hostile)).contains("WAL-mode"));
         assert!(
-            refusal(restore(&hostile, &live, RestoreOptions { dry_run: true }))
-                .contains("WAL-mode")
+            refusal(restore(
+                &hostile,
+                &live,
+                RestoreOptions {
+                    dry_run: true,
+                    ..RestoreOptions::default()
+                }
+            ))
+            .contains("WAL-mode")
         );
         for suffix in ["-wal", "-shm"] {
             assert!(!sidecar(&hostile, suffix).exists(), "{suffix}");
@@ -1199,6 +1511,89 @@ mod tests {
                 .contains(".restore-failed-")
         });
         assert!(failed, "the restored file is kept, not deleted");
+    }
+
+    /// Records, at the moment the restored copy is renamed over the live name, whether the
+    /// key `id` is already revoked in it and whether the copy has sidecars.
+    struct PeekKeys {
+        db: PathBuf,
+        id: String,
+        seen: std::cell::RefCell<Option<(Option<i64>, bool)>>,
+    }
+
+    impl Fs for PeekKeys {
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            if to == self.db && from.to_string_lossy().contains(".restore-") {
+                let sidecars = ["-wal", "-shm", "-journal"]
+                    .iter()
+                    .any(|s| sidecar(from, s).exists());
+                let revoked = open_read_only(from)
+                    .unwrap()
+                    .query_row(
+                        "SELECT revoked_at FROM api_keys WHERE id = ?1",
+                        [&self.id],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                *self.seen.borrow_mut() = Some((revoked, sidecars));
+            }
+            RealFs.rename(from, to)
+        }
+
+        fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+            RealFs.hard_link(from, to)
+        }
+
+        fn remove_link(&self, path: &Path) -> io::Result<()> {
+            RealFs.remove_link(path)
+        }
+
+        fn quiesce(&self, db: &Path) -> Result<Option<Connection>, BackupError> {
+            RealFs.quiesce(db)
+        }
+
+        fn open_index(&self, db: &Path) -> Result<(), BackupError> {
+            RealFs.open_index(db)
+        }
+    }
+
+    /// N3: the key carry is applied to the staged copy before it moves in, so the restored
+    /// index never sits at the live name with a revoked key live (no window for a core that
+    /// starts mid-restore), and the copy moves in as one file.
+    #[test]
+    fn the_restored_copy_is_already_carried_when_it_reaches_the_live_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let live = index_with(&data, "furrowly.db", 1);
+        let now = now();
+        let leaked = Store::open(&live)
+            .unwrap()
+            .create_api_key("leaked", crate::team::Scope::Search, None, None, now)
+            .unwrap()
+            .id;
+        let file = dir.path().join("keys.backup");
+        create(&live, &file).unwrap();
+        assert!(
+            Store::open(&live)
+                .unwrap()
+                .revoke_api_key(&leaked, now - 5, 3600)
+                .unwrap()
+        );
+        let fs = PeekKeys {
+            db: live.clone(),
+            id: leaked.clone(),
+            seen: std::cell::RefCell::new(None),
+        };
+        let outcome = restore_with(&file, &live, RestoreOptions::default(), &fs).unwrap();
+        let (revoked, sidecars) = fs.seen.borrow().expect("the copy moved in");
+        assert_eq!(revoked, Some(now - 5), "revoked at its original time");
+        assert!(!sidecars, "the copy moves in as one file");
+        let Some(KeyCarry::Carried { revoked, live, .. }) = outcome.keys else {
+            panic!("{:?}", outcome.keys);
+        };
+        assert_eq!(revoked, [leaked]);
+        assert!(live.is_empty(), "{live:?}");
     }
 
     #[test]

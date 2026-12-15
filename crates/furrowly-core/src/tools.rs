@@ -27,6 +27,7 @@ use crate::dataset::rows::Dataset;
 use crate::docs::{Ecosystem, PackageSpec, validate_package_name};
 use crate::engine::{
     Changes, Engine, EngineError, IndexOutcome, Mode, SearchResponse, public_text_for,
+    split_host_key,
 };
 use crate::fetch::{Body, Validators};
 use crate::filters::{Category, SearchFilters};
@@ -994,7 +995,7 @@ async fn call_tool_inner(
         }
         "index_docs" => index_docs(engine, parse(args)?).await,
         "index_url" => index_url(engine, parse(args)?, caller.remote).await,
-        "page_changes" => page_changes(engine, parse(args)?).await,
+        "page_changes" => page_changes(engine, parse(args)?, caller.remote).await,
         "related_pages" => related_pages(engine, parse(args)?).await,
         "research" => research(engine, parse(args)?, index, caller.remote).await,
         "index_inspect" => index_inspect(engine, parse(args)?, caller.remote).await,
@@ -2021,7 +2022,13 @@ async fn index_url(
     Ok(output(Vec::new(), json!({"indexed": indexed})))
 }
 
-async fn page_changes(engine: &Engine, args: PageChangesArgs) -> Result<ToolOutput, ToolError> {
+/// `remote`: the url-less list leaves out pages on blocked or excluded hosts (I1/M5), and its
+/// `limit` counts only the pages left.
+async fn page_changes(
+    engine: &Engine,
+    args: PageChangesArgs,
+    remote: bool,
+) -> Result<ToolOutput, ToolError> {
     let hours = clamp(args.since_hours, 24, 8760) as i64;
     let budget = clamp(args.token_budget, 2000, 8000);
     let limit = clamp(args.limit, 20, 100);
@@ -2030,8 +2037,21 @@ async fn page_changes(engine: &Engine, args: PageChangesArgs) -> Result<ToolOutp
     if args.url.as_deref().is_some_and(credentialed) {
         return no_change();
     }
+    // A key's `limit` is counted after pages of hidden hosts are dropped (below), so when
+    // anything is hidden it reads the list up to the engine's cap and keeps the first `limit`
+    // it may see; when nothing is, the first `limit` are the ones it may see.
+    let prefs = if remote && args.url.is_none() {
+        Some(engine.prefs().await.map_err(failed)?)
+    } else {
+        None
+    };
+    let read = if prefs.as_ref().is_some_and(|p| p.hides_anything()) {
+        usize::MAX
+    } else {
+        limit
+    };
     match engine
-        .changes(args.url.as_deref(), Some(since), limit)
+        .changes(args.url.as_deref(), Some(since), read)
         .await
         .map_err(failed)?
     {
@@ -2052,7 +2072,12 @@ async fn page_changes(engine: &Engine, args: PageChangesArgs) -> Result<ToolOutp
         }
         Changes::Diff(_) => no_change(),
         Changes::List(list) => {
-            let list: Vec<_> = list.iter().filter(|c| !has_credentials(&c.url)).collect();
+            let hidden = |host: &str| prefs.as_ref().is_some_and(|p| p.is_blocked(host));
+            let list: Vec<_> = list
+                .iter()
+                .filter(|c| !has_credentials(&c.url) && !hidden(c.url.host_str().unwrap_or("")))
+                .take(limit)
+                .collect();
             let blocks = list
                 .iter()
                 .map(|c| labelled(&c.url, c.changed_at, &c.title))
@@ -2068,6 +2093,17 @@ async fn page_changes(engine: &Engine, args: PageChangesArgs) -> Result<ToolOutp
     }
 }
 
+/// For a remote caller, whether a host is hidden (blocked or excluded, as search hides it);
+/// for the owner, never.
+async fn hidden_hosts(engine: &Engine, remote: bool) -> Result<impl Fn(&str) -> bool, ToolError> {
+    let prefs = if remote {
+        Some(engine.prefs().await.map_err(failed)?)
+    } else {
+        None
+    };
+    Ok(move |host: &str| prefs.as_ref().is_some_and(|p| p.is_blocked(host)))
+}
+
 /// `remote`: the shared access signals (`last_accessed`, `access_count`) are left out.
 async fn index_inspect(
     engine: &Engine,
@@ -2075,8 +2111,21 @@ async fn index_inspect(
     remote: bool,
 ) -> Result<ToolOutput, ToolError> {
     let Some(url) = args.url else {
-        let (crawl, domains) = tokio::join!(engine.crawl_status(), engine.domains(20, 0));
+        // A key's 20 are counted after the hidden hosts are dropped, so it reads the whole
+        // list (at most the engine's list cap) and keeps the first 20 it may see.
+        let want = if remote { usize::MAX } else { 20 };
+        let (crawl, domains) = tokio::join!(engine.crawl_status(), engine.domains(want, 0));
         let (crawl, domains) = (crawl.map_err(failed)?, domains.map_err(failed)?);
+        let mut domains = json!(domains);
+        if remote && let Some(list) = domains.as_array_mut() {
+            // A key reads neither the owner's rules nor the hosts they block or exclude.
+            let hidden = hidden_hosts(engine, remote).await?;
+            list.retain(|d| !hidden(split_host_key(d["host"].as_str().unwrap_or_default()).0));
+            list.truncate(20);
+            for d in list.iter_mut().filter_map(Value::as_object_mut) {
+                d.remove("rule");
+            }
+        }
         return Ok(output(
             Vec::new(),
             json!({"crawl": crawl, "domains": domains}),
@@ -3142,6 +3191,508 @@ mod tests {
             panic!("refused for the owner too");
         };
         assert!(message.contains("excluded domain"), "{message}");
+    }
+
+    /// N7 sweep: the url-less host list a key reads is the 20 largest hosts it may see, so a
+    /// large hidden host does not shorten it.
+    #[tokio::test]
+    async fn a_hidden_host_does_not_shorten_the_host_list_of_a_key() {
+        use crate::team::Scope;
+        let dir = tempfile::tempdir().unwrap();
+        let page = |url: String, words: String| NewDocument {
+            url: Url::parse(&url).unwrap(),
+            title: "t".to_owned(),
+            markdown: words.clone(),
+            text: words.clone(),
+            passages: vec![words],
+            fetched_at: 1_700_000_000,
+            source: DocSource::Explicit,
+        };
+        let mut docs: Vec<NewDocument> = (0..21)
+            .map(|i| page(format!("https://p{i}.example/"), "small".to_owned()))
+            .collect();
+        docs.push(page(
+            "https://big-hidden.example/".to_owned(),
+            "large ".repeat(500),
+        ));
+        let mut store = Store::open(&dir.path().join("furrowly.db")).unwrap();
+        store.upsert_batch(&docs).unwrap();
+        drop(store);
+        let engine = engine_in(&dir, false).await;
+        engine.add_excluded_domain("big-hidden.example").await.unwrap();
+        let key = Caller {
+            key_id: Some("k".to_owned()),
+            scope: Scope::Search,
+            remote: true,
+        };
+        let out = call_tool_as(&engine, "index_inspect", json!({}), &key)
+            .await
+            .unwrap();
+        let hosts = out.structured["domains"].as_array().unwrap();
+        assert_eq!(hosts.len(), 20, "{hosts:?}");
+        assert!(!out.structured.to_string().contains("big-hidden"));
+    }
+
+    /// I1: a page indexed before its domain was excluded (or block-ruled) is gone for a team
+    /// key on every url-less surface, and its passage ref reads like a missing one.
+    #[tokio::test]
+    async fn a_remote_caller_cannot_read_pages_of_an_excluded_domain_indexed_earlier() {
+        use crate::prefs::RuleAction;
+        use crate::team::Scope;
+        let dir = tempfile::tempdir().unwrap();
+        let page = |url: &str, words: &str| NewDocument {
+            url: Url::parse(url).unwrap(),
+            title: format!("title {words}"),
+            markdown: words.to_owned(),
+            text: words.to_owned(),
+            passages: vec![words.to_owned()],
+            fetched_at: 1_700_000_000,
+            source: DocSource::Explicit,
+        };
+        // Links: both hidden pages cite the public page, and two more public pages cite it
+        // and the hidden ones, so every list of `related_pages` would name a hidden host.
+        let linked = |url: &str, words: &str, to: &[&str]| {
+            let mut doc = page(url, words);
+            for target in to {
+                doc.markdown
+                    .push_str(&format!("\n\n[link {target}]({target})"));
+            }
+            doc
+        };
+        let (private_url, blocked_url, public_url) = (
+            "https://private-bank.example/acct",
+            "https://blocked.example/x",
+            "https://public.example/a",
+        );
+        let cocited_z = "https://public.example/z";
+        let mut store = Store::open(&dir.path().join("furrowly.db")).unwrap();
+        store
+            .upsert_batch(&[
+                // Both hidden pages also cite `z`, which no visible page cites.
+                linked(private_url, "secret balance", &[public_url, cocited_z]),
+                linked(blocked_url, "blocked words", &[public_url, cocited_z]),
+                linked(public_url, "public words", &[private_url, blocked_url]),
+                linked(
+                    "https://public.example/b",
+                    "public b",
+                    &[public_url, private_url, blocked_url],
+                ),
+                linked(
+                    "https://public.example/c",
+                    "public c",
+                    &[public_url, private_url, blocked_url],
+                ),
+            ])
+            .unwrap();
+        // Every page changed just now, so the url-less change list names all five.
+        store
+            .conn()
+            .execute("UPDATE documents SET changed_at = ?1", [unix_now()])
+            .unwrap();
+        let id_of = |url: &str| -> i64 {
+            store
+                .conn()
+                .query_row("SELECT id FROM documents WHERE url = ?1", [url], |r| {
+                    r.get(0)
+                })
+                .unwrap()
+        };
+        let (private_id, blocked_id, public_id) = (
+            id_of("https://private-bank.example/acct"),
+            id_of("https://blocked.example/x"),
+            id_of("https://public.example/a"),
+        );
+        drop(store);
+        let engine = engine_in(&dir, false).await;
+        engine
+            .add_excluded_domain("private-bank.example")
+            .await
+            .unwrap();
+        engine
+            .set_rule("blocked.example", RuleAction::Block)
+            .await
+            .unwrap();
+        let key = Caller {
+            key_id: Some("k".to_owned()),
+            scope: Scope::Search,
+            remote: true,
+        };
+        let passage = |caller: Caller, r: String| {
+            let engine = &engine;
+            async move { call_tool_as(engine, "get_passage", json!({"ref": r}), &caller).await }
+        };
+
+        // get_passage: the excluded and the blocked page answer exactly as a missing ref.
+        let missing = passage(key.clone(), "doc:999999#p0".to_owned()).await;
+        assert_eq!(
+            missing,
+            Err(ToolError::NotFound(
+                "no passage for ref doc:999999#p0".into()
+            ))
+        );
+        for id in [private_id, blocked_id] {
+            let r = format!("doc:{id}#p0");
+            for caller in [key.clone(), Caller::local()] {
+                assert_eq!(
+                    passage(caller, r.clone()).await,
+                    Err(ToolError::NotFound(format!("no passage for ref {r}")))
+                );
+            }
+        }
+        let public = passage(key.clone(), format!("doc:{public_id}#p0"))
+            .await
+            .unwrap();
+        assert!(texts(&public).concat().contains("public words"));
+
+        // index_inspect without a URL: no excluded or blocked host, and no rules, for a key.
+        let inspect = call_tool_as(&engine, "index_inspect", json!({}), &key)
+            .await
+            .unwrap();
+        let domains = inspect.structured["domains"].as_array().unwrap();
+        let hosts: Vec<&str> = domains
+            .iter()
+            .map(|d| d["host"].as_str().unwrap())
+            .collect();
+        assert_eq!(hosts, ["public.example"], "{domains:?}");
+        assert!(
+            domains.iter().all(|d| d.get("rule").is_none()),
+            "{domains:?}"
+        );
+        let raw = inspect.structured.to_string();
+        assert!(
+            !raw.contains("private-bank") && !raw.contains("blocked.example"),
+            "{raw}"
+        );
+        // The owner still sees every host and its rule.
+        let own = call_tool(&engine, "index_inspect", json!({}))
+            .await
+            .unwrap();
+        let own = own.structured["domains"].as_array().unwrap().clone();
+        assert_eq!(own.len(), 3, "{own:?}");
+        let blocked = own.iter().find(|d| d["host"] == "blocked.example").unwrap();
+        assert_eq!(blocked["rule"], "block");
+
+        // page_changes without a URL: nothing of the excluded or blocked host for a key.
+        let changes = call_tool_as(&engine, "page_changes", json!({}), &key)
+            .await
+            .unwrap();
+        let pages = changes.structured["pages"].as_array().unwrap();
+        let urls: Vec<&str> = pages.iter().map(|p| p["url"].as_str().unwrap()).collect();
+        assert_eq!(
+            urls.iter().copied().collect::<BTreeSet<_>>(),
+            BTreeSet::from([
+                "https://public.example/a",
+                "https://public.example/b",
+                "https://public.example/c"
+            ]),
+            "{pages:?}"
+        );
+        let all = texts(&changes).concat();
+        assert!(
+            !all.contains("private-bank") && !all.contains("blocked.example"),
+            "{all}"
+        );
+        let own = call_tool(&engine, "page_changes", json!({})).await.unwrap();
+        assert_eq!(own.structured["pages"].as_array().unwrap().len(), 5);
+        // The hidden pages sort first (lowest ids); the key's `limit` applies after they are
+        // dropped, so it still gets three pages (N7 sweep).
+        let capped = call_tool_as(&engine, "page_changes", json!({"limit": 3}), &key)
+            .await
+            .unwrap();
+        assert_eq!(
+            capped.structured["pages"].as_array().unwrap().len(),
+            3,
+            "{}",
+            capped.structured
+        );
+
+        // related_pages (N1): no inbound, outbound or co-cited entry on a hidden host, for a
+        // key or the owner (search hides these pages from both).
+        assert!(engine.rebuild_links().await.unwrap() > 0);
+        let hidden_in = |out: &ToolOutput| {
+            let raw = format!("{}{}", out.structured, texts(out).concat());
+            raw.contains("private-bank") || raw.contains("blocked.example")
+        };
+        for caller in [key.clone(), Caller::local()] {
+            for url in [public_url, "https://public.example/b"] {
+                let related = call_tool_as(&engine, "related_pages", json!({"url": url}), &caller)
+                    .await
+                    .unwrap();
+                assert!(!hidden_in(&related), "{}", related.structured);
+                assert_eq!(related.structured["indexed"], true);
+            }
+            // The public page still lists its public backlinks and co-cited pages.
+            let related = call_tool_as(
+                &engine,
+                "related_pages",
+                json!({"url": public_url}),
+                &caller,
+            )
+            .await
+            .unwrap();
+            assert_eq!(related.structured["inbound"].as_array().unwrap().len(), 2);
+            // A hidden page asked for by its own URL answers exactly as an unknown URL.
+            for url in [private_url, blocked_url] {
+                let hidden = call_tool_as(&engine, "related_pages", json!({"url": url}), &caller)
+                    .await
+                    .unwrap();
+                let unknown = call_tool_as(
+                    &engine,
+                    "related_pages",
+                    json!({"url": url.replace("/acct", "/none").replace("/x", "/none")}),
+                    &caller,
+                )
+                .await
+                .unwrap();
+                let mut shape = unknown.structured.clone();
+                shape["url"] = hidden.structured["url"].clone();
+                assert_eq!(hidden.structured, shape);
+                assert_eq!(hidden.structured["indexed"], false);
+            }
+        }
+
+        // web_search coverage (N7): `local_matches` counts no document on a hidden host, so a
+        // word found only on the excluded or the block-ruled page counts 0, for a key and the
+        // owner; and the all-words attempt falls back to any word when only a hidden page holds
+        // all of them, as it does when no page does.
+        let search = |caller: Caller, tool: &'static str, query: &'static str| {
+            let engine = &engine;
+            async move {
+                let args = if tool == "web_search" {
+                    json!({"query": query, "mode": "local"})
+                } else {
+                    json!({"query": query})
+                };
+                call_tool_as(engine, tool, args, &caller).await.unwrap()
+            }
+        };
+        for caller in [key.clone(), Caller::local()] {
+            for word in ["balance", "secret", "blocked"] {
+                let out = search(caller.clone(), "web_search", word).await;
+                assert_eq!(
+                    out.structured["coverage"]["local_matches"], 0,
+                    "{word}: {}",
+                    out.structured
+                );
+            }
+            let out = search(caller.clone(), "web_search", "blocked words").await;
+            assert_eq!(out.structured["coverage"]["local_matches"], 1, "{}", out.structured);
+            let out = search(caller.clone(), "search_local_index", "blocked words").await;
+            let hits: Vec<&str> = out.structured["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|h| h["url"].as_str().unwrap())
+                .collect();
+            assert_eq!(hits, [public_url], "{}", out.structured);
+        }
+
+        // related_pages (N7 sweep): a page co-cited with the public page only by hidden pages
+        // is no co-citation, and the cap applies after the hidden entries are dropped.
+        for caller in [key.clone(), Caller::local()] {
+            let related = call_tool_as(
+                &engine,
+                "related_pages",
+                json!({"url": public_url}),
+                &caller,
+            )
+            .await
+            .unwrap();
+            let cocited = related.structured["cocited"].to_string();
+            assert!(!cocited.contains(cocited_z), "{cocited}");
+            let capped = call_tool_as(
+                &engine,
+                "related_pages",
+                json!({"url": public_url, "limit": 2}),
+                &caller,
+            )
+            .await
+            .unwrap();
+            let inbound: Vec<&str> = capped.structured["inbound"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|l| l["url"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                inbound,
+                ["https://public.example/b", "https://public.example/c"],
+                "{}",
+                capped.structured
+            );
+        }
+
+        // map_site (N5): stored pages on an excluded and a block-ruled subdomain of the mapped
+        // parent are dropped, for a key and the owner, even while the robots cache still holds
+        // the allow verdict a crawl made before the exclusion and the rule (its 24 h window).
+        let (hidden_sub, blocked_sub) = (
+            "https://hidden.public.example/s",
+            "https://blk.public.example/t",
+        );
+        let subs = vec![
+            page(hidden_sub, "hidden sub"),
+            page(blocked_sub, "blocked sub"),
+        ];
+        engine
+            .with_store(move |store| store.upsert_batch(&subs).map(|_| ()))
+            .await
+            .unwrap();
+        for url in [public_url, hidden_sub, blocked_sub] {
+            engine.robots.allow_all_for_test(&Url::parse(url).unwrap());
+        }
+        engine
+            .add_excluded_domain("hidden.public.example")
+            .await
+            .unwrap();
+        engine
+            .set_rule("blk.public.example", RuleAction::Block)
+            .await
+            .unwrap();
+        let mapped = |caller: Caller, url: &'static str| {
+            let engine = &engine;
+            async move { call_tool_as(engine, "map_site", json!({"url": url}), &caller).await }
+        };
+        for caller in [key.clone(), Caller::local()] {
+            let out = mapped(caller.clone(), "https://public.example/")
+                .await
+                .unwrap();
+            let urls: BTreeSet<String> = out.structured["links"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|l| l["url"].as_str().unwrap().to_owned())
+                .collect();
+            let public: BTreeSet<String> = [
+                public_url,
+                "https://public.example/b",
+                "https://public.example/c",
+            ]
+            .map(str::to_owned)
+            .into();
+            assert_eq!(urls, public, "{}", out.structured);
+            assert_eq!(out.structured["from_index"], 3);
+            let raw = format!("{}{}", out.structured, texts(&out).concat());
+            assert!(
+                !raw.contains("hidden.public") && !raw.contains("blk.public"),
+                "{raw}"
+            );
+            // A block-ruled seed is refused as an excluded one is: the key reads the same
+            // generic text for both, and no listing.
+            let excluded = mapped(caller.clone(), "https://hidden.public.example/").await;
+            for seed in ["https://blk.public.example/", "https://blocked.example/"] {
+                let blocked = mapped(caller.clone(), seed).await;
+                let Err(ToolError::Failed(message)) = &blocked else {
+                    panic!("{seed} should be refused: {blocked:?}");
+                };
+                if caller.remote {
+                    assert_eq!(blocked, excluded, "{seed}");
+                    assert!(!message.contains("block"), "{message}");
+                }
+            }
+            // `extract` expands a glob through map_site, so a block-ruled glob lists nothing.
+            let schema = json!({"type": "object", "properties": {"title": {"type": "string"}}});
+            for glob in [
+                "https://blk.public.example/*",
+                "https://hidden.public.example/*",
+            ] {
+                let args = json!({"urls": [glob], "schema": schema, "render": "never"});
+                let out = call_tool_as(&engine, "extract", args, &caller)
+                    .await
+                    .unwrap();
+                let pages = out.structured["pages"].as_array().unwrap();
+                assert_eq!(pages.len(), 1, "{glob}: {pages:?}");
+                assert!(pages[0]["error"].is_string(), "{glob}: {pages:?}");
+                let raw = format!("{}{}", out.structured, texts(&out).concat());
+                assert!(!raw.contains("blk.public.example/t"), "{raw}");
+                assert!(!raw.contains("hidden.public.example/s"), "{raw}");
+                if caller.remote {
+                    assert_eq!(
+                        pages[0]["error"],
+                        crate::engine::REMOTE_POLICY_REFUSAL,
+                        "{glob}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// N2: `search_docs` drops passages of a blocked or excluded docs host, as search does,
+    /// for a team key and the owner.
+    #[tokio::test]
+    async fn search_docs_drops_passages_of_a_hidden_host() {
+        use crate::prefs::RuleAction;
+        use crate::team::Scope;
+        let dir = tempfile::tempdir().unwrap();
+        let page = |url: &str| NewDocument {
+            url: Url::parse(url).unwrap(),
+            title: format!("title {url}"),
+            markdown: "derive macro docs".to_owned(),
+            text: "derive macro docs".to_owned(),
+            passages: vec!["derive macro docs".to_owned()],
+            fetched_at: 1_700_000_000,
+            source: DocSource::Explicit,
+        };
+        let urls = [
+            "https://docs.rs/demo/1.0.0/a",
+            "https://mirror.docs.example/demo/1.0.0/b",
+            "https://blocked-docs.example/demo/1.0.0/c",
+        ];
+        let mut store = Store::open(&dir.path().join("furrowly.db")).unwrap();
+        store.upsert_batch(&urls.map(page)).unwrap();
+        let ids: Vec<i64> = urls
+            .iter()
+            .map(|url| {
+                store
+                    .conn()
+                    .query_row("SELECT id FROM documents WHERE url = ?1", [url], |r| {
+                        r.get(0)
+                    })
+                    .unwrap()
+            })
+            .collect();
+        let package = crate::docs::PackageRef {
+            ecosystem: crate::docs::Ecosystem::Crates,
+            name: "demo".to_owned(),
+            version: "1.0.0".to_owned(),
+        };
+        let id = store
+            .upsert_package(&package, "crates", "https://docs.rs/demo/1.0.0")
+            .unwrap();
+        store.link_docs(id, &ids).unwrap();
+        drop(store);
+        let engine = engine_in(&dir, false).await;
+        engine
+            .add_excluded_domain("mirror.docs.example")
+            .await
+            .unwrap();
+        engine
+            .set_rule("blocked-docs.example", RuleAction::Block)
+            .await
+            .unwrap();
+        let key = Caller {
+            key_id: Some("k".to_owned()),
+            scope: Scope::Search,
+            remote: true,
+        };
+        let args = json!({"ecosystem": "crates", "package": "demo", "version": "1.0.0",
+                          "query": "derive"});
+        for caller in [key, Caller::local()] {
+            let out = call_tool_as(&engine, "search_docs", args.clone(), &caller)
+                .await
+                .unwrap();
+            let found: Vec<&str> = out.structured["passages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p["url"].as_str().unwrap())
+                .collect();
+            assert_eq!(found, [urls[0]], "{}", out.structured);
+            let all = format!("{}{}", out.structured, texts(&out).concat());
+            assert!(
+                !all.contains("mirror.docs") && !all.contains("blocked-docs"),
+                "{all}"
+            );
+        }
     }
 
     #[test]

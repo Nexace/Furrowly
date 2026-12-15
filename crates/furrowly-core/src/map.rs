@@ -12,6 +12,7 @@ use crate::engine::{Engine, EngineError};
 use crate::feeds::{MAX_SITEMAP_URLS, Sitemap, parse_sitemap};
 use crate::fetch::{Accept, Body, FetchError, FetchOptions, FetchOutcome, RawPage};
 use crate::filters::host_matches;
+use crate::prefs::Prefs;
 use crate::schedule::host_delay;
 use crate::urlnorm::{Url, canonicalize, host_key};
 use crate::urlpolicy::{has_credentials, is_crawlable};
@@ -140,8 +141,16 @@ impl Engine {
         }
         // Reading the preferences also points the fetcher at the current exclusions, which
         // then refuse every robots, sitemap and page request (and redirect hop) to them.
-        if self.prefs().await?.is_excluded_url(&seed) {
+        let prefs = self.prefs().await?;
+        if prefs.is_excluded_url(&seed) {
             return Err(EngineError::Refused(crate::engine::EXCLUDED_TEXT.into()));
+        }
+        // A block rule hides the host from search for every caller, so its listing is refused
+        // too. This can over-refuse: the longest rule wins, so a subdomain with its own Boost
+        // or Lower rule under a block-ruled seed is not hidden, and its entries would pass
+        // `map_finish`, but are not listed (the owner can map that subdomain directly).
+        if seed.host_str().is_some_and(|host| prefs.is_blocked(host)) {
+            return Err(EngineError::Refused(crate::engine::BLOCKED_TEXT.into()));
         }
         let mut out = MapResult::default();
         let limit = opts.limit.min(MAP_MAX_LIMIT);
@@ -183,17 +192,34 @@ impl Engine {
         if let Some(search) = opts.search.as_deref() {
             rank(&mut links, search);
         }
-        self.map_finish(links, limit, &mut out).await;
+        self.map_finish(links, limit, &prefs, &mut out).await;
         Ok(out)
     }
 
-    /// Drops robots-disallowed URLs, truncates to `limit` and fills the counters.
-    async fn map_finish(&self, links: Vec<Found>, limit: usize, out: &mut MapResult) {
+    /// Drops URLs on a blocked or excluded host (index, sitemap and walk entries alike, as
+    /// search hides them; read from the preferences, not the robots cache, whose verdicts
+    /// outlive a new exclusion) and robots-disallowed URLs, truncates to `limit` and fills
+    /// the counters.
+    async fn map_finish(
+        &self,
+        links: Vec<Found>,
+        limit: usize,
+        prefs: &Prefs,
+        out: &mut MapResult,
+    ) {
         let mut origins: HashSet<String> = HashSet::new();
         let mut dropped_origins = false;
         for found in links {
             if out.links.len() >= limit {
                 break;
+            }
+            if found
+                .link
+                .url
+                .host_str()
+                .is_none_or(|host| prefs.is_blocked(host))
+            {
+                continue;
             }
             let origin = found.link.url.origin().ascii_serialization();
             if !origins.contains(&origin) {

@@ -47,6 +47,62 @@ There is no /v1/batch/scrape or /v1/extract; unknown paths → 404
   `{"success":false,"error":"Unsupported by Furrowly: summary"}` for an unknown format,
   `executeJavascript` action, or `skipTlsVerification:true`; `ignoreRobotsTxt:true` on crawl
   is likewise rejected (robots are never bypassed). `skipTlsVerification:false` is only ignored.
+- `/v1/map` and `/v2/map`, F1 (N5; no shape change): `links` leaves out every URL on a host
+  that is blocked by a rule or excluded, for every caller. A `url` on such a host is 400
+  (`refused: the domain is blocked by a domain rule` or `refused: excluded domain` for the owner, the generic
+  policy refusal for a team key).
+- Crawl jobs and `/v2/extract`, F1 (N5, written down in round 4; no shape change): both read
+  the site through the same map, so the same hosts are left out for every caller.
+  - Crawl (`/v1/crawl`, `/v2/crawl`): sitemap seeding leaves out URLs on a blocked or excluded
+    host. Links found while crawling are still followed within the crawl's own scope (a block
+    rule only hides a host from search and listings and does not stop fetching; an excluded
+    host is refused on every request). A crawl whose seed is on a block-ruled host reads no
+    sitemap at all and is crawled from the seed page only, so with `sitemap: "only"` (v1
+    `sitemapOnly: true`) it queues nothing and completes with no pages, no error entry and no
+    notice: a crawl ignores a sitemap it could not read. A seed on an excluded host is refused
+    by the fetcher.
+  - `/v2/extract` URL globs (`https://host/path/*`) expand through the map: entries on a blocked
+    or excluded host are left out, and a glob whose own host is blocked or excluded fails the
+    whole request with 400 (the owner reads the refusal, a team key the generic policy text).
+
+## Unusable pages (H1, ruling R28; v1 behaviour change, not additive)
+
+Since Phase 8 a scrape judges the page it got. A page that arrived but cannot be used is a
+failure, not a 200 with its text, and it is never stored (nor does it replace a stored copy).
+Phase 7 returned such pages as 200 with whatever text they had. This applies to every client,
+including those that never changed a request.
+
+| verdict | when (HTML only, after any browser render) | `scrape_status` | message (fixed text) |
+|---|---|---|---|
+| empty | no extractable text | `extraction_failed` | `the page has no extractable text` |
+| soft 404 | an HTML page under 600 characters with a not-found title (or "404") and a body under 400 characters or with scripts, or a body under 200 characters that holds "404" and a not-found phrase | `extraction_failed` | `the page looks like a not-found page` |
+| login wall | under 400 characters with a password field and a sign-in prompt | `access_denied` | `the page is a login wall` |
+| bot check | under 600 characters with a challenge phrase or widget, plus a challenge title or under 200 characters | `access_denied` | `the page is a bot check or access interstitial` |
+| JavaScript shell | still a script shell after the browser step, or when the browser is not allowed (`render: never`): under 80 characters with scripts, or a "needs JavaScript" prompt, under 200 characters | `extraction_failed` | `the page needs JavaScript to show its content` |
+
+All of them are `retryable:false`. Empty also applies to PDF, Office and text files; the
+others are judged on HTML only.
+
+What each Firecrawl route returns for one:
+
+- `/v1/scrape` and `/v2/scrape`: **502** `{"success":false,"error":"<message>"}`, e.g.
+  `{"success":false,"error":"the page is a login wall"}` (golden:
+  `tests/firecrawl.rs::a_login_wall_is_a_502_with_the_documented_body`). A stored copy still
+  within `maxAge` is returned as before, with no new fetch.
+- Crawl and batch scrape: the item fails; the page is missing from `data` and listed by the
+  job's `/errors` route with the message.
+- `/v2/extract`: the page is a failed page with the message as its error and gives no data.
+
+Not judged (returned as before): requests with a `screenshot` format, `actions` or a `profile`
+(they ask for the browser's output, not the page text; such pages are never stored either).
+A short page in heavy markup with scripts (`Sparse`) is only rendered when allowed, never failed.
+
+Known false positives: honest short pages can be judged unusable, for example a short page
+that holds a sign-in form, a short page titled "not found" or "404", a page of under 80
+characters built by scripts that the browser could not fill in, or a short page quoting a
+bot-check phrase. Such a page that returned 200 in Phase 7 now gets 502. A client that needs
+the raw page can ask for a `screenshot` format or `actions` (not judged); there is no opt-out
+flag in v1.
 
 ## Response shapes (frozen)
 

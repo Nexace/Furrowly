@@ -68,6 +68,16 @@ impl RobotsCache {
         self.policy(fetcher, url).await.allowed
     }
 
+    /// Caches an allow-everything verdict for `url`'s origin, as a crawl of it would have
+    /// (tests that need a robots-cache window without a network).
+    #[cfg(test)]
+    pub(crate) fn allow_all_for_test(&self, url: &Url) {
+        if let Ok(mut map) = self.entries.lock() {
+            let origin = url.origin().ascii_serialization();
+            map.insert(origin, (Instant::now(), TTL, Arc::new(Policy::AllowAll)));
+        }
+    }
+
     /// Same cache and failure rules as [`allowed`](Self::allowed), plus crawl delay and sitemaps.
     pub async fn policy(&self, fetcher: &Fetcher, url: &Url) -> RobotsPolicy {
         self.policy_metered(fetcher, url, None)

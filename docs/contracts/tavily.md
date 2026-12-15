@@ -40,6 +40,37 @@ Either way `X-Furrowly-Notices` carries `deadline reached: partial results
 (budget_exhausted)`. Without `timeout` there is no request deadline beyond the server's
 fixed 150 s route ceiling.
 
+## Unusable pages (H1, ruling R28; v1 behaviour change, not additive)
+
+Since Phase 8 a scrape judges the page it got; a page that arrived but cannot be used is a
+failure, not a success with its text, and it is never stored. Phase 7 returned such pages as
+successes. The verdicts (the same on every surface; full text and the false-positive edges in
+[firecrawl.md](firecrawl.md#unusable-pages-h1-ruling-r28-v1-behaviour-change-not-additive)):
+
+| verdict | when (HTML only, after any browser render) | `scrape_status` | message (fixed text) |
+|---|---|---|---|
+| empty | no extractable text | `extraction_failed` | `the page has no extractable text` |
+| soft 404 | an HTML page under 600 characters with a not-found title (or "404") and a body under 400 characters or with scripts, or a body under 200 characters that holds "404" and a not-found phrase | `extraction_failed` | `the page looks like a not-found page` |
+| login wall | under 400 characters with a password field and a sign-in prompt | `access_denied` | `the page is a login wall` |
+| bot check | under 600 characters with a challenge phrase or widget, plus a challenge title or under 200 characters | `access_denied` | `the page is a bot check or access interstitial` |
+| JavaScript shell | still a script shell after the browser step, or when the browser is not allowed (`render: never`): under 80 characters with scripts, or a "needs JavaScript" prompt, under 200 characters | `extraction_failed` | `the page needs JavaScript to show its content` |
+
+All of them are `retryable:false`. Empty also applies to PDF, Office and text files; the
+others are judged on HTML only.
+
+On Tavily routes:
+
+- `/extract`: the URL moves from `results` to `failed_results` as
+  `{"url":…,"error":"<message>","status":"access_denied"|"extraction_failed","retryable":false}`
+  (the `status`/`retryable` fields are the H1 additions).
+- `/search` with `include_raw_content`: that result keeps no `raw_content` (absent, as for any
+  failed fetch); the result itself is still listed.
+
+Not judged: requests that take a screenshot, run actions or use a browser profile. Known false
+positives: short honest pages (a short page with a sign-in form, a short page titled "not
+found" or "404", a tiny script-built page the browser could not fill, a short page quoting a
+bot-check phrase) can be judged unusable; there is no opt-out in v1.
+
 ## Responses (frozen)
 
 - Search: `{"query","images":[],"results":[{title,url,content,score,raw_content?,

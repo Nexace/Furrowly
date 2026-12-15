@@ -529,7 +529,9 @@ fn a_read_only_directory_is_a_clear_error_and_leaves_the_index_alone() {
     use std::os::unix::fs::PermissionsExt;
     let id = Command::new("id").arg("-u").output().unwrap().stdout;
     if String::from_utf8_lossy(&id).trim() == "0" {
-        eprintln!("NOT RUN as root: permissions do not apply");
+        eprintln!(
+            "SKIPPED (root): a_read_only_directory_is_a_clear_error_and_leaves_the_index_alone; root ignores directory permissions, so this check did not run"
+        );
         return;
     }
     let dir = tempfile::tempdir().unwrap();

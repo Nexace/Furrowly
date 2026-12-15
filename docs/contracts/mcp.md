@@ -81,11 +81,28 @@ Each tool result is content blocks plus structured metadata (also the last text 
   est_tokens,bytes[,content_changed]}`. Follow-up: repeat with `offset = next_offset`; `next_offset:null` and
   `truncated:false` mark the end. Bad ref syntax → `InvalidArgs`; unknown doc/passage →
   `isError` "no passage for ref …" (the same text as before; D5 adds `structuredContent:
-  {"kind":"not_found"}` to that error result, see Errors).
+  {"kind":"not_found"}` to that error result, see Errors). F1 (I1): a ref of a page whose
+  host is blocked by a rule or excluded answers exactly as an unknown ref, for every caller,
+  the same check search makes.
   D5 (additive): the optional `content_hash` is the hash the caller saw with the ref (from
   `search_passages` or an earlier `get_passage`). When it is given, metadata adds
   `content_changed` (`true` when the page's current hash differs); the passage is returned
   either way, from the current text. Without it the result is unchanged.
+- `related_pages` and `search_docs`, F1 (N1, N2; no shape change): for every caller, entries
+  on a host that is blocked by a rule or excluded are left out (the check search makes):
+  `related_pages` drops them from `outbound`, `inbound` and `cocited`, and a `url` on such a
+  host answers as an unknown URL (`indexed:false`, empty lists); `search_docs` drops such
+  passages. F1 round 4 (N7 sweep): `limit` applies after those entries are left out, and
+  `cocited` counts only citing pages that are not hidden (`shared_citers` counts visible
+  citers; a page co-cited with `url` only by hidden pages is not listed).
+- `map_site`, F1 (N5; no shape change): for every caller, a link on a host that is blocked
+  by a rule or excluded is left out, whether it came from the index, a sitemap or the walk
+  (read from the exclusion list and rules, not from robots verdicts). A `url` on a
+  block-ruled host is refused like one on an excluded host: `isError` "refused: the domain
+  is blocked by a domain rule" for the owner, the generic policy refusal for a team key.
+  `extract` globs expand through `map_site` and get the same per-entry error; so a glob on
+  such a host lists nothing, and entries on such hosts are left out of a glob on another.
+  Firecrawl crawl jobs seed their sitemap URLs through the same map (see firecrawl.md).
 
 ## Errors
 
@@ -95,6 +112,37 @@ Each tool result is content blocks plus structured metadata (also the last text 
 - Not found (D5, additive; today only an unknown `get_passage` ref): the same `isError:true`
   result with the same text block, plus `structuredContent: {"kind":"not_found"}`. A client
   that ignores `structuredContent` sees no change.
+
+## Unusable pages (H1, ruling R28; v1 behaviour change, not additive)
+
+Since Phase 8 a scrape judges the page it got; a page that arrived but cannot be used is a
+failure, not a success with its text, and it is never stored. Phase 7 returned such pages as
+successes. The verdicts (the same on every surface; full text and the false-positive edges in
+[firecrawl.md](firecrawl.md#unusable-pages-h1-ruling-r28-v1-behaviour-change-not-additive)):
+
+| verdict | when (HTML only, after any browser render) | `scrape_status` | message (fixed text) |
+|---|---|---|---|
+| empty | no extractable text | `extraction_failed` | `the page has no extractable text` |
+| soft 404 | an HTML page under 600 characters with a not-found title (or "404") and a body under 400 characters or with scripts, or a body under 200 characters that holds "404" and a not-found phrase | `extraction_failed` | `the page looks like a not-found page` |
+| login wall | under 400 characters with a password field and a sign-in prompt | `access_denied` | `the page is a login wall` |
+| bot check | under 600 characters with a challenge phrase or widget, plus a challenge title or under 200 characters | `access_denied` | `the page is a bot check or access interstitial` |
+| JavaScript shell | still a script shell after the browser step, or when the browser is not allowed (`render: never`): under 80 characters with scripts, or a "needs JavaScript" prompt, under 200 characters | `extraction_failed` | `the page needs JavaScript to show its content` |
+
+All of them are `retryable:false`. Empty also applies to PDF, Office and text files; the
+others are judged on HTML only.
+
+In MCP tools:
+
+- `fetch_page`: a tool error (`isError:true`, the message as its text block) when there is no
+  stored copy; with a stored copy (it asks for stale copies), that copy is returned with
+  `scrape_status` `access_denied` or `extraction_failed` and a "refresh failed" notice.
+- `extract`: that page's entry carries `error: "<message>"` instead of data.
+- Crawl-backed tools (`dataset_start`, jobs): the page is skipped like any failed fetch.
+
+Not judged: requests that take a screenshot, run actions or use a browser profile. Known false
+positives: short honest pages (a short page with a sign-in form, a short page titled "not
+found" or "404", a tiny script-built page the browser could not fill, a short page quoting a
+bot-check phrase) can be judged unusable; there is no opt-out in v1.
 
 ## Response size
 

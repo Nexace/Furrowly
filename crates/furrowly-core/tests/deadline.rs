@@ -202,3 +202,68 @@ fn multi_step_tools_advertise_deadline_ms() {
         );
     }
 }
+
+/// Polls the H8 log for a scrape line with `status` (the drop guard writes it off-thread).
+async fn logged_scrape(dir: &TempDir, status: &str) -> bool {
+    let needle = format!("\"status\":\"{status}\"");
+    for _ in 0..50 {
+        let log =
+            std::fs::read_to_string(dir.path().join("logs/furrowly.jsonl")).unwrap_or_default();
+        if log
+            .lines()
+            .any(|l| l.contains("\"scrape\"") && l.contains(&needle))
+        {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    false
+}
+
+/// M4: a scrape that a caller's deadline drops is still counted and logged, as
+/// `budget_exhausted`, whether the deadline is passed in or set by `status::within`; a scrape
+/// dropped with no deadline (a caller that went away) is counted as `cancelled`.
+#[tokio::test]
+async fn a_scrape_dropped_by_its_deadline_is_counted_as_budget_exhausted() {
+    use furrowly_core::scrape::ScrapeOptions;
+    use furrowly_core::status::within;
+    let site = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/slow"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(page("otter").into_bytes(), "text/html")
+                .set_delay(SLOW),
+        )
+        .mount(&site)
+        .await;
+    let dir = TempDir::new().unwrap();
+    let engine = engine(&site, &dir).await;
+    let url = format!("{}/slow", site.uri());
+    let opts = ScrapeOptions::default();
+
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    let cut = tokio::time::timeout_at(deadline, engine.scrape_until(&url, &opts, Some(deadline)));
+    assert!(cut.await.is_err(), "the page is slower than the deadline");
+    let counters = engine.counters_snapshot();
+    assert_eq!(counters.budget_exhausted, 1, "{counters:?}");
+    assert_eq!(counters.scrape_outcomes["budget_exhausted"], 1);
+    assert!(logged_scrape(&dir, "budget_exhausted").await, "logged");
+
+    // The deadline of `within` reaches a plain `scrape` inside it.
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    assert!(
+        within(Some(deadline), engine.scrape(&url, &opts))
+            .await
+            .is_none()
+    );
+    assert_eq!(engine.counters_snapshot().budget_exhausted, 2);
+
+    // Dropped with no deadline: cancelled, not budget_exhausted.
+    let gone = tokio::time::timeout(DEADLINE, engine.scrape(&url, &opts)).await;
+    assert!(gone.is_err());
+    let counters = engine.counters_snapshot();
+    assert_eq!(counters.budget_exhausted, 2, "{counters:?}");
+    assert_eq!(counters.scrape_outcomes["cancelled"], 1, "{counters:?}");
+    assert!(logged_scrape(&dir, "cancelled").await, "logged");
+}

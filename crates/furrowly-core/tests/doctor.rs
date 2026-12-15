@@ -237,6 +237,9 @@ fn running_as_root() -> bool {
 fn a_read_only_file_is_checked_and_a_read_only_directory_is_reported() {
     use std::os::unix::fs::PermissionsExt;
     if running_as_root() {
+        eprintln!(
+            "SKIPPED (root): a_read_only_file_is_checked_and_a_read_only_directory_is_reported; root ignores file permissions, so this check did not run"
+        );
         return;
     }
     let (dir, path) = healthy();

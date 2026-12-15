@@ -1,6 +1,6 @@
 //! The engine: hybrid search, robots-aware fetching, agent-fed indexing and index management.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -241,6 +241,9 @@ impl EngineError {
 /// What a refusal for an excluded domain says to the owner; engine, fetch and index-skip texts
 /// carry it.
 pub const EXCLUDED_TEXT: &str = "excluded domain";
+/// What a refusal for a host under a block rule says to the owner (`map_site`); a remote
+/// caller reads [`REMOTE_POLICY_REFUSAL`] instead, as for an exclusion.
+pub const BLOCKED_TEXT: &str = "the domain is blocked by a domain rule";
 /// The text a remote (team key) caller reads instead of any text that names the exclusion
 /// list: the list is the owner's private browsing exclusions, and a key must not be able to
 /// probe which hosts are on it.
@@ -250,7 +253,7 @@ pub const REMOTE_POLICY_REFUSAL: &str = "the URL is refused by this server's pol
 /// a remote caller when it names the exclusion list. The one mapping every route that shows
 /// an error to a team key uses.
 pub fn public_text_for(remote: bool, message: String) -> String {
-    if remote && message.contains(EXCLUDED_TEXT) {
+    if remote && (message.contains(EXCLUDED_TEXT) || message.contains(BLOCKED_TEXT)) {
         REMOTE_POLICY_REFUSAL.to_owned()
     } else {
         message
@@ -300,7 +303,9 @@ pub struct SearchResponse {
 }
 
 /// How much of the index backs a search. Ages and `stale_results` describe the local results
-/// returned; `local_matches` counts every matching document, blocked hosts included.
+/// returned; `local_matches` counts the matching documents search could return, so no document
+/// on a blocked or excluded host (for every caller); `index_documents` counts every stored
+/// document, hidden ones included (a total that says nothing about their text).
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
 pub struct Coverage {
     pub local_matches: u64,
@@ -1319,31 +1324,43 @@ impl Engine {
                     let bm25_depth = HYBRID_BM25_DEPTH.max(depth);
                     let vector_depth = self.config.semantic.candidates.max(depth);
                     let only = local_filter.scan_filter();
-                    let (bm25, path) = {
+                    let (bm25, path, hidden) = {
                         let (q, prefs, filter) =
                             (q.clone(), Arc::clone(&prefs), local_filter.clone());
                         self.with_store(move |store| {
+                            let blocked = |host: &str| prefs.is_blocked(host);
                             let bm25 = local::candidates_untouched(
-                                store,
-                                &q,
-                                bm25_depth,
-                                &filter,
-                                &|host| prefs.is_blocked(host),
+                                store, &q, bm25_depth, &filter, &blocked,
                             )?;
-                            Ok((bm25, store.db_path()))
+                            // Hidden pages near the query must not use up the vector depth: the
+                            // scan asks for that many more and drops them.
+                            let hidden = if prefs.hides_anything() {
+                                local::hidden_doc_ids(store, &blocked)?
+                            } else {
+                                HashSet::new()
+                            };
+                            Ok((bm25, store.db_path(), hidden))
                         })
                         .await?
                     };
                     let model = self.config.semantic.model.clone();
                     let scan = self
-                        .vector_ids(path, model.clone(), vector.clone(), vector_depth, only)
+                        .vector_ids(
+                            path,
+                            model.clone(),
+                            vector.clone(),
+                            vector_depth.saturating_add(hidden.len()),
+                            only,
+                        )
                         .await;
                     // A failed scan leaves the keyword results, with the notice.
                     let scan_failed = scan.is_err();
-                    let ids = scan.unwrap_or_else(|_| {
+                    let mut ids = scan.unwrap_or_else(|_| {
                         notices.push(unavailable_notice("the vector scan failed"));
                         Vec::new()
                     });
+                    ids.retain(|(id, _)| !hidden.contains(id));
+                    ids.truncate(vector_depth);
                     let (fused, lookup_failed) = self
                         .with_store(move |store| {
                             // Failing to read the vector hits back must not lose the keyword
@@ -1603,8 +1620,13 @@ impl Engine {
             .filter(|r| !matches!(r.origin, Origin::Live { .. }))
             .map(|r| r.url.as_str().to_owned())
             .collect();
+        let prefs = self.prefs().await?;
         self.with_store(move |store| {
-            let local_matches = local::count_matches(store, &query)?;
+            let blocked = |host: &str| prefs.is_blocked(host);
+            let hidden = prefs
+                .hides_anything()
+                .then_some(&blocked as &dyn Fn(&str) -> bool);
+            let local_matches = local::count_matches(store, &query, hidden)?;
             let documents: i64 =
                 store
                     .conn()
@@ -1721,14 +1743,18 @@ impl Engine {
     }
 
     /// One stored passage by stable ref parts (`doc:{doc_id}#p{ordinal}`); `None` when the
-    /// document or passage is gone.
+    /// document or passage is gone, or when its host is blocked or excluded (the same check
+    /// search makes), so a ref of a hidden page reads exactly like a missing one.
     pub async fn get_passage(
         &self,
         doc_id: i64,
         ordinal: usize,
     ) -> Result<Option<PassageHit>, EngineError> {
-        self.with_store(move |store| local::passage_at(store, doc_id, ordinal))
-            .await
+        let prefs = self.prefs().await?;
+        let hit = self
+            .with_store(move |store| local::passage_at(store, doc_id, ordinal))
+            .await?;
+        Ok(hit.filter(|hit| !prefs.is_blocked(hit.url.host_str().unwrap_or_default())))
     }
 
     /// [`Engine::search_passages`]; `touch: false` leaves `last_accessed` and `access_count`
@@ -2174,9 +2200,25 @@ impl Engine {
     }
 
     /// Outbound links, backlinks and co-cited pages of `url`, each capped at `limit`.
+    ///
+    /// Pages on a blocked or excluded host (the same check search makes) are dropped from
+    /// every list, and such a `url` answers exactly as an unknown one (`indexed: false`, empty
+    /// lists). The cap applies after the drop, and a co-citation counts only citing pages that
+    /// are not hidden, so no part of the answer comes from a hidden page's links.
     pub async fn related(&self, url: &str, limit: usize) -> Result<Related, EngineError> {
         let url = canonicalize(url)?;
-        self.with_store(move |store| store.related(&url, limit))
+        let prefs = self.prefs().await?;
+        let hidden = move |url: &Url| prefs.is_blocked(url.host_str().unwrap_or_default());
+        if hidden(&url) {
+            return Ok(Related {
+                url,
+                indexed: false,
+                outbound: Vec::new(),
+                inbound: Vec::new(),
+                cocited: Vec::new(),
+            });
+        }
+        self.with_store(move |store| store.related_visible(&url, limit, &hidden))
             .await
     }
 
@@ -3148,7 +3190,7 @@ impl HostMatch {
 }
 
 /// Splits a host key into host and port.
-fn split_host_key(key: &str) -> (&str, Option<&str>) {
+pub(crate) fn split_host_key(key: &str) -> (&str, Option<&str>) {
     match key.rsplit_once(':') {
         Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
             (host, Some(port))

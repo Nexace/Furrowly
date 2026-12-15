@@ -98,6 +98,11 @@ impl Prefs {
         self.rule_for(host) == Some(RuleAction::Block) || self.is_excluded(host)
     }
 
+    /// True if some host can be hidden: there is an exclusion or a Block rule.
+    pub fn hides_anything(&self) -> bool {
+        !self.excluded.is_empty() || self.rules.iter().any(|r| r.action == RuleAction::Block)
+    }
+
     pub fn is_excluded(&self, host: &str) -> bool {
         self.excluded
             .iter()
