@@ -616,13 +616,33 @@ pub fn search_package_passages(
     token_budget: usize,
     max_passages: usize,
 ) -> Result<Vec<PassageHit>, StoreError> {
+    search_package_passages_except(
+        store,
+        package_id,
+        query,
+        token_budget,
+        max_passages,
+        &|_| false,
+    )
+}
+
+/// [`search_package_passages`] without passages whose host `blocked` matches (the check
+/// search makes for blocked and excluded hosts).
+pub fn search_package_passages_except(
+    store: &Store,
+    package_id: i64,
+    query: &str,
+    token_budget: usize,
+    max_passages: usize,
+    blocked: &dyn Fn(&str) -> bool,
+) -> Result<Vec<PassageHit>, StoreError> {
     passage_hits(
         store,
         query,
         token_budget,
         max_passages,
         &LocalFilter::default(),
-        &|_| false,
+        blocked,
         Some(true),
         Some(package_id),
     )

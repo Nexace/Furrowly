@@ -3380,6 +3380,85 @@ mod tests {
         }
     }
 
+    /// N2: `search_docs` drops passages of a blocked or excluded docs host, as search does,
+    /// for a team key and the owner.
+    #[tokio::test]
+    async fn search_docs_drops_passages_of_a_hidden_host() {
+        use crate::prefs::RuleAction;
+        use crate::team::Scope;
+        let dir = tempfile::tempdir().unwrap();
+        let page = |url: &str| NewDocument {
+            url: Url::parse(url).unwrap(),
+            title: format!("title {url}"),
+            markdown: "derive macro docs".to_owned(),
+            text: "derive macro docs".to_owned(),
+            passages: vec!["derive macro docs".to_owned()],
+            fetched_at: 1_700_000_000,
+            source: DocSource::Explicit,
+        };
+        let urls = [
+            "https://docs.rs/demo/1.0.0/a",
+            "https://mirror.docs.example/demo/1.0.0/b",
+            "https://blocked-docs.example/demo/1.0.0/c",
+        ];
+        let mut store = Store::open(&dir.path().join("furrowly.db")).unwrap();
+        store.upsert_batch(&urls.map(page)).unwrap();
+        let ids: Vec<i64> = urls
+            .iter()
+            .map(|url| {
+                store
+                    .conn()
+                    .query_row("SELECT id FROM documents WHERE url = ?1", [url], |r| {
+                        r.get(0)
+                    })
+                    .unwrap()
+            })
+            .collect();
+        let package = crate::docs::PackageRef {
+            ecosystem: crate::docs::Ecosystem::Crates,
+            name: "demo".to_owned(),
+            version: "1.0.0".to_owned(),
+        };
+        let id = store
+            .upsert_package(&package, "crates", "https://docs.rs/demo/1.0.0")
+            .unwrap();
+        store.link_docs(id, &ids).unwrap();
+        drop(store);
+        let engine = engine_in(&dir, false).await;
+        engine
+            .add_excluded_domain("mirror.docs.example")
+            .await
+            .unwrap();
+        engine
+            .set_rule("blocked-docs.example", RuleAction::Block)
+            .await
+            .unwrap();
+        let key = Caller {
+            key_id: Some("k".to_owned()),
+            scope: Scope::Search,
+            remote: true,
+        };
+        let args = json!({"ecosystem": "crates", "package": "demo", "version": "1.0.0",
+                          "query": "derive"});
+        for caller in [key, Caller::local()] {
+            let out = call_tool_as(&engine, "search_docs", args.clone(), &caller)
+                .await
+                .unwrap();
+            let found: Vec<&str> = out.structured["passages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p["url"].as_str().unwrap())
+                .collect();
+            assert_eq!(found, [urls[0]], "{}", out.structured);
+            let all = format!("{}{}", out.structured, texts(&out).concat());
+            assert!(
+                !all.contains("mirror.docs") && !all.contains("blocked-docs"),
+                "{all}"
+            );
+        }
+    }
+
     #[test]
     fn research_source_failures_hide_exclusions_from_a_remote_caller() {
         use crate::research::{Source, SourceFrom, SourceStatus};
