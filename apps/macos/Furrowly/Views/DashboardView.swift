@@ -97,6 +97,8 @@ struct DashboardView: View {
             statCard("Storage used", storage, "Index, cache, and model files")
                 .nebulaAppear(delay: 0.08)
         }
+        // Equal-height cards when one caption wraps in a narrow window.
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private func statCard(_ title: String, _ value: String, _ caption: String) -> some View {
@@ -124,7 +126,7 @@ struct DashboardView: View {
                 .foregroundStyle(Nebula.mutedStrong)
         }
         .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .nebulaGlass(radius: Nebula.radius16, fill: 0.6)
         .accessibilityElement(children: .combine)
     }
