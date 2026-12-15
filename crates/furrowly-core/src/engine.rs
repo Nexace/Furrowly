@@ -1,6 +1,6 @@
 //! The engine: hybrid search, robots-aware fetching, agent-fed indexing and index management.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1324,31 +1324,43 @@ impl Engine {
                     let bm25_depth = HYBRID_BM25_DEPTH.max(depth);
                     let vector_depth = self.config.semantic.candidates.max(depth);
                     let only = local_filter.scan_filter();
-                    let (bm25, path) = {
+                    let (bm25, path, hidden) = {
                         let (q, prefs, filter) =
                             (q.clone(), Arc::clone(&prefs), local_filter.clone());
                         self.with_store(move |store| {
+                            let blocked = |host: &str| prefs.is_blocked(host);
                             let bm25 = local::candidates_untouched(
-                                store,
-                                &q,
-                                bm25_depth,
-                                &filter,
-                                &|host| prefs.is_blocked(host),
+                                store, &q, bm25_depth, &filter, &blocked,
                             )?;
-                            Ok((bm25, store.db_path()))
+                            // Hidden pages near the query must not use up the vector depth: the
+                            // scan asks for that many more and drops them.
+                            let hidden = if prefs.hides_anything() {
+                                local::hidden_doc_ids(store, &blocked)?
+                            } else {
+                                HashSet::new()
+                            };
+                            Ok((bm25, store.db_path(), hidden))
                         })
                         .await?
                     };
                     let model = self.config.semantic.model.clone();
                     let scan = self
-                        .vector_ids(path, model.clone(), vector.clone(), vector_depth, only)
+                        .vector_ids(
+                            path,
+                            model.clone(),
+                            vector.clone(),
+                            vector_depth.saturating_add(hidden.len()),
+                            only,
+                        )
                         .await;
                     // A failed scan leaves the keyword results, with the notice.
                     let scan_failed = scan.is_err();
-                    let ids = scan.unwrap_or_else(|_| {
+                    let mut ids = scan.unwrap_or_else(|_| {
                         notices.push(unavailable_notice("the vector scan failed"));
                         Vec::new()
                     });
+                    ids.retain(|(id, _)| !hidden.contains(id));
+                    ids.truncate(vector_depth);
                     let (fused, lookup_failed) = self
                         .with_store(move |store| {
                             // Failing to read the vector hits back must not lose the keyword

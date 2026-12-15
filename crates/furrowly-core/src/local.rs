@@ -319,7 +319,7 @@ pub fn candidates_untouched(
     f: &LocalFilter,
     blocked: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<Candidate>, StoreError> {
-    let rows = ranked_hits(store, &terms(query), None, f)?;
+    let rows = ranked_hits(store, &terms(query), None, f, blocked)?;
     take_candidates(rows, limit, blocked)
 }
 
@@ -332,8 +332,10 @@ pub fn touch_candidates(store: &Store, candidates: &[Candidate], count_access: b
 
 /// Like [`candidates_matching`] but a document matches when it holds any one of the words of
 /// `query` (no all-words attempt first): the shape a "more like this" query needs, where the
-/// source page itself would otherwise be the only all-words match. Reads at most `8 * limit`
-/// passage rows and does not refresh `last_accessed`: "more like this" is no access signal.
+/// source page itself would otherwise be the only all-words match. Reads passage rows in pages
+/// of `8 * limit` until `limit` documents the caller may see are found (rows of hidden hosts
+/// do not use up the page) and does not refresh `last_accessed`: "more like this" is no
+/// access signal.
 pub fn candidates_any_term(
     store: &Store,
     query: &str,
@@ -342,16 +344,26 @@ pub fn candidates_any_term(
     blocked: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<Candidate>, StoreError> {
     let terms = terms(query);
-    if terms.is_empty() {
+    if terms.is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
-    let rows = ranked(
-        store,
-        &terms.join(" OR "),
-        None,
-        f,
-        Some(limit.saturating_mul(8)),
-    )?;
+    let page = limit.saturating_mul(8);
+    let mut rows = Vec::new();
+    let mut offset = 0usize;
+    loop {
+        let got = ranked(store, &terms.join(" OR "), None, f, Some((page, offset)))?;
+        let (n, done) = (got.len(), got.len() < page);
+        rows.extend(got);
+        let mut seen = HashSet::new();
+        let visible = rows
+            .iter()
+            .filter(|row| !row_hidden(row, blocked) && seen.insert(row.doc_id))
+            .count();
+        if done || visible >= limit {
+            break;
+        }
+        offset += n;
+    }
     take_candidates(rows, limit, blocked)
 }
 
@@ -565,6 +577,32 @@ pub fn count_matches(
     Ok(all)
 }
 
+/// Ids of the stored documents on a host for which `blocked` is true. A nearest-neighbour scan
+/// asks for this many more neighbours and drops these ids, so hidden pages near the query do
+/// not use up its depth.
+pub fn hidden_doc_ids(
+    store: &Store,
+    blocked: &dyn Fn(&str) -> bool,
+) -> Result<HashSet<i64>, StoreError> {
+    let hosts: Vec<String> = {
+        let mut stmt = store
+            .conn()
+            .prepare("SELECT host FROM documents WHERE host IS NOT NULL GROUP BY host")?;
+        stmt.query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    let mut ids = HashSet::new();
+    let mut stmt = store
+        .conn()
+        .prepare("SELECT id FROM documents WHERE host = ?1")?;
+    for host in hosts.iter().filter(|h| blocked(bare_host(h))) {
+        for id in stmt.query_map([host], |row| row.get::<_, i64>(0))? {
+            ids.insert(id?);
+        }
+    }
+    Ok(ids)
+}
+
 /// The host of a `documents.host` value (`host_key`: the URL's host, then `:port` when the
 /// URL has one), as `Url::host_str` gives it and `Prefs::is_blocked` takes it.
 fn bare_host(key: &str) -> &str {
@@ -689,7 +727,7 @@ fn passage_hits(
 ) -> Result<Vec<PassageHit>, StoreError> {
     let mut hits = Vec::new();
     let mut ids = HashMap::new();
-    for row in ranked_hits(store, &terms(query), package_id, f)? {
+    for row in ranked_hits(store, &terms(query), package_id, f, blocked)? {
         let url = Url::parse(&row.url)?;
         if url.host_str().is_some_and(blocked) {
             continue;
@@ -771,21 +809,33 @@ fn terms(user: &str) -> Vec<String> {
         .collect()
 }
 
-/// Run the AND query; when it matches nothing, retry any term (OR).
+/// Run the AND query; when it matches no document the caller may see (every match is on a host
+/// for which `blocked` is true, or there is none), retry any term (OR). Deciding on the visible
+/// matches keeps hidden pages from changing what a caller gets.
 fn ranked_hits(
     store: &Store,
     terms: &[String],
     package_id: Option<i64>,
     filter: &LocalFilter,
+    blocked: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<Ranked>, StoreError> {
     if terms.is_empty() {
         return Ok(Vec::new());
     }
     let rows = ranked(store, &terms.join(" "), package_id, filter, None)?;
-    if rows.is_empty() && terms.len() > 1 {
+    if terms.len() > 1 && rows.iter().all(|row| row_hidden(row, blocked)) {
         return ranked(store, &terms.join(" OR "), package_id, filter, None);
     }
     Ok(rows)
+}
+
+/// The row's document is on a host for which `blocked` is true (a URL that does not parse is
+/// left to the caller, which fails on it).
+fn row_hidden(row: &Ranked, blocked: &dyn Fn(&str) -> bool) -> bool {
+    Url::parse(&row.url)
+        .ok()
+        .and_then(|url| url.host_str().map(blocked))
+        .unwrap_or(false)
 }
 
 fn ranked(
@@ -793,7 +843,7 @@ fn ranked(
     fts: &str,
     package_id: Option<i64>,
     filter: &LocalFilter,
-    cap: Option<usize>,
+    page: Option<(usize, usize)>,
 ) -> Result<Vec<Ranked>, StoreError> {
     let (conditions, filter_args) = filter_sql(filter);
     let mut sql = String::from(
@@ -811,8 +861,9 @@ fn ranked(
         sql.push_str(&conditions.join(" AND "));
     }
     sql.push_str(" ORDER BY rank");
-    if let Some(cap) = cap {
-        sql.push_str(&format!(" LIMIT {cap}"));
+    if let Some((limit, offset)) = page {
+        // A total order, so consecutive pages neither repeat nor skip tied rows.
+        sql.push_str(&format!(", p.id LIMIT {limit} OFFSET {offset}"));
     }
     let mut stmt = store.conn().prepare(&sql)?;
     let mut args = vec![
@@ -1446,6 +1497,65 @@ mod tests {
         assert_eq!(bare_host("[::1]:80"), "[::1]");
         assert_eq!(bare_host("[::1]"), "[::1]");
         assert_eq!(bare_host("a.example"), "a.example");
+    }
+
+    /// N7 sweep: the all-words attempt falls back to any word when only hidden documents hold
+    /// all of them, exactly as when none does; and hidden documents ranked first do not use up
+    /// the "any word" query's row cap.
+    #[test]
+    fn hidden_documents_decide_neither_the_fallback_nor_the_cap() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        add_doc(
+            &mut store,
+            "https://hidden.example/all",
+            "alpha beta",
+            &["alpha beta"],
+            100,
+        );
+        add_doc(
+            &mut store,
+            "https://seen.example/one",
+            "notes",
+            &["alpha only"],
+            100,
+        );
+        let hidden = |h: &str| h == "hidden.example";
+        let f = LocalFilter::default();
+        let urls = |hits: Vec<Candidate>| {
+            hits.into_iter()
+                .map(|c| c.hit.url.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            urls(candidates_untouched(&store, "alpha beta", 10, &f, &hidden).unwrap()),
+            ["https://seen.example/one"]
+        );
+        let passages =
+            search_passages_with(&store, "alpha beta", usize::MAX, 10, &hidden, None).unwrap();
+        let passages: Vec<&str> = passages.iter().map(|p| p.url.as_str()).collect();
+        assert_eq!(passages, ["https://seen.example/one"]);
+
+        for i in 0..12 {
+            let url = format!("https://hidden.example/q{i}");
+            add_doc(
+                &mut store,
+                &url,
+                "quokka quokka",
+                &["quokka quokka quokka"],
+                100,
+            );
+        }
+        add_doc(
+            &mut store,
+            "https://seen.example/q",
+            "notes",
+            &["one quokka among many other words here"],
+            100,
+        );
+        assert_eq!(
+            urls(candidates_any_term(&store, "quokka", 1, &f, &hidden).unwrap()),
+            ["https://seen.example/q"]
+        );
     }
 
     fn sorted_urls(hits: &[LocalHit]) -> Vec<&str> {

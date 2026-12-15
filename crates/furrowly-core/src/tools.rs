@@ -3383,7 +3383,8 @@ mod tests {
 
         // web_search coverage (N7): `local_matches` counts no document on a hidden host, so a
         // word found only on the excluded or the block-ruled page counts 0, for a key and the
-        // owner.
+        // owner; and the all-words attempt falls back to any word when only a hidden page holds
+        // all of them, as it does when no page does.
         let search = |caller: Caller, tool: &'static str, query: &'static str| {
             let engine = &engine;
             async move {
@@ -3404,6 +3405,16 @@ mod tests {
                     out.structured
                 );
             }
+            let out = search(caller.clone(), "web_search", "blocked words").await;
+            assert_eq!(out.structured["coverage"]["local_matches"], 1, "{}", out.structured);
+            let out = search(caller.clone(), "search_local_index", "blocked words").await;
+            let hits: Vec<&str> = out.structured["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|h| h["url"].as_str().unwrap())
+                .collect();
+            assert_eq!(hits, [public_url], "{}", out.structured);
         }
 
         // map_site (N5): stored pages on an excluded and a block-ruled subdomain of the mapped

@@ -119,7 +119,7 @@ impl Engine {
             }
         }
         let terms = if method == SimilarMethod::Terms || req.include_web {
-            self.similar_terms(&source).await?
+            self.similar_terms(&source, &prefs).await?
         } else {
             Vec::new()
         };
@@ -300,8 +300,24 @@ impl Engine {
         let (skip, prefs, filter) = (source.doc_id, Arc::clone(prefs), filter.clone());
         let found = self
             .with_store(move |s| {
-                let ids = s.vector_search_in(&model, &query, depth, skip, &filter.scan_filter())?;
-                local::hits_for_docs(s, &model, &query, &ids, &filter, &|h| prefs.is_blocked(h))
+                let blocked = |h: &str| prefs.is_blocked(h);
+                // Hidden pages near the source must not use up the depth: ask for that many
+                // more neighbours and drop them.
+                let hidden = if prefs.hides_anything() {
+                    local::hidden_doc_ids(s, &blocked)?
+                } else {
+                    HashSet::new()
+                };
+                let mut ids = s.vector_search_in(
+                    &model,
+                    &query,
+                    depth.saturating_add(hidden.len()),
+                    skip,
+                    &filter.scan_filter(),
+                )?;
+                ids.retain(|(id, _)| !hidden.contains(id));
+                ids.truncate(depth);
+                local::hits_for_docs(s, &model, &query, &ids, &filter, &blocked)
             })
             .await?;
         Ok(Some(found.into_iter().map(|c| c.hit).collect()))
@@ -310,8 +326,15 @@ impl Engine {
     /// The page's terms, most distinctive first, with each term's document frequency in the
     /// index: term frequency times `ln((N + 1) / df)`, over words of three or more characters
     /// (any CJK character) that are not stop words.
-    async fn similar_terms(&self, source: &Source) -> Result<Vec<(String, u64)>, EngineError> {
+    /// The frequency leaves out documents on hidden hosts (as search does), so which words count
+    /// as known says nothing about the text of hidden pages.
+    async fn similar_terms(
+        &self,
+        source: &Source,
+        prefs: &Arc<crate::prefs::Prefs>,
+    ) -> Result<Vec<(String, u64)>, EngineError> {
         let (url, text) = (source.url.clone(), source.fetched_text.clone());
+        let prefs = Arc::clone(prefs);
         self.with_store(move |s| {
             let text = match text {
                 Some(text) => text,
@@ -322,7 +345,7 @@ impl Engine {
                     })
                     .unwrap_or_default(),
             };
-            ranked_terms(s, &text, DF_BUDGET)
+            ranked_terms(s, &text, DF_BUDGET, &|h| prefs.is_blocked(h))
         })
         .await
     }
@@ -332,6 +355,7 @@ fn ranked_terms(
     store: &Store,
     text: &str,
     budget: Duration,
+    blocked: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<(String, u64)>, crate::store::StoreError> {
     let mut tf: HashMap<String, u32> = HashMap::new();
     for token in tokenize(text) {
@@ -353,7 +377,7 @@ fn ranked_terms(
     let mut scored = Vec::with_capacity(tokens.len());
     let started = Instant::now();
     for (token, tf) in tokens {
-        let df = local::count_matches(store, &token, &|_| false)?;
+        let df = local::count_matches(store, &token, blocked)?;
         let weight = f64::from(tf) * (n / df.max(1) as f64).ln();
         scored.push((weight, token, df));
         if started.elapsed() > budget {
@@ -371,7 +395,10 @@ mod tests {
     #[test]
     fn cjk_words_skip_the_length_minimum_and_stop_words_go() {
         let store = Store::open(std::path::Path::new(":memory:")).unwrap();
-        let terms = ranked_terms(&store, "東京 東京 the of an tokyo", DF_BUDGET).unwrap();
+        let terms = ranked_terms(&store, "東京 東京 the of an tokyo", DF_BUDGET, &|_| {
+            false
+        })
+        .unwrap();
         let words: Vec<&str> = terms.iter().map(|(t, _)| t.as_str()).collect();
         assert!(words.contains(&"東") && words.contains(&"京"), "{words:?}");
         assert!(words.contains(&"tokyo"), "{words:?}");
@@ -385,10 +412,10 @@ mod tests {
     fn df_lookups_stop_when_the_budget_is_spent() {
         let store = Store::open(std::path::Path::new(":memory:")).unwrap();
         let text = "alpha alpha alpha beta beta gamma delta";
-        let all = ranked_terms(&store, text, Duration::from_secs(60)).unwrap();
+        let all = ranked_terms(&store, text, Duration::from_secs(60), &|_| false).unwrap();
         assert_eq!(all.len(), 4);
         // Nothing left to spend: the first word is still scored, the rest are not.
-        let cut = ranked_terms(&store, text, Duration::ZERO).unwrap();
+        let cut = ranked_terms(&store, text, Duration::ZERO, &|_| false).unwrap();
         assert_eq!(cut.len(), 1);
         assert_eq!(cut[0].0, "alpha");
     }
