@@ -2037,9 +2037,19 @@ async fn page_changes(
     if args.url.as_deref().is_some_and(credentialed) {
         return no_change();
     }
-    // A key's `limit` is counted after pages of hidden hosts are dropped (below), so it reads
-    // the list up to the engine's cap and keeps the first `limit` it may see.
-    let read = if remote { usize::MAX } else { limit };
+    // A key's `limit` is counted after pages of hidden hosts are dropped (below), so when
+    // anything is hidden it reads the list up to the engine's cap and keeps the first `limit`
+    // it may see; when nothing is, the first `limit` are the ones it may see.
+    let prefs = if remote && args.url.is_none() {
+        Some(engine.prefs().await.map_err(failed)?)
+    } else {
+        None
+    };
+    let read = if prefs.as_ref().is_some_and(|p| p.hides_anything()) {
+        usize::MAX
+    } else {
+        limit
+    };
     match engine
         .changes(args.url.as_deref(), Some(since), read)
         .await
@@ -2062,7 +2072,7 @@ async fn page_changes(
         }
         Changes::Diff(_) => no_change(),
         Changes::List(list) => {
-            let hidden = hidden_hosts(engine, remote).await?;
+            let hidden = |host: &str| prefs.as_ref().is_some_and(|p| p.is_blocked(host));
             let list: Vec<_> = list
                 .iter()
                 .filter(|c| !has_credentials(&c.url) && !hidden(c.url.host_str().unwrap_or("")))

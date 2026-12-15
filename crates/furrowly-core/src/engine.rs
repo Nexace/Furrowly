@@ -1622,8 +1622,11 @@ impl Engine {
             .collect();
         let prefs = self.prefs().await?;
         self.with_store(move |store| {
-            let local_matches =
-                local::count_matches(store, &query, &|host| prefs.is_blocked(host))?;
+            let blocked = |host: &str| prefs.is_blocked(host);
+            let hidden = prefs
+                .hides_anything()
+                .then_some(&blocked as &dyn Fn(&str) -> bool);
+            let local_matches = local::count_matches(store, &query, hidden)?;
             let documents: i64 =
                 store
                     .conn()

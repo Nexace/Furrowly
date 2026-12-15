@@ -345,7 +345,11 @@ impl Engine {
                     })
                     .unwrap_or_default(),
             };
-            ranked_terms(s, &text, DF_BUDGET, &|h| prefs.is_blocked(h))
+            let blocked = |h: &str| prefs.is_blocked(h);
+            let hidden = prefs
+                .hides_anything()
+                .then_some(&blocked as &dyn Fn(&str) -> bool);
+            ranked_terms(s, &text, DF_BUDGET, hidden)
         })
         .await
     }
@@ -355,7 +359,7 @@ fn ranked_terms(
     store: &Store,
     text: &str,
     budget: Duration,
-    blocked: &dyn Fn(&str) -> bool,
+    blocked: Option<&dyn Fn(&str) -> bool>,
 ) -> Result<Vec<(String, u64)>, crate::store::StoreError> {
     let mut tf: HashMap<String, u32> = HashMap::new();
     for token in tokenize(text) {
@@ -395,10 +399,7 @@ mod tests {
     #[test]
     fn cjk_words_skip_the_length_minimum_and_stop_words_go() {
         let store = Store::open(std::path::Path::new(":memory:")).unwrap();
-        let terms = ranked_terms(&store, "東京 東京 the of an tokyo", DF_BUDGET, &|_| {
-            false
-        })
-        .unwrap();
+        let terms = ranked_terms(&store, "東京 東京 the of an tokyo", DF_BUDGET, None).unwrap();
         let words: Vec<&str> = terms.iter().map(|(t, _)| t.as_str()).collect();
         assert!(words.contains(&"東") && words.contains(&"京"), "{words:?}");
         assert!(words.contains(&"tokyo"), "{words:?}");
@@ -412,10 +413,10 @@ mod tests {
     fn df_lookups_stop_when_the_budget_is_spent() {
         let store = Store::open(std::path::Path::new(":memory:")).unwrap();
         let text = "alpha alpha alpha beta beta gamma delta";
-        let all = ranked_terms(&store, text, Duration::from_secs(60), &|_| false).unwrap();
+        let all = ranked_terms(&store, text, Duration::from_secs(60), None).unwrap();
         assert_eq!(all.len(), 4);
         // Nothing left to spend: the first word is still scored, the rest are not.
-        let cut = ranked_terms(&store, text, Duration::ZERO, &|_| false).unwrap();
+        let cut = ranked_terms(&store, text, Duration::ZERO, None).unwrap();
         assert_eq!(cut.len(), 1);
         assert_eq!(cut[0].0, "alpha");
     }

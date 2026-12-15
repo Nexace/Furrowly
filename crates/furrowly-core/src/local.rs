@@ -530,17 +530,28 @@ fn touch(store: &Store, ids: &[i64], count_access: bool) {
 
 /// Distinct documents matching `query` (same AND-then-OR fallback as the search), leaving out
 /// every document on a host for which `blocked` is true (the hosts search hides), so the count
-/// says nothing about the text of hidden pages.
+/// says nothing about the text of hidden pages. `None` when nothing is hidden: one count, with
+/// no per-host grouping.
 pub fn count_matches(
     store: &Store,
     query: &str,
-    blocked: &dyn Fn(&str) -> bool,
+    blocked: Option<&dyn Fn(&str) -> bool>,
 ) -> Result<u64, StoreError> {
     let terms = terms(query);
     if terms.is_empty() {
         return Ok(0);
     }
     let count = |fts: &str| -> Result<u64, StoreError> {
+        let Some(blocked) = blocked else {
+            let n: i64 = store.conn().query_row(
+                "SELECT count(DISTINCT p.doc_id) FROM passages_fts
+                 JOIN passages p ON p.id = passages_fts.rowid
+                 WHERE passages_fts MATCH ?1",
+                [fts],
+                |row| row.get(0),
+            )?;
+            return Ok(u64::try_from(n).unwrap_or(0));
+        };
         let mut stmt = store.conn().prepare(
             "SELECT d.host, count(DISTINCT p.doc_id) FROM passages_fts
              JOIN passages p ON p.id = passages_fts.rowid
@@ -1473,15 +1484,12 @@ mod tests {
     #[test]
     fn count_matches_counts_distinct_documents_with_or_fallback() {
         let store = seeded_store();
-        assert_eq!(count_matches(&store, "tokio", &|_| false).unwrap(), 2);
-        assert_eq!(count_matches(&store, "runtime", &|_| false).unwrap(), 1);
+        assert_eq!(count_matches(&store, "tokio", None).unwrap(), 2);
+        assert_eq!(count_matches(&store, "runtime", None).unwrap(), 1);
         // AND finds nothing, so the OR fallback counts both documents.
-        assert_eq!(
-            count_matches(&store, "runtime notes", &|_| false).unwrap(),
-            2
-        );
-        assert_eq!(count_matches(&store, "zzz", &|_| false).unwrap(), 0);
-        assert_eq!(count_matches(&store, "  ", &|_| false).unwrap(), 0);
+        assert_eq!(count_matches(&store, "runtime notes", None).unwrap(), 2);
+        assert_eq!(count_matches(&store, "zzz", Some(&|_| false)).unwrap(), 0);
+        assert_eq!(count_matches(&store, "  ", None).unwrap(), 0);
     }
 
     #[test]
@@ -1495,9 +1503,16 @@ mod tests {
             add_doc(&mut store, url, "rare", &["rare quokka"], 100);
         }
         let hidden = |h: &str| h == "hidden.example";
-        assert_eq!(count_matches(&store, "quokka", &|_| false).unwrap(), 3);
-        assert_eq!(count_matches(&store, "quokka", &hidden).unwrap(), 1);
-        assert_eq!(count_matches(&store, "rare quokka", &|_| true).unwrap(), 0);
+        assert_eq!(count_matches(&store, "quokka", None).unwrap(), 3);
+        assert_eq!(
+            count_matches(&store, "quokka", Some(&|_| false)).unwrap(),
+            3
+        );
+        assert_eq!(count_matches(&store, "quokka", Some(&hidden)).unwrap(), 1);
+        assert_eq!(
+            count_matches(&store, "rare quokka", Some(&|_| true)).unwrap(),
+            0
+        );
         assert_eq!(bare_host("a.example:8080"), "a.example");
         assert_eq!(bare_host("[::1]:80"), "[::1]");
         assert_eq!(bare_host("[::1]"), "[::1]");
