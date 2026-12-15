@@ -519,6 +519,13 @@ async fn timeout_is_end_to_end_for_a_slow_page() {
             "{route}: {v}"
         );
     }
+    // M4: both timed-out scrapes are counted as budget_exhausted (H8), not lost.
+    let counters = e.engine.counters_snapshot();
+    assert_eq!(counters.budget_exhausted, 2, "{counters:?}");
+    assert_eq!(
+        counters.scrape_outcomes["budget_exhausted"], 2,
+        "{counters:?}"
+    );
 }
 
 #[tokio::test]

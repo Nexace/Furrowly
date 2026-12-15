@@ -339,9 +339,9 @@ impl ProviderChain {
         let mut errors = Vec::new();
         let mut failures = Vec::new();
         for (index, provider) in self.providers.iter().enumerate() {
-            let probe = match self.admit(index) {
-                Admission::Go => false,
-                Admission::Probe => true,
+            let lease = match self.admit(index) {
+                Admission::Go => ProbeLease::none(self, index),
+                Admission::Probe => ProbeLease::held(self, index),
                 Admission::Skip(outcome) => {
                     errors.push((provider.name(), skipped_error(outcome)));
                     failures.push((provider.name(), outcome));
@@ -350,7 +350,7 @@ impl ProviderChain {
             };
             match provider.search_with(query, limit, f).await {
                 Ok(found) if !found.results.is_empty() => {
-                    self.record(index, ProviderOutcome::Success, probe);
+                    lease.settle(ProviderOutcome::Success);
                     return ChainResult {
                         results: found.results,
                         provider: Some(provider.name()),
@@ -360,10 +360,10 @@ impl ProviderChain {
                         notes: found.notes,
                     };
                 }
-                Ok(_) => self.record(index, ProviderOutcome::Empty, probe),
+                Ok(_) => lease.settle(ProviderOutcome::Empty),
                 Err(error) => {
                     let outcome = error.outcome();
-                    self.record(index, outcome, probe);
+                    lease.settle(outcome);
                     failures.push((provider.name(), outcome));
                     errors.push((provider.name(), error));
                 }
@@ -442,6 +442,54 @@ impl ProviderChain {
                 }
             }
             ProviderOutcome::Unavailable => {}
+        }
+    }
+}
+
+/// One provider call's claim on its breaker. For a half-open probe it holds the lease that
+/// [`ProviderChain::admit`] set; dropped without [`ProbeLease::settle`] (the search was
+/// cancelled, for example by a caller's deadline) it frees that lease, so the next search
+/// probes at once instead of waiting out the 60 s lease (M4). It frees only its own lease,
+/// never a later claim.
+struct ProbeLease<'a> {
+    chain: &'a ProviderChain,
+    index: usize,
+    /// The `probe_until` this call set, while it is unsettled.
+    lease: Option<i64>,
+}
+
+impl<'a> ProbeLease<'a> {
+    fn none(chain: &'a ProviderChain, index: usize) -> Self {
+        ProbeLease {
+            chain,
+            index,
+            lease: None,
+        }
+    }
+
+    fn held(chain: &'a ProviderChain, index: usize) -> Self {
+        let lease = lock(&chain.breakers[index]).probe_until;
+        ProbeLease {
+            chain,
+            index,
+            lease,
+        }
+    }
+
+    /// Records the call's outcome (which clears the lease).
+    fn settle(mut self, outcome: ProviderOutcome) {
+        let probe = self.lease.take().is_some();
+        self.chain.record(self.index, outcome, probe);
+    }
+}
+
+impl Drop for ProbeLease<'_> {
+    fn drop(&mut self) {
+        if let Some(lease) = self.lease {
+            let mut breaker = lock(&self.chain.breakers[self.index]);
+            if breaker.probe_until == Some(lease) {
+                breaker.probe_until = None;
+            }
         }
     }
 }
@@ -901,6 +949,57 @@ mod tests {
         let next = chain.search("rust", 5).await;
         assert_eq!(next.results.len(), 1);
         assert_eq!(sent(&server).await, 5, "a closed breaker sends normally");
+    }
+
+    /// M4: a search dropped while it holds the half-open probe (a caller's deadline) frees
+    /// the slot, so the next search probes instead of waiting out the 60 s lease.
+    #[tokio::test]
+    async fn a_dropped_probe_frees_the_half_open_slot() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(SeqResponder {
+                calls: AtomicUsize::new(0),
+                fails: 3,
+                delay: Duration::from_secs(30),
+            })
+            .mount(&server)
+            .await;
+        let clock = Arc::new(ManualClock::new(1_700_000_000));
+        let chain = manual_chain(vec![searxng(&server)], &clock);
+        for _ in 0..3 {
+            chain.search("rust", 5).await;
+        }
+        clock.advance(3600);
+        // The probe goes out and is dropped by the deadline before the slow answer arrives.
+        let cut = tokio::time::timeout(Duration::from_millis(200), chain.search("rust", 5)).await;
+        assert!(cut.is_err(), "the probe must still be in flight");
+        assert_eq!(sent(&server).await, 4, "the probe was sent");
+        assert!(
+            matches!(chain.admit(0), Admission::Probe),
+            "a dropped probe frees the slot"
+        );
+        assert_eq!(chain.breaker_states()[0].state, "half_open");
+    }
+
+    /// A probe that finishes settles its own lease only: a later claim stays exclusive.
+    #[tokio::test]
+    async fn a_settled_probe_does_not_free_a_later_claim() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let clock = Arc::new(ManualClock::new(1_700_000_000));
+        let chain = manual_chain(vec![searxng(&server)], &clock);
+        for _ in 0..3 {
+            chain.search("rust", 5).await;
+        }
+        clock.advance(3600);
+        // A failed probe re-opens the breaker; after that cooldown one claim is exclusive.
+        chain.search("rust", 5).await;
+        clock.advance(3600);
+        assert!(matches!(chain.admit(0), Admission::Probe));
+        assert!(matches!(chain.admit(0), Admission::Skip(_)));
     }
 
     #[tokio::test]

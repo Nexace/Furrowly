@@ -485,7 +485,7 @@ async fn fill_raw(
         while next < urls.len() && set.len() < RAW_CONCURRENCY {
             let (engine, url, opts) = (engine.clone(), urls[next].clone(), opts.clone());
             let index = next;
-            set.spawn(async move { (index, engine.scrape(&url, &opts).await) });
+            set.spawn(async move { (index, engine.scrape_until(&url, &opts, deadline).await) });
             next += 1;
         }
         let Some(joined) = within(deadline, set.join_next()).await else {
@@ -634,7 +634,7 @@ async fn scrape_all(
         while next < urls.len() && set.len() < RAW_CONCURRENCY {
             let (engine, url, opts) = (engine.clone(), urls[next].clone(), opts.clone());
             let index = next;
-            set.spawn(async move { (index, engine.scrape(&url, &opts).await) });
+            set.spawn(async move { (index, engine.scrape_until(&url, &opts, deadline).await) });
             next += 1;
         }
         let Some(joined) = within(deadline, set.join_next()).await else {

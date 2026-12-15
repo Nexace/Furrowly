@@ -75,14 +75,30 @@ pub fn deadline_from_ms(ms: u64) -> Duration {
     Duration::from_millis(ms).clamp(MIN_DEADLINE, MAX_DEADLINE)
 }
 
+tokio::task_local! {
+    /// The deadline of the innermost [`within`] this task runs under, so a scrape that the
+    /// deadline drops can still be counted as `budget_exhausted` (M4).
+    static DEADLINE: tokio::time::Instant;
+}
+
+/// The deadline [`within`] set for the current task, if any. Not inherited by spawned tasks.
+pub(crate) fn current_deadline() -> Option<tokio::time::Instant> {
+    DEADLINE.try_with(|at| *at).ok()
+}
+
 /// Runs `work` to the end, or until `deadline`; `None` means the deadline passed and `work`
-/// was dropped (cancelled).
+/// was dropped (cancelled). `work` can read the (earliest) deadline it runs under.
 pub async fn within<F: Future>(
     deadline: Option<tokio::time::Instant>,
     work: F,
 ) -> Option<F::Output> {
     match deadline {
-        Some(at) => tokio::time::timeout_at(at, work).await.ok(),
+        Some(at) => {
+            let at = current_deadline().map_or(at, |outer| outer.min(at));
+            tokio::time::timeout_at(at, DEADLINE.scope(at, work))
+                .await
+                .ok()
+        }
         None => Some(work.await),
     }
 }

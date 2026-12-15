@@ -303,7 +303,8 @@ pub(crate) async fn scrape_document(
     // `timeout` is the whole request's deadline: page and JSON extraction together. An
     // unfinished step is dropped (cancelled) when it passes.
     let deadline = Instant::now() + Duration::from_millis(dto.timeout.clamp(1_000, 120_000));
-    let out = timeout_at(deadline, engine.scrape(url, &opts))
+    // `scrape_until` counts a scrape the deadline drops as budget_exhausted (H8).
+    let out = timeout_at(deadline, engine.scrape_until(url, &opts, Some(deadline)))
         .await
         .map_err(|_| Fail(StatusCode::REQUEST_TIMEOUT, SCRAPE_TIMED_OUT.into()))?
         .map_err(|e| engine_fail(&e, caller.remote))?;
