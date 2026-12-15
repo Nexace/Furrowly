@@ -911,8 +911,15 @@ fn swap(
     let held = fs.quiesce(db)?;
     // Under the exclusive lock and before any rename: an error here changes nothing.
     stage(held.as_ref())?;
-    // Windows cannot replace a file that is open (see docs/backup-and-recovery.md).
-    let _held = if cfg!(windows) { None } else { held };
+    // Windows cannot replace a file that is open (see docs/backup-and-recovery.md), so close
+    // it there now. A value moved in only one branch is otherwise dropped at the end of the
+    // function, after the renames, which is what made every Windows restore fail.
+    let _held = if cfg!(windows) {
+        drop(held);
+        None
+    } else {
+        held
+    };
     let dir = db.parent().unwrap_or(Path::new("."));
     let mut kept = Kept::Nothing;
     let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
