@@ -30,6 +30,15 @@ furrowly search "example domain"          # your saved pages, plus the web if a 
 furrowly search "example domain" --mode local
 ```
 
+**4. Optional: download the two models.** The release downloads do not contain any model. Reranking and semantic search each need one model, downloaded separately after you install (about 24 MB each, checksum-verified, Apache-2.0), then switched on in `furrowly.toml`:
+
+```sh
+furrowly models install minilm-l6-int8          # reranker:  [rerank] enabled = true
+furrowly models install minilm-l6-embed-int8    # embeddings: [semantic] enabled = true
+```
+
+Without them Furrowly still works: keyword search is the default. Details in [Local reranker](#local-reranker-optional) and [docs/install.md](docs/install.md#the-two-models-download-after-install-and-the-worker).
+
 Each result shows its address and where it came from (your index or the web). To let an AI agent use Furrowly, add it to your agent as an MCP server: the command is `furrowly` with the argument `mcp`.
 
 Furrowly sends nothing anywhere you did not ask it to: no telemetry, no update checks. [docs/privacy.md](docs/privacy.md) lists exactly what can leave your computer and when.
@@ -102,8 +111,8 @@ DuckDuckGo is no longer a provider: it blocks Furrowly's automated queries. An e
 ## Local reranker (optional)
 
 Reranking is off by default. Release downloads ship the `furrowly-rerank` worker next to
-`furrowly`; the model itself is not bundled. Run `furrowly models install minilm-l6-int8`
-(it downloads and checksums the model) and set `[rerank] enabled = true`. On macOS the worker
+`furrowly`; the model itself is not bundled and has to be downloaded separately after install.
+Run `furrowly models install minilm-l6-int8` (it downloads and checksums the model) and set `[rerank] enabled = true`. On macOS the worker
 is Apple Silicon only, because ONNX Runtime publishes no Intel Mac build.
 
 If you build from source, build the worker next to `furrowly` yourself:
@@ -125,7 +134,7 @@ Each of these is described in [docs/configuration.md](docs/configuration.md); [d
 - **Office files**: `.docx`, `.xlsx` and `.pptx` pages are fetched, crawled and indexed, parsed in an isolated worker with size limits.
 - **Specialist sources**: `category` `papers`, `code` or `news` also asks arXiv, OpenAlex, GitHub, Stack Exchange and Hacker News; Wikipedia needs `specialists.contact` (`[specialists]`).
 - **Answers**: `furrowly search --answer` adds a cited answer from your own LLM; it needs `[llm] base_url`.
-- **Semantic search** (off by default): `furrowly models install minilm-l6-embed-int8`, `[semantic] enabled = true`, then `furrowly vectors status|build|clear` and `furrowly similar`. It was gated on an offline Natural Questions benchmark only; see [docs/benchmarks/phase-7.md](docs/benchmarks/phase-7.md).
+- **Semantic search** (off by default; the embedding model is not bundled, download it separately after install): `furrowly models install minilm-l6-embed-int8`, `[semantic] enabled = true`, then `furrowly vectors status|build|clear` and `furrowly similar`. It was gated on an offline Natural Questions benchmark only; see [docs/benchmarks/phase-7.md](docs/benchmarks/phase-7.md).
 - **Team mode**: a shared HTTPS listener with API keys; see [docs/team-mode.md](docs/team-mode.md).
 
 ## License

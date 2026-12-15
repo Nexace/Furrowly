@@ -215,7 +215,7 @@ jobs:
             [[ $draft == true ]] || { echo "::error::release $TAG is already published"; exit 1; }
           else
             gh release create "$TAG" --draft --verify-tag --target "$GITHUB_SHA" \
-              --title "Furrowly $TAG" --generate-notes
+              --title "Furrowly $TAG" --notes-file docs/release/release-notes-header.md --generate-notes
           fi
           gh release upload "$TAG" --clobber "dist/$DMG" "dist/$DMG.sha256"
           # SHA256SUMS covers every asset of the draft (Windows and Linux too); the last job to run wins.

@@ -42,6 +42,7 @@ Commit 2c15617 (`phase-8`, after the final whole-branch review fixes). Linux x86
 | workspace tests | 2c15617 | Linux x86_64 | 4 cores, cloud container | test fixtures | 1 | `scripts/noproxy.sh cargo test --workspace --exclude furrowly-rerank --no-fail-fast` | 96 suites (90 test executables + doc tests): 2613 passed, 2 failed, 6 ignored | measured (coordinator); the 2 failures are environmental and also fail on the base: `fetch_bytes_respects_cap_without_content_length` (decoding error in this sandbox), `mixed_dns_answer_uses_only_public` (needs IPv6 loopback). Root-skipped: `fault_matrix` and `doctor` read-only directory checks print `SKIPPED (root)` and count as passed (NOT RUN). furrowly-rerank tests NOT RUN |
 | targeted gate tests | 2c15617 | Linux x86_64 | 4 cores, cloud container | test fixtures | 1 | per-target runs behind the H1, H2, H3, H4, H5, H8 checklist rows (furrowly-core lib + 25 test targets, furrowly-http lib + 9, furrowly-api lib + 4, furrowly-cli bin + 9, `extensions/browser` `filter.test.js`) | core lib 1118 passed (1 ignored); every other target passed except the 2 environmental failures above; extension 3/3; per-target counts in docs/launch-checklist.md | measured |
 | release size (informational, R27) | 2c15617 | Linux x86_64 | 4 cores, cloud container | n/a | 1 | `cargo build --release -p furrowly-cli`, copy, `strip`, `stat -c %s` | 22,456,560 B stripped (29,291,496 B unstripped) | informational; not the 18,000,000 B gate |
+| release size (gate, 18,000,000 B) | afe4144 | macOS 27.2.1 arm64 | the user's Mac | n/a | 1 | `cargo build --release -p furrowly-cli`, copy, `strip`, `stat -f %z` | 17,245,776 B stripped (25,022,016 B unstripped) | measured; PASS, 754,224 B under the cap |
 
 Linux x86_64 stripped size history on this branch (same method and machine; from docs/plans/phase-8-ledger.md Step 3 and docs/plans/phase-8-reports/; all informational, R27):
 
@@ -58,16 +59,18 @@ Linux x86_64 stripped size history on this branch (same method and machine; from
 | F1 round 2 / 3 / 4 / 5 | per f1-report.md | 22,430,960 / 22,434,160 / 22,458,096 / 22,456,560 B | +6,016 / +3,200 / +23,936 / -1,536 B |
 | final tree (re-measured here) | 2c15617 | 22,456,560 B | 0 B vs F1 round 5 |
 
+## Real-model checks (macOS arm64, Apple M5, 2026-12-15, tree afe4144)
+
+Both models installed with `furrowly models install` (checksum-verified). Measured results are in the H6 model rows of [docs/launch-checklist.md](../launch-checklist.md): `furrowly-rerank` tests with the real models (38 passed: lib 8, limits 1, worker 29), worker peak RSS about 370 MB for the 64-document stress request (reranker and embedder, 3 runs each), `scripts/eval.sh idle` (3 runs, 1 FAIL and 2 PASS against a noisy baseline), and a 2,000-document synthetic-corpus latency smoke (semantic p95 3.98 ms, keyword p95 1.02 ms). The 10K NQ run is not included.
+
 NOT RUN, need the user's Mac (or approval):
 
-- Model downloads (embedding and rerank models); furrowly-rerank build and tests.
 - 10K keyword p95 <= 30 ms and semantic p95 <= 50 ms, warm engine (cold reported separately).
 - Idle RSS gate (30 MB required, 20 MB stretch): >= 3 runs on the final tree with the release profile.
 - 300-URL live fetch acceptance (>= 95% usable content among accessible pages).
 - 100K document scale run (1M skipped unless asked).
 - 4 to 8 h short soak.
 - Clean macOS install, upgrade and uninstall (and the archive, `codesign` and uninstall scripts on macOS).
-- Final macOS arm64 stripped size against 18,000,000 B on the final tree.
 - OpenCode MCP config shape check against a real OpenCode install.
 - Firecrawl Local comparison: needs Docker and the user's approval.
 - Token-savings agent evaluation: needs paid model runs and approval.

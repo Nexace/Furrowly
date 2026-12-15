@@ -62,9 +62,11 @@ Each file also has a single-line `<file>.sha256`. A checksum from the same relea
 
 Every artifact carries `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE` and `THIRD_PARTY_LICENSES.md` (macOS: beside the app in the DMG; Windows zip: in the `furrowly` folder; Linux tarball: `usr/share/licenses/furrowly/`; AUR: `/usr/share/licenses/furrowly-bin/`; MSI, NSIS, deb and AppImage: a `licenses/` folder in the app's resources, which needs the bundle change described in [release-notes-for-desktop-bundles.md](release-notes-for-desktop-bundles.md)). The ONNX Runtime licence and third-party notices that `NOTICE` says must accompany the reranker worker are not included yet.
 
-## The reranking model and the worker
+## The two models (download after install) and the worker
 
-Release downloads ship the `furrowly-rerank` worker next to `furrowly`; the model is not bundled. Install it with `furrowly models install minilm-l6-int8` (downloads and checksums the model), then set `[rerank] enabled = true`. Because the worker is already present, the install does not need `--no-worker-check`. `furrowly models list` shows whether the worker is found. On macOS the worker is Apple Silicon only.
+No release download contains a model. Both optional models have to be downloaded separately after install: `minilm-l6-int8` (reranker, `[rerank] enabled = true`) and `minilm-l6-embed-int8` (embeddings for semantic search, `[semantic] enabled = true`), each with `furrowly models install <name>`. Furrowly works without them.
+
+Release downloads ship the `furrowly-rerank` worker next to `furrowly`; the models are not bundled. Install the reranker with `furrowly models install minilm-l6-int8` (downloads and checksums the model), then set `[rerank] enabled = true`; the embedding model installs the same way (see above). Because the worker is already present, the install does not need `--no-worker-check`. `furrowly models list` shows whether the worker is found. On macOS the worker is Apple Silicon only.
 
 ## macOS CLI release archive
 
