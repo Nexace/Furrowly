@@ -201,3 +201,23 @@ The implementer finished all commits but was stopped by a usage limit before its
 - Nits (fb81fbf): seed-refusal comment covers the longest-rule case; `carry_staged` notes the copy stays in WAL mode after a failed carry.
 - Checks (coordinator, Linux x86_64, proxy env unset, rerank excluded): clippy `-D warnings` clean; workspace tests 96 suites, 2612 passed, 2 failed (the two environmental ones), 6 ignored.
 - Release size (`cargo build --release -p furrowly-cli`, copy, `strip`, `stat -c %s`): 22,458,096 B (+23,936 B over fix round 3); over the 18,000,000 B cap as on base (R27, Linux).
+
+## Fix round 5 (re-review /home/user/sdd/f1-rereview4.md)
+
+Commits on top of ca28679: f034890 (N9), 25fde2a (nits 2), 7f2b65c (N10, nit 1), then this report.
+
+### N9 any-word candidates without OFFSET pages (f034890)
+- `candidates_any_term` (`local.rs`) no longer pages the OR query with `LIMIT/OFFSET`. It runs the uncapped ranked query once and steps its rows lazily through the new `ranked_each` (a row visitor that can stop; `ranked` now collects through it and lost its `page` argument), so SQLite scores and sorts the matches once per call. It stops as soon as `limit` distinct visible documents are in hand. It keeps only the first (best-ranked) row of each visible document: hidden passages and later passages of a document already taken are dropped as they are read, so memory is bounded by `limit` rows.
+- Decision: option (b) of the review (lazy single pass) over pushing the hidden filter into SQL. The block check is `Prefs::is_blocked` on a parsed host (longest-rule semantics, subdomains, ports), which the SQL host column cannot reproduce without duplicating rule matching. The cost is one sort of the matches, which the uncapped search path (`ranked_hits`) already pays. With nothing hidden, the row cap of `8 * limit` is gone too: a document with many matching passages no longer hides the next documents.
+- Other round-4 loops checked: this was the only OFFSET loop. The vector depth (`+ hidden.len()`, engine.rs and similar.rs) is one scan per call. `ranked_hits` (search, passages, search_docs) was already a single uncapped query. `related_visible` stops stepping at `limit`.
+- Tests: new `any_term_takes_distinct_documents_past_many_passages_of_one` (30 passages of one visible document and a hidden one ranked first; `limit 2` returns the two best visible documents, distinct). It also passed on the OFFSET version, as the review predicted, since the change is in cost, not results; the cost itself has no test. `hidden_documents_decide_neither_the_fallback_nor_the_cap` and the semantic suite stay green.
+
+### N10 key list limits (7f2b65c)
+- Docs, the simpler safe choice: security.md now says the key's url-less `page_changes` and `index_inspect` host lists apply their limit after dropping hidden hosts within the first 1,000 entries (the engine's list cap), so such a list can come back shorter than its limit when more hidden entries rank ahead. No code change.
+
+### Nits
+- Nit 1 (7f2b65c): security.md lists four totals that count hidden pages; the fourth is the embedding-backlog notice on hybrid search results. The "row cap" wording now reads "the any-word query's document limit (`find_similar`'s term method)", matching N9.
+- Nit 2 (25fde2a): `count_matches` takes `Option<&dyn Fn(&str) -> bool>`; `None` runs the single `count(DISTINCT doc_id)` with no join to `documents` and no host grouping. `Engine::coverage` and `find_similar`'s `ranked_terms` pass `None` when `prefs.hides_anything()` is false. A key's url-less `page_changes` reads the list up to the engine's cap only when something is hidden; otherwise it reads `limit`, as the owner does. Tests: the two `count_matches` tests now cover `None` and `Some(|_| false)` (same counts).
+
+### Verification (Linux x86_64, CARGO_TARGET_DIR=/home/user/cargo-target, CARGO_INCREMENTAL=0)
+- PENDING (filled in below once run).
