@@ -856,7 +856,28 @@ fn same_file(a: &Path, b: &Path) -> bool {
             _ => false,
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        // The volume serial number and file index name a file the way dev and inode do.
+        fn id(path: &Path) -> Option<(u32, u32, u32)> {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::{
+                BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+            };
+            let file = File::open(path).ok()?;
+            // SAFETY: BY_HANDLE_FILE_INFORMATION is plain data; zeroed is a valid value.
+            let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: the handle stays open while `file` lives; `info` is valid and writable.
+            let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+            (ok != 0).then_some((
+                info.dwVolumeSerialNumber,
+                info.nFileIndexHigh,
+                info.nFileIndexLow,
+            ))
+        }
+        matches!((id(a), id(b)), (Some(x), Some(y)) if x == y)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (a, b);
         false
