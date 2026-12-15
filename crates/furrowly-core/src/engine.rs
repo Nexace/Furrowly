@@ -241,6 +241,9 @@ impl EngineError {
 /// What a refusal for an excluded domain says to the owner; engine, fetch and index-skip texts
 /// carry it.
 pub const EXCLUDED_TEXT: &str = "excluded domain";
+/// What a refusal for a host under a block rule says to the owner (`map_site`); a remote
+/// caller reads [`REMOTE_POLICY_REFUSAL`] instead, as for an exclusion.
+pub const BLOCKED_TEXT: &str = "the domain is blocked by a domain rule";
 /// The text a remote (team key) caller reads instead of any text that names the exclusion
 /// list: the list is the owner's private browsing exclusions, and a key must not be able to
 /// probe which hosts are on it.
@@ -250,7 +253,7 @@ pub const REMOTE_POLICY_REFUSAL: &str = "the URL is refused by this server's pol
 /// a remote caller when it names the exclusion list. The one mapping every route that shows
 /// an error to a team key uses.
 pub fn public_text_for(remote: bool, message: String) -> String {
-    if remote && message.contains(EXCLUDED_TEXT) {
+    if remote && (message.contains(EXCLUDED_TEXT) || message.contains(BLOCKED_TEXT)) {
         REMOTE_POLICY_REFUSAL.to_owned()
     } else {
         message

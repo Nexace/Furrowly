@@ -3378,6 +3378,99 @@ mod tests {
                 assert_eq!(hidden.structured["indexed"], false);
             }
         }
+
+        // map_site (N5): stored pages on an excluded and a block-ruled subdomain of the mapped
+        // parent are dropped, for a key and the owner, even while the robots cache still holds
+        // the allow verdict a crawl made before the exclusion and the rule (its 24 h window).
+        let (hidden_sub, blocked_sub) = (
+            "https://hidden.public.example/s",
+            "https://blk.public.example/t",
+        );
+        let subs = vec![
+            page(hidden_sub, "hidden sub"),
+            page(blocked_sub, "blocked sub"),
+        ];
+        engine
+            .with_store(move |store| store.upsert_batch(&subs).map(|_| ()))
+            .await
+            .unwrap();
+        for url in [public_url, hidden_sub, blocked_sub] {
+            engine.robots.allow_all_for_test(&Url::parse(url).unwrap());
+        }
+        engine
+            .add_excluded_domain("hidden.public.example")
+            .await
+            .unwrap();
+        engine
+            .set_rule("blk.public.example", RuleAction::Block)
+            .await
+            .unwrap();
+        let mapped = |caller: Caller, url: &'static str| {
+            let engine = &engine;
+            async move { call_tool_as(engine, "map_site", json!({"url": url}), &caller).await }
+        };
+        for caller in [key.clone(), Caller::local()] {
+            let out = mapped(caller.clone(), "https://public.example/")
+                .await
+                .unwrap();
+            let urls: BTreeSet<String> = out.structured["links"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|l| l["url"].as_str().unwrap().to_owned())
+                .collect();
+            let public: BTreeSet<String> = [
+                public_url,
+                "https://public.example/b",
+                "https://public.example/c",
+            ]
+            .map(str::to_owned)
+            .into();
+            assert_eq!(urls, public, "{}", out.structured);
+            assert_eq!(out.structured["from_index"], 3);
+            let raw = format!("{}{}", out.structured, texts(&out).concat());
+            assert!(
+                !raw.contains("hidden.public") && !raw.contains("blk.public"),
+                "{raw}"
+            );
+            // A block-ruled seed is refused as an excluded one is: the key reads the same
+            // generic text for both, and no listing.
+            let excluded = mapped(caller.clone(), "https://hidden.public.example/").await;
+            for seed in ["https://blk.public.example/", "https://blocked.example/"] {
+                let blocked = mapped(caller.clone(), seed).await;
+                let Err(ToolError::Failed(message)) = &blocked else {
+                    panic!("{seed} should be refused: {blocked:?}");
+                };
+                if caller.remote {
+                    assert_eq!(blocked, excluded, "{seed}");
+                    assert!(!message.contains("block"), "{message}");
+                }
+            }
+            // `extract` expands a glob through map_site, so a block-ruled glob lists nothing.
+            let schema = json!({"type": "object", "properties": {"title": {"type": "string"}}});
+            for glob in [
+                "https://blk.public.example/*",
+                "https://hidden.public.example/*",
+            ] {
+                let args = json!({"urls": [glob], "schema": schema, "render": "never"});
+                let out = call_tool_as(&engine, "extract", args, &caller)
+                    .await
+                    .unwrap();
+                let pages = out.structured["pages"].as_array().unwrap();
+                assert_eq!(pages.len(), 1, "{glob}: {pages:?}");
+                assert!(pages[0]["error"].is_string(), "{glob}: {pages:?}");
+                let raw = format!("{}{}", out.structured, texts(&out).concat());
+                assert!(!raw.contains("blk.public.example/t"), "{raw}");
+                assert!(!raw.contains("hidden.public.example/s"), "{raw}");
+                if caller.remote {
+                    assert_eq!(
+                        pages[0]["error"],
+                        crate::engine::REMOTE_POLICY_REFUSAL,
+                        "{glob}"
+                    );
+                }
+            }
+        }
     }
 
     /// N2: `search_docs` drops passages of a blocked or excluded docs host, as search does,

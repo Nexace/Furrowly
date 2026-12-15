@@ -93,6 +93,12 @@ Each tool result is content blocks plus structured metadata (also the last text 
   `related_pages` drops them from `outbound`, `inbound` and `cocited`, and a `url` on such a
   host answers as an unknown URL (`indexed:false`, empty lists); `search_docs` drops such
   passages. A list can therefore come back shorter than its `limit`.
+- `map_site`, F1 (N5; no shape change): for every caller, a link on a host that is blocked
+  by a rule or excluded is left out, whether it came from the index, a sitemap or the walk
+  (read from the exclusion list and rules, not from robots verdicts). A `url` on a
+  block-ruled host is refused like one on an excluded host: `isError` "refused: the domain
+  is blocked by a domain rule" for the owner, the generic policy refusal for a team key.
+  `extract` globs expand through `map_site` and get the same per-entry error.
 
 ## Errors
 

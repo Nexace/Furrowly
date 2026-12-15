@@ -47,6 +47,10 @@ There is no /v1/batch/scrape or /v1/extract; unknown paths → 404
   `{"success":false,"error":"Unsupported by Furrowly: summary"}` for an unknown format,
   `executeJavascript` action, or `skipTlsVerification:true`; `ignoreRobotsTxt:true` on crawl
   is likewise rejected (robots are never bypassed). `skipTlsVerification:false` is only ignored.
+- `/v1/map` and `/v2/map`, F1 (N5; no shape change): `links` leaves out every URL on a host
+  that is blocked by a rule or excluded, for every caller. A `url` on such a host is 400
+  (`refused: the domain is blocked by a domain rule` or `refused: excluded domain` for the owner, the generic
+  policy refusal for a team key).
 
 ## Unusable pages (H1, ruling R28; v1 behaviour change, not additive)
 
