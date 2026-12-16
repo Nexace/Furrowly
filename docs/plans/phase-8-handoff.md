@@ -29,8 +29,8 @@ Parked (R24): H1-A minors N5, O1-O3, m6-m8 have no description in the repo; they
 
 ## Left to do, needs the user
 
-1. Confirm or overrule rulings R19 (clean shutdown not counted as a recovery), R25 (Firecrawl `timeout` end-to-end, 408), R28 (unusable-page verdict on by default), R27 (size gate is the macOS measurement).
-2. On the Mac, last and alone: final-tree stripped size vs 18,000,000 B; models; 10K keyword/semantic p95 warm; idle RSS (>= 3 runs); 300-URL live fetch; 100K scale run; 4-8 h soak; clean macOS install/upgrade/uninstall and the macOS re-run of the scripts; OpenCode config-shape check; read-only-directory fault tests as a non-root user. Also: `migration_progress::a_second_opener_during_a_long_step_is_told_the_index_is_being_upgraded` fails on every macos-latest CI run (also on phase-8 before PR #15): the second open succeeds after the first's 7 s step instead of hitting the 5 s busy timeout; investigate on the Mac (time each statement of the second `Store::open`).
+1. Done 2026-12-16: the user confirmed rulings R19, R25, R27 and R28 as written in the ledger. R24 stays parked.
+2. On the Mac, last and alone: final-tree stripped size vs 18,000,000 B; models; 10K keyword/semantic p95 warm; idle RSS (>= 3 runs); 300-URL live fetch; 100K scale run; 4-8 h soak; clean macOS install/upgrade/uninstall and the macOS re-run of the scripts; OpenCode config-shape check; read-only-directory fault tests as a non-root user. (The macOS `migration_progress` test failure is fixed: afe4144 holds the upgrade lock until the second open returns.)
 3. Needs approval or money: Firecrawl Local comparison (Docker), token-savings evaluation (paid model runs), beta cohort.
 4. Deferred minors: see the ledger entries "deferred minors" (h4r, h8f, D2, D5, F1).
-5. Merge the PR into `phase-8` when happy.
+5. Done 2026-12-16: PR #15 merged into `phase-8` (3576c44).
