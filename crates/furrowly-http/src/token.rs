@@ -5,7 +5,7 @@ use std::path::Path;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use furrowly_core::secrets::{SecretKey, SecretsError, load_secrets_with, save_secret};
+use furrowly_core::secrets::{SecretKey, SecretsError, load_api_token_with, save_secret};
 
 /// `FURROWLY_API_TOKEN` wins; else the stored token; else a new one is generated and saved.
 pub fn load_or_create_token(secrets: &Path) -> Result<String, SecretsError> {
@@ -16,7 +16,7 @@ fn load_or_create_with(
     secrets: &Path,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<String, SecretsError> {
-    match load_secrets_with(secrets, env)?.api_token {
+    match load_api_token_with(secrets, env)? {
         Some(t) => Ok(t),
         None => rotate_token(secrets),
     }
@@ -61,5 +61,20 @@ mod tests {
         let env = |n: &str| (n == "FURROWLY_API_TOKEN").then(|| "from_env".to_string());
         assert_eq!(load_or_create_with(&path, &env).unwrap(), "from_env");
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn env_token_ignores_a_malformed_credentials_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = secrets_path(dir.path());
+        std::fs::write(&path, "api_token = \"broken\ntoo = [").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let env = |n: &str| (n == "FURROWLY_API_TOKEN").then(|| "from_env".to_string());
+        assert_eq!(load_or_create_with(&path, &env).unwrap(), "from_env");
+        assert!(load_or_create_with(&path, &no_env).is_err());
     }
 }

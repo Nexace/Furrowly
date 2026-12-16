@@ -250,6 +250,19 @@ pub fn load_secrets_with(
     Ok(secrets)
 }
 
+/// The HTTP listener's API token: `FURROWLY_API_TOKEN` wins without reading the credentials
+/// file, so a malformed stored file cannot block an explicitly supplied token.
+pub fn load_api_token_with(
+    path: &Path,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<Option<String>, SecretsError> {
+    let name = SecretKey::ApiToken.env_name();
+    if let Some(v) = env(name).map(|v| clean(name, &v)).transpose()?.flatten() {
+        return Ok(Some(v));
+    }
+    Ok(read_file(path)?.api_token)
+}
+
 /// Missing file is not an error. Symlinks and group/world-readable files are refused.
 fn read_file(path: &Path) -> Result<Secrets, SecretsError> {
     let meta = match fs::symlink_metadata(path) {
