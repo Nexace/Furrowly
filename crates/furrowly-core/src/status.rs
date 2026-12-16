@@ -186,7 +186,6 @@ pub fn status_of_error(error: &EngineError) -> StatusInfo {
             | BrowserError::Refused(_)
             | BrowserError::Disabled
             | BrowserError::BadProfileName
-            | BrowserError::NamedProfileDevToolsRefused
             | BrowserError::UnknownProfile
             | BrowserError::ProfileInUse(_)
             | BrowserError::NamedProfileDevToolsRefused => {
