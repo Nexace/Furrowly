@@ -187,6 +187,28 @@ struct Inner {
     sessions: AtomicUsize,
 }
 
+/// One reserved session slot. Dropping it releases the slot, so a cancelled `open_page`
+/// future or any error path gives it back exactly once; success moves it into the page.
+struct SessionSlot {
+    mgr: Arc<Inner>,
+}
+
+impl SessionSlot {
+    fn reserve(mgr: &Arc<Inner>) -> Result<Self, BrowserError> {
+        if mgr.sessions.fetch_add(1, Ordering::SeqCst) >= mgr.cfg.max_sessions {
+            mgr.sessions.fetch_sub(1, Ordering::SeqCst);
+            return Err(BrowserError::LimitReached("browser sessions"));
+        }
+        Ok(Self { mgr: mgr.clone() })
+    }
+}
+
+impl Drop for SessionSlot {
+    fn drop(&mut self) {
+        self.mgr.sessions.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 pub struct BrowserManager {
     inner: Arc<Inner>,
     sessions: Arc<session::Sessions>,
@@ -249,17 +271,8 @@ impl BrowserManager {
             return Err(BrowserError::NamedProfileDevToolsRefused);
         }
         inner.found()?;
-        if inner.sessions.fetch_add(1, Ordering::SeqCst) >= inner.cfg.max_sessions {
-            inner.sessions.fetch_sub(1, Ordering::SeqCst);
-            return Err(BrowserError::LimitReached("browser sessions"));
-        }
-        let proc = match inner.proc_for(profile).await {
-            Ok(p) => p,
-            Err(e) => {
-                inner.sessions.fetch_sub(1, Ordering::SeqCst);
-                return Err(e);
-            }
-        };
+        let slot = SessionSlot::reserve(inner)?;
+        let proc = inner.proc_for(profile).await?;
         match new_page(&proc, profile.is_none()).await {
             Ok((ctx, state, session, target)) => Ok(PageHandle {
                 inner: Some(PageInner {
@@ -270,10 +283,10 @@ impl BrowserManager {
                     ctx,
                     throwaway: profile.is_none(),
                     state,
+                    _slot: slot,
                 }),
             }),
             Err(e) => {
-                inner.sessions.fetch_sub(1, Ordering::SeqCst);
                 Inner::release(inner, &proc);
                 Err(e)
             }
@@ -878,6 +891,7 @@ struct PageInner {
     ctx: String,
     throwaway: bool,
     state: Arc<PageState>,
+    _slot: SessionSlot,
 }
 
 impl PageInner {
@@ -914,7 +928,6 @@ impl PageInner {
                 .await;
         }
         self.proc.intercept.unregister(&self.ctx);
-        self.mgr.sessions.fetch_sub(1, Ordering::SeqCst);
         Inner::release(&self.mgr, &self.proc);
     }
 }
@@ -1179,7 +1192,6 @@ impl Drop for PageHandle {
                 // No runtime to close the target: free the session and the profile now.
                 Err(_) => {
                     inner.proc.intercept.unregister(&inner.ctx);
-                    inner.mgr.sessions.fetch_sub(1, Ordering::SeqCst);
                     Inner::release(&inner.mgr, &inner.proc);
                 }
             }
@@ -1267,6 +1279,31 @@ mod tests {
             EgressPolicy::default(),
         );
         assert!(!stale.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_open_releases_the_session_slot() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("fake-browser");
+        std::fs::write(&fake, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mgr = BrowserManager::new(
+            BrowserConfig {
+                executable: Some(fake),
+                max_sessions: 1,
+                ..BrowserConfig::default()
+            },
+            dir.path().join("data"),
+            EgressPolicy::default(),
+        );
+        for _ in 0..3 {
+            let result =
+                tokio::time::timeout(Duration::from_millis(150), mgr.open_page(None)).await;
+            assert!(result.is_err(), "fake browser must still be launching");
+            assert_eq!(mgr.status().sessions, 0, "cancelled open leaked its slot");
+        }
     }
 
     #[test]
