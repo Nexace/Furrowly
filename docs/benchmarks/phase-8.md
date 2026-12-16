@@ -73,4 +73,4 @@ NOT RUN, need the user's Mac (or approval):
 - Clean macOS install, upgrade and uninstall (and the archive, `codesign` and uninstall scripts on macOS).
 - OpenCode MCP config shape check against a real OpenCode install.
 - Firecrawl Local comparison: needs Docker and the user's approval.
-- Token-savings agent evaluation: approved 2026-12-16; harness in `scripts/token-eval/` (self-test passes, no paid call made). Needs the Mac and a model key; expected cost $7.42 on Opus 5.5 for 108 task runs, capped by `--max-usd`.
+- Token-savings agent evaluation: approved 2026-12-16; harness in `scripts/token-eval/` (self-test passes, no paid call made). Needs the Mac and a model key; the user chose Sonnet 5.5 (2026-12-16), expected about $3.71 for 108 task runs, capped at $10 by `--max-usd`.

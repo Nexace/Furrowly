@@ -35,7 +35,8 @@ cd scripts/token-eval
 python3 run.py estimate                                  # free: expected and worst-case cost
 python3 run.py selftest --bin ../../target/debug/furrowly # free: fixture site + scripted model
 ant auth login            # or export ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN
-python3 run.py run --bin ../../target/release/furrowly --model claude-opus-5-5 --max-usd 10 --out out-opus
+# The run the user chose on 2026-12-16 (Sonnet 5.5, expected about $3.71, stops at $10):
+python3 run.py run --bin ../../target/release/furrowly --model claude-sonnet-5-5 --max-usd 10 --out out-sonnet
 ```
 
 `selftest` needs a debug build (it serves fixture pages on 127.0.0.1, which only debug builds may
