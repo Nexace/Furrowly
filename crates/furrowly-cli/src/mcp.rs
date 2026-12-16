@@ -81,10 +81,9 @@ impl ServerHandler for Server {
     ) -> Result<CallToolResponse, ErrorData> {
         let args = request.arguments.map_or(Value::Null, Value::Object);
         match call_tool(&self.engine, &request.name, args).await {
-            Ok(output) => Ok(CallToolResult::success(
-                output.content.into_iter().map(block).collect(),
-            )
-            .into()),
+            Ok(output) => {
+                Ok(CallToolResult::success(output.content.into_iter().map(block).collect()).into())
+            }
             Err(ToolError::UnknownTool(name)) => Err(ErrorData::invalid_params(
                 format!("unknown tool: {name}"),
                 None,
@@ -94,10 +93,7 @@ impl ServerHandler for Server {
                 | ToolError::Failed(_)
                 | ToolError::Forbidden(_)
                 | ToolError::RateLimited(_)),
-            ) => Ok(CallToolResult::error(vec![ContentBlock::text(
-                error.to_string(),
-            )])
-            .into()),
+            ) => Ok(CallToolResult::error(vec![ContentBlock::text(error.to_string())]).into()),
             // Frozen as an `isError` text block; `structuredContent` adds the kind.
             Err(ToolError::NotFound(message)) => {
                 let mut result = CallToolResult::error(vec![ContentBlock::text(message)]);
