@@ -188,10 +188,7 @@ pub fn status_of_error(error: &EngineError) -> StatusInfo {
             | BrowserError::BadProfileName
             | BrowserError::NamedProfileDevToolsRefused
             | BrowserError::UnknownProfile
-            | BrowserError::ProfileInUse(_)
-            | BrowserError::NamedProfileDevToolsRefused => {
-                StatusInfo::permanent(ScrapeStatus::SkippedPolicy)
-            }
+            | BrowserError::ProfileInUse(_) => StatusInfo::permanent(ScrapeStatus::SkippedPolicy),
             BrowserError::NotFound
             | BrowserError::Launch(_)
             | BrowserError::SessionNotFound
