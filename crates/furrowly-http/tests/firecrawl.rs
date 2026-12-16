@@ -127,6 +127,7 @@ async fn env_with(tweak: impl FnOnce(&mut Config)) -> Env {
         port: PORT,
         jobs_notify: Arc::new(tokio::sync::Notify::new()),
         hook: None,
+        last_search: Default::default(),
     };
     Env {
         app: router(state),

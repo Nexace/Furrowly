@@ -73,6 +73,7 @@ async fn env(providers: Vec<ProviderConfig>) -> Env {
         port: PORT,
         jobs_notify: Arc::new(Notify::new()),
         hook: None,
+        last_search: Default::default(),
     };
     Env {
         app: router(state),

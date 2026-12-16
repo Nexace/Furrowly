@@ -46,6 +46,7 @@ async fn state_with(port: u16, browsing: bool, allow_private: bool) -> (ApiState
         port,
         jobs_notify: Arc::new(tokio::sync::Notify::new()),
         hook: None,
+        last_search: Default::default(),
     };
     (state, dir)
 }

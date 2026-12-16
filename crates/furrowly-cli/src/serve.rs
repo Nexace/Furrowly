@@ -365,6 +365,7 @@ async fn start_http(
             activity: ctx.activity.clone(),
             busy: work.busy,
         })),
+        last_search: Default::default(),
     };
     Some(tokio::spawn(async move {
         let ready = |runner: Option<RunnerActivity>, any_monitor: Option<Arc<AtomicBool>>| {

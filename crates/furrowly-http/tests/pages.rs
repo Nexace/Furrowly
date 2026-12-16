@@ -238,6 +238,7 @@ async fn env_with(opts: Opts, links: &[Link]) -> Env {
         port: opts.port,
         jobs_notify: Arc::new(tokio::sync::Notify::new()),
         hook: None,
+        last_search: Default::default(),
     };
     Env {
         app: router(state),
@@ -986,12 +987,51 @@ async fn feedback_requires_same_origin_and_redirects() {
     let body = format!("q=ownership&url={}&vote=clear&mode=local", urlencode(&url));
     let resp = e.send(with(form("/feedback", &body), &body)).await;
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-    assert_eq!(header(&resp, "location"), "/search?q=ownership&mode=local");
+    assert_eq!(
+        header(&resp, "location"),
+        "/search?q=ownership&mode=local&voted=1"
+    );
     let html = text(e.get("/search?q=ownership&mode=local").await).await;
     assert!(!html.contains(r#"aria-pressed="true""#), "{html}");
     let body = format!("q=c%2B%2B+%26+x&url={}&vote=down", urlencode(&url));
     let resp = e.send(with(form("/feedback", &body), &body)).await;
     assert_eq!(header(&resp, "location"), "/search?q=c%2B%2B+%26+x");
+}
+
+#[tokio::test]
+async fn voting_reuses_cached_results_without_search_or_history() {
+    let e = env_with(
+        Opts::default(),
+        &[link("https://a.example/1", "Live one", "s")],
+    )
+    .await;
+    let html = text(e.get("/search?q=ownership&mode=live").await).await;
+    assert!(html.contains("Live one"), "{html}");
+    assert_eq!(e.live_calls().await, 1);
+    assert_eq!(e.history().await, ["ownership"]);
+
+    let vote_url = "https://a.example/1";
+    let body = format!(
+        "q=ownership&url={}&vote=up&mode=live",
+        urlencode(vote_url)
+    );
+    let resp = e.send(with(form("/feedback", &body), &body)).await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    let location = header(&resp, "location");
+    assert_eq!(location, "/search?q=ownership&mode=live&voted=1");
+
+    let html = text(e.get(&location).await).await;
+    assert!(html.contains("Live one"), "{html}");
+    assert!(
+        html.contains(r#"value="clear" aria-pressed="true""#),
+        "{html}"
+    );
+    assert_eq!(e.live_calls().await, 1, "voting did not call the provider");
+    assert_eq!(
+        e.history().await,
+        ["ownership"],
+        "voting did not record another history entry"
+    );
 }
 
 #[tokio::test]

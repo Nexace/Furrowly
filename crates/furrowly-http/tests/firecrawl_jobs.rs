@@ -113,6 +113,7 @@ async fn env(run: bool) -> Env {
         port: PORT,
         jobs_notify: notify.clone(),
         hook: None,
+        last_search: Default::default(),
     };
     let e = Env {
         app: router(state),

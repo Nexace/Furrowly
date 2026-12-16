@@ -48,6 +48,15 @@ const NOTICE_CHARS: usize = 300;
 
 const STYLE: &str = include_str!("../static/style.css");
 
+/// The last search page shown, reused after a vote so the redirect costs no new search.
+#[derive(Clone)]
+pub struct CachedSearch {
+    pub q: String,
+    pub mode: Mode,
+    pub results: Vec<SearchResult>,
+    pub notices: Vec<String>,
+}
+
 /// The routes of this module; mounted in `router()` next to the API routes, so they sit behind
 /// the guard. Never merge them onto a finished router.
 pub fn routes() -> Router<ApiState> {
@@ -356,6 +365,11 @@ async fn search(
             },
         );
     }
+    if params.get("voted").is_some()
+        && let Some(cached) = cached_search(&st, q, mode)
+    {
+        return html(StatusCode::OK, &results_page(q, mode, &cached, st.port));
+    }
     let found = match st.engine.search(q, mode, RESULT_LIMIT).await {
         Ok(found) => found,
         Err(e) => {
@@ -365,23 +379,46 @@ async fn search(
     };
     // History is a convenience: failing to save it never hides the results.
     let _ = st.engine.record_search(q, mode).await;
-    let now = SystemClock.now();
-    let page = SearchPage {
-        results: found
-            .results
-            .iter()
-            .take(RESULT_LIMIT)
-            .map(|r| result_view(r, now, st.port))
-            .collect(),
+    let cached = CachedSearch {
+        q: q.to_owned(),
+        mode,
+        results: found.results.into_iter().take(RESULT_LIMIT).collect(),
         notices: found
             .notices
             .iter()
             .map(|n| clip(n, NOTICE_CHARS))
             .collect(),
+    };
+    if let Ok(mut slot) = st.last_search.lock() {
+        *slot = Some(cached.clone());
+    }
+    html(
+        StatusCode::OK,
+        &results_page(q, mode, &cached, st.port),
+    )
+}
+
+fn cached_search(st: &ApiState, q: &str, mode: Mode) -> Option<CachedSearch> {
+    st.last_search
+        .lock()
+        .ok()?
+        .as_ref()
+        .filter(|cached| cached.q == q && cached.mode == mode)
+        .cloned()
+}
+
+fn results_page(q: &str, mode: Mode, cached: &CachedSearch, port: u16) -> SearchPage {
+    let now = SystemClock.now();
+    SearchPage {
+        results: cached
+            .results
+            .iter()
+            .map(|r| result_view(r, now, port))
+            .collect(),
+        notices: cached.notices.clone(),
         searched: true,
         ..SearchPage::form(q, mode)
-    };
-    html(StatusCode::OK, &page)
+    }
 }
 
 /// The cached copy of a page; never fetches.
@@ -591,12 +628,41 @@ async fn feedback(
     if let Err(e) = st.engine.set_vote(q, url.as_str(), vote).await {
         return plain(status_of(&e), &e.public_message());
     }
-    let mode = params.get("mode").map(|m| labels::parse_mode(Some(m)));
-    // TODO(follow-up): this redirect re-runs the search (a live provider call in hybrid and
-    // web modes) and records history again; a vote should not cost a search.
-    let location = match mode {
-        Some(m) if m != Mode::Hybrid => search_href(q, m),
-        _ => format!("/search?{}", encoded(&[("q", q)])),
+    let mode = labels::parse_mode(params.get("mode"));
+    let cached = match st.last_search.lock() {
+        Ok(mut slot) => {
+            let Some(cached) = slot
+                .as_mut()
+                .filter(|cached| cached.q == q && cached.mode == mode)
+            else {
+                return vote_redirect(q, mode, false);
+            };
+            if let Some(result) = cached.results.iter_mut().find(|r| r.url.as_str() == url.as_str())
+            {
+                result.vote = vote;
+            }
+            true
+        }
+        Err(_) => false,
+    };
+    vote_redirect(q, mode, cached)
+}
+
+/// Back to the search results: the cached page after a vote, else a fresh search.
+fn vote_redirect(q: &str, mode: Mode, cached: bool) -> Response {
+    let location = if cached {
+        format!(
+            "/search?{}",
+            encoded(&[
+                ("q", q),
+                ("mode", labels::mode_param(mode)),
+                ("voted", "1"),
+            ])
+        )
+    } else if mode != Mode::Hybrid {
+        search_href(q, mode)
+    } else {
+        format!("/search?{}", encoded(&[("q", q)]))
     };
     Redirect::to(&location).into_response()
 }

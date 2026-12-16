@@ -216,6 +216,7 @@ async fn local_api(site: &MockServer, searxng: Option<String>) -> Local {
         port,
         jobs_notify: Arc::new(tokio::sync::Notify::new()),
         hook: None,
+        last_search: Default::default(),
     };
     let stop = CancellationToken::new();
     tokio::spawn(furrowly_http::serve(state, stop.clone()));

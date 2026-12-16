@@ -116,6 +116,7 @@ async fn open() -> Bench {
         port: PORT,
         jobs_notify: notify.clone(),
         hook: None,
+        last_search: Default::default(),
     };
     Bench {
         app: router(state),

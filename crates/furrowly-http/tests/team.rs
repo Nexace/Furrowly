@@ -136,6 +136,7 @@ async fn state_with(
         port: LOCAL_PORT,
         jobs_notify: Arc::new(tokio::sync::Notify::new()),
         hook: None,
+        last_search: Default::default(),
     };
     (st, live, llm)
 }
