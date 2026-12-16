@@ -187,6 +187,40 @@ def call_tool(fw, name, args):
 
 # ---------- models ----------
 
+class SpendCapExceeded(RuntimeError):
+    """A paid request was refused because its worst-case cost could not fit --max-usd."""
+
+
+class Budget:
+    """Real spend plus worst-case reservations, capped by --max-usd."""
+
+    def __init__(self, max_usd, prices):
+        self.max_usd = max_usd
+        self.prices = prices
+        self.spent = 0.0
+        self.reserved = 0.0
+
+    def reserve(self, payload_bytes, max_tokens):
+        pi, po = self.prices
+        # Prompt tokens cannot exceed payload bytes; reserve a little framing room and the
+        # request's real output cap.
+        worst_usd = ((payload_bytes + 1024) * pi + max_tokens * po) / 1e6
+        if self.max_usd and self.spent + self.reserved + worst_usd > self.max_usd:
+            raise SpendCapExceeded(
+                f"request could cost ${worst_usd:.4f}: spent ${self.spent:.4f} + "
+                f"reserved ${self.reserved:.4f} would exceed --max-usd {self.max_usd}"
+            )
+        self.reserved += worst_usd
+        return worst_usd
+
+    def settle(self, reserved, usd):
+        self.reserved -= reserved
+        self.spent += usd
+
+    def release(self, reserved):
+        self.reserved -= reserved
+
+
 class ClaudeModel:
     def __init__(self, model, effort):
         self.model, self.effort = model, effort
@@ -198,21 +232,37 @@ class ClaudeModel:
         else:
             sys.exit("run: set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN (never printed)")
 
-    def respond(self, system, tools, messages, task, arm):
+    def respond(self, system, tools, messages, task, arm, budget=None):
         body = {"model": self.model, "max_tokens": MAX_TOKENS, "system": system, "tools": tools,
                 "messages": messages, "output_config": {"effort": self.effort}}
+        payload = json.dumps(body).encode()
+        reservation = budget.reserve(len(payload), body["max_tokens"]) if budget else 0.0
         headers = {"content-type": "application/json", "anthropic-version": API_VERSION, **self.auth}
         for attempt in range(4):
-            req = urllib.request.Request(API_URL, data=json.dumps(body).encode(), headers=headers, method="POST")
+            req = urllib.request.Request(API_URL, data=payload, headers=headers, method="POST")
             try:
                 with urllib.request.urlopen(req, timeout=600) as r:
-                    return json.loads(r.read())
+                    resp = json.loads(r.read())
+                if budget:
+                    u = resp.get("usage", {})
+                    inp = (u.get("input_tokens", 0) + u.get("cache_read_input_tokens", 0)
+                           + u.get("cache_creation_input_tokens", 0))
+                    out = u.get("output_tokens", 0)
+                    pi, po = budget.prices
+                    budget.settle(reservation, inp * pi / 1e6 + out * po / 1e6)
+                return resp
             except urllib.error.HTTPError as e:
                 if e.code in (429, 500, 502, 503, 529) and attempt < 3:
                     time.sleep(float(e.headers.get("retry-after") or 2 ** (attempt + 2)))
                     continue
                 detail = e.read()[:300].decode("utf-8", "replace")
+                if budget:
+                    budget.release(reservation)
                 raise RuntimeError(f"API HTTP {e.code}: {detail}")
+            except Exception:
+                if budget:
+                    budget.release(reservation)
+                raise
 
 
 class FakeModel:
@@ -226,7 +276,7 @@ class FakeModel:
     def _usage(messages, out):
         return {"input_tokens": len(json.dumps(messages)) // 4, "output_tokens": out}
 
-    def respond(self, system, tools, messages, task, arm):
+    def respond(self, system, tools, messages, task, arm, budget=None):
         tool_turns = sum(1 for m in messages if m["role"] == "user" and isinstance(m["content"], list))
         last = ""
         if tool_turns:
@@ -262,7 +312,7 @@ def score(task, text):
     return answer, correct, cited, citation_ok
 
 
-def run_task(model, fw, task, arm, prices):
+def run_task(model, fw, task, arm, prices, budget):
     tools = [TOOLS[t] for t in ARM_TOOLS[arm]]
     q = f"{task['question']} Source: {', '.join(task['sources'])}.{ARM_HINT[arm]}"
     messages = [{"role": "user", "content": q}]
@@ -272,7 +322,7 @@ def run_task(model, fw, task, arm, prices):
     prev_total = None
     t0 = time.time()
     for _ in range(MAX_TURNS):
-        resp = model.respond(SYSTEM, tools, messages, task, arm)
+        resp = model.respond(SYSTEM, tools, messages, task, arm, budget)
         u = resp.get("usage", {})
         inp = u.get("input_tokens", 0) + u.get("cache_read_input_tokens", 0) + u.get("cache_creation_input_tokens", 0)
         rec["requests"] += 1
@@ -326,7 +376,8 @@ def harness(args, model, tasks, prices, allow_private=False):
     os.makedirs(args.out, exist_ok=True)
     work = tempfile.mkdtemp(prefix="furrowly-token-eval-")
     raw = open(os.path.join(args.out, "results.jsonl"), "a")
-    spent, recs = 0.0, []
+    budget = Budget(args.max_usd, prices)
+    recs = []
     try:
         template = os.path.join(work, "warm")
         failed = build_warm_template(args.bin, template, tasks, allow_private)
@@ -341,26 +392,37 @@ def harness(args, model, tasks, prices, allow_private=False):
             order = [(t, a) for t in tasks for a in ARMS]
             rng.shuffle(order)
             for task, arm in order:
-                if args.max_usd and spent >= args.max_usd:
-                    print(json.dumps({"stopped": f"--max-usd {args.max_usd} reached", "spent": round(spent, 4)}))
+                if args.max_usd and budget.spent >= args.max_usd:
+                    print(json.dumps({"stopped": f"--max-usd {args.max_usd} reached",
+                                      "spent": round(budget.spent, 4)}))
                     return recs, meta
                 root = os.path.join(work, f"run-{rep}-{task['id']}-{arm}")
                 fw = Furrowly(args.bin, root, template if arm == "passages_warm" else None, allow_private)
+                spent_before = budget.spent
+                stopped = None
                 try:
-                    rec = run_task(model, fw, task, arm, prices)
+                    rec = run_task(model, fw, task, arm, prices, budget)
+                except SpendCapExceeded as e:
+                    stopped = str(e)
+                    rec = {"task": task["id"], "arm": arm, "error": str(e)[:300], "usd": 0.0,
+                           "correct": False, "citation_ok": False}
                 except RuntimeError as e:
-                    rec = {"task": task["id"], "arm": arm, "error": str(e)[:300], "usd": 0.0, "correct": False,
-                           "citation_ok": False}
+                    rec = {"task": task["id"], "arm": arm, "error": str(e)[:300], "usd": 0.0,
+                           "correct": False, "citation_ok": False}
                 finally:
                     fw.stop()
                     shutil.rmtree(root, ignore_errors=True)
                 rec["repeat"] = rep
                 rec.pop("final_text", None)
-                spent += rec.get("usd", 0.0)
+                # Every finished response is already in budget.spent, even if the task failed.
+                rec["usd"] = round(budget.spent - spent_before, 6)
                 recs.append(rec)
                 raw.write(json.dumps(rec) + "\n")
                 raw.flush()
                 print(json.dumps(rec), flush=True)
+                if stopped:
+                    print(json.dumps({"stopped": stopped, "spent": round(budget.spent, 4)}))
+                    return recs, meta
     finally:
         raw.close()
         shutil.rmtree(work, ignore_errors=True)
@@ -411,18 +473,20 @@ EXPECTED = {"full": (19000, 700), "passages_cold": (12000, 900), "passages_warm"
 
 def estimate(args, tasks):
     n = len(tasks) * args.repeats
-    # Worst case per run: MAX_TURNS requests, each resending every earlier capped tool result.
+    # Worst case per run: MAX_TURNS requests, each resending every earlier capped tool result,
+    # and each allowed the request's real output cap (MAX_TOKENS).
     worst_in = {"full": sum(1500 + k * FETCH_MAX_TOKENS for k in range(MAX_TURNS)),
                 "passages_cold": sum(1500 + k * 8000 for k in range(MAX_TURNS)),
                 "passages_warm": sum(1500 + k * 8000 for k in range(MAX_TURNS))}
-    worst_out = MAX_TURNS * 4000
+    worst_out = MAX_TURNS * MAX_TOKENS
     print(f"{len(tasks)} tasks x {len(ARMS)} arms x {args.repeats} repeats = {n * len(ARMS)} task runs")
     print("| model | expected USD | worst-case USD |\n|---|---|---|")
     for m, (pi, po) in PRICES.items():
         exp = sum(n * (i * pi + o * po) / 1e6 for i, o in EXPECTED.values())
         worst = sum(n * (worst_in[a] * pi + worst_out * po) / 1e6 for a in ARMS)
         print(f"| {m} | {exp:.2f} | {worst:.2f} |")
-    print("Expected figures are assumptions, not measurements; `run --max-usd` stops starting runs once spent.")
+    print("Expected figures are assumptions, not measurements; `run --max-usd` reserves each "
+          "request's worst-case cost and refuses one that could exceed it.")
 
 
 # ---------- selftest fixture ----------
