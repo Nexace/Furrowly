@@ -985,6 +985,17 @@ async fn tools_call_runs_allowlisted_tools_as_the_local_user() {
         )
         .await;
     assert_eq!(e.code, code::UPSTREAM, "{e:?}");
+
+    // A missing passage keeps the frozen code and text and says why in `data`.
+    let e = env
+        .err(
+            method::TOOLS_CALL,
+            json!({"name": "get_passage", "args": {"ref": "doc:99999#p0"}}),
+        )
+        .await;
+    assert_eq!(e.code, code::UPSTREAM, "{e:?}");
+    assert_eq!(e.message, "no passage for ref doc:99999#p0");
+    assert_eq!(e.data, Some(json!({"kind": "not_found"})), "{e:?}");
 }
 
 #[tokio::test]
@@ -1222,7 +1233,7 @@ async fn extended_settings_show_semantic_reranker_and_team_without_secrets() {
 
     let key = env
         .engine
-        .create_api_key("ci".into(), furrowly_core::team::Scope::Search, None)
+        .create_api_key("ci".into(), furrowly_core::team::Scope::Search, None, None)
         .await
         .unwrap();
     let got = env.ok(method::SETTINGS_GET, json!({})).await;

@@ -75,6 +75,9 @@ pub struct ResearchRequest {
     pub budget: ResearchBudget,
     /// Add fetched pages to the local index (false for a `search`-scope team key).
     pub index: bool,
+    /// The caller's end-to-end deadline (see [`crate::status::deadline_from_ms`]); the run
+    /// stops at the earlier of this and `max_seconds`.
+    pub deadline: Option<Duration>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -350,7 +353,9 @@ impl Engine {
         let started = Instant::now();
         let budget = req.budget.clamped();
         let index = req.index;
-        let deadline = started + Duration::from_secs(budget.max_seconds);
+        let limit = Duration::from_secs(budget.max_seconds);
+        let limit = req.deadline.map_or(limit, |d| d.min(limit));
+        let deadline = started + limit;
         let query = clean(req.query.trim(), QUERY_CHARS).trim().to_owned();
         if query.is_empty() {
             return Err(EngineError::InvalidInput("query is empty".to_owned()));
@@ -399,7 +404,7 @@ impl Engine {
         let now = self.clock.now();
         let urls: Vec<Url> = candidates.iter().map(|c| c.url.clone()).collect();
         let count = urls.len();
-        let late = deadline + POST_DEADLINE_GRACE;
+        let late = deadline + POST_DEADLINE_GRACE.min(limit);
         let lookup = self.with_store(move |store| {
             urls.iter()
                 .map(|url| cached_doc(store, url, now))
@@ -617,6 +622,9 @@ impl Engine {
         };
         if token_limited {
             hit(&mut limits, Limit::Tokens);
+        }
+        if limits.contains(&Limit::Time) {
+            notice(&mut notices, crate::status::DEADLINE_NOTICE);
         }
 
         used.elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;

@@ -211,7 +211,7 @@ impl Team {
     async fn key_with(&self, scope: Scope, rate: Option<u32>) -> String {
         self.st
             .engine
-            .create_api_key("test".to_owned(), scope, rate)
+            .create_api_key("test".to_owned(), scope, rate, None)
             .await
             .unwrap()
             .key
@@ -1068,7 +1068,7 @@ async fn ipv6_peer_in_the_failure_window() {
     let _server = tokio::spawn(serve_team_on(st.clone(), cfg, listener, shutdown.clone()));
     let good = st
         .engine
-        .create_api_key("v6".to_owned(), Scope::Search, None)
+        .create_api_key("v6".to_owned(), Scope::Search, None, None)
         .await
         .unwrap()
         .key;
@@ -1743,7 +1743,8 @@ mod final_review {
 
     /// A page whose text only a script would fill in: `render: auto` would open the browser.
     const JS_PAGE: &str = "<html><head><title>JS</title><script>document.title='x'</script>\
-        </head><body><div id=\"app\"></div></body></html>";
+        </head><body><div id=\"app\"></div>\
+        <p>Loading the app.</p></body></html>";
 
     async fn mount_js(t: &Team) {
         Mock::given(method("GET"))
@@ -1828,17 +1829,24 @@ mod final_review {
         let t = team().await;
         mount_js(&t).await;
         let key = t.key(Scope::Index).await;
-        for (p, body) in [
-            ("/v2/scrape", json!({"url": t.page("/js")})),
-            ("/v2/scrape", json!({"url": t.page("/js"), "waitFor": 500})),
-            ("/v1/scrape", json!({"url": t.page("/js")})),
+        // The shell has no text and a remote caller never gets a render: each route reports a
+        // failed extraction (502, or a failed result on /extract), never a launched browser.
+        for (p, body, want) in [
+            ("/v2/scrape", json!({"url": t.page("/js")}), 502),
+            (
+                "/v2/scrape",
+                json!({"url": t.page("/js"), "waitFor": 500}),
+                502,
+            ),
+            ("/v1/scrape", json!({"url": t.page("/js")}), 502),
             (
                 "/extract",
                 json!({"urls": [t.page("/js")], "extract_depth": "advanced"}),
+                200,
             ),
         ] {
             let r = t.post(&key, p, body.clone()).await;
-            assert_eq!(r.status(), 200, "{p} {body}");
+            assert_eq!(r.status(), want, "{p} {body}");
         }
         let r = t
             .tool(
@@ -1847,9 +1855,10 @@ mod final_review {
                 json!({"url": t.page("/js"), "render": "always"}),
             )
             .await;
-        assert_eq!(r.status(), 200);
-        let body: Value = serde_json::from_str(&r.text().await.unwrap()).unwrap();
-        assert_eq!(body["structured"]["rendered"], false, "{body}");
+        let status = r.status();
+        let text = r.text().await.unwrap();
+        assert_eq!(status, 502, "{text}");
+        assert!(text.contains("JavaScript"), "{text}");
         let r = t
             .tool(
                 &key,
@@ -2040,5 +2049,119 @@ mod final_review {
             .await
             .unwrap();
         assert_ne!(r.status(), 413);
+    }
+}
+
+#[tokio::test]
+async fn a_revoked_key_is_refused_on_its_next_request() {
+    let t = team().await;
+    let (key, id) = {
+        let k =
+            t.st.engine
+                .create_api_key("doomed".to_owned(), Scope::Search, None, None)
+                .await
+                .unwrap();
+        (k.key, k.id)
+    };
+    assert_eq!(t.get(&key, "/api/v1/tools").await.status(), 200);
+    assert!(t.st.engine.revoke_api_key(id).await.unwrap());
+    assert_eq!(t.get(&key, "/api/v1/tools").await.status(), 401);
+    let r = t.tool(&key, "index_status", json!({})).await;
+    assert_eq!(r.status(), 401);
+}
+
+#[tokio::test]
+async fn an_oversize_body_with_a_valid_key_is_refused_and_stores_nothing() {
+    let t = team().await;
+    let key = t.key(Scope::Index).await;
+    let big = json!({"url": t.page("/a"), "pad": "x".repeat(2 * 1024 * 1024)});
+    let r = t.tool(&key, "index_url", big).await;
+    assert_eq!(r.status(), 413);
+    assert_eq!(t.docs().await, 0);
+}
+
+#[tokio::test]
+async fn a_search_key_is_refused_on_every_index_scope_tool() {
+    let t = team().await;
+    for tool in [
+        "index_url",
+        "index_docs",
+        "monitor_add",
+        "monitor_remove",
+        "monitor_check",
+        "dataset_start",
+        "dataset_cancel",
+    ] {
+        // One key per call: the refusals share the index bucket's burst.
+        let key = t.key(Scope::Search).await;
+        let r = t.tool(&key, tool, json!({"url": t.page("/a")})).await;
+        assert_eq!(r.status(), 403, "{tool}");
+    }
+    assert_eq!(t.docs().await, 0);
+}
+
+#[tokio::test]
+async fn a_tool_the_listener_never_serves_looks_like_an_unknown_one() {
+    let t = team().await;
+    let key = t.key(Scope::Admin).await;
+    let browser = t.tool(&key, "browser_open", json!({})).await;
+    let unknown = t.tool(&key, "no_such_tool", json!({})).await;
+    assert_eq!(browser.status(), unknown.status());
+    let (b, u) = (browser.text().await.unwrap(), unknown.text().await.unwrap());
+    assert_eq!(
+        b.replace("browser_open", "X"),
+        u.replace("no_such_tool", "X")
+    );
+}
+
+/// A team key does not read from the Firecrawl or Tavily routes that a host is excluded: it
+/// gets the same generic policy refusal everywhere (it can still infer an exclusion by
+/// elimination for a URL it guesses; accepted risk R23). The owner (local token) keeps the
+/// reason.
+#[tokio::test]
+async fn compat_routes_do_not_reveal_exclusions_to_a_key() {
+    let t = team().await;
+    t.st.engine.add_excluded_domain("127.0.0.1").await.unwrap();
+    let key = t.key(Scope::Index).await;
+    let page = t.page("/a");
+    let requests = [
+        ("/v2/scrape", json!({"url": page})),
+        ("/v1/scrape", json!({"url": page})),
+        ("/v2/map", json!({"url": page})),
+        ("/v1/map", json!({"url": page})),
+        ("/extract", json!({"urls": [page]})),
+        (
+            "/v2/extract",
+            json!({"urls": [t.page("/*")], "schema": {"type": "object"}}),
+        ),
+    ];
+    for (p, body) in &requests {
+        let r = t.post(&key, p, body.clone()).await;
+        let text = r.text().await.unwrap();
+        assert!(!text.contains("exclu"), "{p}: {text}");
+        assert!(
+            text.contains("refused by this server's policy"),
+            "{p}: {text}"
+        );
+    }
+    let app = router(t.st.clone());
+    for (p, body) in &requests {
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(*p)
+                    .header("host", format!("127.0.0.1:{LOCAL_PORT}"))
+                    .header("authorization", format!("Bearer {TOK}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let text =
+            String::from_utf8(to_bytes(r.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap();
+        assert!(text.contains("excluded domain"), "owner {p}: {text}");
     }
 }

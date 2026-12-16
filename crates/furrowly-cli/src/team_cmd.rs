@@ -7,6 +7,7 @@ use chrono::DateTime;
 use clap::{Subcommand, ValueEnum};
 use furrowly_core::config::Config;
 use furrowly_core::engine::{Engine, EngineError};
+use furrowly_core::store::StoreError;
 use furrowly_core::team::{AUDIT_LIMIT, ApiKeyInfo, AuditEntry, Scope};
 
 use crate::manage::{clean, parse_since};
@@ -51,6 +52,9 @@ pub enum KeyAction {
         /// Search calls a minute for this key (1 to 10000; default 60).
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_RATE)))]
         rate: Option<u32>,
+        /// Expiry as Unix seconds.
+        #[arg(long)]
+        expires_at: Option<i64>,
     },
     /// List keys (never their secrets).
     List,
@@ -81,6 +85,7 @@ const STORE_BUSY: &str = "could not open the index store (is another process hol
 /// An engine error as the user should read it: a store failure names its likely cause.
 fn readable(error: EngineError) -> anyhow::Error {
     match error {
+        EngineError::Store(StoreError::Upgrading) => anyhow!("{error}"),
         EngineError::Store(_) | EngineError::Poisoned => anyhow!(STORE_BUSY),
         other => other.into(),
     }
@@ -103,8 +108,14 @@ pub async fn run(config: &Config, action: TeamAction) -> Result<()> {
     let engine = &engine;
     match action {
         TeamAction::Key {
-            action: KeyAction::Add { name, scope, rate },
-        } => add(engine, name, scope.into(), rate).await,
+            action:
+                KeyAction::Add {
+                    name,
+                    scope,
+                    rate,
+                    expires_at,
+                },
+        } => add(engine, name, scope.into(), rate, expires_at).await,
         TeamAction::Key {
             action: KeyAction::List,
         } => list(engine).await,
@@ -122,7 +133,13 @@ pub async fn run(config: &Config, action: TeamAction) -> Result<()> {
     }
 }
 
-async fn add(engine: &Engine, name: String, scope: Scope, rate: Option<u32>) -> Result<()> {
+async fn add(
+    engine: &Engine,
+    name: String,
+    scope: Scope,
+    rate: Option<u32>,
+    expires_at: Option<i64>,
+) -> Result<()> {
     if name.is_empty()
         || name.len() > MAX_NAME_BYTES
         || !name.bytes().all(|b| (0x20..=0x7e).contains(&b))
@@ -133,7 +150,7 @@ async fn add(engine: &Engine, name: String, scope: Scope, rate: Option<u32>) -> 
         .into());
     }
     let key = engine
-        .create_api_key(name, scope, rate)
+        .create_api_key(name, scope, rate, expires_at)
         .await
         .map_err(readable)?;
     println!("Created key {} (scope {})", key.id, scope.as_str());
@@ -164,6 +181,7 @@ async fn list(engine: &Engine) -> Result<()> {
             "RATE/MIN",
             "CREATED (UTC)",
             "LAST USED (UTC)",
+            "EXPIRES",
             "REVOKED (UTC)",
         ]
         .map(str::to_owned),
@@ -178,10 +196,11 @@ async fn list(engine: &Engine) -> Result<()> {
                 .map_or("default".to_owned(), |n| n.to_string()),
             utc(k.created_at),
             k.last_used_at.map_or("never".to_owned(), utc),
+            k.expires_at.map_or("-".to_owned(), |e| e.to_string()),
             k.revoked_at.map_or("-".to_owned(), utc),
         ]);
     }
-    let width: Vec<usize> = (0..7)
+    let width: Vec<usize> = (0..8)
         .map(|c| rows.iter().map(|r| r[c].chars().count()).max().unwrap_or(0))
         .collect();
     for row in &rows {
@@ -266,8 +285,11 @@ async fn status(config: &Config) -> Result<()> {
     };
     match keys {
         Ok(keys) => {
-            let live = keys.iter().filter(|k| k.revoked_at.is_none()).count();
-            println!("keys: {live} ({} revoked)", keys.len() - live);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+            let live = keys.iter().filter(|k| k.is_live(now)).count();
+            println!("keys: {live} ({} revoked or expired)", keys.len() - live);
         }
         Err(error) => {
             println!("keys: unavailable");
@@ -280,7 +302,6 @@ async fn status(config: &Config) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use furrowly_core::store::StoreError;
 
     #[test]
     fn store_failures_name_a_cause() {

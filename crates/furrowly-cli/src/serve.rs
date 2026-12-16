@@ -600,7 +600,7 @@ where
 }
 
 /// True when a core answers `hello` on this user's endpoint.
-async fn answers(data_dir: &Path) -> bool {
+pub(crate) async fn answers(data_dir: &Path) -> bool {
     let Ok(mut stream) = connect(data_dir).await else {
         return false;
     };
@@ -622,6 +622,29 @@ async fn answers(data_dir: &Path) -> bool {
             .is_ok_and(|response| response.result.is_some()),
         _ => false,
     }
+}
+
+pub(crate) async fn diagnostics(data_dir: &Path) -> Option<serde_json::Value> {
+    timeout(Duration::from_secs(2), async {
+        let mut stream = connect(data_dir).await.ok()?;
+        for (id, method, params) in [
+            (1, "hello", json!({"client": concat!("furrowly-cli/", env!("CARGO_PKG_VERSION")), "versions": [1]})),
+            (2, "index.status", json!({})),
+        ] {
+            let request = Request { jsonrpc: "2.0".into(), id, method: method.into(), params };
+            write_frame(&mut stream, &serde_json::to_vec(&request).ok()?).await.ok()?;
+            let frame = read_frame(&mut stream, MAX_RESPONSE_FRAME).await.ok()??;
+            let response: Response = serde_json::from_slice(&frame).ok()?;
+            if response.id != id || response.jsonrpc != "2.0" || response.error.is_some() {
+                return None;
+            }
+            let result = response.result?;
+            if id == 2 {
+                return Some(result);
+            }
+        }
+        None
+    }).await.ok().flatten()
 }
 
 /// Asks the service manager to start the installed core unit; false when there is none (the

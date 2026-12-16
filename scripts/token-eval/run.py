@@ -1,0 +1,519 @@
+#!/usr/bin/env python3
+"""H5 token-savings evaluation: the same agent tasks with and without Furrowly's local index
+and budgeted passages. Stdlib only (the repo takes no new dependencies).
+
+Arms (same model, prompt shape, turn cap and tasks; order shuffled per repeat):
+  full           tool fetch_page: the whole page (max_tokens 16000), fresh empty data dir.
+  passages_cold  tools index_url, search_passages, get_passage; fresh empty data dir.
+  passages_warm  same tools; data dir already holds every task source (indexed before the run,
+                 not counted).
+
+Commands:
+  estimate   print the expected and worst-case cost; makes no request.
+  selftest   local fixture site + scripted fake model: checks the plumbing; no network, no cost.
+  run        real model calls (paid). Needs ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN and stops
+             starting new task runs once --max-usd is spent.
+"""
+import argparse
+import hashlib
+import json
+import os
+import random
+import re
+import shutil
+import socket
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ARMS = ("full", "passages_cold", "passages_warm")
+API_URL = "https://api.anthropic.com/v1/messages"
+API_VERSION = "2026-10-21"
+# USD per million tokens (input, output), Anthropic first-party prices as listed on 2026-11-03.
+# Check the current price list before a paid run.
+PRICES = {
+    "claude-opus-5-5": (4.00, 20.00),
+    "claude-sonnet-5-5": (2.00, 10.00),
+    "claude-haiku-5-5": (0.10, 0.50),
+}
+MAX_TURNS = 6
+MAX_TOKENS = 16000
+FETCH_MAX_TOKENS = 16000
+
+SYSTEM = (
+    "You answer a factual question from the web page(s) named in the question, using only the "
+    "tools given. Read only what you need. When you are done, end your reply with two lines:\n"
+    "ANSWER: <short answer>\nSOURCES: <the page URL(s) the answer came from, comma separated>"
+)
+
+TOOLS = {
+    "fetch_page": {
+        "name": "fetch_page",
+        "description": "Fetch a web page and return its text (long pages are cut at about 16000 tokens).",
+        "input_schema": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]},
+    },
+    "index_url": {
+        "name": "index_url",
+        "description": "Fetch a web page and add it to the local search index (returns a short status, not the text).",
+        "input_schema": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]},
+    },
+    "search_passages": {
+        "name": "search_passages",
+        "description": ("Search the local index and return the best-matching passages (about 2000 tokens "
+                        "in total by default) with refs and a next_cursor for more."),
+        "input_schema": {"type": "object", "properties": {
+            "query": {"type": "string", "description": "Words to search for."},
+            "cursor": {"type": "string", "description": "next_cursor from an earlier call."},
+            "token_budget": {"type": "integer", "description": "Token budget (default 2000, max 8000)."},
+        }, "required": ["query"]},
+    },
+    "get_passage": {
+        "name": "get_passage",
+        "description": "Read one passage by its ref (doc:N#pM), optionally from a character offset.",
+        "input_schema": {"type": "object", "properties": {
+            "ref": {"type": "string"}, "offset": {"type": "integer"}}, "required": ["ref"]},
+    },
+}
+ARM_TOOLS = {
+    "full": ["fetch_page"],
+    "passages_cold": ["index_url", "search_passages", "get_passage"],
+    "passages_warm": ["search_passages", "get_passage"],
+}
+ARM_HINT = {
+    "full": "",
+    "passages_cold": " The page is not in the local index yet: index it first.",
+    "passages_warm": " The page is already in the local index.",
+}
+
+
+# ---------- Furrowly server ----------
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+class Furrowly:
+    """`furrowly api` on a throwaway data dir (copied from `template` when given)."""
+
+    def __init__(self, binary, root, template=None, allow_private=False):
+        self.root = root
+        if template:
+            shutil.copytree(template, root, symlinks=True)
+        for d in ("data", "config", "home"):
+            os.makedirs(os.path.join(root, d), exist_ok=True)
+        env = {k: v for k, v in os.environ.items()
+               if k.lower() not in ("http_proxy", "https_proxy", "all_proxy")
+               and not k.startswith("ANTHROPIC_") and k != "FURROWLY_API_TOKEN"}
+        env.update(FURROWLY_DATA_DIR=os.path.join(root, "data"), FURROWLY_CONFIG_DIR=os.path.join(root, "config"),
+                   HOME=os.path.join(root, "home"), NO_PROXY="127.0.0.1,localhost", no_proxy="127.0.0.1,localhost")
+        if allow_private:
+            env["FURROWLY_TEST_ALLOW_PRIVATE"] = "1"
+        self.env = env
+        self.token = subprocess.run([binary, "api", "token"], env=env, check=True, capture_output=True,
+                                    text=True).stdout.strip()
+        self.port = free_port()
+        self.err = open(os.path.join(root, "api.err"), "w")
+        self.proc = subprocess.Popen([binary, "api", "--port", str(self.port)], env=env,
+                                     stdout=subprocess.DEVNULL, stderr=self.err)
+        self.base = f"http://127.0.0.1:{self.port}"
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self.opener = opener
+        for _ in range(200):
+            try:
+                opener.open(self.base + "/api/v1/ping", timeout=1).read()
+                return
+            except OSError:
+                time.sleep(0.05)
+        self.stop()
+        raise RuntimeError("furrowly api did not start; see " + os.path.join(root, "api.err"))
+
+    def tool(self, name, args):
+        """Returns (ok, text). The text is every content text block, as an MCP client would see it."""
+        req = urllib.request.Request(self.base + "/api/v1/tools/" + name, data=json.dumps(args).encode(),
+                                     headers={"Authorization": "Bearer " + self.token,
+                                              "Content-Type": "application/json"}, method="POST")
+        try:
+            with self.opener.open(req, timeout=180) as r:
+                body = json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            try:
+                return False, json.loads(e.read()).get("error", f"HTTP {e.code}")
+            except ValueError:
+                return False, f"HTTP {e.code}"
+        except OSError as e:
+            return False, f"request failed: {e}"
+        texts = [b.get("text", "") for b in body.get("content", []) if b.get("type") == "text"]
+        return True, "\n\n".join(texts)
+
+    def stop(self):
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        self.err.close()
+
+
+def call_tool(fw, name, args):
+    if name == "fetch_page":
+        return fw.tool("fetch_page", {"url": args.get("url", ""), "max_tokens": FETCH_MAX_TOKENS})
+    if name == "index_url":
+        return fw.tool("index_url", {"url": args.get("url", "")})
+    if name == "search_passages":
+        a = {"query": args.get("query", "")}
+        for k in ("cursor", "token_budget"):
+            if k in args:
+                a[k] = args[k]
+        return fw.tool("search_passages", a)
+    if name == "get_passage":
+        a = {"ref": args.get("ref", "")}
+        if "offset" in args:
+            a["offset"] = args["offset"]
+        return fw.tool("get_passage", a)
+    return False, "unknown tool: " + name
+
+
+# ---------- models ----------
+
+class ClaudeModel:
+    def __init__(self, model, effort):
+        self.model, self.effort = model, effort
+        key, tok = os.environ.get("ANTHROPIC_API_KEY"), os.environ.get("ANTHROPIC_AUTH_TOKEN")
+        if key:
+            self.auth = {"x-api-key": key}
+        elif tok:
+            self.auth = {"Authorization": "Bearer " + tok}
+        else:
+            sys.exit("run: set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN (never printed)")
+
+    def respond(self, system, tools, messages, task, arm):
+        body = {"model": self.model, "max_tokens": MAX_TOKENS, "system": system, "tools": tools,
+                "messages": messages, "output_config": {"effort": self.effort}}
+        headers = {"content-type": "application/json", "anthropic-version": API_VERSION, **self.auth}
+        for attempt in range(4):
+            req = urllib.request.Request(API_URL, data=json.dumps(body).encode(), headers=headers, method="POST")
+            try:
+                with urllib.request.urlopen(req, timeout=600) as r:
+                    return json.loads(r.read())
+            except urllib.error.HTTPError as e:
+                if e.code in (429, 500, 502, 503, 529) and attempt < 3:
+                    time.sleep(float(e.headers.get("retry-after") or 2 ** (attempt + 2)))
+                    continue
+                detail = e.read()[:300].decode("utf-8", "replace")
+                raise RuntimeError(f"API HTTP {e.code}: {detail}")
+
+
+class FakeModel:
+    """Scripted stand-in for selftest: drives each arm's tools in the intended order and answers
+    from the last tool output, so a plumbing fault shows up as a wrong answer."""
+
+    def __init__(self):
+        self.model = "fake"
+
+    @staticmethod
+    def _usage(messages, out):
+        return {"input_tokens": len(json.dumps(messages)) // 4, "output_tokens": out}
+
+    def respond(self, system, tools, messages, task, arm):
+        tool_turns = sum(1 for m in messages if m["role"] == "user" and isinstance(m["content"], list))
+        last = ""
+        if tool_turns:
+            last = "".join(b.get("content", "") for b in messages[-1]["content"])
+        url = task["sources"][0]
+        plan = {"full": [("fetch_page", {"url": url})],
+                "passages_cold": [("index_url", {"url": url}), ("search_passages", {"query": task["fixture_query"]})],
+                "passages_warm": [("search_passages", {"query": task["fixture_query"]})]}[arm]
+        if tool_turns < len(plan):
+            name, inp = plan[tool_turns]
+            return {"stop_reason": "tool_use", "usage": self._usage(messages, 40),
+                    "content": [{"type": "tool_use", "id": f"t{tool_turns}", "name": name, "input": inp}]}
+        m = re.search(task["fixture_fact"], last)
+        ans = m.group(0) if m else "not found"
+        return {"stop_reason": "end_turn", "usage": self._usage(messages, 30),
+                "content": [{"type": "text", "text": f"ANSWER: {ans}\nSOURCES: {url}"}]}
+
+
+# ---------- one task run ----------
+
+def norm_url(u):
+    return u.strip().rstrip("/.,;)").split("#")[0].lower()
+
+
+def score(task, text):
+    ans = re.search(r"ANSWER:\s*(.*)", text or "")
+    srcs = re.search(r"SOURCES:\s*(.*)", text or "")
+    answer = ans.group(1).strip() if ans else ""
+    correct = bool(answer) and any(re.search(p, answer, re.I) for p in task["answer"])
+    cited = [norm_url(u) for u in re.findall(r"https?://\S+", srcs.group(1))] if srcs else []
+    allowed = {norm_url(u) for u in task["sources"]}
+    citation_ok = bool(cited) and all(c in allowed for c in cited)
+    return answer, correct, cited, citation_ok
+
+
+def run_task(model, fw, task, arm, prices):
+    tools = [TOOLS[t] for t in ARM_TOOLS[arm]]
+    q = f"{task['question']} Source: {', '.join(task['sources'])}.{ARM_HINT[arm]}"
+    messages = [{"role": "user", "content": q}]
+    rec = {"task": task["id"], "arm": arm, "requests": 0, "input_tokens": 0, "output_tokens": 0,
+           "tool_calls": 0, "tool_errors": 0, "tool_output_bytes": 0, "tool_output_tokens": 0,
+           "stop": None, "final_text": ""}
+    prev_total = None
+    t0 = time.time()
+    for _ in range(MAX_TURNS):
+        resp = model.respond(SYSTEM, tools, messages, task, arm)
+        u = resp.get("usage", {})
+        inp = u.get("input_tokens", 0) + u.get("cache_read_input_tokens", 0) + u.get("cache_creation_input_tokens", 0)
+        rec["requests"] += 1
+        rec["input_tokens"] += inp
+        rec["output_tokens"] += u.get("output_tokens", 0)
+        if prev_total is not None:  # growth of the prompt = tool results added since the last call
+            rec["tool_output_tokens"] += max(0, inp - prev_total)
+        prev_total = inp + u.get("output_tokens", 0)
+        rec["stop"] = resp.get("stop_reason")
+        content = resp.get("content", [])
+        messages.append({"role": "assistant", "content": content})  # thinking blocks passed back unchanged
+        if rec["stop"] != "tool_use":
+            rec["final_text"] = "\n".join(b.get("text", "") for b in content if b.get("type") == "text")
+            break
+        results = []
+        for b in content:
+            if b.get("type") != "tool_use":
+                continue
+            ok, text = call_tool(fw, b["name"], b.get("input") or {})
+            rec["tool_calls"] += 1
+            rec["tool_errors"] += 0 if ok else 1
+            rec["tool_output_bytes"] += len(text.encode())
+            results.append({"type": "tool_result", "tool_use_id": b["id"], "content": text, "is_error": not ok})
+        messages.append({"role": "user", "content": results})
+    else:
+        rec["stop"] = "turn_cap"
+    rec["seconds"] = round(time.time() - t0, 2)
+    pi, po = prices
+    rec["usd"] = round(rec["input_tokens"] * pi / 1e6 + rec["output_tokens"] * po / 1e6, 6)
+    rec["answer"], rec["correct"], rec["cited"], rec["citation_ok"] = score(task, rec["final_text"])
+    return rec
+
+
+# ---------- harness ----------
+
+def build_warm_template(binary, root, tasks, allow_private):
+    fw = Furrowly(binary, root, allow_private=allow_private)
+    failed = []
+    try:
+        for url in sorted({u for t in tasks for u in t["sources"]}):
+            ok, text = fw.tool("index_url", {"url": url})
+            if not ok:
+                failed.append({"url": url, "error": text[:200]})
+    finally:
+        fw.stop()
+    os.remove(os.path.join(root, "api.err"))
+    return failed
+
+
+def harness(args, model, tasks, prices, allow_private=False):
+    os.makedirs(args.out, exist_ok=True)
+    work = tempfile.mkdtemp(prefix="furrowly-token-eval-")
+    raw = open(os.path.join(args.out, "results.jsonl"), "a")
+    spent, recs = 0.0, []
+    try:
+        template = os.path.join(work, "warm")
+        failed = build_warm_template(args.bin, template, tasks, allow_private)
+        meta = {"started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "model": model.model,
+                "effort": getattr(model, "effort", None), "repeats": args.repeats, "seed": args.seed,
+                "tasks": len(tasks), "warm_index_failures": failed, "max_turns": MAX_TURNS,
+                "fetch_max_tokens": FETCH_MAX_TOKENS, "binary_sha256": sha256(args.bin)}
+        print(json.dumps({"meta": meta}), flush=True)
+        raw.write(json.dumps({"meta": meta}) + "\n")
+        rng = random.Random(args.seed)
+        for rep in range(args.repeats):
+            order = [(t, a) for t in tasks for a in ARMS]
+            rng.shuffle(order)
+            for task, arm in order:
+                if args.max_usd and spent >= args.max_usd:
+                    print(json.dumps({"stopped": f"--max-usd {args.max_usd} reached", "spent": round(spent, 4)}))
+                    return recs, meta
+                root = os.path.join(work, f"run-{rep}-{task['id']}-{arm}")
+                fw = Furrowly(args.bin, root, template if arm == "passages_warm" else None, allow_private)
+                try:
+                    rec = run_task(model, fw, task, arm, prices)
+                except RuntimeError as e:
+                    rec = {"task": task["id"], "arm": arm, "error": str(e)[:300], "usd": 0.0, "correct": False,
+                           "citation_ok": False}
+                finally:
+                    fw.stop()
+                    shutil.rmtree(root, ignore_errors=True)
+                rec["repeat"] = rep
+                rec.pop("final_text", None)
+                spent += rec.get("usd", 0.0)
+                recs.append(rec)
+                raw.write(json.dumps(rec) + "\n")
+                raw.flush()
+                print(json.dumps(rec), flush=True)
+    finally:
+        raw.close()
+        shutil.rmtree(work, ignore_errors=True)
+    return recs, meta
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def summarize(recs, meta, out):
+    lines = [f"# Token-savings evaluation ({meta['model']}, effort {meta['effort']})", "",
+             f"Started {meta['started']}, {meta['tasks']} tasks x {len(ARMS)} arms x {meta['repeats']} repeats, "
+             f"seed {meta['seed']}, binary sha256 {meta['binary_sha256'][:16]}. Warm-index failures: "
+             f"{len(meta['warm_index_failures'])}.", "",
+             "| arm | runs | errors | correct | citations ok | median input tok | median tool-output tok "
+             "| median requests | total USD |", "|---|---|---|---|---|---|---|---|---|"]
+    by = {a: [r for r in recs if r["arm"] == a] for a in ARMS}
+    acc = {}
+    for a, rs in by.items():
+        ok = [r for r in rs if "error" not in r]
+        med = (lambda k: statistics.median([r[k] for r in ok]) if ok else 0)
+        acc[a] = sum(r["correct"] for r in rs) / len(rs) if rs else 0
+        cit = sum(r["citation_ok"] for r in rs) / len(rs) if rs else 0
+        lines.append(f"| {a} | {len(rs)} | {len(rs) - len(ok)} | {acc[a]:.0%} | {cit:.0%} | {med('input_tokens'):.0f} "
+                     f"| {med('tool_output_tokens'):.0f} | {med('requests'):.0f} | "
+                     f"{sum(r.get('usd', 0) for r in rs):.4f} |")
+    lines += ["", "Parity (a token-savings claim needs the passages arm at least as correct as full):"]
+    for a in ("passages_cold", "passages_warm"):
+        lines.append(f"- {a}: {'PARITY' if by[a] and acc[a] >= acc['full'] else 'NO PARITY'} "
+                     f"({acc[a]:.0%} vs full {acc['full']:.0%})")
+    text = "\n".join(lines) + "\n"
+    with open(os.path.join(out, "summary.md"), "w") as f:
+        f.write(text)
+    print(text)
+
+
+# ---------- estimate ----------
+
+# Per task-run token assumptions (input, output), from the tool budgets: full = prompt + one
+# capped page (16000) resent once; passages = prompt + 2-3 small results (about 2000 each).
+EXPECTED = {"full": (19000, 700), "passages_cold": (12000, 900), "passages_warm": (9000, 700)}
+
+
+def estimate(args, tasks):
+    n = len(tasks) * args.repeats
+    # Worst case per run: MAX_TURNS requests, each resending every earlier capped tool result.
+    worst_in = {"full": sum(1500 + k * FETCH_MAX_TOKENS for k in range(MAX_TURNS)),
+                "passages_cold": sum(1500 + k * 8000 for k in range(MAX_TURNS)),
+                "passages_warm": sum(1500 + k * 8000 for k in range(MAX_TURNS))}
+    worst_out = MAX_TURNS * 4000
+    print(f"{len(tasks)} tasks x {len(ARMS)} arms x {args.repeats} repeats = {n * len(ARMS)} task runs")
+    print("| model | expected USD | worst-case USD |\n|---|---|---|")
+    for m, (pi, po) in PRICES.items():
+        exp = sum(n * (i * pi + o * po) / 1e6 for i, o in EXPECTED.values())
+        worst = sum(n * (worst_in[a] * pi + worst_out * po) / 1e6 for a in ARMS)
+        print(f"| {m} | {exp:.2f} | {worst:.2f} |")
+    print("Expected figures are assumptions, not measurements; `run --max-usd` stops starting runs once spent.")
+
+
+# ---------- selftest fixture ----------
+
+FACTS = [
+    ("alpha", "Alpha Harbour Survey", "harbour pilots",
+     "The Alpha harbour survey records a pilot boarding fee of 4172 crowns."),
+    ("beta", "Beta Orchard Records", "orchard frost",
+     "Beta orchard records show the first frost arrived on day 287."),
+    ("gamma", "Gamma Bridge Inspection", "bridge cables",
+     "The Gamma bridge inspection counted 6931 cable strands in the north span."),
+]
+FILLER = ["The archive keeps several decades of notes on weather, trade and local works.",
+          "Volunteers transcribed the ledgers by hand and checked each page twice.",
+          "Some entries describe ordinary days; others describe storms, fairs and repairs.",
+          "Readers often consult the index first and then turn to the dated sections.",
+          "The committee meets each spring to review corrections sent in by readers."]
+
+
+def fixture_html(slug, title, topic, fact):
+    paras = []
+    for i in range(120):
+        s = " ".join(FILLER[(i + j) % len(FILLER)] for j in range(3))
+        paras.append(f"<p>Section {i + 1} about {topic}: {s}</p>")
+    paras.insert(77, f"<p>{fact}</p>")
+    return (f"<!doctype html><html lang=\"en\"><head><title>{title}</title></head><body><main>"
+            f"<h1>{title}</h1>{''.join(paras)}</main></body></html>").encode()
+
+
+def selftest(args):
+    pages = {f"/{s}": fixture_html(s, t, topic, f) for s, t, topic, f in FACTS}
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            if self.path == "/robots.txt":
+                body, ctype, code = b"User-agent: *\nAllow: /\n", "text/plain", 200
+            elif self.path in pages:
+                body, ctype, code = pages[self.path], "text/html; charset=utf-8", 200
+            else:
+                body, ctype, code = b"not found", "text/plain", 404
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    site = f"http://127.0.0.1:{srv.server_address[1]}"
+    query = {"alpha": "pilot boarding fee", "beta": "first frost", "gamma": "cable strands"}
+    fact = {"alpha": r"\b4172\b", "beta": r"day \d+", "gamma": r"\b6931\b"}
+    tasks = [{"id": f"fixture-{s}", "question": f"What does the {t} record?", "sources": [f"{site}/{s}"],
+              "answer": [re.escape(re.search(r"\d+", f).group(0))], "fixture_query": query[s],
+              "fixture_fact": fact[s]} for s, t, topic, f in FACTS]
+    try:
+        recs, meta = harness(args, FakeModel(), tasks, (0.0, 0.0), allow_private=True)
+    finally:
+        srv.shutdown()
+    summarize(recs, meta, args.out)
+    bad = [r for r in recs if not r.get("correct") or not r.get("citation_ok") or r.get("tool_errors")]
+    print("SELFTEST", "FAIL" if bad or len(recs) != len(tasks) * len(ARMS) * args.repeats else "PASS")
+    return 1 if bad else 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("command", choices=("estimate", "selftest", "run"))
+    ap.add_argument("--bin", default=os.environ.get("FURROWLY_BIN", ""), help="furrowly binary")
+    ap.add_argument("--tasks", default=os.path.join(HERE, "tasks.json"))
+    ap.add_argument("--model", default="claude-opus-5-5", choices=sorted(PRICES))
+    ap.add_argument("--effort", default="medium", choices=("low", "medium", "high", "xhigh", "max"))
+    ap.add_argument("--repeats", type=int, default=3)
+    ap.add_argument("--seed", type=int, default=8)
+    ap.add_argument("--max-usd", type=float, default=10.0, help="stop starting runs once this is spent")
+    ap.add_argument("--out", default="token-eval-out")
+    args = ap.parse_args()
+    tasks = json.load(open(args.tasks))["tasks"]
+    if args.command == "estimate":
+        return estimate(args, tasks)
+    if not args.bin or not os.access(args.bin, os.X_OK):
+        sys.exit("need --bin or FURROWLY_BIN pointing at a furrowly binary")
+    if args.command == "selftest":
+        args.repeats = min(args.repeats, 1)
+        return selftest(args)
+    model = ClaudeModel(args.model, args.effort)
+    recs, meta = harness(args, model, tasks, PRICES[args.model])
+    summarize(recs, meta, args.out)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

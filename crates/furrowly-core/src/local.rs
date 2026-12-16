@@ -62,14 +62,106 @@ impl LocalFilter {
     }
 }
 
+impl LocalFilter {
+    /// This filter for the vector scan, which applies it before ranking.
+    pub fn scan_filter(&self) -> crate::semantic::codec::DocFilter {
+        let (conditions, args) = filter_sql(self);
+        crate::semantic::codec::DocFilter { conditions, args }
+    }
+}
+
 /// A matching passage, largest score first.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, Clone)]
 pub struct PassageHit {
     pub url: Url,
     pub title: String,
     pub text: String,
     pub fetched_at: i64,
     pub est_tokens: usize,
+    /// A document dropped as a near-duplicate of this kept hit (its URL).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also_from: Vec<String>,
+    pub doc_id: i64,
+    pub ordinal: usize,
+    /// The document's content hash when the hit was produced.
+    pub content_hash: String,
+}
+
+/// Stable citation ref for one passage: `doc:{doc_id}#p{ordinal}` (ordinal 0-based).
+pub fn passage_ref(doc_id: i64, ordinal: usize) -> String {
+    format!("doc:{doc_id}#p{ordinal}")
+}
+
+fn normalized_words(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Near-duplicate test: equal normalized text, or word 3-gram Jaccard >= 0.85.
+fn near_duplicate(a: &str, b: &str) -> bool {
+    let (wa, wb) = (normalized_words(a), normalized_words(b));
+    if wa == wb {
+        return true;
+    }
+    if wa.len() < 3 || wb.len() < 3 {
+        return false;
+    }
+    let grams = |w: &[String]| {
+        w.windows(3)
+            .map(|g| g.join(" "))
+            .collect::<std::collections::HashSet<_>>()
+    };
+    let (ga, gb) = (grams(&wa), grams(&wb));
+    let inter = ga.intersection(&gb).count();
+    let union = ga.union(&gb).count();
+    union > 0 && inter * 100 >= union * 85
+}
+
+/// Drop near-duplicate hits, keeping the first (highest ranked) and recording each dropped
+/// hit's URL in the kept hit's `also_from`. Returns (kept, dropped count).
+pub fn dedupe_passages(hits: Vec<PassageHit>) -> (Vec<PassageHit>, usize) {
+    let mut kept: Vec<PassageHit> = Vec::new();
+    let mut dropped = 0;
+    for hit in hits {
+        match kept.iter_mut().find(|k| near_duplicate(&k.text, &hit.text)) {
+            Some(k) => {
+                k.also_from.push(hit.url.to_string());
+                dropped += 1;
+            }
+            None => kept.push(hit),
+        }
+    }
+    (kept, dropped)
+}
+
+/// One stored passage by stable ref parts.
+pub fn passage_at(
+    store: &Store,
+    doc_id: i64,
+    ordinal: usize,
+) -> Result<Option<PassageHit>, StoreError> {
+    let mut stmt = store.conn().prepare(
+        "SELECT d.url, d.title, p.text, d.fetched_at, d.content_hash FROM passages p \
+         JOIN documents d ON d.id = p.doc_id WHERE p.doc_id = ?1 AND p.ordinal = ?2",
+    )?;
+    let mut rows = stmt.query(rusqlite::params![doc_id, ordinal as i64])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let text: String = row.get(2)?;
+    Ok(Some(PassageHit {
+        url: Url::parse(&row.get::<_, String>(0)?)?,
+        title: row.get(1)?,
+        est_tokens: est_tokens(&text),
+        fetched_at: row.get(3)?,
+        content_hash: row.get(4)?,
+        text,
+        also_from: Vec::new(),
+        doc_id,
+        ordinal,
+    }))
 }
 
 /// Build an FTS5 query from user text: every token with a letter or digit
@@ -227,7 +319,7 @@ pub fn candidates_untouched(
     f: &LocalFilter,
     blocked: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<Candidate>, StoreError> {
-    let rows = ranked_hits(store, &terms(query), None, f)?;
+    let rows = ranked_hits(store, &terms(query), None, f, blocked)?;
     take_candidates(rows, limit, blocked)
 }
 
@@ -240,8 +332,10 @@ pub fn touch_candidates(store: &Store, candidates: &[Candidate], count_access: b
 
 /// Like [`candidates_matching`] but a document matches when it holds any one of the words of
 /// `query` (no all-words attempt first): the shape a "more like this" query needs, where the
-/// source page itself would otherwise be the only all-words match. Reads at most `8 * limit`
-/// passage rows and does not refresh `last_accessed`: "more like this" is no access signal.
+/// source page itself would otherwise be the only all-words match. Steps the ranked passage
+/// rows once, lazily, and stops at `limit` distinct documents the caller may see: rows of
+/// hidden hosts neither use up the limit nor are kept, and later rows of a document already
+/// taken are dropped. Does not refresh `last_accessed`: "more like this" is no access signal.
 pub fn candidates_any_term(
     store: &Store,
     query: &str,
@@ -250,16 +344,17 @@ pub fn candidates_any_term(
     blocked: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<Candidate>, StoreError> {
     let terms = terms(query);
-    if terms.is_empty() {
+    if terms.is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
-    let rows = ranked(
-        store,
-        &terms.join(" OR "),
-        None,
-        f,
-        Some(limit.saturating_mul(8)),
-    )?;
+    let mut rows = Vec::new();
+    let mut seen = HashSet::new();
+    ranked_each(store, &terms.join(" OR "), None, f, &mut |row| {
+        if !row_hidden(&row, blocked) && seen.insert(row.doc_id) {
+            rows.push(row);
+        }
+        rows.len() < limit
+    })?;
     take_candidates(rows, limit, blocked)
 }
 
@@ -320,9 +415,18 @@ pub fn hits_for_docs(
         sql.push_str(condition);
     }
     let mut meta = store.conn().prepare(&sql)?;
-    let mut vecs = store
-        .conn()
-        .prepare("SELECT vecs FROM doc_vectors WHERE doc_id = ?1 AND model = ?2")?;
+    // `fresh`: the vectors belong to the document's current content and this generation.
+    let mut vecs = store.conn().prepare(
+        "SELECT v.vecs, v.content_hash = d.content_hash AND v.model_version = ?3
+                AND v.chunker_version = ?4 AND v.dims = ?5
+         FROM doc_vectors v JOIN documents d ON d.id = v.doc_id
+         WHERE v.doc_id = ?1 AND v.model = ?2",
+    )?;
+    let generation = (
+        crate::semantic::codec::model_version(model),
+        crate::chunk::CHUNKER_VERSION,
+        crate::semantic::codec::DIMS as i64,
+    );
     let mut passage = store.conn().prepare(
         "SELECT text FROM passages WHERE doc_id = ?1 ORDER BY ordinal LIMIT 1 OFFSET ?2",
     )?;
@@ -355,13 +459,24 @@ pub fn hits_for_docs(
             continue;
         }
         let best = match &unit {
-            Some(unit) => vecs
-                .query_row(rusqlite::params![doc_id, model], |row| {
-                    row.get::<_, Vec<u8>>(0)
-                })
-                .optional()?
-                .and_then(|blob| crate::semantic::codec::score_packed(&blob, unit))
-                .map_or(0, |(index, _)| index),
+            Some(unit) => {
+                let stored = vecs
+                    .query_row(
+                        rusqlite::params![doc_id, model, generation.0, generation.1, generation.2],
+                        |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, bool>(1)?)),
+                    )
+                    .optional()?;
+                match stored {
+                    // The match came from vectors of other content: never evidence for it. The
+                    // keyword side still serves the document.
+                    Some((_, false)) => continue,
+                    Some((blob, true)) => crate::semantic::codec::score_packed(&blob, unit)
+                        .map_or(0, |(index, _)| index),
+                    // The row was deleted since the scan (the page changed in between): the
+                    // match was for text this page no longer has.
+                    None => continue,
+                }
+            }
             None => 0,
         };
         let mut nth = |n: usize| {
@@ -413,27 +528,90 @@ fn touch(store: &Store, ids: &[i64], count_access: bool) {
     }
 }
 
-/// Distinct documents matching `query` (same AND-then-OR fallback as the search).
-pub fn count_matches(store: &Store, query: &str) -> Result<u64, StoreError> {
+/// Distinct documents matching `query` (same AND-then-OR fallback as the search), leaving out
+/// every document on a host for which `blocked` is true (the hosts search hides), so the count
+/// says nothing about the text of hidden pages. `None` when nothing is hidden: one count, with
+/// no per-host grouping.
+pub fn count_matches(
+    store: &Store,
+    query: &str,
+    blocked: Option<&dyn Fn(&str) -> bool>,
+) -> Result<u64, StoreError> {
     let terms = terms(query);
     if terms.is_empty() {
         return Ok(0);
     }
     let count = |fts: &str| -> Result<u64, StoreError> {
-        let n: i64 = store.conn().query_row(
-            "SELECT count(DISTINCT p.doc_id) FROM passages_fts
+        let Some(blocked) = blocked else {
+            let n: i64 = store.conn().query_row(
+                "SELECT count(DISTINCT p.doc_id) FROM passages_fts
+                 JOIN passages p ON p.id = passages_fts.rowid
+                 WHERE passages_fts MATCH ?1",
+                [fts],
+                |row| row.get(0),
+            )?;
+            return Ok(u64::try_from(n).unwrap_or(0));
+        };
+        let mut stmt = store.conn().prepare(
+            "SELECT d.host, count(DISTINCT p.doc_id) FROM passages_fts
              JOIN passages p ON p.id = passages_fts.rowid
-             WHERE passages_fts MATCH ?1",
-            [fts],
-            |row| row.get(0),
+             JOIN documents d ON d.id = p.doc_id
+             WHERE passages_fts MATCH ?1
+             GROUP BY d.host",
         )?;
-        Ok(u64::try_from(n).unwrap_or(0))
+        let rows = stmt.query_map([fts], |row| {
+            Ok((row.get::<_, Option<String>>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut total = 0u64;
+        for row in rows {
+            let (host, n) = row?;
+            if host.as_deref().is_some_and(|h| blocked(bare_host(h))) {
+                continue;
+            }
+            total += u64::try_from(n).unwrap_or(0);
+        }
+        Ok(total)
     };
     let all = count(&terms.join(" "))?;
     if all == 0 && terms.len() > 1 {
         return count(&terms.join(" OR "));
     }
     Ok(all)
+}
+
+/// Ids of the stored documents on a host for which `blocked` is true. A nearest-neighbour scan
+/// asks for this many more neighbours and drops these ids, so hidden pages near the query do
+/// not use up its depth.
+pub fn hidden_doc_ids(
+    store: &Store,
+    blocked: &dyn Fn(&str) -> bool,
+) -> Result<HashSet<i64>, StoreError> {
+    let hosts: Vec<String> = {
+        let mut stmt = store
+            .conn()
+            .prepare("SELECT host FROM documents WHERE host IS NOT NULL GROUP BY host")?;
+        stmt.query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    let mut ids = HashSet::new();
+    let mut stmt = store
+        .conn()
+        .prepare("SELECT id FROM documents WHERE host = ?1")?;
+    for host in hosts.iter().filter(|h| blocked(bare_host(h))) {
+        for id in stmt.query_map([host], |row| row.get::<_, i64>(0))? {
+            ids.insert(id?);
+        }
+    }
+    Ok(ids)
+}
+
+/// The host of a `documents.host` value (`host_key`: the URL's host, then `:port` when the
+/// URL has one), as `Url::host_str` gives it and `Prefs::is_blocked` takes it.
+fn bare_host(key: &str) -> &str {
+    match key.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => host,
+        _ => key,
+    }
 }
 
 /// Search passages by BM25 (title weighted 5x), taking hits in rank order
@@ -504,13 +682,33 @@ pub fn search_package_passages(
     token_budget: usize,
     max_passages: usize,
 ) -> Result<Vec<PassageHit>, StoreError> {
+    search_package_passages_except(
+        store,
+        package_id,
+        query,
+        token_budget,
+        max_passages,
+        &|_| false,
+    )
+}
+
+/// [`search_package_passages`] without passages whose host `blocked` matches (the check
+/// search makes for blocked and excluded hosts).
+pub fn search_package_passages_except(
+    store: &Store,
+    package_id: i64,
+    query: &str,
+    token_budget: usize,
+    max_passages: usize,
+    blocked: &dyn Fn(&str) -> bool,
+) -> Result<Vec<PassageHit>, StoreError> {
     passage_hits(
         store,
         query,
         token_budget,
         max_passages,
         &LocalFilter::default(),
-        &|_| false,
+        blocked,
         Some(true),
         Some(package_id),
     )
@@ -531,7 +729,7 @@ fn passage_hits(
 ) -> Result<Vec<PassageHit>, StoreError> {
     let mut hits = Vec::new();
     let mut ids = HashMap::new();
-    for row in ranked_hits(store, &terms(query), package_id, f)? {
+    for row in ranked_hits(store, &terms(query), package_id, f, blocked)? {
         let url = Url::parse(&row.url)?;
         if url.host_str().is_some_and(blocked) {
             continue;
@@ -544,6 +742,10 @@ fn passage_hits(
             text: row.text,
             fetched_at: row.fetched_at,
             est_tokens,
+            also_from: Vec::new(),
+            doc_id: row.doc_id,
+            ordinal: row.ordinal,
+            content_hash: row.content_hash,
         });
     }
     let hits = take_within_budget(hits, token_budget, max_passages);
@@ -596,6 +798,8 @@ struct Ranked {
     lang: Option<String>,
     text: String,
     score: f64,
+    ordinal: usize,
+    content_hash: String,
 }
 
 /// Quoted phrases for every token that has a letter or digit, with inner `"`
@@ -607,21 +811,33 @@ fn terms(user: &str) -> Vec<String> {
         .collect()
 }
 
-/// Run the AND query; when it matches nothing, retry any term (OR).
+/// Run the AND query; when it matches no document the caller may see (every match is on a host
+/// for which `blocked` is true, or there is none), retry any term (OR). Deciding on the visible
+/// matches keeps hidden pages from changing what a caller gets.
 fn ranked_hits(
     store: &Store,
     terms: &[String],
     package_id: Option<i64>,
     filter: &LocalFilter,
+    blocked: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<Ranked>, StoreError> {
     if terms.is_empty() {
         return Ok(Vec::new());
     }
-    let rows = ranked(store, &terms.join(" "), package_id, filter, None)?;
-    if rows.is_empty() && terms.len() > 1 {
-        return ranked(store, &terms.join(" OR "), package_id, filter, None);
+    let rows = ranked(store, &terms.join(" "), package_id, filter)?;
+    if terms.len() > 1 && rows.iter().all(|row| row_hidden(row, blocked)) {
+        return ranked(store, &terms.join(" OR "), package_id, filter);
     }
     Ok(rows)
+}
+
+/// The row's document is on a host for which `blocked` is true (a URL that does not parse is
+/// left to the caller, which fails on it).
+fn row_hidden(row: &Ranked, blocked: &dyn Fn(&str) -> bool) -> bool {
+    Url::parse(&row.url)
+        .ok()
+        .and_then(|url| url.host_str().map(blocked))
+        .unwrap_or(false)
 }
 
 fn ranked(
@@ -629,12 +845,28 @@ fn ranked(
     fts: &str,
     package_id: Option<i64>,
     filter: &LocalFilter,
-    cap: Option<usize>,
 ) -> Result<Vec<Ranked>, StoreError> {
+    let mut rows = Vec::new();
+    ranked_each(store, fts, package_id, filter, &mut |row| {
+        rows.push(row);
+        true
+    })?;
+    Ok(rows)
+}
+
+/// The ranked passage rows of [`ranked`], read one at a time: `visit` gets each row in rank
+/// order and returns whether to go on. One query and one sort, however early it stops.
+fn ranked_each(
+    store: &Store,
+    fts: &str,
+    package_id: Option<i64>,
+    filter: &LocalFilter,
+    visit: &mut dyn FnMut(Ranked) -> bool,
+) -> Result<(), StoreError> {
     let (conditions, filter_args) = filter_sql(filter);
     let mut sql = String::from(
         "SELECT p.doc_id, d.url, d.title, d.fetched_at, d.published_at, d.lang, p.text,
-                bm25(passages_fts, 5.0, 1.0) AS rank
+                bm25(passages_fts, 5.0, 1.0) AS rank, p.ordinal, d.content_hash
          FROM passages_fts
          JOIN passages p ON p.id = passages_fts.rowid
          JOIN documents d ON d.id = p.doc_id
@@ -647,31 +879,32 @@ fn ranked(
         sql.push_str(&conditions.join(" AND "));
     }
     sql.push_str(" ORDER BY rank");
-    if let Some(cap) = cap {
-        sql.push_str(&format!(" LIMIT {cap}"));
-    }
     let mut stmt = store.conn().prepare(&sql)?;
     let mut args = vec![
         Value::Text(fts.to_owned()),
         package_id.map_or(Value::Null, Value::Integer),
     ];
     args.extend(filter_args);
-    let rows = stmt
-        .query_map(rusqlite::params_from_iter(args), |row| {
-            Ok(Ranked {
-                doc_id: row.get(0)?,
-                url: row.get(1)?,
-                title: row.get(2)?,
-                fetched_at: row.get(3)?,
-                published_at: row.get(4)?,
-                lang: row.get(5)?,
-                text: row.get(6)?,
-                // bm25 is more negative for better matches.
-                score: -row.get::<_, f64>(7)?,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
+    while let Some(row) = rows.next()? {
+        let ranked = Ranked {
+            doc_id: row.get(0)?,
+            url: row.get(1)?,
+            title: row.get(2)?,
+            fetched_at: row.get(3)?,
+            published_at: row.get(4)?,
+            lang: row.get(5)?,
+            text: row.get(6)?,
+            // bm25 is more negative for better matches.
+            score: -row.get::<_, f64>(7)?,
+            ordinal: row.get::<_, i64>(8)? as usize,
+            content_hash: row.get(9)?,
+        };
+        if !visit(ranked) {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// SQL predicates over `documents` for `filter`, with values bound as `?3`, `?4`, …
@@ -1251,12 +1484,145 @@ mod tests {
     #[test]
     fn count_matches_counts_distinct_documents_with_or_fallback() {
         let store = seeded_store();
-        assert_eq!(count_matches(&store, "tokio").unwrap(), 2);
-        assert_eq!(count_matches(&store, "runtime").unwrap(), 1);
+        assert_eq!(count_matches(&store, "tokio", None).unwrap(), 2);
+        assert_eq!(count_matches(&store, "runtime", None).unwrap(), 1);
         // AND finds nothing, so the OR fallback counts both documents.
-        assert_eq!(count_matches(&store, "runtime notes").unwrap(), 2);
-        assert_eq!(count_matches(&store, "zzz").unwrap(), 0);
-        assert_eq!(count_matches(&store, "  ").unwrap(), 0);
+        assert_eq!(count_matches(&store, "runtime notes", None).unwrap(), 2);
+        assert_eq!(count_matches(&store, "zzz", Some(&|_| false)).unwrap(), 0);
+        assert_eq!(count_matches(&store, "  ", None).unwrap(), 0);
+    }
+
+    #[test]
+    fn count_matches_leaves_out_hidden_hosts_with_or_without_a_port() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        for url in [
+            "https://seen.example/a",
+            "https://hidden.example/a",
+            "https://hidden.example:8443/b",
+        ] {
+            add_doc(&mut store, url, "rare", &["rare quokka"], 100);
+        }
+        let hidden = |h: &str| h == "hidden.example";
+        assert_eq!(count_matches(&store, "quokka", None).unwrap(), 3);
+        assert_eq!(
+            count_matches(&store, "quokka", Some(&|_| false)).unwrap(),
+            3
+        );
+        assert_eq!(count_matches(&store, "quokka", Some(&hidden)).unwrap(), 1);
+        assert_eq!(
+            count_matches(&store, "rare quokka", Some(&|_| true)).unwrap(),
+            0
+        );
+        assert_eq!(bare_host("a.example:8080"), "a.example");
+        assert_eq!(bare_host("[::1]:80"), "[::1]");
+        assert_eq!(bare_host("[::1]"), "[::1]");
+        assert_eq!(bare_host("a.example"), "a.example");
+    }
+
+    /// N7 sweep: the all-words attempt falls back to any word when only hidden documents hold
+    /// all of them, exactly as when none does; and hidden documents ranked first do not use up
+    /// the "any word" query's row cap.
+    #[test]
+    fn hidden_documents_decide_neither_the_fallback_nor_the_cap() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        add_doc(
+            &mut store,
+            "https://hidden.example/all",
+            "alpha beta",
+            &["alpha beta"],
+            100,
+        );
+        add_doc(
+            &mut store,
+            "https://seen.example/one",
+            "notes",
+            &["alpha only"],
+            100,
+        );
+        let hidden = |h: &str| h == "hidden.example";
+        let f = LocalFilter::default();
+        let urls = |hits: Vec<Candidate>| {
+            hits.into_iter()
+                .map(|c| c.hit.url.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            urls(candidates_untouched(&store, "alpha beta", 10, &f, &hidden).unwrap()),
+            ["https://seen.example/one"]
+        );
+        let passages =
+            search_passages_with(&store, "alpha beta", usize::MAX, 10, &hidden, None).unwrap();
+        let passages: Vec<&str> = passages.iter().map(|p| p.url.as_str()).collect();
+        assert_eq!(passages, ["https://seen.example/one"]);
+
+        for i in 0..12 {
+            let url = format!("https://hidden.example/q{i}");
+            add_doc(
+                &mut store,
+                &url,
+                "quokka quokka",
+                &["quokka quokka quokka"],
+                100,
+            );
+        }
+        add_doc(
+            &mut store,
+            "https://seen.example/q",
+            "notes",
+            &["one quokka among many other words here"],
+            100,
+        );
+        assert_eq!(
+            urls(candidates_any_term(&store, "quokka", 1, &f, &hidden).unwrap()),
+            ["https://seen.example/q"]
+        );
+    }
+
+    /// N9: the "any word" query takes distinct visible documents in rank order however many
+    /// passages of one document come first, and stops at `limit`.
+    #[test]
+    fn any_term_takes_distinct_documents_past_many_passages_of_one() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let many = vec!["wombat wombat wombat"; 30];
+        add_doc(
+            &mut store,
+            "https://seen.example/many",
+            "wombat",
+            &many,
+            100,
+        );
+        add_doc(
+            &mut store,
+            "https://hidden.example/w",
+            "wombat",
+            &["wombat wombat"],
+            100,
+        );
+        add_doc(
+            &mut store,
+            "https://seen.example/one",
+            "notes",
+            &["one wombat among many other words here"],
+            100,
+        );
+        add_doc(
+            &mut store,
+            "https://seen.example/two",
+            "notes",
+            &["a single wombat in a much longer passage of other words here"],
+            100,
+        );
+        let hidden = |h: &str| h == "hidden.example";
+        let f = LocalFilter::default();
+        let got: Vec<String> = candidates_any_term(&store, "wombat", 2, &f, &hidden)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.hit.url.to_string())
+            .collect();
+        assert_eq!(
+            got,
+            ["https://seen.example/many", "https://seen.example/one"]
+        );
     }
 
     fn sorted_urls(hits: &[LocalHit]) -> Vec<&str> {
@@ -1449,6 +1815,10 @@ mod tests {
             text: text.to_owned(),
             fetched_at: 1,
             est_tokens: est_tokens(text),
+            also_from: Vec::new(),
+            doc_id: 1,
+            ordinal: 0,
+            content_hash: String::new(),
         }
     }
 
@@ -1589,7 +1959,61 @@ mod tests {
             &|_| false,
         )
         .unwrap();
-        assert_eq!(got.len(), 1);
+        // The update dropped the stale vectors, so the old match is not served for the new text.
+        assert!(got.is_empty());
+        // Without a query vector the passage choice still copes with fewer passages.
+        let got = hits_for_docs(
+            &store,
+            "m",
+            &[],
+            &[(id, 0.9)],
+            &LocalFilter::default(),
+            &|_| false,
+        )
+        .unwrap();
         assert_eq!(got[0].passage, "only passage left");
+    }
+
+    #[test]
+    fn hits_for_docs_drops_a_match_made_from_other_content() {
+        use crate::semantic::codec::{DIMS, pack};
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let url = "https://stale.example.com/b";
+        add_doc(&mut store, url, "T", &["api v1 returns xml"], 1);
+        let id = doc_id(&store, url);
+        let mut v = vec![0.0_f32; DIMS];
+        v[0] = 1.0;
+        store
+            .put_doc_vectors(
+                id,
+                "m",
+                &store.test_hash(id),
+                &pack(std::slice::from_ref(&v)),
+            )
+            .unwrap();
+        let ask = |store: &Store| {
+            hits_for_docs(
+                store,
+                "m",
+                &v,
+                &[(id, 0.9)],
+                &LocalFilter::default(),
+                &|_| false,
+            )
+            .unwrap()
+        };
+        assert_eq!(ask(&store).len(), 1);
+        // The vectors describe other content than the stored text (any cause): no evidence.
+        store
+            .conn()
+            .execute("UPDATE doc_vectors SET content_hash = 'older'", [])
+            .unwrap();
+        assert!(ask(&store).is_empty());
+        // The keyword side still serves the document.
+        assert_eq!(found(&store, "xml"), 1);
+        // A row deleted between the scan and the lookup (a content update in between) is not
+        // served either.
+        store.conn().execute("DELETE FROM doc_vectors", []).unwrap();
+        assert!(ask(&store).is_empty());
     }
 }

@@ -225,6 +225,12 @@ impl Engine {
         owner: Option<&str>,
     ) -> Result<Monitor, EngineError> {
         let mut spec = spec;
+        if let Some(url) = spec.url.as_deref()
+            && let Ok(url) = crate::urlnorm::canonicalize(url)
+            && self.prefs().await?.is_excluded_url(&url)
+        {
+            return Err(EngineError::Refused(crate::engine::EXCLUDED_TEXT.into()));
+        }
         if let Some(target) = &mut spec.webhook {
             // A key's webhook never uses the operator's local allow-list.
             target.remote = owner.is_some();
@@ -473,7 +479,8 @@ impl Engine {
         now: i64,
     ) -> Result<CheckReport, EngineError> {
         let failures = monitor.fail_count.saturating_add(1);
-        let message = error.public_message();
+        // A key's monitor reads, and delivers to its webhook, only what the key may read.
+        let message = error.public_message_for(monitor.owner.is_some());
         let delay = i64::try_from(monitor.interval_secs)
             .unwrap_or(i64::MAX)
             .max(url_failure_backoff(failures).min(MAX_FAILURE_DELAY_SECS));
@@ -703,7 +710,7 @@ impl Engine {
         let now = self.clock.now();
         let since = now - REPLAY_WINDOW_SECS;
         let Ok(unsent) = self
-            .with_store(move |s| s.unsent_events(since, REPLAY_MAX))
+            .with_store(move |s| s.unsent_events(since, now, REPLAY_MAX))
             .await
         else {
             return;
@@ -858,6 +865,7 @@ impl MonitorRunner {
 /// core's runner holds it.
 pub async fn check_due_once(engine: &Engine) -> Result<Vec<CheckReport>, MonitorError> {
     let _lock = take_lock(engine)?;
+    let _ = engine.expire_api_keys().await;
     let now = engine.clock.now();
     let due = engine
         .with_store(move |s| s.due_monitors(now, MAX_DUE_ONCE))
@@ -915,8 +923,14 @@ async fn main_loop(
     let slots = Arc::new(Semaphore::new(
         engine.config.monitors.max_concurrent_checks.max(1),
     ));
+    // First, so a key that expired while no runner ran has its monitors disabled before any
+    // of their events is replayed (the replay also skips inactive keys by itself).
+    if engine.expire_api_keys().await.is_err() {
+        eprintln!("furrowly: monitor runner start: the key expiry sweep failed; retrying later");
+    }
     engine.replay_unsent(&shutdown).await;
     while !shutdown.is_cancelled() {
+        let _ = engine.expire_api_keys().await;
         let now = engine.clock.now();
         if let Ok(any) = engine.with_store(|s| s.has_enabled_monitor()).await {
             active.store(any, Ordering::Relaxed);

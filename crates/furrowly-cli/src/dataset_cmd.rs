@@ -259,7 +259,7 @@ async fn finish(engine: &Engine, id: &str, wait: bool, max_seconds: u64) -> Resu
             last = line;
         }
         match view.status {
-            JobStatus::Queued | JobStatus::Running => {}
+            JobStatus::Queued | JobStatus::Running | JobStatus::Interrupted => {}
             JobStatus::Failed => {
                 let notices: Vec<String> = view.notices.iter().map(|n| clean(n)).collect();
                 bail!("the dataset job failed: {}", notices.join("; "));

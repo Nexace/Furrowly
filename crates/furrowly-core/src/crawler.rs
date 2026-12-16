@@ -303,6 +303,7 @@ impl Crawler {
         }
         let personalize = config.ranking.personalize;
         let prefs = blocking(&deps.store, move |s| s.load_prefs(personalize)).await?;
+        deps.fetcher.set_exclusions(prefs.excluded.clone());
         let ctx = Arc::new(Ctx {
             deps: deps.clone(),
             prefs: Arc::new(prefs),
@@ -1053,11 +1054,18 @@ async fn index(
         out.skip();
         return Ok(out);
     }
+    let mut quality = crate::quality::HtmlSignals::default();
     let job = match page.body {
-        Body::Html(html) => Job::ExtractHtml {
-            html,
-            base: url.clone(),
-        },
+        Body::Html(html) => {
+            let (html, signals) = crate::quality::signals_off_thread(html)
+                .await
+                .map_err(|e| EngineError::Join(e.to_string()))?;
+            quality = signals;
+            Job::ExtractHtml {
+                html,
+                base: url.clone(),
+            }
+        }
         // A hostile PDF can overflow the parser's stack: never parse one in this process.
         Body::Pdf(_) if !ctx.deps.workers.is_isolated() && !ctx.deps.allow_in_process_pdf => {
             out.skip();
@@ -1095,6 +1103,7 @@ async fn index(
                 ContentKind::Text,
                 page.validators,
                 (None, None),
+                crate::quality::HtmlSignals::default(),
                 out,
                 now,
             )
@@ -1150,6 +1159,7 @@ async fn index(
         kind,
         page.validators,
         doc_meta,
+        quality,
         out,
         now,
     )
@@ -1179,10 +1189,15 @@ async fn store(
     kind: ContentKind,
     validators: Validators,
     (lang, published_at): (Option<String>, Option<i64>),
+    signals: crate::quality::HtmlSignals,
     mut out: Processed,
     now: i64,
 ) -> Result<Processed, EngineError> {
-    if extracted.text.trim().is_empty() {
+    // An empty page, soft 404, login wall or bot check never replaces a good stored copy.
+    if crate::quality::assess(&extracted.title, &extracted.text, kind, &signals)
+        .unusable()
+        .is_some()
+    {
         out.skip();
         return Ok(out);
     }

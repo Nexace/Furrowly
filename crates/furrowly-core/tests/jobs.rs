@@ -14,7 +14,7 @@ use furrowly_core::jobs::{
     BatchSpec, CrawlSpec, ExtractJobSpec, ItemStatus, JobRow, JobStatus, JobsError,
 };
 use furrowly_core::map::SitemapMode;
-use furrowly_core::schedule::ManualClock;
+use furrowly_core::schedule::{Clock, ManualClock};
 use furrowly_core::scrape::{RenderMode, ScrapeOptions};
 use furrowly_core::structured::extract::{ExtractRequest, ExtractTargets};
 use furrowly_core::team::{Caller, Scope};
@@ -402,8 +402,42 @@ async fn job_resumes_after_restart_without_duplicates() {
     first.shutdown().await;
     let mid = a.job(&id, &Caller::local()).await.unwrap().unwrap();
     assert!(mid.counts.done < 10, "the first runner stopped early");
-    assert!(mid.counts.running >= 1, "an item was leased at shutdown");
+    // A requested stop pauses the job itself (R19): its leases are back in the queue and no
+    // recovery is counted.
+    assert_eq!(mid.status, JobStatus::Interrupted);
+    assert_eq!((mid.counts.running, mid.recoveries), (0, 0));
+    assert!(mid.counts.pending >= 1, "work remains after the stop");
+    let done_before = a
+        .job_results(&id, 0, 100, 1 << 20, &Caller::local())
+        .await
+        .unwrap()
+        .items;
+    let hits_before = hits(&site, done_before[0].url.path()).await;
     drop(a);
+
+    let db_path = config(&dir, 200).db_path();
+    let mut store = furrowly_core::store::Store::open(&db_path).unwrap();
+    assert_eq!(store.recover_jobs().unwrap(), 0, "nothing was left running");
+    let recovered = store.job(&id).unwrap().unwrap();
+    assert_eq!(recovered.status, JobStatus::Interrupted);
+    assert_eq!(recovered.counts.running, 0);
+    assert_eq!(recovered.counts.pending, mid.counts.pending);
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let recoveries: i64 = conn
+        .query_row("SELECT recoveries FROM jobs WHERE id=?1", [&id], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(recoveries, 0);
+    let pending_url: String = conn
+        .query_row(
+            "SELECT url FROM job_items WHERE job_id=?1 AND status='pending' ORDER BY seq LIMIT 1",
+            [&id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    drop(conn);
+    drop(store);
 
     let b = engine_with(&dir, config(&dir, 200)).await;
     let second = Running::start(&b);
@@ -414,6 +448,37 @@ async fn job_resumes_after_restart_without_duplicates() {
     let mut unique = done.clone();
     unique.dedup();
     assert_eq!(unique.len(), 10);
+    let done_after = b
+        .job_results(&id, 0, 100, 1 << 20, &Caller::local())
+        .await
+        .unwrap()
+        .items;
+    for item in &done_before {
+        assert_eq!(
+            done_after
+                .iter()
+                .find(|other| other.seq == item.seq)
+                .unwrap()
+                .result,
+            item.result
+        );
+    }
+    assert_eq!(hits(&site, done_before[0].url.path()).await, hits_before);
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let recoveries: i64 = conn
+        .query_row("SELECT recoveries FROM jobs WHERE id=?1", [&id], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(recoveries, 0);
+    let documents: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM documents WHERE url=?1",
+            [&pending_url],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(documents, 1);
     for i in 0..10 {
         assert!(hits(&site, &format!("/s{i}")).await <= 2, "/s{i}");
     }
@@ -1486,4 +1551,620 @@ async fn job_readers_and_cancel_follow_the_owner() {
         "the refused cancel changed nothing"
     );
     assert!(engine.cancel_job(&id, &a).await.unwrap());
+}
+
+/// First request 429 with `Retry-After`, then the page.
+struct LimitedOnce {
+    calls: AtomicUsize,
+    retry_after: &'static str,
+}
+
+impl Respond for LimitedOnce {
+    fn respond(&self, _: &Request) -> ResponseTemplate {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            ResponseTemplate::new(429).insert_header("retry-after", self.retry_after)
+        } else {
+            html(page("Limited", &[]))
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_rate_limited_item_waits_outside_its_slot_and_then_succeeds() {
+    let site = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/limited"))
+        .respond_with(LimitedOnce {
+            calls: AtomicUsize::new(0),
+            retry_after: "1",
+        })
+        .mount(&site)
+        .await;
+    serve(&site, "/b", page("B", &[])).await;
+    let dir = TempDir::new().unwrap();
+    let mut c = config(&dir, 0);
+    c.crawl.concurrency = 2;
+    let (engine, clock) = engine_with_clock(&dir, c).await;
+    let id = engine
+        .start_batch(
+            batch(vec![url(&site, "/limited"), url(&site, "/b")]),
+            None,
+            &Caller::local(),
+        )
+        .await
+        .unwrap();
+    let running = Running::start(&engine);
+    running.notify.notify_one();
+    let row = wait_for(&engine, &id, finished).await;
+    assert_eq!(row.status, JobStatus::Completed);
+    assert_eq!(row.counts.done, 2);
+    // Both items share one host: /limited waits out its Retry-After outside its slot, so
+    // /b runs while it waits. Assert that property, not the arrival order of the first two
+    // concurrent requests (which flips under load): the retry comes after /b ran, and the
+    // wait was taken on the manual clock.
+    let order: Vec<String> = site
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.url.path().to_owned())
+        .filter(|p| p != "/robots.txt")
+        .collect();
+    assert_eq!(
+        order.iter().filter(|p| *p == "/limited").count(),
+        2,
+        "{order:?}"
+    );
+    assert_eq!(order.iter().filter(|p| *p == "/b").count(), 1, "{order:?}");
+    let first_limited = order.iter().position(|p| p == "/limited").unwrap();
+    let retried = order.iter().rposition(|p| p == "/limited").unwrap();
+    let b = order.iter().position(|p| p == "/b").unwrap();
+    assert!(first_limited < retried, "retried after the 429: {order:?}");
+    assert!(
+        b < retried,
+        "the other item ran before the retry: {order:?}"
+    );
+    assert!(
+        clock.now_ms() >= 1_800_000_000_000 + 1_000,
+        "the wait was taken on the manual clock"
+    );
+    running.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_forbidden_item_fails_after_one_request() {
+    let site = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/denied"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&site)
+        .await;
+    let (engine, _dir) = engine(0).await;
+    let id = engine
+        .start_batch(batch(vec![url(&site, "/denied")]), None, &Caller::local())
+        .await
+        .unwrap();
+    let running = Running::start(&engine);
+    running.notify.notify_one();
+    let row = wait_for(&engine, &id, finished).await;
+    assert_eq!(row.counts.done, 0);
+    assert_eq!(hits(&site, "/denied").await, 1);
+    running.shutdown().await;
+}
+
+async fn engine_with_clock(dir: &TempDir, c: Config) -> (Arc<Engine>, Arc<ManualClock>) {
+    let clock = Arc::new(ManualClock::new(1_800_000_000));
+    let options = EngineOptions {
+        limits: FetchLimits {
+            allow_private: true,
+            timeout: Duration::from_secs(5),
+            ..FetchLimits::default()
+        },
+        clock: clock.clone(),
+        ..EngineOptions::default()
+    };
+    let engine = Engine::open_with_options(c, options).await.unwrap();
+    (
+        Arc::new(engine.with_secrets_file(dir.path().join("credentials.toml"))),
+        clock,
+    )
+}
+
+#[tokio::test]
+async fn waiting_retries_do_not_hold_leases_and_use_the_clock_seam() {
+    let site = MockServer::start().await;
+    let limited = ["/l1", "/l2", "/l3", "/l4"];
+    for p in limited {
+        Mock::given(method("GET"))
+            .and(path(p))
+            .respond_with(LimitedOnce {
+                calls: AtomicUsize::new(0),
+                retry_after: "30",
+            })
+            .mount(&site)
+            .await;
+    }
+    serve(&site, "/other", page("Other", &[])).await;
+    let dir = TempDir::new().unwrap();
+    let mut c = config(&dir, 0);
+    c.crawl.concurrency = 4;
+    let (engine, clock) = engine_with_clock(&dir, c).await;
+    let mut urls: Vec<Url> = limited.iter().map(|p| url(&site, p)).collect();
+    urls.push(url(&site, "/other"));
+    let id = engine
+        .start_batch(batch(urls), None, &Caller::local())
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let running = Running::start(&engine);
+    running.notify.notify_one();
+    let row = wait_for(&engine, &id, finished).await;
+    assert_eq!(row.status, JobStatus::Completed);
+    assert_eq!(row.counts.done, 5);
+    // Four items waiting on a 429 never block the fifth: it ran before any retry. The waits
+    // were taken on the manual clock (30 s each), not slept.
+    let order: Vec<String> = site
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.url.path().to_owned())
+        .filter(|p| p != "/robots.txt")
+        .collect();
+    let other = order.iter().position(|p| p == "/other").unwrap();
+    let before = order[..other].iter().filter(|p| *p != "/other").count();
+    assert_eq!(before, 4, "{order:?}");
+    assert_eq!(order.len(), 9);
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "no real 30 s waits"
+    );
+    assert!(clock.now_ms() >= 1_800_000_000_000 + 30_000);
+    running.shutdown().await;
+}
+
+#[tokio::test]
+async fn retry_after_past_the_window_fails_the_item_with_the_advice() {
+    let site = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/slow"))
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "3600"))
+        .mount(&site)
+        .await;
+    let dir = TempDir::new().unwrap();
+    let (engine, _clock) = engine_with_clock(&dir, config(&dir, 0)).await;
+    let id = engine
+        .start_batch(batch(vec![url(&site, "/slow")]), None, &Caller::local())
+        .await
+        .unwrap();
+    let running = Running::start(&engine);
+    running.notify.notify_one();
+    let row = wait_for(&engine, &id, finished).await;
+    assert_eq!(row.counts.done, 0);
+    assert_eq!(row.counts.failed, 1);
+    assert_eq!(
+        hits(&site, "/slow").await,
+        1,
+        "not retried before the advised time"
+    );
+    let errors = engine.job_errors(&id, &Caller::local()).await.unwrap();
+    let error = errors[0].error.as_deref().unwrap_or_default();
+    assert!(
+        error.contains("rate_limited") && error.contains("3600"),
+        "{error}"
+    );
+    running.shutdown().await;
+}
+
+// ---- H4 job-state recovery: a crawl killed midway ----
+
+/// A site of `n` pages under `/p{i}`, each with its own text, behind a seed page `/` that
+/// links to all of them. The pages answer after a short delay so several are in flight.
+async fn many_page_site(n: usize) -> (MockServer, Url) {
+    let site = MockServer::start().await;
+    let links: Vec<String> = (0..n).map(|i| format!("/p{i}")).collect();
+    let refs: Vec<&str> = links.iter().map(String::as_str).collect();
+    serve(&site, "/", page("Index", &refs)).await;
+    for i in 0..n {
+        let body = format!(
+            "<html><head><title>Page {i}</title></head><body><article><h1>Page {i}</h1>\
+             <p>{TEXT} This is page number {i} and it says something only it says: marker{i}x.</p>\
+             </article></body></html>"
+        );
+        Mock::given(method("GET"))
+            .and(path(format!("/p{i}")))
+            .respond_with(html(body).set_delay(Duration::from_millis(40)))
+            .mount(&site)
+            .await;
+    }
+    let seed = url(&site, "/");
+    (site, seed)
+}
+
+/// `(url, id, content_hash, fetched_at)` of every stored document on the site, by URL.
+fn stored_docs(db: &std::path::Path, site: &MockServer) -> Vec<(String, i64, String, i64)> {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT url, id, content_hash, fetched_at FROM documents WHERE url LIKE ?1 ORDER BY url",
+        )
+        .unwrap();
+    stmt.query_map([format!("{}%", site.uri())], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+    })
+    .unwrap()
+    .map(Result::unwrap)
+    .collect()
+}
+
+/// Kills the first runner (as a crash would: leases stay `running`) once `after` pages have
+/// reached the commit step.
+fn crash_after(after: usize, stop: &CancellationToken) -> StepHook {
+    let (token, seen) = (stop.clone(), Arc::new(AtomicUsize::new(0)));
+    Arc::new(move |_: &Url| {
+        if seen.fetch_add(1, Ordering::SeqCst) + 1 >= after {
+            token.cancel();
+            return true;
+        }
+        false
+    })
+}
+
+#[tokio::test]
+async fn a_crawl_killed_midway_resumes_the_remaining_pages_and_commits_none_twice() {
+    const PAGES: usize = 60;
+    let (site, seed) = many_page_site(PAGES).await;
+    let dir = TempDir::new().unwrap();
+    let db = config(&dir, 0).db_path();
+    let a = engine_with(&dir, config(&dir, 0)).await;
+    let mut spec = crawl(seed);
+    spec.max_depth = 1;
+    let id = a.start_crawl(spec, None, &Caller::local()).await.unwrap();
+    let stop = CancellationToken::new();
+    let first = Running::start_stoppable(
+        &a,
+        RunnerOptions::default().step_hook(crash_after(25, &stop)),
+        stop,
+    );
+    first.notify.notify_one();
+    first.runner.join().await;
+    let mid = a.job(&id, &Caller::local()).await.unwrap().unwrap();
+    drop(a);
+    assert!(
+        (10..PAGES as u32).contains(&mid.counts.done),
+        "killed midway: {mid:?}"
+    );
+    assert!(mid.counts.pending > 0, "work remains: {mid:?}");
+
+    // What the dead process had committed.
+    let docs_before = stored_docs(&db, &site);
+    let done_before = {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT url FROM job_items WHERE job_id = ?1 AND status = 'done'")
+            .unwrap();
+        stmt.query_map([&id], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+    };
+    let mut hits_before = std::collections::HashMap::new();
+    for u in &done_before {
+        let p = Url::parse(u).unwrap().path().to_owned();
+        hits_before.insert(p.clone(), hits(&site, &p).await);
+    }
+    assert_eq!(done_before.len() as u32, mid.counts.done);
+
+    // The restart marks the job interrupted and requeues the leases; nothing finished moves.
+    let mut store = furrowly_core::store::Store::open(&db).unwrap();
+    assert_eq!(store.recover_jobs().unwrap(), 1);
+    let recovered = store.job(&id).unwrap().unwrap();
+    assert_eq!(recovered.status, JobStatus::Interrupted);
+    assert_eq!(recovered.recoveries, 1);
+    assert_eq!(recovered.counts.done, mid.counts.done);
+    assert_eq!(recovered.counts.running, 0);
+    assert!(recovered.counts.pending >= mid.counts.pending);
+    drop(store);
+
+    let b = engine_with(&dir, config(&dir, 0)).await;
+    let second = Running::start(&b);
+    let row = wait_for(&b, &id, finished).await;
+    second.shutdown().await;
+    assert_eq!(row.status, JobStatus::Completed, "{row:?}");
+    assert_eq!(row.counts.done as usize, PAGES + 1, "every page finished");
+    assert_eq!(
+        (row.counts.pending, row.counts.running, row.counts.failed),
+        (0, 0, 0)
+    );
+    assert_eq!(row.recoveries, 1);
+
+    // One document per URL. Pages marked done before the kill were not touched again (exact
+    // id, hash and fetched_at). A page indexed but killed before its done step is legitimately
+    // fetched again on resume, which rewrites `fetched_at`; it keeps its id and hash.
+    let docs_after = stored_docs(&db, &site);
+    assert_eq!(docs_after.len(), PAGES + 1);
+    assert_eq!(
+        docs_before
+            .iter()
+            .filter(|d| done_before.contains(&d.0))
+            .count(),
+        done_before.len(),
+        "every page done before the kill has its document"
+    );
+    for before in &docs_before {
+        let after = docs_after.iter().find(|d| d.0 == before.0).unwrap();
+        if done_before.contains(&before.0) {
+            assert_eq!(
+                after, before,
+                "a page done before the kill was rewritten: {}",
+                before.0
+            );
+        } else {
+            assert_eq!(
+                (after.1, &after.2),
+                (before.1, &before.2),
+                "a re-fetched page changed id or hash: {}",
+                before.0
+            );
+        }
+    }
+    for u in &done_before {
+        let p = Url::parse(u).unwrap().path().to_owned();
+        assert_eq!(hits(&site, &p).await, hits_before[&p], "{p} fetched again");
+    }
+    // A page that was leased at the kill may be fetched again, never more than once more.
+    for i in 0..PAGES {
+        assert!(hits(&site, &format!("/p{i}")).await <= 2, "/p{i}");
+    }
+    let items = b
+        .job_results(&id, 0, 1000, 1 << 30, &Caller::local())
+        .await
+        .unwrap()
+        .items;
+    let mut urls: Vec<String> = items.iter().map(|i| i.url.to_string()).collect();
+    urls.sort();
+    urls.dedup();
+    assert_eq!(urls.len(), PAGES + 1, "no URL is listed twice");
+}
+
+/// Resumed work keeps one document per canonical URL (fragment and tracking variants fold into
+/// it) and never merges two distinct sources that happen to carry identical text.
+#[tokio::test]
+async fn a_resumed_crawl_dedups_by_canonical_url_and_keeps_distinct_sources() {
+    let site = MockServer::start().await;
+    serve(
+        &site,
+        "/",
+        page(
+            "Index",
+            &[
+                "/a",
+                "/a#section",
+                "/a?utm_source=news",
+                "/dup1",
+                "/dup2",
+                "/b",
+            ],
+        ),
+    )
+    .await;
+    serve(&site, "/a", page("A", &[])).await;
+    serve(&site, "/b", page("B", &[])).await;
+    // Two different URLs with the very same page.
+    serve(&site, "/dup1", page("Twin", &[])).await;
+    serve(&site, "/dup2", page("Twin", &[])).await;
+    let dir = TempDir::new().unwrap();
+    let db = config(&dir, 0).db_path();
+    let a = engine_with(&dir, config(&dir, 0)).await;
+    let mut spec = crawl(url(&site, "/"));
+    spec.max_depth = 1;
+    let id = a.start_crawl(spec, None, &Caller::local()).await.unwrap();
+    let stop = CancellationToken::new();
+    // Crash when the seed page itself is about to commit: its links are stored, nothing else is.
+    let first = Running::start_stoppable(
+        &a,
+        RunnerOptions::default().step_hook(crash_after(1, &stop)),
+        stop,
+    );
+    first.notify.notify_one();
+    first.runner.join().await;
+    drop(a);
+
+    let b = engine_with(&dir, config(&dir, 0)).await;
+    let second = Running::start(&b);
+    let row = wait_for(&b, &id, finished).await;
+    second.shutdown().await;
+    assert_eq!(row.status, JobStatus::Completed, "{row:?}");
+    // /, /a (three spellings), /dup1, /dup2, /b.
+    assert_eq!(
+        done_urls(&b, &id).await,
+        ["/", "/a", "/b", "/dup1", "/dup2"]
+    );
+    assert_eq!(hits(&site, "/a").await, 1, "the spellings are one fetch");
+
+    let docs = stored_docs(&db, &site);
+    let paths: Vec<String> = docs
+        .iter()
+        .map(|d| Url::parse(&d.0).unwrap().path().to_owned())
+        .collect();
+    assert_eq!(paths, ["/", "/a", "/b", "/dup1", "/dup2"]);
+    let hash = |p: &str| docs.iter().find(|d| d.0.ends_with(p)).unwrap().2.clone();
+    assert_eq!(hash("/dup1"), hash("/dup2"), "same content, same hash");
+    let ids: std::collections::HashSet<i64> = docs.iter().map(|d| d.1).collect();
+    assert_eq!(ids.len(), 5, "two sources with one hash stay two documents");
+}
+
+/// A job whose runner dies over and over stops after the bound, says so, and says how often.
+#[tokio::test]
+async fn a_job_that_keeps_getting_interrupted_fails_with_a_clear_visible_state() {
+    let (site, seed) = many_page_site(6).await;
+    let dir = TempDir::new().unwrap();
+    let db = config(&dir, 0).db_path();
+    let a = engine_with(&dir, config(&dir, 0)).await;
+    let id = a
+        .start_crawl(crawl(seed), None, &Caller::local())
+        .await
+        .unwrap();
+    drop(a);
+    let _ = &site;
+    // Three crashes, each followed by a restart that recovers the job.
+    for round in 1..=3u32 {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute("UPDATE jobs SET status = 'running' WHERE id = ?1", [&id])
+            .unwrap();
+        drop(conn);
+        let mut store = furrowly_core::store::Store::open(&db).unwrap();
+        assert_eq!(store.recover_jobs().unwrap(), 1);
+        let row = store.job(&id).unwrap().unwrap();
+        assert_eq!(
+            (row.status, row.recoveries),
+            (JobStatus::Interrupted, round)
+        );
+    }
+    // The fourth restart finds it running again.
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute("UPDATE jobs SET status = 'running' WHERE id = ?1", [&id])
+        .unwrap();
+    drop(conn);
+    let b = engine_with(&dir, config(&dir, 0)).await;
+    let runner = Running::start(&b);
+    let row = wait_for(&b, &id, finished).await;
+    runner.shutdown().await;
+    assert_eq!(row.status, JobStatus::Failed);
+    assert_eq!(row.recoveries, furrowly_core::jobs::MAX_RECOVERIES);
+    assert_eq!(
+        row.error.as_deref(),
+        Some("interrupted: exceeded 3 recoveries")
+    );
+    assert_eq!(row.counts.running + row.counts.pending, 0, "{row:?}");
+}
+
+/// Quitting the app is not a crash: a job stopped cleanly any number of times pauses as
+/// `interrupted`, spends no recovery, and still finishes (ruling R19).
+#[tokio::test]
+async fn a_job_stopped_cleanly_many_times_still_completes() {
+    let (_site, urls) = slow_site(20).await;
+    let dir = TempDir::new().unwrap();
+    let a = engine_with(&dir, config(&dir, 200)).await;
+    let id = a
+        .start_batch(batch(urls), None, &Caller::local())
+        .await
+        .unwrap();
+    for round in 1..=5u32 {
+        let runner = Running::start(&a);
+        runner.notify.notify_one();
+        wait_for(&a, &id, |r| {
+            r.counts.done >= 2 * round && r.counts.running >= 1
+        })
+        .await;
+        runner.shutdown().await;
+        let row = a.job(&id, &Caller::local()).await.unwrap().unwrap();
+        assert_eq!(
+            (row.status, row.recoveries, row.counts.running),
+            (JobStatus::Interrupted, 0, 0),
+            "round {round}: {row:?}"
+        );
+        assert!(row.counts.pending >= 1, "round {round}: {row:?}");
+    }
+    let runner = Running::start(&a);
+    runner.notify.notify_one();
+    let row = wait_for(&a, &id, finished).await;
+    runner.shutdown().await;
+    assert_eq!(row.status, JobStatus::Completed, "{row:?}");
+    assert_eq!(row.counts.done, 20);
+    assert_eq!(row.recoveries, 0);
+    assert_eq!(row.error, None);
+}
+
+/// A job of an expired key that was running when the process died: the key-expiry sweep must
+/// run before recovery and webhook replay. Recovery first would fail it ("exceeded 3
+/// recoveries", which replays a `failed` event to the key's webhook); the sweep first
+/// cancels it.
+#[tokio::test]
+async fn restart_sweeps_expired_keys_before_recovering_their_jobs() {
+    let (site, urls) = slow_site(2).await;
+    let dir = TempDir::new().unwrap();
+    let (engine, clock) = engine_with_clock(&dir, config(&dir, 0)).await;
+    // Near the real time: the store stamps some rows with it, and a far-future engine clock
+    // would delete them as expired at once.
+    let real = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    clock.set(real);
+    let expires = real + 100;
+    let key = engine
+        .create_api_key("exp".into(), Scope::Index, None, Some(expires))
+        .await
+        .unwrap();
+    let caller = Caller {
+        key_id: Some(key.id.clone()),
+        scope: Scope::Index,
+        remote: true,
+    };
+    let id = engine
+        .start_batch(batch(urls), None, &caller)
+        .await
+        .unwrap();
+    let changed = rusqlite::Connection::open(dir.path().join("furrowly.db"))
+        .unwrap()
+        .execute(
+            "UPDATE jobs SET status = 'running', recoveries = 3 WHERE id = ?1",
+            [&id],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    clock.advance(200);
+    let running = Running::start(&engine);
+    running.notify.notify_one();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let (status, error): (String, Option<String>) =
+        rusqlite::Connection::open(dir.path().join("furrowly.db"))
+            .unwrap()
+            .query_row("SELECT status, error FROM jobs WHERE id = ?1", [&id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+    assert_eq!((status.as_str(), error), ("cancelled", None));
+    assert_eq!(hits(&site, "/s0").await + hits(&site, "/s1").await, 0);
+    running.shutdown().await;
+}
+
+/// A team key reads an item error for an excluded host: the same generic text any other
+/// policy refusal gets, never the exclusion list's wording. The owner still reads the reason.
+#[tokio::test]
+async fn job_item_errors_do_not_reveal_exclusions_to_a_key() {
+    let (_site, urls) = slow_site(1).await;
+    let (engine, _dir) = engine(0).await;
+    let key = Caller {
+        key_id: Some("key-a".to_owned()),
+        scope: Scope::Index,
+        remote: true,
+    };
+    let id = engine.start_batch(batch(urls), None, &key).await.unwrap();
+    engine.add_excluded_domain("127.0.0.1").await.unwrap();
+    let running = Running::start(&engine);
+    running.notify.notify_one();
+    wait_for(&engine, &id, finished).await;
+    let own = engine.job_errors(&id, &Caller::local()).await.unwrap();
+    assert!(
+        own.iter().any(|i| i
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("excluded domain"))),
+        "{own:?}"
+    );
+    let seen = engine.job_errors(&id, &key).await.unwrap();
+    assert!(!seen.is_empty());
+    for item in &seen {
+        let e = item.error.as_deref().unwrap_or_default();
+        assert!(!e.contains("exclu"), "{e}");
+    }
+    let page = engine.job_results(&id, 0, 10, 1 << 20, &key).await.unwrap();
+    assert!(
+        page.items
+            .iter()
+            .all(|i| !i.error.as_deref().unwrap_or("").contains("exclu"))
+    );
+    running.shutdown().await;
 }

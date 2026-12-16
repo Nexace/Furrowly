@@ -1,7 +1,7 @@
 //! Scrape: fetch a page, render it in the browser when asked (or when it looks empty), shape
 //! it and, unless a named profile is involved, index it.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -14,10 +14,15 @@ use crate::engine::{
     final_url_indexable, indexable, join_blocking,
 };
 use crate::extract::{Shape, ShapeError, shaped_extract};
-use crate::fetch::{Body, Validators};
+use crate::fetch::{Body, FetchError, FetchOptions, FetchOutcome, RawPage, Validators};
+use crate::observability;
 use crate::office::OfficeKind;
-use crate::store::{ContentKind, DocSource};
+use crate::quality::Verdict;
+use crate::retry::{self, RetryPolicy};
+use crate::status::{ScrapeStatus, StatusInfo, status_of_error};
+use crate::store::{ContentKind, DocRecord, DocSource};
 use crate::urlnorm::{Url, canonicalize};
+use tokio_util::sync::CancellationToken;
 
 /// Text shorter than this, in a page with scripts, makes `render: auto` render it.
 pub const AUTO_RENDER_MIN_TEXT_CHARS: usize = 200;
@@ -76,6 +81,12 @@ pub struct ScrapeOptions {
     pub timeout: Duration,
     #[serde(with = "opt_ms")]
     pub max_age: Option<Duration>,
+    /// Skip the stored copy and any conditional request: always download in full.
+    pub refresh: bool,
+    /// Opt-in for interactive callers: when the request fails and a stored copy exists, return
+    /// it marked `stale` with the failure's status. Jobs, monitors and the compat routes leave
+    /// this off: for them a failed refresh is a failure.
+    pub allow_stale: bool,
     pub index: bool,
     pub profile: Option<String>,
     pub actions: Vec<PageAction>,
@@ -90,6 +101,8 @@ impl Default for ScrapeOptions {
             wait_for: None,
             timeout: Duration::from_secs(30),
             max_age: None,
+            refresh: false,
+            allow_stale: false,
             index: true,
             profile: None,
             actions: Vec::new(),
@@ -111,6 +124,53 @@ impl ScrapeOptions {
         }
         o
     }
+}
+
+/// The host of a caller-supplied URL, for the log: never the path, query or userinfo. A string
+/// that does not parse is not echoed.
+/// Counts and logs a scrape whose future was dropped before it ended: `budget_exhausted` when
+/// its deadline had passed, `cancelled` otherwise (a caller that went away, a shutdown).
+struct DroppedScrape<'a> {
+    engine: &'a Engine,
+    url: &'a str,
+    started: Instant,
+    deadline: Option<tokio::time::Instant>,
+    armed: bool,
+}
+
+impl Drop for DroppedScrape<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let status = if self
+            .deadline
+            .is_some_and(|at| tokio::time::Instant::now() >= at)
+        {
+            ScrapeStatus::BudgetExhausted
+        } else {
+            ScrapeStatus::Cancelled
+        };
+        let latency = self.started.elapsed();
+        let engine = self.engine;
+        engine.counters.record_scrape(status, false, latency);
+        let fields = engine.scrape_log_fields(self.url, status, false, latency, false);
+        let dir = engine.config.data_dir.clone();
+        // Best effort and off the runtime thread when there is one, like `record_async`.
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn_blocking(move || observability::record(&dir, "scrape", fields));
+            }
+            Err(_) => observability::record(&dir, "scrape", fields),
+        }
+    }
+}
+
+fn log_host(raw: &str) -> String {
+    url::Url::parse(raw.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .unwrap_or_else(|| "<unparsed>".to_owned())
 }
 
 fn clamp_wait(w: WaitFor) -> WaitFor {
@@ -170,6 +230,15 @@ pub struct ScrapeOutput {
     pub from_cache: bool,
     pub indexed: IndexOutcome,
     pub notices: Vec<String>,
+    /// How this request ended (`status` above is the page's HTTP status). A stored copy
+    /// returned because a refresh failed carries the failure's status here and `stale: true`.
+    pub scrape_status: ScrapeStatus,
+    pub retryable: bool,
+    pub retry_after_secs: Option<u64>,
+    /// The copy is the last good version, returned because the refresh failed.
+    pub stale: bool,
+    /// Seconds since `fetched_at` when the content came from the store.
+    pub age_secs: Option<i64>,
 }
 
 impl ScrapeOutput {
@@ -225,13 +294,167 @@ struct Page {
     render: Option<Rendered>,
 }
 
+/// What a network scrape produced.
+enum Live {
+    Fresh(Box<ScrapeOutput>),
+    /// The server answered 304 to our validators.
+    NotModified,
+}
+
+/// A stored copy found before the request: the document row and why it is (not) enough.
+struct Stored {
+    doc: DocRecord,
+    fresh: bool,
+}
+
 impl Engine {
     /// Fetches `url` (plain, or in the browser when asked or when the page looks empty),
     /// shapes it and, unless a named profile is used, indexes it like `fetch_page`.
+    ///
+    /// Cache-first: a stored copy within `max_age` is returned with no request; an older one
+    /// is revalidated (ETag / Last-Modified) and kept on a 304; `refresh` skips both. When the
+    /// request fails and a stored copy exists it is returned as `stale`, with the failure's
+    /// status. A transient failure is retried within [`RetryPolicy::default`].
     pub async fn scrape(
         &self,
         url: &str,
         opts: &ScrapeOptions,
+    ) -> Result<ScrapeOutput, EngineError> {
+        self.scrape_with(
+            url,
+            opts,
+            &RetryPolicy::default(),
+            &CancellationToken::new(),
+        )
+        .await
+    }
+
+    /// [`Engine::scrape`] that ends with [`EngineError::Cancelled`] as soon as `cancel` fires,
+    /// also while it waits to retry.
+    pub async fn scrape_cancellable(
+        &self,
+        url: &str,
+        opts: &ScrapeOptions,
+        cancel: &CancellationToken,
+    ) -> Result<ScrapeOutput, EngineError> {
+        self.scrape_with(url, opts, &RetryPolicy::default(), cancel)
+            .await
+    }
+
+    /// [`Engine::scrape`] with one try and no waiting, for a worker that holds a slot: it
+    /// reads the retry advice from the error ([`status_of_error`]), frees the slot and waits
+    /// on its own.
+    pub async fn scrape_once(
+        &self,
+        url: &str,
+        opts: &ScrapeOptions,
+    ) -> Result<ScrapeOutput, EngineError> {
+        self.scrape_with(url, opts, &RetryPolicy::once(), &CancellationToken::new())
+            .await
+    }
+
+    /// [`Engine::scrape`] for a caller that drops it at `deadline` (a request's end-to-end
+    /// timeout). It does not stop by itself; if it is dropped at or after `deadline` it is
+    /// counted and logged as `budget_exhausted` (M4). A scrape under [`crate::status::within`]
+    /// gets that deadline without passing it.
+    pub async fn scrape_until(
+        &self,
+        url: &str,
+        opts: &ScrapeOptions,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<ScrapeOutput, EngineError> {
+        self.scrape_by(
+            url,
+            opts,
+            &RetryPolicy::default(),
+            &CancellationToken::new(),
+            deadline,
+        )
+        .await
+    }
+
+    pub async fn scrape_with(
+        &self,
+        url: &str,
+        opts: &ScrapeOptions,
+        retry: &RetryPolicy,
+        cancel: &CancellationToken,
+    ) -> Result<ScrapeOutput, EngineError> {
+        self.scrape_by(url, opts, retry, cancel, None).await
+    }
+
+    async fn scrape_by(
+        &self,
+        url: &str,
+        opts: &ScrapeOptions,
+        retry: &RetryPolicy,
+        cancel: &CancellationToken,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<ScrapeOutput, EngineError> {
+        let started = Instant::now();
+        // Records the scrape if this future is dropped before it ends: the code below never
+        // runs then (M4).
+        let mut dropped = DroppedScrape {
+            engine: self,
+            url,
+            started,
+            deadline: deadline.or_else(crate::status::current_deadline),
+            armed: true,
+        };
+        let result = self.scrape_inner(url, opts, retry, cancel).await;
+        dropped.armed = false;
+        let (status, cache_hit) = match &result {
+            Ok(out) => (
+                out.scrape_status,
+                out.from_cache && out.scrape_status.is_success(),
+            ),
+            Err(error) => (status_of_error(error).status, false),
+        };
+        let latency = started.elapsed();
+        self.counters.record_scrape(status, cache_hit, latency);
+        let refused_hop =
+            matches!(&result, Err(e) if e.to_string().contains(crate::engine::EXCLUDED_TEXT));
+        // Off the runtime thread, like the search log line.
+        observability::record_async(
+            &self.config.data_dir,
+            "scrape",
+            self.scrape_log_fields(url, status, cache_hit, latency, refused_hop),
+        )
+        .await;
+        result
+    }
+
+    /// The H8 log line of one scrape. Host only: the path of a page is browsing history, and
+    /// the raw caller input may carry a secret in its query or userinfo.
+    fn scrape_log_fields(
+        &self,
+        url: &str,
+        status: ScrapeStatus,
+        cache_hit: bool,
+        latency: Duration,
+        refused_hop: bool,
+    ) -> Value {
+        // An excluded domain is a "never record this" list: a refusal must not put the host
+        // (or anything else of the URL) into the log, only a generic reason.
+        // The list decides, not the error's wording: a URL to an excluded host refused for
+        // another reason first (credentials, not crawlable) logs no host either. A refused
+        // redirect hop to an excluded host keeps the start host out as well.
+        let excluded_url = url::Url::parse(url.trim()).is_ok_and(|u| self.fetcher.is_excluded(&u));
+        let host = if excluded_url || refused_hop {
+            "<refused>".to_owned()
+        } else {
+            log_host(url)
+        };
+        json!({"status": status.as_str(), "cache_hit": cache_hit,
+               "latency_ms": latency.as_secs_f64() * 1000.0, "host": host})
+    }
+
+    async fn scrape_inner(
+        &self,
+        url: &str,
+        opts: &ScrapeOptions,
+        retry: &RetryPolicy,
+        cancel: &CancellationToken,
     ) -> Result<ScrapeOutput, EngineError> {
         let opts = &opts.normalized();
         // A named profile holds logged-in content, and caller actions change what the page
@@ -242,19 +465,210 @@ impl Engine {
         } else {
             canonicalize(url)?
         };
-        if let Some(age) = opts.max_age {
-            let f = &opts.formats;
-            let cacheable = f.markdown
-                && !(f.html || f.raw_html || f.links)
-                && f.screenshot.is_none()
-                && opts.shape == Shape::default()
-                && opts.actions.is_empty()
-                && opts.profile.is_none();
-            // A caller that may not store pages leaves the access signals alone too.
-            if cacheable && let Some(hit) = self.scrape_cached(&url, age, opts.index).await? {
-                return Ok(hit);
+        if self.prefs().await?.is_excluded_url(&url) {
+            return Err(EngineError::Refused(crate::engine::EXCLUDED_TEXT.into()));
+        }
+        let f = &opts.formats;
+        let cacheable = f.markdown
+            && !(f.html || f.raw_html || f.links)
+            && f.screenshot.is_none()
+            && opts.shape == Shape::default()
+            && opts.actions.is_empty()
+            && opts.profile.is_none();
+        let mut stored = None;
+        if cacheable {
+            // `refresh` never reads the copy as an answer, but keeps it for a failed refresh.
+            let max_age = opts.max_age.filter(|_| !opts.refresh);
+            stored = self.stored_copy(&url, max_age).await?;
+            if stored.as_ref().is_some_and(|s| s.fresh)
+                && let Some(Stored { doc, .. }) = stored.take()
+            {
+                // A caller that may not store pages leaves the access signals alone too.
+                return self.output_from_store(&url, doc, opts.index, None).await;
             }
         }
+        // Only a caller that may write can restamp a document after a 304.
+        let validators = stored
+            .as_ref()
+            .filter(|_| opts.index && !opts.refresh)
+            .map(|s| Validators {
+                etag: s.doc.etag.clone(),
+                last_modified: s.doc.last_modified.clone(),
+            })
+            .filter(|v| v.etag.is_some() || v.last_modified.is_some());
+        let live = self
+            .scrape_live(&url, opts, index, validators, retry, cancel)
+            .await;
+        match live {
+            Ok(Live::Fresh(out)) => Ok(*out),
+            Ok(Live::NotModified) => {
+                let Some(Stored { doc, .. }) = stored else {
+                    return Err(FetchError::Network("unexpected 304 Not Modified".into()).into());
+                };
+                self.restamp(&doc).await?;
+                let mut out = self.output_from_store(&url, doc, false, None).await?;
+                out.scrape_status = ScrapeStatus::Unchanged;
+                out.fetched_at = self.clock.now();
+                out.age_secs = Some(0);
+                Ok(out)
+            }
+            Err(error) => {
+                let info = status_of_error(&error);
+                let keep = matches!(
+                    info.status,
+                    ScrapeStatus::NetworkError
+                        | ScrapeStatus::RateLimited
+                        | ScrapeStatus::AccessDenied
+                        | ScrapeStatus::ExtractionFailed
+                        | ScrapeStatus::BudgetExhausted
+                );
+                match stored {
+                    Some(Stored { doc, .. }) if keep && opts.allow_stale => {
+                        let why = error.public_message();
+                        self.output_from_store(&url, doc, false, Some((info, why)))
+                            .await
+                    }
+                    _ => Err(error),
+                }
+            }
+        }
+    }
+
+    /// The stored row for `url` and whether it is within `max_age`.
+    async fn stored_copy(
+        &self,
+        url: &Url,
+        max_age: Option<Duration>,
+    ) -> Result<Option<Stored>, EngineError> {
+        let now = self.clock.now();
+        let max = max_age.map(|a| i64::try_from(a.as_secs()).unwrap_or(i64::MAX));
+        let key = url.clone();
+        let doc = self.with_store(move |store| store.doc_by_url(&key)).await?;
+        Ok(doc.map(|doc| Stored {
+            fresh: max.is_some_and(|max| now.saturating_sub(doc.fetched_at) <= max),
+            doc,
+        }))
+    }
+
+    /// A 304: the content stands, only its fetch time and refresh schedule move.
+    async fn restamp(&self, doc: &DocRecord) -> Result<(), EngineError> {
+        let (id, now) = (doc.id, self.clock.now());
+        let interval = doc.refresh_interval_secs;
+        self.with_store(move |s| {
+            s.record_not_modified(id, now, interval, now.saturating_add(interval))
+        })
+        .await
+    }
+
+    /// A result built from the stored document. `touch` counts an access; `failed` is the
+    /// refresh failure that made this copy the answer (it is then `stale`).
+    async fn output_from_store(
+        &self,
+        url: &Url,
+        doc: DocRecord,
+        touch: bool,
+        failed: Option<(StatusInfo, String)>,
+    ) -> Result<ScrapeOutput, EngineError> {
+        let id = doc.id;
+        let markdown = self
+            .with_store(move |store| {
+                let markdown = store.markdown(id)?;
+                if touch {
+                    store.touch(id)?;
+                }
+                Ok(markdown)
+            })
+            .await?;
+        let age = self.clock.now().saturating_sub(doc.fetched_at).max(0);
+        let mut notices = Vec::new();
+        let info = match &failed {
+            Some((info, why)) => {
+                notices.push(format!(
+                    "refresh failed ({why}); showing the stored copy from {age} s ago"
+                ));
+                *info
+            }
+            None => StatusInfo::of(ScrapeStatus::Success),
+        };
+        Ok(ScrapeOutput {
+            url: url.clone(),
+            final_url: url.clone(),
+            // A stale copy has no HTTP status of its own to report: 0, never a made-up 200.
+            status: if failed.is_some() { 0 } else { 200 },
+            content_type: match doc.content_kind {
+                ContentKind::Html => "text/html",
+                ContentKind::Pdf => "application/pdf",
+                ContentKind::Text => "text/plain",
+                ContentKind::Docx => OfficeKind::Docx.mime(),
+                ContentKind::Xlsx => OfficeKind::Xlsx.mime(),
+                ContentKind::Pptx => OfficeKind::Pptx.mime(),
+            }
+            .to_owned(),
+            title: doc.title,
+            description: None,
+            language: None,
+            markdown,
+            html: None,
+            raw_html: None,
+            links: Vec::new(),
+            screenshots: Vec::new(),
+            action_scrapes: Vec::new(),
+            fetched_at: doc.fetched_at,
+            rendered: false,
+            from_cache: true,
+            indexed: IndexOutcome::Indexed,
+            notices,
+            scrape_status: info.status,
+            retryable: info.retryable,
+            retry_after_secs: info.retry_after_secs,
+            stale: failed.is_some(),
+            age_secs: Some(age),
+        })
+    }
+
+    /// One conditional download with the bounded retries: transient failures only.
+    async fn fetch_conditional(
+        &self,
+        url: &Url,
+        validators: Validators,
+        retry: &RetryPolicy,
+        cancel: &CancellationToken,
+    ) -> Result<Option<(Url, RawPage)>, EngineError> {
+        let options = FetchOptions {
+            validators,
+            ..FetchOptions::default()
+        };
+        retry::run(
+            retry,
+            &*self.clock,
+            cancel,
+            Some(&self.counters),
+            || async {
+                match self.fetcher.fetch_with(url, &options).await {
+                    Ok(FetchOutcome::Fetched(page)) => {
+                        let final_url = canonicalize(page.final_url.as_str())?;
+                        Ok(Some((final_url, page)))
+                    }
+                    Ok(FetchOutcome::NotModified { .. }) => Ok(None),
+                    Err(FetchError::Interrupted { cause, .. }) => Err(EngineError::Fetch(*cause)),
+                    Err(e) => Err(EngineError::Fetch(e)),
+                }
+            },
+        )
+        .await
+    }
+
+    /// The network half of a scrape: download or render, judge the page, shape, index.
+    async fn scrape_live(
+        &self,
+        url: &Url,
+        opts: &ScrapeOptions,
+        index: bool,
+        validators: Option<Validators>,
+        retry: &RetryPolicy,
+        cancel: &CancellationToken,
+    ) -> Result<Live, EngineError> {
+        let url = url.clone();
         let forced = opts.render == RenderMode::Always
             || opts.formats.screenshot.is_some()
             || !opts.actions.is_empty()
@@ -264,6 +678,10 @@ impl Engine {
                 "render: never cannot take screenshots, run actions or use a profile".into(),
             ));
         }
+        // A screenshot, actions or a profile ask for the browser's output, not for page text:
+        // such a page is returned, but never stored (the verdict gates `store_page`).
+        let judged =
+            opts.formats.screenshot.is_none() && opts.actions.is_empty() && opts.profile.is_none();
         let needs_shape = opts.shape != Shape::default() || opts.formats.html;
         let keep_html = opts.formats.raw_html || needs_shape;
         let mut notices = Vec::new();
@@ -276,14 +694,20 @@ impl Engine {
             self.page_from_render(r, keep_html).await?
         } else {
             allowed = index && self.robots.allowed(&self.fetcher, &url).await;
-            let (final_url, raw) = self.fetch_raw(&url).await?;
+            let conditional = validators.is_some();
+            let fetched = self
+                .fetch_conditional(&url, validators.unwrap_or_default(), retry, cancel)
+                .await?;
+            let Some((final_url, raw)) = fetched else {
+                debug_assert!(conditional);
+                return Ok(Live::NotModified);
+            };
             final_ok = final_indexable(&raw, &final_url);
             // A redirect can land on a path or origin robots.txt forbids.
             if allowed && final_url != url && final_ok {
                 allowed = self.robots.allowed(&self.fetcher, &final_url).await;
             }
             let (status, content_type) = (raw.status, raw.content_type.clone());
-            let is_html = matches!(raw.body, Body::Html(_));
             let scripted = matches!(&raw.body, Body::Html(h) if has_script(h));
             let html = match &raw.body {
                 Body::Html(h) if keep_html => Some(h.clone()),
@@ -291,8 +715,6 @@ impl Engine {
             };
             let parsed = self.parse(raw, &final_url).await?;
             notices.extend(parsed.notices.iter().cloned());
-            let thin =
-                is_html && parsed.extracted.text.chars().count() < AUTO_RENDER_MIN_TEXT_CHARS;
             let mut page = Page {
                 final_url,
                 status,
@@ -301,9 +723,21 @@ impl Engine {
                 html,
                 render: None,
             };
-            if thin && opts.render == RenderMode::Never {
+            // Escalate to the browser only for a page that looks like a script shell (or an
+            // empty page that has scripts). Never for a login wall, bot check or 404: the
+            // browser would only be a way around them.
+            let empty_scripted = scripted
+                && page.parsed.verdict == Verdict::Unusable(crate::quality::Unusable::Empty);
+            let wants_render =
+                matches!(page.parsed.verdict, Verdict::NeedsJs | Verdict::Sparse) || empty_scripted;
+            if page.parsed.verdict.is_thin() && opts.render == RenderMode::Never {
                 notices.push(THIN_NOTICE.to_owned());
-            } else if thin && scripted && opts.render == RenderMode::Auto {
+            } else if wants_render && opts.render == RenderMode::Auto {
+                // The fetch refuses excluded redirect hops; this covers a URL it reports that
+                // the browser would load anyway.
+                if self.prefs().await?.is_excluded_url(&page.final_url) {
+                    return Err(EngineError::Refused(crate::engine::EXCLUDED_TEXT.into()));
+                }
                 match self.render(&page.final_url, opts, index).await {
                     Ok(r) => page = self.page_from_render(r, keep_html).await?,
                     Err(EngineError::Browser(BrowserError::NotFound)) => {
@@ -319,9 +753,21 @@ impl Engine {
             }
             page
         };
+        if self.prefs().await?.is_excluded_url(&page.final_url) {
+            return Err(EngineError::Refused(crate::engine::EXCLUDED_TEXT.into()));
+        }
         if forced {
             final_ok = final_url_indexable(&page.final_url);
             allowed = index && self.robots.allowed(&self.fetcher, &page.final_url).await;
+        }
+        // The page is judged once, after any render: an empty page, soft 404, login wall or
+        // bot check is a failure, not a result, and nothing below stores it.
+        let unusable = page.parsed.verdict.unusable();
+        if let Some(why) = unusable.filter(|_| judged) {
+            return Err(EngineError::Unusable(why));
+        }
+        if let Some(why) = unusable {
+            notices.push(why.message().to_owned());
         }
 
         // Shaping comes before indexing: a bad selector fails the request before anything is
@@ -380,7 +826,8 @@ impl Engine {
             screenshots = r.screenshots;
             action_scrapes = r.scrapes;
         }
-        Ok(ScrapeOutput {
+        let info = StatusInfo::of(unusable.map_or(ScrapeStatus::Success, |u| u.status()));
+        Ok(Live::Fresh(Box::new(ScrapeOutput {
             url,
             final_url: page.final_url,
             status: page.status,
@@ -403,62 +850,12 @@ impl Engine {
             from_cache: false,
             indexed,
             notices,
-        })
-    }
-
-    /// The stored page when it is younger than `max_age`.
-    async fn scrape_cached(
-        &self,
-        url: &Url,
-        max_age: Duration,
-        touch: bool,
-    ) -> Result<Option<ScrapeOutput>, EngineError> {
-        let now = self.clock.now();
-        let max = i64::try_from(max_age.as_secs()).unwrap_or(i64::MAX);
-        let key = url.clone();
-        let hit = self
-            .with_store(move |store| {
-                let Some(doc) = store.doc_by_url(&key)? else {
-                    return Ok(None);
-                };
-                if now.saturating_sub(doc.fetched_at) > max {
-                    return Ok(None);
-                }
-                let markdown = store.markdown(doc.id)?;
-                if touch {
-                    store.touch(doc.id)?;
-                }
-                Ok(Some((doc, markdown)))
-            })
-            .await?;
-        Ok(hit.map(|(doc, markdown)| ScrapeOutput {
-            url: url.clone(),
-            final_url: url.clone(),
-            status: 200,
-            content_type: match doc.content_kind {
-                ContentKind::Html => "text/html",
-                ContentKind::Pdf => "application/pdf",
-                ContentKind::Text => "text/plain",
-                ContentKind::Docx => OfficeKind::Docx.mime(),
-                ContentKind::Xlsx => OfficeKind::Xlsx.mime(),
-                ContentKind::Pptx => OfficeKind::Pptx.mime(),
-            }
-            .to_owned(),
-            title: doc.title,
-            description: None,
-            language: None,
-            markdown,
-            html: None,
-            raw_html: None,
-            links: Vec::new(),
-            screenshots: Vec::new(),
-            action_scrapes: Vec::new(),
-            fetched_at: doc.fetched_at,
-            rendered: false,
-            from_cache: true,
-            indexed: IndexOutcome::Indexed,
-            notices: Vec::new(),
-        }))
+            scrape_status: info.status,
+            retryable: info.retryable,
+            retry_after_secs: None,
+            stale: false,
+            age_secs: None,
+        })))
     }
 
     /// Parses rendered HTML through the worker pool, like fetched HTML. The HTML is kept
@@ -470,9 +867,21 @@ impl Engine {
     ) -> Result<Page, EngineError> {
         let html = std::mem::take(&mut r.html);
         let kept = keep_html.then(|| html.clone());
-        let parsed = self
+        let mut parsed = self
             .parse_body(Body::Html(html), Validators::default(), &r.final_url)
             .await?;
+        // The browser ran the page's scripts, and the scripts left in its DOM no longer make it
+        // a shell. But a page that still shows (almost) no text after the render is a shell
+        // the render did not fix: it stays `NeedsJs`, a failure.
+        match parsed.verdict {
+            Verdict::Sparse => parsed.verdict = Verdict::Thin,
+            Verdict::NeedsJs
+                if parsed.extracted.text.chars().count() >= crate::quality::SHELL_MAX_CHARS =>
+            {
+                parsed.verdict = Verdict::Thin;
+            }
+            _ => {}
+        }
         Ok(Page {
             final_url: r.final_url.clone(),
             status: r.status.unwrap_or(200),
@@ -653,12 +1062,27 @@ pub(crate) fn test_output(screenshots: usize, scrapes: usize) -> ScrapeOutput {
         from_cache: false,
         indexed: IndexOutcome::Disabled,
         notices: Vec::new(),
+        scrape_status: ScrapeStatus::Success,
+        retryable: false,
+        retry_after_secs: None,
+        stale: false,
+        age_secs: None,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_log_gets_a_host_and_never_a_path_or_secret() {
+        assert_eq!(
+            log_host("HTTPS://Example.org/a/b?api_key=SECRET#x"),
+            "example.org"
+        );
+        assert_eq!(log_host("https://u:SECRET@h.test/p"), "h.test");
+        assert_eq!(log_host("not a url SECRET"), "<unparsed>");
+    }
 
     #[test]
     fn page_screenshot_is_the_last_and_actions_keep_the_rest() {

@@ -10,9 +10,9 @@ use furrowly_core::browser::discover::NOT_FOUND_MESSAGE;
 use furrowly_core::browser::{BrowserError, BrowserManager};
 use furrowly_core::config::{Config, config_dir};
 use furrowly_core::engine::Engine;
-use furrowly_core::jobs::JobRow;
 use furrowly_core::jobs::JobsError;
 use furrowly_core::jobs::runner::{JobRunner, RunnerActivity};
+use furrowly_core::jobs::{JobRow, JobStatus, MAX_RECOVERIES};
 use furrowly_core::monitor::MonitorError;
 use furrowly_core::monitor::runner::MonitorRunner;
 use furrowly_core::secrets::secrets_path;
@@ -271,6 +271,15 @@ async fn status(engine: &Engine, id: &str, json: bool) -> Result<()> {
         "items: {} done · {} failed · {} skipped · {} pending · {} running (of {})",
         counts.done, counts.failed, counts.skipped, counts.pending, counts.running, row.max_items
     );
+    if row.recoveries > 0 {
+        println!(
+            "recoveries: {} of {} (a restart that finds the job running counts one; the next after {} fails it)",
+            row.recoveries, MAX_RECOVERIES, MAX_RECOVERIES
+        );
+    }
+    if row.status == JobStatus::Interrupted {
+        println!("note: interrupted by a restart; it resumes the remaining items when a core runs");
+    }
     println!("created: {}", crate::age(Some(row.created_at)));
     if row.finished_at.is_some() {
         println!("finished: {}", crate::age(row.finished_at));
@@ -297,6 +306,8 @@ fn job_json(row: &JobRow) -> Value {
         "status": row.status.as_str(),
         "max_items": row.max_items,
         "error": row.error,
+        "recoveries": row.recoveries,
+        "max_recoveries": MAX_RECOVERIES,
         "result_bytes": row.result_bytes,
         "created_at": row.created_at,
         "updated_at": row.updated_at,

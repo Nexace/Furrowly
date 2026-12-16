@@ -582,6 +582,7 @@ mod tests {
             rules: vec![],
             topics: vec![],
             personalize: false,
+            excluded: vec![],
         }
     }
 

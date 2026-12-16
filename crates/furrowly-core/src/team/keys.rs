@@ -39,9 +39,18 @@ pub struct ApiKeyInfo {
     pub created_at: i64,
     pub last_used_at: Option<i64>,
     pub revoked_at: Option<i64>,
+    pub expires_at: Option<i64>,
 }
 
-const INFO_FIELDS: &str = "id, name, scopes, rate_per_min, created_at, last_used_at, revoked_at";
+impl ApiKeyInfo {
+    /// True while the key can authenticate at `now`: not revoked and not past `expires_at`.
+    pub fn is_live(&self, now: i64) -> bool {
+        self.revoked_at.is_none() && self.expires_at.is_none_or(|e| e > now)
+    }
+}
+
+const INFO_FIELDS: &str =
+    "id, name, scopes, rate_per_min, created_at, last_used_at, revoked_at, expires_at";
 
 fn row_to_info(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApiKeyInfo> {
     Ok(ApiKeyInfo {
@@ -52,6 +61,7 @@ fn row_to_info(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApiKeyInfo> {
         created_at: row.get(4)?,
         last_used_at: row.get(5)?,
         revoked_at: row.get(6)?,
+        expires_at: row.get(7)?,
     })
 }
 
@@ -102,6 +112,7 @@ impl Store {
         name: &str,
         scope: Scope,
         rate_per_min: Option<u32>,
+        expires_at: Option<i64>,
         now: i64,
     ) -> Result<NewKey, StoreError> {
         if !valid_name(name) {
@@ -109,15 +120,20 @@ impl Store {
                 "key name must be 1-{MAX_NAME_CHARS} printable ASCII characters"
             )));
         }
+        if expires_at.is_some_and(|e| e <= now) {
+            return Err(StoreError::Invalid(
+                "key expiry must be in the future".into(),
+            ));
+        }
         let secret = URL_SAFE_NO_PAD.encode(random::<32>()?);
         let hash = Sha256::digest(secret.as_bytes());
         let mut attempt = 1;
         loop {
             let id = new_id()?;
             match self.conn().execute(
-                "INSERT INTO api_keys (id, name, key_hash, scopes, rate_per_min, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![id, name, hash.as_slice(), scope, rate_per_min, now],
+                "INSERT INTO api_keys (id, name, key_hash, scopes, rate_per_min, created_at, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![id, name, hash.as_slice(), scope, rate_per_min, now, expires_at],
             ) {
                 Ok(_) => {
                     let key = format!("fwk_{id}_{secret}");
@@ -152,7 +168,7 @@ impl Store {
             .query_row(
                 &format!("SELECT {INFO_FIELDS}, key_hash FROM api_keys WHERE id = ?1"),
                 [id],
-                |row| Ok((row_to_info(row)?, row.get::<_, Vec<u8>>(7)?)),
+                |row| Ok((row_to_info(row)?, row.get::<_, Vec<u8>>(8)?)),
             )
             .optional()?;
         let (info, stored) = match row {
@@ -160,7 +176,7 @@ impl Store {
             None => (None, DUMMY_HASH.to_vec()),
         };
         let matched: bool = presented_hash.as_slice().ct_eq(&stored).into();
-        let Some(mut info) = info.filter(|i| matched && i.revoked_at.is_none()) else {
+        let Some(mut info) = info.filter(|i| matched && i.is_live(now)) else {
             return Ok(None);
         };
         if info
@@ -202,21 +218,172 @@ impl Store {
             params![id, now],
         )?;
         if changed > 0 {
-            tx.execute("UPDATE monitors SET enabled = 0 WHERE owner = ?1", [id])?;
-            tx.execute(
-                "UPDATE job_items SET status = 'skipped' WHERE status = 'pending' AND job_id IN
-                 (SELECT id FROM jobs WHERE owner = ?1 AND status IN ('queued', 'running'))",
-                [id],
-            )?;
-            tx.execute(
-                "UPDATE jobs SET status = 'cancelled', finished_at = ?2, expires_at = ?3,
-                 updated_at = ?2 WHERE owner = ?1 AND status IN ('queued', 'running')",
-                params![id, now, now.saturating_add(job_retention_secs)],
-            )?;
+            tear_down_work(&tx, id, now, job_retention_secs)?;
         }
         tx.commit()?;
         Ok(changed > 0)
     }
+
+    /// Applies the revoke teardown (monitors off, active jobs cancelled) to every key whose
+    /// `expires_at` has passed at `now` and that still has work, and returns how many keys had
+    /// some. The key row is left as it is: it reads as expired, not revoked. Idempotent, so a
+    /// runner can call it on every pass.
+    pub fn expire_api_keys(
+        &mut self,
+        now: i64,
+        job_retention_secs: i64,
+    ) -> Result<u32, StoreError> {
+        let tx = self
+            .conn_mut()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let ids = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM api_keys WHERE revoked_at IS NULL
+                   AND expires_at IS NOT NULL AND expires_at <= ?1
+                   AND (EXISTS (SELECT 1 FROM monitors WHERE owner = api_keys.id AND enabled = 1)
+                        OR EXISTS (SELECT 1 FROM jobs WHERE owner = api_keys.id
+                                   AND status IN ('queued', 'running', 'interrupted')))",
+            )?;
+            stmt.query_map([now], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        for id in &ids {
+            tear_down_work(&tx, id, now, job_retention_secs)?;
+        }
+        tx.commit()?;
+        Ok(u32::try_from(ids.len()).unwrap_or(u32::MAX))
+    }
+}
+
+/// One key's state in the index a restore replaced (I2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PriorKey {
+    pub id: String,
+    pub revoked_at: Option<i64>,
+    pub expires_at: Option<i64>,
+}
+
+/// What [`Store::carry_key_state`] changed.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CarriedKeys {
+    /// Keys revoked here: revoked in the replaced index, or not in it at all.
+    pub revoked: Vec<String>,
+    /// Keys whose earlier expiry was taken from the replaced index.
+    pub expiry_carried: Vec<String>,
+    /// The changes above were committed, but the expiry sweep that follows them failed.
+    pub expiry_sweep_failed: Option<String>,
+}
+
+/// Whether [`Store::carry_key_state`] would change any of the `restored` key rows: a key
+/// revoked in `prior` or absent from it that is not revoked yet, or an earlier expiry in
+/// `prior`. Reads nothing, so a restore can leave a backup copy byte-exact when it is `false`.
+pub fn carry_needed(prior: &[PriorKey], restored: &[PriorKey]) -> bool {
+    restored.iter().any(|key| {
+        let before = prior.iter().find(|p| p.id == key.id);
+        let revoke = before.is_none_or(|p| p.revoked_at.is_some()) && key.revoked_at.is_none();
+        let expiry = before
+            .and_then(|p| p.expires_at)
+            .is_some_and(|earlier| key.expires_at.is_none_or(|e| earlier < e));
+        revoke || expiry
+    })
+}
+
+impl Store {
+    /// After a restore: every key that was revoked in the replaced index (`prior`) is revoked
+    /// here too, at its original time, and a key `prior` does not have is revoked now; either
+    /// way its work is torn down as a revoke does. An earlier `expires_at` in `prior` replaces
+    /// a later or missing one here (the expiry sweep then tears its work down). One
+    /// transaction: all of it or nothing; the expiry sweep runs after it commits, and its
+    /// failure is reported in [`CarriedKeys::expiry_sweep_failed`], not as an error.
+    pub fn carry_key_state(
+        &mut self,
+        prior: &[PriorKey],
+        now: i64,
+        job_retention_secs: i64,
+    ) -> Result<CarriedKeys, StoreError> {
+        let tx = self
+            .conn_mut()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let restored = {
+            let mut stmt = tx.prepare(
+                "SELECT id, revoked_at, expires_at FROM api_keys ORDER BY created_at, id",
+            )?;
+            stmt.query_map([], |row| {
+                Ok(PriorKey {
+                    id: row.get(0)?,
+                    revoked_at: row.get(1)?,
+                    expires_at: row.get(2)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        let mut carried = CarriedKeys::default();
+        for key in &restored {
+            let before = prior.iter().find(|p| p.id == key.id);
+            let revoke_at = match before {
+                None => Some(now),
+                Some(p) => p.revoked_at,
+            };
+            if let Some(at) = revoke_at
+                && key.revoked_at.is_none()
+            {
+                tx.execute(
+                    "UPDATE api_keys SET revoked_at = ?2 WHERE id = ?1",
+                    params![key.id, at],
+                )?;
+                tear_down_work(&tx, &key.id, now, job_retention_secs)?;
+                carried.revoked.push(key.id.clone());
+            }
+            if let Some(earlier) = before.and_then(|p| p.expires_at)
+                && key.expires_at.is_none_or(|e| earlier < e)
+            {
+                tx.execute(
+                    "UPDATE api_keys SET expires_at = ?2 WHERE id = ?1",
+                    params![key.id, earlier],
+                )?;
+                carried.expiry_carried.push(key.id.clone());
+            }
+        }
+        tx.commit()?;
+        // The revocations stand either way; a failed sweep is reported, not an error.
+        carried.expiry_sweep_failed = self
+            .expire_api_keys(now, job_retention_secs)
+            .err()
+            .map(|e| e.to_string());
+        Ok(carried)
+    }
+}
+
+/// SQL for the ids of keys that can no longer act at the time bound to `now_param` (such as
+/// `?1`): revoked, or past `expires_at`. The one definition every "never a dead key's work"
+/// filter uses, so a runner agrees with the auth gate; `now` is the engine clock's.
+pub(crate) fn inactive_key_ids_sql(now_param: &str) -> String {
+    format!(
+        "SELECT id FROM api_keys WHERE revoked_at IS NOT NULL
+         OR (expires_at IS NOT NULL AND expires_at <= {now_param})"
+    )
+}
+
+/// Disables a key's monitors and cancels its active jobs (pending items skipped, kept for
+/// `job_retention_secs`).
+fn tear_down_work(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    now: i64,
+    job_retention_secs: i64,
+) -> Result<(), StoreError> {
+    tx.execute("UPDATE monitors SET enabled = 0 WHERE owner = ?1", [id])?;
+    tx.execute(
+        "UPDATE job_items SET status = 'skipped' WHERE status = 'pending' AND job_id IN
+         (SELECT id FROM jobs WHERE owner = ?1 AND status IN ('queued', 'running', 'interrupted'))",
+        [id],
+    )?;
+    tx.execute(
+        "UPDATE jobs SET status = 'cancelled', finished_at = ?2, expires_at = ?3,
+         updated_at = ?2 WHERE owner = ?1 AND status IN ('queued', 'running', 'interrupted')",
+        params![id, now, now.saturating_add(job_retention_secs)],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]

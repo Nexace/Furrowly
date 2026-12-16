@@ -135,15 +135,18 @@ pub(crate) fn note_limit<T>(
 }
 
 /// A client for the specialist APIs: fixed public hosts, so no redirects are followed (a
-/// 3xx is an error), 10 s timeout, `Furrowly/0.1` agent.
+/// 3xx is an error) and no proxy from the environment is used, 10 s timeout, `Furrowly/0.1`
+/// agent.
 pub fn specialist_client() -> reqwest::Client {
     reqwest::Client::builder()
         .user_agent("Furrowly/0.1")
         .timeout(TIMEOUT)
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        // Only fails when the TLS backend cannot initialise.
-        .unwrap_or_default()
+        // Only fails when the TLS backend cannot initialise (`Client::default()` would panic too,
+        // and would read proxy variables).
+        .expect("TLS backend initialises")
 }
 
 /// The query as every adapter sends it: trimmed, at most [`MAX_QUERY_CHARS`] characters

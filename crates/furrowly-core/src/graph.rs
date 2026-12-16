@@ -1,6 +1,6 @@
 //! Link graph: outbound links per stored document, backlinks and co-citation.
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
 use crate::links::{OutLink, outbound_links};
@@ -67,8 +67,20 @@ impl Store {
     /// Outbound links, backlinks and co-cited pages of `url` (canonical), each capped at `limit`.
     /// An unknown URL gives empty lists, not an error.
     pub fn related(&self, url: &Url, limit: usize) -> Result<Related, StoreError> {
+        self.related_visible(url, limit, &|_| false)
+    }
+
+    /// [`Store::related`] for a caller that may not see pages for which `hidden` is true: no
+    /// list names such a page, the cap applies after they are dropped, and a co-citation counts
+    /// only citing pages the caller may see (a page cited together with `url` only by hidden
+    /// pages is not listed), so nothing in the answer comes from a hidden page's links.
+    pub fn related_visible(
+        &self,
+        url: &Url,
+        limit: usize,
+        hidden: &dyn Fn(&Url) -> bool,
+    ) -> Result<Related, StoreError> {
         let conn = self.conn();
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let doc_id: Option<i64> = conn
             .query_row(
                 "SELECT id FROM documents WHERE url = ?1",
@@ -79,45 +91,85 @@ impl Store {
         let link_refs =
             |sql: &str, key: rusqlite::types::Value| -> Result<Vec<LinkRef>, StoreError> {
                 let mut stmt = conn.prepare(sql)?;
-                let rows = stmt.query_map(params![key, limit], |r| {
+                let rows = stmt.query_map(params![key], |r| {
                     Ok(LinkRef {
                         url: url_col(r, 0)?,
                         title: r.get(1)?,
                         anchor: r.get(2)?,
                     })
                 })?;
-                Ok(rows.collect::<Result<_, _>>()?)
+                let mut out = Vec::new();
+                for row in rows {
+                    let row = row?;
+                    if out.len() >= limit {
+                        break;
+                    }
+                    if !hidden(&row.url) {
+                        out.push(row);
+                    }
+                }
+                Ok(out)
             };
         let outbound = match doc_id {
             Some(id) => link_refs(
                 "SELECT l.dst_url, d.title, l.anchor FROM links l
                  LEFT JOIN documents d ON d.url = l.dst_url
-                 WHERE l.src_doc_id = ?1 ORDER BY l.dst_url LIMIT ?2",
+                 WHERE l.src_doc_id = ?1 ORDER BY l.dst_url",
                 id.into(),
             )?,
             None => Vec::new(),
         };
         let inbound = link_refs(
             "SELECT s.url, s.title, l.anchor FROM links l JOIN documents s ON s.id = l.src_doc_id
-             WHERE l.dst_url = ?1 ORDER BY s.url LIMIT ?2",
+             WHERE l.dst_url = ?1 ORDER BY s.url",
             url.as_str().to_owned().into(),
         )?;
-        let mut stmt = conn.prepare(
-            "SELECT l2.dst_url, d.title, COUNT(DISTINCT l1.src_doc_id) AS c
-             FROM links l1 JOIN links l2 ON l1.src_doc_id = l2.src_doc_id
-             LEFT JOIN documents d ON d.url = l2.dst_url
-             WHERE l1.dst_url = ?1 AND l2.dst_url != ?1
-             GROUP BY l2.dst_url HAVING c >= 2 ORDER BY c DESC, l2.dst_url LIMIT ?2",
+        // Co-citation, counted here so that hidden citing pages count for nothing.
+        let mut citers = conn.prepare(
+            "SELECT DISTINCT s.id, s.url FROM links l JOIN documents s ON s.id = l.src_doc_id
+             WHERE l.dst_url = ?1",
         )?;
-        let cocited = stmt
-            .query_map(params![url.as_str(), limit], |r| {
-                Ok(CoCited {
-                    url: url_col(r, 0)?,
-                    title: r.get(1)?,
-                    shared_citers: r.get(2)?,
-                })
-            })?
+        let visible: Vec<i64> = citers
+            .query_map([url.as_str()], |r| Ok((r.get::<_, i64>(0)?, url_col(r, 1))))?
+            .filter_map(|row| match row {
+                Ok((id, Ok(citer))) if !hidden(&citer) => Some(Ok(id)),
+                Ok(_) => None,
+                Err(e) => Some(Err(e)),
+            })
             .collect::<Result<_, _>>()?;
+        let mut counts: std::collections::BTreeMap<String, u32> = Default::default();
+        let mut targets = conn.prepare(
+            "SELECT DISTINCT dst_url FROM links WHERE src_doc_id = ?1 AND dst_url != ?2",
+        )?;
+        for id in visible {
+            for dst in targets.query_map(params![id, url.as_str()], |r| r.get::<_, String>(0))? {
+                *counts.entry(dst?).or_default() += 1;
+            }
+        }
+        let mut ranked: Vec<(String, u32)> = counts.into_iter().filter(|(_, c)| *c >= 2).collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let mut title = conn.prepare("SELECT title FROM documents WHERE url = ?1")?;
+        let mut cocited = Vec::new();
+        for (dst, shared_citers) in ranked {
+            if cocited.len() >= limit {
+                break;
+            }
+            let Ok(dst_url) = Url::parse(&dst) else {
+                continue;
+            };
+            if hidden(&dst_url) {
+                continue;
+            }
+            let title: Option<String> = title
+                .query_row([dst.as_str()], |r| r.get(0))
+                .optional()?
+                .flatten();
+            cocited.push(CoCited {
+                url: dst_url,
+                title,
+                shared_citers,
+            });
+        }
         Ok(Related {
             url: url.clone(),
             indexed: doc_id.is_some(),
@@ -141,6 +193,14 @@ impl Store {
 /// the corpus is never held in memory. Documents whose URL does not parse or whose text is
 /// not valid UTF-8 are skipped. Returns the links written.
 pub(crate) fn rebuild_links_in(conn: &Connection) -> Result<u64, StoreError> {
+    rebuild_links_progress(conn, &mut |_, _| {})
+}
+
+/// As [`rebuild_links_in`], calling `progress(done, total)` before each document.
+pub(crate) fn rebuild_links_progress(
+    conn: &Connection,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<u64, StoreError> {
     conn.execute("DELETE FROM links", [])?;
     let ids = {
         let mut stmt = conn.prepare("SELECT id FROM documents ORDER BY id")?;
@@ -149,7 +209,9 @@ pub(crate) fn rebuild_links_in(conn: &Connection) -> Result<u64, StoreError> {
     };
     let mut doc = conn.prepare("SELECT url, markdown FROM documents WHERE id = ?1")?;
     let mut written = 0u64;
-    for id in ids {
+    let total = ids.len();
+    for (done, id) in ids.into_iter().enumerate() {
+        progress(done, total);
         let row = doc.query_row([id], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         });
@@ -358,7 +420,7 @@ mod tests {
             .conn()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 8);
+        assert_eq!(v, 10);
         let docs: i64 = store
             .conn()
             .query_row("SELECT COUNT(*) FROM documents", [], |r| r.get(0))

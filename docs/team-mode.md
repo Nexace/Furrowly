@@ -161,10 +161,10 @@ carry it have the header `x-furrowly-content: untrusted`.
 | --- | --- |
 | `GET /api/v1/ping` | none (answers `{"status":"ok"}`, without the version) |
 | `GET /api/v1/tools` | `search` (lists only the tools the key's scope allows) |
-| Tools `web_search`, `search_local_index`, `search_passages`, `search_docs`, `map_site`, `find_similar`, `page_changes`, `related_pages`, `research`, `index_status`, `index_inspect`, `monitor_list`, `monitor_log`, `dataset_get` | `search` (`search_docs` without `project_dir`, which is refused with 400; `index_inspect` without `last_accessed` and `access_count`) |
+| Tools `web_search`, `search_local_index`, `search_passages`, `search_docs`, `map_site`, `find_similar`, `page_changes`, `related_pages`, `research`, `index_status`, `index_inspect`, `monitor_list`, `monitor_log`, `dataset_get` | `search` (`search_docs` without `project_dir`, which is refused with 400; `index_inspect` without `last_accessed` and `access_count`; without a URL, `index_inspect` and `page_changes` leave out blocked and excluded hosts and `index_inspect` drops `rule`; `map_site` leaves them out for every caller and refuses a start URL on one) |
 | Tools `fetch_page`, `extract` | `search` (pages are not stored); `index` to store |
 | Tavily `POST /search`, `POST /extract` | `search` |
-| Firecrawl `POST /v2/scrape`, `/v2/map`, `/v1/scrape`, `/v1/map` | `search` (pages are not stored); `index` to store. A `profile`, `actions` or a screenshot is refused with 400 |
+| Firecrawl `POST /v2/scrape`, `/v2/map`, `/v1/scrape`, `/v1/map` | `search` (pages are not stored); `index` to store. A `profile`, `actions` or a screenshot is refused with 400. The map routes leave out blocked and excluded hosts and refuse a start URL on one (400, generic policy text) |
 | Tools `index_url`, `index_docs`, `monitor_add`, `monitor_remove`, `monitor_check`, `dataset_start`, `dataset_cancel` | `index` |
 | Firecrawl jobs: `POST /v2/crawl`, `/v2/batch/scrape`, `/v2/extract` to start; `GET /v2/crawl/{id}`, `/v2/batch/scrape/{id}`, `/v2/extract/{id}` to read; `GET .../errors` for crawl and batch scrape; `DELETE` on a crawl or batch scrape to cancel (`/v2/extract/{id}` has no `DELETE`) | `index` |
 | Firecrawl v1 crawl: `POST /v1/crawl`, `GET` and `DELETE /v1/crawl/{id}`, `GET /v1/crawl/{id}/errors` | `index` (job links in v1 responses are rewritten to `/v1`) |
@@ -292,6 +292,14 @@ listener, so it reports the bind address as "configured". To check, request
 A revoked key stops working at its next request. Revoking also disables the key's monitors and
 cancels its queued and running jobs and datasets in the same step, and neither runner picks up
 work of a revoked key again.
+
+A backup holds the key rows as they were when it was made. `furrowly restore` carries revocations
+over: before the restored copy moves in, under the lock it holds on the index it replaces, it
+revokes again every key that was revoked in that index, revokes keys that index did not have, and
+keeps an earlier expiry, so the restored index is never in place with such a key live. When there was no previous index or it
+could not be read, it revokes nothing and prints a warning; it always prints the ids of the keys
+that work afterwards. Restore also resumes the backup's jobs and monitors at the next start and
+may resend webhooks (see [backup-and-recovery.md](backup-and-recovery.md)).
 
 The commands open the index database directly. If a running core holds it, they wait up to 5
 seconds; `key add` and `key revoke` can then fail with "could not open the index store (is another

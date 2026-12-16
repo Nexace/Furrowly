@@ -1,0 +1,18 @@
+{
+  "frozen": "2026-12-16",
+  "note": "Each task names its source page(s), so the run measures reading cost, not discovery. Answers are matched with the case-insensitive regexes in `answer`; `sources` are the pages a correct citation may name.",
+  "tasks": [
+    {"id": "rfc9110-408", "question": "Which HTTP status code does RFC 9110 assign to 'Request Timeout'?", "sources": ["https://www.rfc-editor.org/rfc/rfc9110.html"], "answer": ["\\b408\\b"]},
+    {"id": "rfc9110-421", "question": "Which HTTP status code does RFC 9110 define as 'Misdirected Request'?", "sources": ["https://www.rfc-editor.org/rfc/rfc9110.html"], "answer": ["\\b421\\b"]},
+    {"id": "rfc8259-obsoletes", "question": "Which earlier RFC number does RFC 8259 (JSON) obsolete?", "sources": ["https://www.rfc-editor.org/rfc/rfc8259.html"], "answer": ["\\b7159\\b"]},
+    {"id": "rfc6455-guid", "question": "What GUID string does RFC 6455 concatenate with Sec-WebSocket-Key to compute Sec-WebSocket-Accept?", "sources": ["https://www.rfc-editor.org/rfc/rfc6455.html"], "answer": ["258EAFA5-E914-47DA-95CA-C5AB0DC85B11"]},
+    {"id": "rfc6455-1001", "question": "Which WebSocket close status code does RFC 6455 use to mean an endpoint is 'going away'?", "sources": ["https://www.rfc-editor.org/rfc/rfc6455.html"], "answer": ["\\b1001\\b"]},
+    {"id": "rfc9293-msl", "question": "What Maximum Segment Lifetime (MSL) value does RFC 9293 (TCP) give?", "sources": ["https://www.rfc-editor.org/rfc/rfc9293.html"], "answer": ["\\b2\\s*min", "two\\s+min", "\\b120\\s*s"]},
+    {"id": "py-strftime-j", "question": "In Python's datetime strftime codes, what does %j stand for?", "sources": ["https://docs.python.org/3/library/datetime.html"], "answer": ["day of (the )?year"]},
+    {"id": "py-lru-maxsize", "question": "What is the default maxsize of functools.lru_cache in Python?", "sources": ["https://docs.python.org/3/library/functools.html"], "answer": ["\\b128\\b"]},
+    {"id": "sqlite-attached", "question": "What is SQLite's default maximum number of attached databases (SQLITE_MAX_ATTACHED)?", "sources": ["https://www.sqlite.org/limits.html"], "answer": ["\\b10\\b"]},
+    {"id": "sqlite-max-length", "question": "What is the default value of SQLITE_MAX_LENGTH, the maximum length of a string or BLOB?", "sources": ["https://www.sqlite.org/limits.html"], "answer": ["1,?000,?000,?000", "one billion", "\\b1 billion", "10\\^9", "1e9"]},
+    {"id": "wiki-lovelace-born", "question": "In what year was Ada Lovelace born?", "sources": ["https://en.wikipedia.org/wiki/Ada_Lovelace"], "answer": ["\\b1815\\b"]},
+    {"id": "wiki-everest-height", "question": "What elevation in metres does Wikipedia give for Mount Everest?", "sources": ["https://en.wikipedia.org/wiki/Mount_Everest"], "answer": ["8,?849"]}
+  ]
+}

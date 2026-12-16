@@ -209,7 +209,7 @@ async fn stops_after_max_redirects() {
         .fetch(&url(&server, "/loop"))
         .await
         .unwrap_err();
-    assert!(matches!(err, FetchError::Network(_)), "{err:?}");
+    assert!(matches!(err, FetchError::TooManyRedirects), "{err:?}");
     // initial request + 5 redirects
     assert_eq!(server.received_requests().await.expect("recorded").len(), 6);
 }

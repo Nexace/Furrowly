@@ -92,6 +92,10 @@ pub struct TavilySearchDto {
     pub filter_by_published_date: Value,
     #[serde(default)]
     pub filter_by_language: Value,
+    /// Seconds: the whole request's deadline. A number is clamped to 1-60; anything else
+    /// is ignored (as before D2, when `/search` ignored the field), never refused.
+    #[serde(default)]
+    pub timeout: Value,
     pub api_key: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -186,6 +190,12 @@ pub struct TavilyExtracted {
 pub struct TavilyFailed {
     pub url: String,
     pub error: String,
+    /// Furrowly extension: the scrape status (`access_denied`, `rate_limited`, ...) and whether
+    /// trying again can work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retryable: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -257,6 +267,9 @@ pub fn search_ignored(d: &TavilySearchDto) -> Vec<String> {
         if !is_unset(value) {
             ignored.push(name.to_owned());
         }
+    }
+    if !d.timeout.is_null() && !d.timeout.is_number() {
+        ignored.push("timeout".to_owned());
     }
     // An answer that was asked for but not produced is reported by the handler.
     if !is_unset(&d.include_answer) && answer_depth(&d.include_answer).is_none() {

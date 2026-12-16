@@ -62,6 +62,7 @@ There are two folders. Each can be moved with an environment variable.
 - `furrowly.db`: the index and everything about it (pages, passages, links, history, feedback, monitors, datasets, jobs, the team key hashes and audit log). It is one SQLite database; the `-wal` and `-shm` files next to it are normal.
 - `models/`: models you installed.
 - `browser/`: scratch profiles for JavaScript rendering, if used.
+- `logs/furrowly.jsonl` (and `furrowly.jsonl.1`): a local log, capped at about 10 MiB, of search and scrape events: when, how long, the outcome, and for a scrape the page's host (never its path or query; a scrape of a URL whose domain is excluded is logged as `<refused>`, with no host, whatever the reason it was refused). It is never sent anywhere. `forget` does not remove it; delete it yourself if you want those hosts gone. Excluding a domain does not remove log lines written before you excluded it, and the diagnostics export (`furrowly doctor --export`), which copies the last 200 log lines, can still contain them; delete the log first if that matters.
 - `logs/crawl.log`: on macOS, the output of the background crawl job.
 - `core.sock`: the local socket the apps use (on Linux it is `$XDG_RUNTIME_DIR/furrowly/core.sock` when that is set; `FURROWLY_SOCKET` overrides it). Only your user can open it. On Windows a named pipe is used instead.
 - `crawl.lock`, `monitors.lock`, `vectors.lock`: lock files.
@@ -70,13 +71,13 @@ The HTTP API listens on `127.0.0.1` only (port 47615 by default) and needs the l
 
 **Size.** The index is limited by `storage_budget_bytes` (500 MB by default, at least 50 MB). When it is over, Furrowly deletes the least useful pages first. Pinned pages are never deleted.
 
-**Deleting your data.** `furrowly forget <url>` removes a page, `furrowly forget --domain example.com` a site, `furrowly forget --history` everything that came from browser history. To remove everything, delete the data folder (and the config folder if you also want your settings and keys gone).
+**Deleting your data.** `furrowly forget <url>` removes a page, `furrowly forget --domain example.com` a site, `furrowly forget --history` everything that came from browser history. `forget` does not remove monitors on that site or the change text they have stored; remove those with `furrowly monitor rm`. To remove everything, delete the data folder (and the config folder if you also want your settings and keys gone).
 
 ## Keys
 
 - Provider and Stack Exchange keys live in `credentials.toml` as plain text, mode 0600 on macOS and Linux. Environment variables override stored credentials. Inline keys in `furrowly.toml` still work; Furrowly warns if that file is readable by others. Windows relies on your profile folder permissions. Keys are not stored in an OS credential store.
 - Other tokens live in `credentials.toml`, set by reading from standard input (`pbpaste | furrowly secret set raindrop`) so they never appear in your shell history or in a process list. They can also come from environment variables such as `FURROWLY_GITHUB_TOKEN`.
-- Keys and tokens are not written to the index, logs, error messages or the command line, and are shown as `<redacted>` in debug output.
+- Keys and tokens are not written to the index, error messages or the command line, and are shown as `<redacted>` in debug output. Logs redact by pattern (key-like names, Authorization values, URL userinfo and query) and record hosts, not full URLs; that is best effort, so read a diagnostics export before you share it.
 - Do not commit `furrowly.toml` or `credentials.toml` to a repository or put them in a backup you share.
 
 ## Questions or concerns

@@ -11,7 +11,7 @@ use furrowly_core::store::{DocSource, NewDocument, Store};
 use furrowly_core::urlnorm::Url;
 use rusqlite::Connection;
 
-const CURRENT_VERSION: i64 = 8;
+const CURRENT_VERSION: i64 = 10;
 const ALPHA: &str = "https://docs.synth.test/alpha";
 const FIXTURE_DOCS: i64 = 5;
 const FIXTURE_PASSAGES: i64 = 11;
@@ -52,7 +52,21 @@ struct Snapshot {
     /// Row counts of every table that exists, except the FTS index and its shadow tables.
     counts: BTreeMap<String, i64>,
     history: Vec<(String, String, i64)>,
+    /// url -> content_hash
+    hashes: BTreeMap<String, String>,
+    /// Every row of the tables that hold user settings and crawl state, which no step rewrites.
+    settings: BTreeMap<String, Vec<String>>,
 }
+
+const SETTINGS_TABLES: [&str; 7] = [
+    "domain_rules",
+    "topics",
+    "domains",
+    "feeds",
+    "bandwidth",
+    "hosts",
+    "feedback",
+];
 
 fn has_table(conn: &Connection, name: &str) -> bool {
     conn.query_row(
@@ -124,7 +138,36 @@ fn snapshot(conn: &Connection) -> Snapshot {
     } else {
         Vec::new()
     };
+    let hashes = conn
+        .prepare("SELECT url, content_hash FROM documents")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let settings = SETTINGS_TABLES
+        .into_iter()
+        .filter(|t| has_table(conn, t))
+        .map(|t| {
+            let mut stmt = conn.prepare(&format!("SELECT * FROM {t}")).unwrap();
+            let cols = stmt.column_count();
+            let mut rows: Vec<String> = stmt
+                .query_map([], |r| {
+                    Ok((0..cols)
+                        .map(|i| format!("{:?}", r.get_ref(i).unwrap()))
+                        .collect::<Vec<_>>()
+                        .join("|"))
+                })
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            rows.sort();
+            (t.to_owned(), rows)
+        })
+        .collect();
     Snapshot {
+        hashes,
+        settings,
         docs,
         passages,
         counts,
@@ -161,6 +204,10 @@ fn check_upgrade(n: i64) {
     assert_eq!(after.docs, before.docs, "documents changed (v{n})");
     assert_eq!(after.passages, before.passages, "passages changed (v{n})");
     assert_eq!(after.history, before.history, "history changed (v{n})");
+    assert_eq!(after.hashes, before.hashes, "content hashes changed (v{n})");
+    for (table, rows) in &before.settings {
+        assert_eq!(&after.settings[table], rows, "{table} changed (v{n})");
+    }
     for (table, count) in &before.counts {
         assert_eq!(
             after.counts.get(table),
@@ -208,6 +255,22 @@ fn check_upgrade(n: i64) {
         assert_eq!(parent, "jobs");
         assert!(has_table(&conn, "monitors") && has_table(&conn, "audit_log"));
     }
+
+    // The doctor agrees, in its deepest mode.
+    let report = furrowly_core::doctor::run(
+        &path,
+        furrowly_core::doctor::Options {
+            deep: true,
+            core_running: false,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        report.exit_code(),
+        0,
+        "doctor after upgrade (v{n}): {}",
+        report.render()
+    );
 
     // The index answers queries, including the CJK text the version 3 step re-segments.
     let status = store.status(0).unwrap();
@@ -289,10 +352,59 @@ upgrade_tests! {
     opens_v8_database: 8,
 }
 
+#[test]
+fn upgrade_v9_to_v10_preserves_keys_and_jobs() {
+    let (_dir, path) = fixture(8);
+    let conn = raw(&path);
+    conn.execute_batch("ALTER TABLE doc_vectors ADD COLUMN model_version TEXT NOT NULL DEFAULT '';
+        ALTER TABLE doc_vectors ADD COLUMN chunker_version INTEGER NOT NULL DEFAULT 0;
+        PRAGMA user_version=9;
+        INSERT INTO api_keys (id,name,key_hash,scopes,created_at) VALUES ('key','test',x'01','search',1);
+        INSERT INTO jobs (id,kind,status,request,max_items,created_at,updated_at,owner)
+          VALUES ('job','batch_scrape','running','{}',2,1,1,'key');
+        INSERT INTO job_items (job_id,seq,url,status) VALUES
+          ('job',0,'https://example.test/one','pending'), ('job',1,'https://example.test/two','running');").unwrap();
+    drop(conn);
+    let _store = Store::open(&path).unwrap();
+    let conn = raw(&path);
+    assert_eq!(user_version(&conn), 10);
+    let key: (String, Option<i64>) = conn
+        .query_row(
+            "SELECT name,expires_at FROM api_keys WHERE id='key'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(key, ("test".into(), None));
+    let job: (String, i64, String) = conn
+        .query_row(
+            "SELECT status,recoveries,owner FROM jobs WHERE id='job'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(job, ("running".into(), 0, "key".into()));
+    assert_eq!(
+        conn.query_row(
+            "SELECT count(*) FROM job_items WHERE job_id='job'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        2
+    );
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM excluded_domains", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
 /// Documents in the generated database for the timing test.
 const TIMING_DOCS: i64 = 20_000;
 /// The migration of [`TIMING_DOCS`] documents must finish within this; see the measured figures
-/// in the Phase 8 report. `Store::open` has no progress hook, so an upgrade is silent.
+/// in the Phase 8 report.
 const TIMING_LIMIT: Duration = Duration::from_secs(30);
 
 /// Fills a v1 database (the oldest, so every later step has work to do) with synthetic pages
@@ -374,4 +486,98 @@ fn migrating_a_large_v1_database_finishes_in_time() {
         "migration took {elapsed:?}, limit {TIMING_LIMIT:?}"
     );
     assert!(!hit_urls(&store, "topic5").is_empty());
+}
+
+/// A v8 index with vectors made before the generation columns existed: the rows stay, count as
+/// stale (back in the backlog, never ranked) and a rerun of the step changes nothing.
+#[test]
+fn v8_vectors_survive_as_stale() {
+    use furrowly_core::semantic::codec::{BYTES_PER_VECTOR, DIMS};
+    let (_dir, path) = fixture(8);
+    let hashes: Vec<(i64, String)> = {
+        let conn = raw(&path);
+        conn.prepare("SELECT id, content_hash FROM documents ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    {
+        let conn = raw(&path);
+        for (id, hash) in &hashes {
+            // The v8 column set: no model version, no chunker version.
+            let mut blob = vec![0_u8; BYTES_PER_VECTOR];
+            blob[4] = 127;
+            conn.execute(
+                "INSERT INTO doc_vectors (doc_id, model, content_hash, dims, count, vecs)
+                 VALUES (?1, 'minilm-l6-embed-int8', ?2, ?3, 1, ?4)",
+                rusqlite::params![id, hash, DIMS as i64, blob],
+            )
+            .unwrap();
+        }
+    }
+    let store = Store::open(&path).unwrap();
+    let conn = raw(&path);
+    assert_eq!(user_version(&conn), 10);
+    let rows = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+    assert_eq!(rows("SELECT count(*) FROM doc_vectors"), FIXTURE_DOCS);
+    assert_eq!(
+        rows("SELECT count(*) FROM doc_vectors WHERE model_version = '' AND chunker_version = 0"),
+        FIXTURE_DOCS
+    );
+    // Same content hash, but the generation is unknown: every document is pending, none ranks.
+    let model = "minilm-l6-embed-int8";
+    assert_eq!(
+        store.embed_backlog_count(model).unwrap() as i64,
+        FIXTURE_DOCS
+    );
+    let mut query = vec![0.0_f32; DIMS];
+    query[0] = 1.0;
+    assert!(
+        store
+            .vector_search(model, &query, 10, None)
+            .unwrap()
+            .is_empty()
+    );
+    drop(store);
+    assert_eq!(
+        Store::open(&path)
+            .unwrap()
+            .embed_backlog_count(model)
+            .unwrap() as i64,
+        FIXTURE_DOCS
+    );
+    assert_eq!(rows("SELECT count(*) FROM doc_vectors"), FIXTURE_DOCS);
+}
+
+/// The doctor never migrates, and a pre-v9 index has no generation columns: the backlog check
+/// must not turn that into a FAILED "damaged index" with advice to discard it.
+#[test]
+fn doctor_on_a_v8_index_with_semantic_search_is_not_failed() {
+    let (_dir, path) = fixture(8);
+    let report = furrowly_core::doctor::run(
+        &path,
+        furrowly_core::doctor::Options {
+            semantic_model: Some("minilm-l6-embed-int8".into()),
+            ..Default::default()
+        },
+    );
+    let check = report
+        .checks
+        .iter()
+        .find(|c| c.name == "vector_backlog")
+        .unwrap();
+    assert_ne!(
+        check.status,
+        furrowly_core::doctor::Status::Failed,
+        "{}",
+        report.render()
+    );
+    assert!(
+        !report.render().contains("furrowly restore"),
+        "{}",
+        report.render()
+    );
+    assert_eq!(user_version(&raw(&path)), 8, "doctor must not migrate");
 }

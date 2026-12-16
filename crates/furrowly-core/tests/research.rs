@@ -74,6 +74,7 @@ impl Env {
                 subqueries: subqueries.iter().map(|s| (*s).to_owned()).collect(),
                 budget,
                 index: true,
+                deadline: None,
             })
             .await
             .unwrap()
@@ -492,6 +493,7 @@ async fn empty_query_is_invalid_input() {
             subqueries: vec!["x".to_owned()],
             budget: ResearchBudget::default(),
             index: true,
+            deadline: None,
         })
         .await
         .unwrap_err();
@@ -559,6 +561,7 @@ async fn first_passage_source(mode: &str) -> (String, Vec<String>) {
             subqueries: Vec::new(),
             budget: ResearchBudget::default(),
             index: true,
+            deadline: None,
         })
         .await
         .unwrap();

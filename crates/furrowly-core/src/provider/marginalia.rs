@@ -246,7 +246,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn auth_failures_map_to_not_configured() {
+    async fn auth_failures_map_to_auth_failed() {
         for status in [401, 403] {
             let server = MockServer::start().await;
             Mock::given(method("GET"))
@@ -254,7 +254,7 @@ mod tests {
                 .mount(&server)
                 .await;
             let result = marginalia(&server, "bad").search("rust", 5).await;
-            assert!(matches!(result, Err(ProviderError::NotConfigured)));
+            assert!(matches!(result, Err(ProviderError::AuthFailed)));
         }
     }
 

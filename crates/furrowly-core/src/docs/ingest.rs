@@ -24,7 +24,7 @@ use crate::chunk::chunk;
 use crate::crawler::{CrawlScope, RunMode};
 use crate::engine::{Engine, EngineError, enforce_configured};
 use crate::fetch::{BytesResponse, FetchError};
-use crate::local::{PassageHit, search_package_passages};
+use crate::local::{PassageHit, search_package_passages_except};
 use crate::store::{DocSource, NewDocument, PackageRow};
 
 const MIB: usize = 1024 * 1024;
@@ -159,8 +159,14 @@ impl Engine {
         }
 
         let (id, query) = (row.id, query.to_owned());
+        // Passages of a blocked or excluded host are left out, as search leaves them out.
+        let prefs = self.prefs().await?;
         let passages = self
-            .with_store(move |s| search_package_passages(s, id, &query, token_budget, max_passages))
+            .with_store(move |s| {
+                search_package_passages_except(s, id, &query, token_budget, max_passages, &|h| {
+                    prefs.is_blocked(h)
+                })
+            })
             .await?;
         Ok(DocsSearchResponse {
             package: Some(row.clone()),
@@ -449,6 +455,9 @@ impl Engine {
         max_bytes: usize,
     ) -> Result<BytesResponse, EngineError> {
         let refused = || EngineError::Docs(DocsError::NotAvailable("robots.txt".into()));
+        if self.prefs().await?.is_excluded_url(url) {
+            return Err(EngineError::Refused(crate::engine::EXCLUDED_TEXT.into()));
+        }
         if !self.robots.allowed(&self.fetcher, url).await {
             return Err(refused());
         }

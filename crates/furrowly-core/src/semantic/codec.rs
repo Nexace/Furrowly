@@ -9,12 +9,40 @@ use std::collections::BinaryHeap;
 
 use rusqlite::{OptionalExtension, params};
 
+use crate::chunk::CHUNKER_VERSION;
 use crate::store::{Store, StoreError};
 use crate::urlnorm::Url;
 
 pub const DIMS: usize = 384;
 pub const MAX_PASSAGES_PER_DOC: usize = 64;
 pub const BYTES_PER_VECTOR: usize = 4 + DIMS;
+
+/// The pinned revision of `model` (its `model.onnx` checksums in `models.toml`, all
+/// architectures joined, taken from the compiled manifest and not the installed file); `""` for a name
+/// that is not in the manifest. Stored with every vector, so a model file change makes the old
+/// vectors stale.
+pub fn model_version(model: &str) -> String {
+    crate::models::manifest(model).map_or_else(String::new, |m| {
+        m.files
+            .iter()
+            .filter(|f| f.path == "model.onnx")
+            .map(|f| f.sha256.get(..12).unwrap_or(&f.sha256))
+            .collect::<Vec<_>>()
+            .join("+")
+    })
+}
+
+/// The state of one document's vectors for a model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VectorState {
+    /// Vectors made from the current content, model revision, chunker and dimensions.
+    Ready,
+    /// A row exists but belongs to other content or another generation; it never ranks.
+    Stale,
+    /// No row for the model.
+    Missing,
+}
 
 /// Quantize to int8 with `scale = max|x| / 127`; a zero (or non-finite) vector gets scale 0.
 pub fn quantize(v: &[f32]) -> (f32, Vec<i8>) {
@@ -135,6 +163,10 @@ impl Ord for Scored {
 const MAX_SCAN_THREADS: usize = 4;
 /// Below this many doc ids the scan stays on one thread.
 const PARALLEL_MIN_ROWS: i64 = 20_000;
+/// Most filter-passing document ids a filtered scan holds at once (8 bytes each, so 8 MiB) per
+/// scan thread; a broader filter is resolved page by page instead (see [`scan_eligible`]), so a
+/// search holds at most this many ids per thread (up to [`MAX_SCAN_THREADS`]).
+const MAX_ELIGIBLE_IDS: usize = 1 << 20;
 
 /// Heap capacity hint: `k` may be huge (`usize::MAX`), the heap grows only as entries arrive.
 fn heap_for(k: usize) -> BinaryHeap<Reverse<Scored>> {
@@ -147,6 +179,16 @@ struct ScanConfig {
     min_rows: i64,
     /// Database file for the reader threads; `None` uses the store's own file.
     reader_path: Option<std::path::PathBuf>,
+    /// See [`MAX_ELIGIBLE_IDS`].
+    max_eligible: usize,
+}
+
+/// A metadata filter in SQL form (see `local::LocalFilter::scan_filter`): predicates over
+/// `documents` bound as `?3...`. Empty: every document is eligible.
+#[derive(Debug, Clone, Default)]
+pub struct DocFilter {
+    pub(crate) conditions: Vec<String>,
+    pub(crate) args: Vec<rusqlite::types::Value>,
 }
 
 /// Keep the best `k` entries in a min-heap.
@@ -166,36 +208,181 @@ fn sorted(heap: BinaryHeap<Reverse<Scored>>) -> Vec<(i64, f32)> {
         .collect()
 }
 
-/// Stream `doc_vectors` rows with `lo <= doc_id <= hi` for `model` into a top-`k` heap.
+/// The eligible-id query: ids passing `only`, ascending, at most `limit`; with `bound`, only
+/// `from <= id <= to`.
+fn eligible_sql(only: &DocFilter, bound: Option<(i64, i64)>, limit: usize) -> String {
+    // `?1` and `?2` are pinned to NULL: the shared filter SQL binds its values from `?3`.
+    let mut sql = String::from("SELECT id FROM documents WHERE ?1 IS NULL AND ?2 IS NULL");
+    for condition in &only.conditions {
+        sql.push_str(" AND ");
+        sql.push_str(condition);
+    }
+    // No id bound on the first probe: an id range would steer SQLite to walk the documents
+    // table by rowid instead of the filter's own index (O(documents) on every filtered
+    // search). A page (only for a filter broader than the cap) keeps the range: it walks that
+    // range once, as the vector scan of the range does anyway.
+    if let Some((from, to)) = bound {
+        sql.push_str(&format!(" AND id BETWEEN {from} AND {to}"));
+    }
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    sql.push_str(&format!(" ORDER BY id LIMIT {limit}"));
+    sql
+}
+
+/// Up to `limit` ids of the documents that pass `only` (within `bound`, if given), ascending.
+fn eligible_ids(
+    conn: &rusqlite::Connection,
+    only: &DocFilter,
+    bound: Option<(i64, i64)>,
+    limit: usize,
+) -> Result<Vec<i64>, StoreError> {
+    let head = [rusqlite::types::Value::Null, rusqlite::types::Value::Null];
+    let mut stmt = conn.prepare(&eligible_sql(only, bound, limit))?;
+    let ids = stmt
+        .query_map(
+            rusqlite::params_from_iter(head.iter().chain(&only.args)),
+            |row| row.get::<_, i64>(0),
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(ids)
+}
+
+/// Which documents a scan may rank, resolved once per search and shared by the scan threads,
+/// so a filter costs one query, not one per thread or per row.
+enum Eligible {
+    /// No filter.
+    All,
+    /// The ids that pass the filter, ascending (at most the cap).
+    Ids(Vec<i64>),
+    /// More pass than the cap: each range resolves them in pages of at most the cap.
+    Paged(usize),
+}
+
+impl Eligible {
+    fn resolve(
+        conn: &rusqlite::Connection,
+        only: &DocFilter,
+        cap: usize,
+    ) -> Result<Self, StoreError> {
+        if only.conditions.is_empty() {
+            return Ok(Self::All);
+        }
+        let cap = cap.max(1);
+        let ids = eligible_ids(conn, only, None, cap.saturating_add(1))?;
+        Ok(if ids.len() > cap {
+            Self::Paged(cap)
+        } else {
+            Self::Ids(ids)
+        })
+    }
+}
+
+/// [`scan_range`] over the documents `eligible` allows. Paged: the range is walked one page of
+/// eligible ids at a time and the pages' top `k` merged, which equals one scan with every id.
+fn scan_eligible(
+    conn: &rusqlite::Connection,
+    model: &str,
+    unit: &[f32],
+    k: usize,
+    skip_doc: Option<i64>,
+    (lo, hi): (i64, i64),
+    (only, eligible): (&DocFilter, &Eligible),
+) -> Result<BinaryHeap<Reverse<Scored>>, StoreError> {
+    let cap = match eligible {
+        Eligible::All => return scan_range(conn, model, unit, k, skip_doc, (lo, hi), None),
+        Eligible::Ids(ids) => {
+            return scan_range(conn, model, unit, k, skip_doc, (lo, hi), Some(ids));
+        }
+        Eligible::Paged(cap) => *cap,
+    };
+    let mut heap = heap_for(k);
+    let mut from = lo;
+    loop {
+        let page = eligible_ids(conn, only, Some((from, hi)), cap)?;
+        let (Some(&first), Some(&last)) = (page.first(), page.last()) else {
+            break;
+        };
+        let part = scan_range(conn, model, unit, k, skip_doc, (first, last), Some(&page))?;
+        for entry in part {
+            offer(&mut heap, k, entry.0);
+        }
+        if page.len() < cap || last >= hi {
+            break;
+        }
+        from = last + 1;
+    }
+    Ok(heap)
+}
+
+/// Stream `doc_vectors` rows with `lo <= doc_id <= hi` for `model` into a top-`k` heap. With
+/// `eligible` (sorted ids), only those documents are read, by primary key: documents the filter
+/// removed never take a top-`k` slot and their vectors are never read.
 fn scan_range(
     conn: &rusqlite::Connection,
     model: &str,
     unit: &[f32],
     k: usize,
     skip_doc: Option<i64>,
-    lo: i64,
-    hi: i64,
+    (lo, hi): (i64, i64),
+    eligible: Option<&[i64]>,
 ) -> Result<BinaryHeap<Reverse<Scored>>, StoreError> {
-    let mut stmt = conn.prepare(
-        "SELECT doc_id, vecs FROM doc_vectors
-         WHERE model = ?1 AND dims = ?4 AND doc_id BETWEEN ?2 AND ?3",
-    )?;
-    let mut rows = stmt.query(params![model, lo, hi, DIMS as i64])?;
+    // Only vectors of this generation rank.
+    let by_range = "SELECT doc_id, vecs FROM doc_vectors
+         WHERE model = ?1 AND dims = ?2 AND model_version = ?3 AND chunker_version = ?4
+           AND doc_id BETWEEN ?5 AND ?6";
+    let by_id = "SELECT doc_id, vecs FROM doc_vectors
+         WHERE model = ?1 AND dims = ?2 AND model_version = ?3 AND chunker_version = ?4
+           AND doc_id = ?5";
+    // A selective filter reads its few documents by key; a broad one streams the range and
+    // tests membership (a key lookup per row would cost more than the scan it replaces).
+    let ids = eligible.map(|ids| {
+        let from = ids.partition_point(|id| *id < lo);
+        &ids[from..ids.partition_point(|id| *id <= hi)]
+    });
+    let span = hi.saturating_sub(lo).saturating_add(1);
+    let by_key = ids.filter(|ids| (ids.len() as i64).saturating_mul(16) < span);
+    let mut stmt = conn.prepare(if by_key.is_some() { by_id } else { by_range })?;
+    let version = model_version(model);
     let mut heap = heap_for(k);
-    while let Some(row) = rows.next()? {
+    let mut score_row = |row: &rusqlite::Row<'_>| -> Result<(), StoreError> {
         let doc_id: i64 = row.get(0)?;
         if skip_doc == Some(doc_id) {
-            continue;
+            return Ok(());
         }
-        let Some((_, score)) = row
+        if let Some((_, score)) = row
             .get_ref(1)?
             .as_blob()
             .ok()
             .and_then(|b| best_of(b, unit))
-        else {
-            continue;
-        };
-        offer(&mut heap, k, Scored(score, doc_id));
+        {
+            offer(&mut heap, k, Scored(score, doc_id));
+        }
+        Ok(())
+    };
+    if let Some(ids) = by_key {
+        for id in ids {
+            let mut rows = stmt.query(params![model, DIMS as i64, version, CHUNKER_VERSION, id])?;
+            if let Some(row) = rows.next()? {
+                score_row(row)?;
+            }
+        }
+    } else {
+        let mut rows = stmt.query(params![
+            model,
+            DIMS as i64,
+            version,
+            CHUNKER_VERSION,
+            lo,
+            hi
+        ])?;
+        while let Some(row) = rows.next()? {
+            if let Some(ids) = ids
+                && ids.binary_search(&row.get::<_, i64>(0)?).is_err()
+            {
+                continue;
+            }
+            score_row(row)?;
+        }
     }
     Ok(heap)
 }
@@ -208,7 +395,7 @@ fn scan_top(
     model: &str,
     query: &[f32],
     k: usize,
-    skip_doc: Option<i64>,
+    (skip_doc, only): (Option<i64>, &DocFilter),
     config: &ScanConfig,
 ) -> Result<Vec<(i64, f32)>, StoreError> {
     let Some(unit) = unit_query(query).filter(|_| k > 0) else {
@@ -224,6 +411,8 @@ fn scan_top(
     let Some((lo, hi)) = bounds else {
         return Ok(Vec::new());
     };
+    let eligible = Eligible::resolve(conn, only, config.max_eligible)?;
+    let eligible = &eligible;
     // The id span bounds the row count from above; sparse ids only unbalance the chunks.
     let span = hi.saturating_sub(lo).saturating_add(1);
     let k = k.min(usize::try_from(span).unwrap_or(usize::MAX));
@@ -239,7 +428,8 @@ fn scan_top(
                     let (path, unit) = (&path, &unit);
                     scope.spawn(move || {
                         let conn = open_reader(path)?;
-                        scan_range(&conn, model, unit, k, skip_doc, a, b.min(hi))
+                        let range = (a, b.min(hi));
+                        scan_eligible(&conn, model, unit, k, skip_doc, range, (only, eligible))
                     })
                 })
                 .collect();
@@ -261,7 +451,15 @@ fn scan_top(
             return Ok(sorted(merged));
         }
     }
-    Ok(sorted(scan_range(conn, model, &unit, k, skip_doc, lo, hi)?))
+    Ok(sorted(scan_eligible(
+        conn,
+        model,
+        &unit,
+        k,
+        skip_doc,
+        (lo, hi),
+        (only, eligible),
+    )?))
 }
 
 fn default_scan() -> ScanConfig {
@@ -269,6 +467,7 @@ fn default_scan() -> ScanConfig {
         threads: std::thread::available_parallelism().map_or(1, |n| n.get().min(MAX_SCAN_THREADS)),
         min_rows: PARALLEL_MIN_ROWS,
         reader_path: None,
+        max_eligible: MAX_ELIGIBLE_IDS,
     }
 }
 
@@ -308,19 +507,24 @@ impl Store {
             )));
         }
         let written = self.conn().execute(
-            "INSERT INTO doc_vectors (doc_id, model, content_hash, dims, count, vecs)
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6
+            "INSERT INTO doc_vectors (doc_id, model, content_hash, dims, count, vecs,
+                                      model_version, chunker_version)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
              WHERE EXISTS (SELECT 1 FROM documents WHERE id = ?1 AND content_hash = ?3)
              ON CONFLICT (doc_id) DO UPDATE SET model = excluded.model,
                content_hash = excluded.content_hash, dims = excluded.dims,
-               count = excluded.count, vecs = excluded.vecs",
+               count = excluded.count, vecs = excluded.vecs,
+               model_version = excluded.model_version,
+               chunker_version = excluded.chunker_version",
             params![
                 doc_id,
                 model,
                 content_hash,
                 DIMS as i64,
                 count as i64,
-                packed
+                packed,
+                model_version(model),
+                CHUNKER_VERSION
             ],
         )?;
         Ok(written > 0)
@@ -349,11 +553,48 @@ impl Store {
             .query_row(
                 "SELECT v.vecs FROM doc_vectors v JOIN documents d ON d.id = v.doc_id
                  WHERE v.doc_id = ?1 AND v.model = ?2 AND v.dims = ?3
+                   AND v.model_version = ?4 AND v.chunker_version = ?5
                    AND v.content_hash = d.content_hash",
-                params![doc_id, model, DIMS as i64],
+                params![
+                    doc_id,
+                    model,
+                    DIMS as i64,
+                    model_version(model),
+                    CHUNKER_VERSION
+                ],
                 |row| row.get(0),
             )
             .optional()?)
+    }
+
+    /// How `doc_id`'s vectors stand for `model`; `None` when the document does not exist.
+    pub fn vector_state(
+        &self,
+        doc_id: i64,
+        model: &str,
+    ) -> Result<Option<VectorState>, StoreError> {
+        let row: Option<(String, i64, String, i64, String)> = self
+            .conn()
+            .query_row(
+                "SELECT d.content_hash, d.id, coalesce(v.model, ''), coalesce(v.dims, 0),
+                        coalesce(v.content_hash || '|' || v.model_version || '|' || v.chunker_version, '')
+                 FROM documents d LEFT JOIN doc_vectors v ON v.doc_id = d.id WHERE d.id = ?1",
+                [doc_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(hash, _, have_model, dims, generation)| {
+            if generation.is_empty() {
+                VectorState::Missing
+            } else if have_model == model
+                && dims == DIMS as i64
+                && generation == format!("{hash}|{}|{CHUNKER_VERSION}", model_version(model))
+            {
+                VectorState::Ready
+            } else {
+                VectorState::Stale
+            }
+        }))
     }
 
     /// Documents with no vectors, vectors from another model or for different content, most
@@ -368,11 +609,18 @@ impl Store {
              LEFT JOIN doc_vectors v ON v.doc_id = d.id
              WHERE v.doc_id IS NULL OR v.model != ?1 OR v.dims != ?3
                 OR v.content_hash != d.content_hash
+                OR v.model_version != ?4 OR v.chunker_version != ?5
              ORDER BY d.last_accessed DESC, d.id DESC LIMIT ?2",
         )?;
         let rows = stmt
             .query_map(
-                params![model, i64::try_from(limit).unwrap_or(i64::MAX), DIMS as i64],
+                params![
+                    model,
+                    i64::try_from(limit).unwrap_or(i64::MAX),
+                    DIMS as i64,
+                    model_version(model),
+                    CHUNKER_VERSION
+                ],
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get(2)?)),
             )?
             .collect::<Result<Vec<_>, _>>()?;
@@ -387,11 +635,35 @@ impl Store {
             "SELECT count(*) FROM documents d
              LEFT JOIN doc_vectors v ON v.doc_id = d.id
              WHERE v.doc_id IS NULL OR v.model != ?1 OR v.dims != ?2
-                OR v.content_hash != d.content_hash",
-            params![model, DIMS as i64],
+                OR v.content_hash != d.content_hash
+                OR v.model_version != ?3 OR v.chunker_version != ?4",
+            params![model, DIMS as i64, model_version(model), CHUNKER_VERSION],
             |row| row.get(0),
         )?;
         Ok(n.unsigned_abs())
+    }
+
+    /// Of `failed` (`(doc_id, content_hash)` when its embedding failed), the ids that no longer
+    /// stand that way: the document is gone, its text changed, or its vectors for `model` are
+    /// ready.
+    pub fn failures_resolved(
+        &self,
+        model: &str,
+        failed: &[(i64, String)],
+    ) -> Result<Vec<i64>, StoreError> {
+        let mut stmt = self
+            .conn()
+            .prepare_cached("SELECT content_hash FROM documents WHERE id = ?1")?;
+        let mut gone = Vec::new();
+        for (id, hash) in failed {
+            let now: Option<String> = stmt.query_row([id], |r| r.get(0)).optional()?;
+            if now.as_ref() != Some(hash)
+                || self.vector_state(*id, model)? == Some(VectorState::Ready)
+            {
+                gone.push(*id);
+            }
+        }
+        Ok(gone)
     }
 
     /// Top `k` documents by best-passage cosine, best first; ties go to the lower doc id. Streams
@@ -399,7 +671,9 @@ impl Store {
     /// A large table on a file-backed store is scanned by up to four threads, each with its own
     /// read-only connection over a contiguous range of doc ids; the result is the same as the
     /// single-thread scan, which is also the fallback if a reader thread cannot open or run.
-    /// Vectors are matched on `model` and `DIMS` only, not on the document's current content hash.
+    /// Only vectors of the current generation (model revision, chunker version, `DIMS`) rank. A
+    /// content update deletes its vectors in the same transaction, and `local::hits_for_docs`
+    /// re-checks the content hash when it serves a match.
     ///
     /// Blocking and CPU-heavy (tens to hundreds of milliseconds at 300,000 vectors): async callers
     /// must run it under `spawn_blocking`.
@@ -427,7 +701,7 @@ impl Store {
             model,
             query,
             k,
-            skip_doc,
+            (skip_doc, &DocFilter::default()),
             config,
         )
     }
@@ -457,7 +731,61 @@ impl Store {
             model,
             query,
             k,
-            skip_doc,
+            (skip_doc, &DocFilter::default()),
+            &default_scan(),
+        )
+    }
+
+    /// [`Store::vector_search_at`] over the documents that pass `only`: the filter is applied
+    /// before ranking, so the result is the top `k` of the eligible documents, not the eligible
+    /// part of the top `k`.
+    pub fn vector_search_filtered_at(
+        path: &std::path::Path,
+        model: &str,
+        query: &[f32],
+        k: usize,
+        only: &DocFilter,
+    ) -> Result<Vec<(i64, f32)>, StoreError> {
+        let conn = open_reader(path)?;
+        scan_top(
+            &conn,
+            Some(path.to_path_buf()),
+            model,
+            query,
+            k,
+            (None, only),
+            &default_scan(),
+        )
+    }
+
+    /// [`Store::vector_search_filtered_at`] over this store's own connection (in-memory stores).
+    pub fn vector_search_filtered(
+        &self,
+        model: &str,
+        query: &[f32],
+        k: usize,
+        only: &DocFilter,
+    ) -> Result<Vec<(i64, f32)>, StoreError> {
+        self.vector_search_in(model, query, k, None, only)
+    }
+
+    /// [`Store::vector_search_filtered`] that also leaves out `skip_doc` (the page a similar
+    /// search starts from).
+    pub fn vector_search_in(
+        &self,
+        model: &str,
+        query: &[f32],
+        k: usize,
+        skip_doc: Option<i64>,
+        only: &DocFilter,
+    ) -> Result<Vec<(i64, f32)>, StoreError> {
+        scan_top(
+            self.conn(),
+            self.db_path(),
+            model,
+            query,
+            k,
+            (skip_doc, only),
             &default_scan(),
         )
     }
@@ -533,6 +861,7 @@ mod tests {
             threads,
             min_rows: 0,
             reader_path: None,
+            max_eligible: MAX_ELIGIBLE_IDS,
         }
     }
 
@@ -750,12 +1079,12 @@ mod tests {
         let old = s.test_hash(id);
         // Right document, right hash.
         assert!(s.put_doc_vectors(id, "m", &old, &v).unwrap());
-        // Edited since: the old hash writes nothing and the stored row stays as it was.
+        // Edited since: the update dropped the row, and the old hash writes nothing.
         s.upsert(&doc("https://a.test/", "completely different"))
             .unwrap();
+        assert_eq!(s.vector_stats("m").unwrap().0, 0);
         assert!(!s.put_doc_vectors(id, "n", &old, &v).unwrap());
         assert_eq!(s.vector_stats("n").unwrap().0, 0);
-        assert_eq!(s.vector_stats("m").unwrap().0, 1);
         assert!(s.put_doc_vectors(id, "m", &s.test_hash(id), &v).unwrap());
         // Deleted: nothing to attach to (and no foreign-key error).
         let gone = s.upsert(&doc("https://b.test/", "beta text")).unwrap();
@@ -768,6 +1097,114 @@ mod tests {
         assert_eq!(reused, gone);
         assert!(!s.put_doc_vectors(reused, "m", &gone_hash, &v).unwrap());
         assert_eq!(s.vector_stats("m").unwrap().0, 1);
+    }
+
+    /// Above the eligible-id cap the filter is resolved in pages of at most `cap` ids, so memory
+    /// stays bounded; the result is the same as with every id in hand, at, below and above the
+    /// cap, single-threaded and over reader threads, with and without a skipped document.
+    #[test]
+    fn a_capped_eligible_set_gives_the_same_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db");
+        let mut s = Store::open(&path).unwrap();
+        let mut rng = Lcg(11);
+        let mut eligible = Vec::new();
+        for i in 0..60 {
+            let host = if i % 3 == 0 {
+                "docs.example"
+            } else {
+                "other.example"
+            };
+            let id = s
+                .upsert(&doc(&format!("https://{host}/p{i}"), &format!("page {i}")))
+                .unwrap();
+            s.put_doc_vectors(id, "m", &s.test_hash(id), &pack(&[rng.unit()]))
+                .unwrap();
+            if host == "docs.example" {
+                eligible.push(id);
+            }
+        }
+        assert_eq!(eligible.len(), 20);
+        let only = crate::local::LocalFilter {
+            include_domains: vec!["docs.example".into()],
+            ..Default::default()
+        }
+        .scan_filter();
+        // The cap is applied: 20 eligible ids are held up to a cap of 20 and paged below it.
+        for cap in [1, 2, 6, 19, 20, 21, 100] {
+            match Eligible::resolve(s.conn(), &only, cap).unwrap() {
+                Eligible::Ids(ids) => assert!(cap >= 20 && ids == eligible, "cap {cap}"),
+                Eligible::Paged(page) => assert!(cap < 20 && page == cap, "cap {cap}"),
+                Eligible::All => panic!("cap {cap}: a filter is not All"),
+            }
+        }
+        let q = rng.unit();
+        let run = |threads: usize, cap: usize, skip: Option<i64>| {
+            let config = ScanConfig {
+                reader_path: Some(path.clone()),
+                max_eligible: cap,
+                ..cfg(threads)
+            };
+            scan_top(s.conn(), None, "m", &q, 7, (skip, &only), &config).unwrap()
+        };
+        for skip in [None, Some(eligible[4])] {
+            let want = run(1, MAX_ELIGIBLE_IDS, skip);
+            assert_eq!(want.len(), 7);
+            assert!(
+                want.iter()
+                    .all(|(id, _)| eligible.contains(id) && Some(*id) != skip)
+            );
+            for threads in [1, 3] {
+                for cap in [1, 2, 6, 19, 20, 21, 100] {
+                    assert_eq!(run(threads, cap, skip), want, "threads {threads} cap {cap}");
+                }
+            }
+        }
+        // Too many eligible ids for the cap is not an error for a filter nothing passes either.
+        let none = crate::local::LocalFilter {
+            include_domains: vec!["nowhere.example".into()],
+            ..Default::default()
+        }
+        .scan_filter();
+        let config = ScanConfig {
+            max_eligible: 1,
+            ..cfg(1)
+        };
+        assert!(
+            scan_top(s.conn(), None, "m", &q, 7, (None, &none), &config)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// SQLite's plan for the first eligible-id probe (every filtered search runs it): a
+    /// selective indexed filter (a published-date range) reads its matches through
+    /// `documents_published`, not by walking every document by rowid.
+    #[test]
+    fn the_eligible_id_query_keeps_the_filter_index() {
+        let s = store();
+        let only = crate::local::LocalFilter {
+            published_from: Some(1),
+            published_to: Some(2),
+            ..Default::default()
+        }
+        .scan_filter();
+        let plan = |bound: Option<(i64, i64)>| {
+            let sql = format!("EXPLAIN QUERY PLAN {}", eligible_sql(&only, bound, 11));
+            let head = [rusqlite::types::Value::Null, rusqlite::types::Value::Null];
+            let mut stmt = s.conn().prepare(&sql).unwrap();
+            stmt.query_map(
+                rusqlite::params_from_iter(head.iter().chain(&only.args)),
+                |row| row.get::<_, String>(3),
+            )
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .join("; ")
+        };
+        let plan = plan(None);
+        assert!(plan.contains("documents_published"), "{plan}");
+        assert!(!plan.contains("INTEGER PRIMARY KEY"), "{plan}");
     }
 
     #[test]
@@ -866,5 +1303,177 @@ mod tests {
         assert_eq!(score_packed(&zero, &vec![1.0; DIMS]), Some((0, 0.0)));
         let top = s.vector_search("m", &vec![1.0; DIMS], 5, None).unwrap();
         assert_eq!(top, vec![(id, 0.0)]);
+    }
+
+    fn vector_rows(s: &Store) -> i64 {
+        s.conn()
+            .query_row("SELECT count(*) FROM doc_vectors", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_content_update_drops_the_vectors_in_the_same_transaction() {
+        let mut s = store();
+        let id = s
+            .upsert(&doc("https://a.test/", "api v1 returns xml"))
+            .unwrap();
+        s.put_doc_vectors(id, "m", &s.test_hash(id), &pack(&[Lcg(1).unit()]))
+            .unwrap();
+        assert_eq!(s.vector_state(id, "m").unwrap(), Some(VectorState::Ready));
+        // Same text again: nothing changed, the vectors stay.
+        s.upsert(&doc("https://a.test/", "api v1 returns xml"))
+            .unwrap();
+        assert_eq!(vector_rows(&s), 1);
+        s.upsert(&doc("https://a.test/", "api v2 returns json"))
+            .unwrap();
+        assert_eq!(vector_rows(&s), 0);
+        assert_eq!(s.vector_state(id, "m").unwrap(), Some(VectorState::Missing));
+        assert_eq!(s.embed_backlog("m", 10).unwrap().len(), 1);
+        assert_eq!(s.vector_state(id + 99, "m").unwrap(), None);
+    }
+
+    #[test]
+    fn vectors_of_another_generation_never_rank_and_are_pending() {
+        let mut s = store();
+        let id = s.upsert(&doc("https://a.test/", "alpha")).unwrap();
+        let v = Lcg(2).unit();
+        s.put_doc_vectors(id, "m", &s.test_hash(id), &pack(std::slice::from_ref(&v)))
+            .unwrap();
+        assert_eq!(s.vector_search("m", &v, 5, None).unwrap().len(), 1);
+        let current = s
+            .conn()
+            .query_row(
+                "SELECT model_version, chunker_version FROM doc_vectors",
+                [],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .unwrap();
+        assert_eq!(current, (model_version("m"), CHUNKER_VERSION));
+        for sql in [
+            "UPDATE doc_vectors SET chunker_version = 0",
+            "UPDATE doc_vectors SET chunker_version = 1, model_version = 'old'",
+        ] {
+            s.conn().execute(sql, []).unwrap();
+            assert!(
+                s.vector_search("m", &v, 5, None).unwrap().is_empty(),
+                "{sql}"
+            );
+            assert_eq!(s.vector_state(id, "m").unwrap(), Some(VectorState::Stale));
+            assert_eq!(s.embed_backlog_count("m").unwrap(), 1, "{sql}");
+            assert!(s.fresh_doc_vectors(id, "m").unwrap().is_none());
+            // Storing again from the current text makes it current.
+            s.put_doc_vectors(id, "m", &s.test_hash(id), &pack(std::slice::from_ref(&v)))
+                .unwrap();
+            assert_eq!(s.vector_state(id, "m").unwrap(), Some(VectorState::Ready));
+        }
+        // A row for other content (a race the write path already closes) is stale too; the scan
+        // leaves that check to the serving step (`local::hits_for_docs`).
+        s.conn()
+            .execute("UPDATE doc_vectors SET content_hash = 'other'", [])
+            .unwrap();
+        assert_eq!(s.vector_state(id, "m").unwrap(), Some(VectorState::Stale));
+        assert_eq!(s.embed_backlog_count("m").unwrap(), 1);
+    }
+
+    /// The filter is applied before ranking: 3 matching documents among 60 all come back for a
+    /// small `k`, and the result equals a brute-force scan over the eligible documents only.
+    #[test]
+    fn a_filtered_scan_equals_brute_force_over_the_eligible_documents() {
+        let mut s = store();
+        let mut rng = Lcg(5);
+        let mut all = Vec::new();
+        for i in 0..60 {
+            let host = if i % 20 == 3 {
+                "docs.example"
+            } else {
+                "other.example"
+            };
+            let id = s
+                .upsert(&doc(&format!("https://{host}/p{i}"), &format!("page {i}")))
+                .unwrap();
+            let v = rng.unit();
+            s.put_doc_vectors(id, "m", &s.test_hash(id), &pack(std::slice::from_ref(&v)))
+                .unwrap();
+            all.push((id, host, v));
+        }
+        let q = rng.unit();
+        let filter = crate::local::LocalFilter {
+            include_domains: vec!["docs.example".into()],
+            ..Default::default()
+        };
+        let only = filter.scan_filter();
+        let mut brute: Vec<(i64, f32)> = all
+            .iter()
+            .filter(|(_, host, _)| *host == "docs.example")
+            .map(|(id, _, v)| (*id, cos(&q, v)))
+            .collect();
+        brute.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        assert_eq!(brute.len(), 3);
+        let got = s.vector_search_filtered("m", &q, 5, &only).unwrap();
+        assert_eq!(
+            got.iter().map(|g| g.0).collect::<Vec<_>>(),
+            brute.iter().map(|b| b.0).collect::<Vec<_>>()
+        );
+        for (g, b) in got.iter().zip(&brute) {
+            assert!((g.1 - b.1).abs() < 0.02, "{g:?} {b:?}");
+        }
+        // Post-filtering the unfiltered top 5 would find at most a few of the three.
+        let unfiltered = s.vector_search("m", &q, 5, None).unwrap();
+        let post = unfiltered
+            .iter()
+            .filter(|(id, _)| all.iter().any(|(i, h, _)| i == id && *h == "docs.example"))
+            .count();
+        assert!(
+            post < 3,
+            "the corpus must make post-filtering lossy: {post}"
+        );
+        // A filter nothing passes gives nothing; the empty filter is the plain scan.
+        let none = crate::local::LocalFilter {
+            include_domains: vec!["nowhere.example".into()],
+            ..Default::default()
+        };
+        assert!(
+            s.vector_search_filtered("m", &q, 5, &none.scan_filter())
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            s.vector_search_filtered("m", &q, 5, &DocFilter::default())
+                .unwrap(),
+            unfiltered
+        );
+    }
+
+    /// `find_similar` filters before ranking too: the page itself is skipped, and eligible pages
+    /// outside the unfiltered top `k` still come back.
+    #[test]
+    fn a_filtered_scan_can_skip_one_document() {
+        let mut s = store();
+        let mut rng = Lcg(9);
+        let mut ids = Vec::new();
+        for i in 0..30 {
+            let host = if i < 3 {
+                "docs.example"
+            } else {
+                "other.example"
+            };
+            let id = s
+                .upsert(&doc(&format!("https://{host}/p{i}"), &format!("page {i}")))
+                .unwrap();
+            s.put_doc_vectors(id, "m", &s.test_hash(id), &pack(&[rng.unit()]))
+                .unwrap();
+            ids.push(id);
+        }
+        let filter = crate::local::LocalFilter {
+            include_domains: vec!["docs.example".into()],
+            ..Default::default()
+        };
+        let q = rng.unit();
+        let got = s
+            .vector_search_in("m", &q, 2, Some(ids[0]), &filter.scan_filter())
+            .unwrap();
+        let mut got: Vec<i64> = got.into_iter().map(|g| g.0).collect();
+        got.sort();
+        assert_eq!(got, [ids[1], ids[2]]);
     }
 }

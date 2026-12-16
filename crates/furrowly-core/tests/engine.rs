@@ -125,11 +125,12 @@ async fn empty_extraction_is_skipped() {
     let live = idle_live().await;
     let (engine, _dir) = engine_with(&live, |_| {}).await;
 
-    let out = engine.fetch_page(&url, true).await.unwrap();
-    assert_eq!(
-        out.indexed,
-        IndexOutcome::Skipped("no extractable text".into())
-    );
+    // An empty page is a failure (extraction_failed), not a success, and nothing is stored.
+    let err = engine.fetch_page(&url, true).await.unwrap_err();
+    assert!(matches!(
+        err,
+        furrowly_core::engine::EngineError::Unusable(furrowly_core::quality::Unusable::Empty)
+    ));
     assert_eq!(engine.status().await.unwrap().documents, 0);
 }
 

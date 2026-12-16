@@ -49,6 +49,22 @@
 
 use std::time::Instant;
 
+fn include(host: &str) -> furrowly_core::semantic::codec::DocFilter {
+    furrowly_core::local::LocalFilter {
+        include_domains: vec![host.into()],
+        ..Default::default()
+    }
+    .scan_filter()
+}
+
+fn exclude(host: &str) -> furrowly_core::semantic::codec::DocFilter {
+    furrowly_core::local::LocalFilter {
+        exclude_domains: vec![host.into()],
+        ..Default::default()
+    }
+    .scan_filter()
+}
+
 use furrowly_core::semantic::codec::{DIMS, pack, score_packed};
 use furrowly_core::store::Store;
 use rusqlite::{Connection, params};
@@ -107,24 +123,38 @@ fn main() {
     {
         let mut doc = tx
             .prepare(
-                "INSERT INTO documents (id, url, title, markdown, content_hash, source, fetched_at, last_accessed)
-                 VALUES (?1, ?2, 't', 'm', ?3, 'agent_fetch', 1, 1)",
+                "INSERT INTO documents (id, url, title, markdown, content_hash, source, fetched_at, last_accessed, host)
+                 VALUES (?1, ?2, 't', 'm', ?3, 'agent_fetch', 1, 1, ?4)",
             )
             .expect("prepare doc");
         let mut vec = tx
             .prepare(
-                "INSERT INTO doc_vectors (doc_id, model, content_hash, dims, count, vecs)
-                 VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+                "INSERT INTO doc_vectors (doc_id, model, content_hash, dims, count, vecs,
+                                          model_version, chunker_version)
+                 VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7)",
             )
             .expect("prepare vec");
         for id in 1..=docs as i64 {
             let hash = format!("h{id}");
-            doc.execute(params![id, format!("https://b.test/{id}"), hash])
-                .expect("insert doc");
+            doc.execute(params![
+                id,
+                format!("https://h{}.b.test/{id}", id % 100),
+                hash,
+                format!("h{}.b.test", id % 100)
+            ])
+            .expect("insert doc");
             let blob = pack(&(0..passages).map(|_| rng.vector()).collect::<Vec<_>>());
             all.extend_from_slice(&blob);
-            vec.execute(params![id, MODEL, hash, DIMS as i64, blob])
-                .expect("insert vectors");
+            vec.execute(params![
+                id,
+                MODEL,
+                hash,
+                DIMS as i64,
+                blob,
+                furrowly_core::semantic::codec::model_version(MODEL),
+                furrowly_core::chunk::CHUNKER_VERSION
+            ])
+            .expect("insert vectors");
         }
     }
     tx.commit().expect("commit");
@@ -159,6 +189,23 @@ fn main() {
         let start = Instant::now();
         std::hint::black_box(store.vector_search(MODEL, q, TOP_K, None).expect("search"));
         again.push(start.elapsed().as_secs_f64() * 1000.0);
+    }
+    // Filtered scans: one host in a hundred (1%), and every host but one (99%).
+    let mut narrow = Vec::new();
+    let mut broad = Vec::new();
+    for q in queries.iter().take(20) {
+        for (only, out) in [
+            (include("h7.b.test"), &mut narrow),
+            (exclude("h7.b.test"), &mut broad),
+        ] {
+            let start = Instant::now();
+            std::hint::black_box(
+                store
+                    .vector_search_filtered(MODEL, q, TOP_K, &only)
+                    .expect("filtered search"),
+            );
+            out.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
     }
     let conn = Connection::open(&path).expect("open sqlite");
     let mut stream_times = Vec::new();
@@ -195,6 +242,8 @@ fn main() {
     }
     for t in [
         &mut times,
+        &mut narrow,
+        &mut broad,
         &mut loop_times,
         &mut stream_times,
         &mut mmap_times,
@@ -208,6 +257,8 @@ fn main() {
     for (name, t) in [
         ("store.vector_search", &times),
         ("store.vector_search again (20)", &again),
+        ("filtered, 1% of documents (20)", &narrow),
+        ("filtered, 99% of documents (20)", &broad),
         ("score loop only (in memory)", &loop_times),
         ("row streaming only (default pragmas)", &stream_times),
         ("row streaming only (mmap 512M, cache 64M)", &mmap_times),

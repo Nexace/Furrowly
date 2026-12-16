@@ -901,3 +901,172 @@ impl Rig {
 
 #[allow(dead_code)]
 fn _types(_: CheckReport) {}
+
+/// A check killed mid-fetch commits nothing; after a restart the monitor is still due and its
+/// next check commits exactly once.
+#[tokio::test]
+async fn a_check_killed_mid_fetch_is_redone_after_a_restart_and_commits_once() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/page"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(1_500))
+                .set_body_raw(page(""), "text/html; charset=utf-8"),
+        )
+        .mount(&server)
+        .await;
+    let r = rig().await;
+    let m = r
+        .engine
+        .add_monitor(spec(&format!("{}/page", server.uri())), None)
+        .await
+        .unwrap();
+    let stop = CancellationToken::new();
+    let runner = MonitorRunner::start(r.engine.clone(), stop.clone()).unwrap();
+    let start = Instant::now();
+    while count_requests(&server).await == 0 {
+        assert!(start.elapsed() < Duration::from_secs(10), "no check began");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Killed with the fetch in flight: the runner aborts its checks and goes away.
+    stop.cancel();
+    runner.join().await;
+    let mon = &r.engine.monitors(Owner::All).await.unwrap()[0];
+    assert_eq!(
+        (mon.checks, mon.fail_count),
+        (0, 0),
+        "nothing was committed"
+    );
+    assert!(mon.enabled && mon.last_error.is_none());
+    assert!(events(&r, &m.id).await.is_empty());
+
+    let dir = r.dir.path().to_path_buf();
+    let clock = r.clock.clone();
+    drop(r.engine);
+    let engine = engine_at(&dir, &clock, |_| {}, PowerState::default()).await;
+    let r = Rig {
+        engine,
+        clock,
+        dir: r.dir,
+    };
+    let stop = CancellationToken::new();
+    let runner = MonitorRunner::start(r.engine.clone(), stop.clone()).unwrap();
+    let start = Instant::now();
+    while kinds(&events(&r, &m.id).await) != [EventKind::Baseline] {
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "the monitor was not checked after the restart"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    stop.cancel();
+    runner.join().await;
+    let mon = &r.engine.monitors(Owner::All).await.unwrap()[0];
+    assert_eq!(mon.checks, 1, "one committed check, not two");
+    assert_eq!(kinds(&events(&r, &m.id).await), [EventKind::Baseline]);
+}
+
+/// The failure count is stored, so a restart neither forgets earlier failures nor repeats the
+/// error event: the third failure in a row reports once, whichever process records it.
+#[tokio::test]
+async fn failures_in_a_row_are_counted_across_a_restart() {
+    let (server, site) = site(page("")).await;
+    let r = rig().await;
+    let m = r
+        .engine
+        .add_monitor(spec(&format!("{}/page", server.uri())), None)
+        .await
+        .unwrap();
+    check_n(&r, &m.id, 1).await;
+    site.status.store(503, Ordering::SeqCst);
+    assert_eq!(check_n(&r, &m.id, 2).await, ["error", "error"]);
+    assert_eq!(
+        r.engine.monitors(Owner::All).await.unwrap()[0].fail_count,
+        2
+    );
+
+    let (dir, clock) = (r.dir.path().to_path_buf(), r.clock.clone());
+    drop(r.engine);
+    let engine = engine_at(&dir, &clock, |_| {}, PowerState::default()).await;
+    let r = Rig {
+        engine,
+        clock,
+        dir: r.dir,
+    };
+    let mon = &r.engine.monitors(Owner::All).await.unwrap()[0];
+    assert_eq!(mon.fail_count, 2, "explicit failure state survives");
+    assert!(mon.last_error.is_some());
+    assert_eq!(check_n(&r, &m.id, 1).await, ["error"]);
+    let errors = events(&r, &m.id)
+        .await
+        .iter()
+        .filter(|e| e.kind == EventKind::Error)
+        .count();
+    assert_eq!(errors, 1, "one error event for the third failure");
+    assert_eq!(
+        r.engine.monitors(Owner::All).await.unwrap()[0].fail_count,
+        3
+    );
+}
+
+/// A team key's monitor whose host the owner later excludes fails with the generic policy
+/// text everywhere the key can read it (last error, check reason, the error event and so its
+/// webhook summary). The owner's own monitor keeps the specific reason.
+#[tokio::test]
+async fn a_keys_monitor_errors_do_not_reveal_exclusions() {
+    let (server, _site) = site(page("")).await;
+    let r = rig().await;
+    let url = format!("{}/page", server.uri());
+    let owned = r
+        .engine
+        .add_monitor(spec(&url), Some("key1"))
+        .await
+        .unwrap();
+    let own = r.engine.add_monitor(spec(&url), None).await.unwrap();
+    r.engine.add_excluded_domain("127.0.0.1").await.unwrap();
+    let mut reasons = Vec::new();
+    for _ in 0..3 {
+        r.clock.advance(3_600);
+        for id in [&owned.id, &own.id] {
+            let report = r.engine.check_monitor(id).await.unwrap();
+            assert_eq!(report.verdict, "error");
+            reasons.push((id.clone(), report.reason.unwrap_or_default()));
+        }
+    }
+    let monitors = r.engine.monitors(Owner::All).await.unwrap();
+    let last_error = |id: &str| {
+        monitors
+            .iter()
+            .find(|m| m.id == id)
+            .and_then(|m| m.last_error.clone())
+            .unwrap_or_default()
+    };
+    let summary = |events: Vec<MonitorEvent>| {
+        events
+            .into_iter()
+            .find(|e| e.kind == EventKind::Error)
+            .map(|e| e.summary)
+            .unwrap_or_default()
+    };
+    let owned_texts = [last_error(&owned.id), summary(events(&r, &owned.id).await)];
+    for text in owned_texts.iter().chain(
+        reasons
+            .iter()
+            .filter(|(id, _)| *id == owned.id)
+            .map(|(_, t)| t),
+    ) {
+        assert!(!text.is_empty());
+        assert!(!text.contains("exclu"), "{text}");
+        assert!(text.contains("refused by this server's policy"), "{text}");
+    }
+    let own_texts = [last_error(&own.id), summary(events(&r, &own.id).await)];
+    for text in own_texts.iter().chain(
+        reasons
+            .iter()
+            .filter(|(id, _)| *id == own.id)
+            .map(|(_, t)| t),
+    ) {
+        assert!(text.contains("excluded domain"), "{text}");
+    }
+}

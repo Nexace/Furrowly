@@ -4,11 +4,14 @@ mod activation;
 mod api_cmd;
 mod dataset_cmd;
 mod docs_pack;
+mod exclude_cmd;
 mod imports;
 mod manage;
 mod mcp;
+mod mcp_config;
 mod models_cmd;
 mod monitor_cmd;
+mod ops_cmd;
 mod serve;
 mod service;
 mod signal;
@@ -301,10 +304,44 @@ enum Command {
         #[command(subcommand)]
         action: Option<PrefsAction>,
     },
+    /// Manage domains excluded from fetching and results.
+    Exclude {
+        #[command(subcommand)]
+        action: exclude_cmd::ExcludeAction,
+    },
     /// Install the background crawl job.
     Service {
         #[command(subcommand)]
         action: ServiceAction,
+    },
+    /// Check the index for damage (read-only; never repairs). Exit code 0 all OK, 1 degraded,
+    /// 2 failed, 3 could not run.
+    Doctor {
+        /// Also run integrity_check, the full-text index check and the foreign key check.
+        #[arg(long)]
+        deep: bool,
+        /// Print the report as JSON.
+        #[arg(long)]
+        json: bool,
+        /// Probe configured providers over the network (default: no network calls).
+        #[arg(long)]
+        network: bool,
+        /// Also write a redacted local diagnostics file to FILE. Refuses to overwrite; nothing is sent anywhere.
+        #[arg(long, value_name = "FILE")]
+        export: Option<PathBuf>,
+    },
+    /// Create or verify a backup of the index.
+    Backup {
+        #[command(subcommand)]
+        action: ops_cmd::BackupAction,
+    },
+    /// Replace the index with a verified backup; the old index is kept next to it.
+    Restore {
+        /// Backup file (its .manifest.json must sit next to it).
+        file: PathBuf,
+        /// Verify the backup and show what would happen; change nothing.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Show index counts and storage use.
     Status {
@@ -361,7 +398,10 @@ enum Command {
         action: api_cmd::BrowserAction,
     },
     /// Serve the MCP interface.
-    Mcp,
+    Mcp {
+        #[command(subcommand)]
+        action: Option<mcp_config::McpAction>,
+    },
     /// Run the core: the local API socket, the background crawl, and exit when idle.
     Serve {
         /// Start the core in the background and return once it answers.
@@ -512,6 +552,12 @@ async fn run_main(cli: Cli, inherited: Option<std::net::TcpListener>) -> ExitCod
 
 async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Result<()> {
     // Commands that must not open the database (or need no config at all) run first.
+    if let Command::Mcp {
+        action: Some(action),
+    } = &cli.command
+    {
+        return mcp_config::run(action);
+    }
     if let Command::Secret { action } = &cli.command {
         return manage::secret(action);
     }
@@ -523,7 +569,15 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
     {
         return api_cmd::token(*rotate);
     }
-    let config = Config::load(cli.config.as_deref())?;
+    let config = match Config::load(cli.config.as_deref()) {
+        Ok(config) => config,
+        // The doctor reports "could not run" (3) instead of an ordinary error.
+        Err(error) if matches!(cli.command, Command::Doctor { .. }) => {
+            eprintln!("furrowly: cannot load the configuration: {error}");
+            return Err(ExitWith(3).into());
+        }
+        Err(error) => return Err(error.into()),
+    };
     if let Command::Serve { detach } = &cli.command {
         return if *detach {
             serve::detach(&config, cli.config.as_deref()).await
@@ -539,6 +593,15 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
     }
     match &cli.command {
         Command::Service { action } => return manage::service(action, &config),
+        Command::Doctor {
+            deep,
+            json,
+            network,
+            export,
+        } => return ops_cmd::doctor(&config, *deep, *json, *network, export.as_deref()).await,
+        Command::Restore { file, dry_run } => {
+            return ops_cmd::restore(&config, file.clone(), *dry_run).await;
+        }
         Command::Crawl {
             background: true, ..
         } if manage::crawl_lock_held(&config)? => {
@@ -554,6 +617,10 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
     // Opens the engine itself: `team status` must still answer when the store is busy.
     if let Command::Team { action } = cli.command {
         return team_cmd::run(&config, action).await;
+    }
+    // Backups read the file read-only; opening the engine would migrate and write.
+    if let Command::Backup { action } = cli.command {
+        return ops_cmd::backup(&config, action).await;
     }
     let engine = open_engine(config.clone()).await?;
     match cli.command {
@@ -697,12 +764,27 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
         },
         Command::Topic { action } => manage::topic(&engine, action).await?,
         Command::Prefs { action } => manage::prefs(&engine, action).await?,
+        Command::Exclude { action } => exclude_cmd::run(&engine, action).await?,
         Command::Status { json } => {
             let status = engine.status().await?;
             let crawl = engine.crawl_status().await?;
             if json {
                 let mut value = serde_json::to_value(&status)?;
                 value["crawl"] = serde_json::to_value(&crawl)?;
+                let diag = serve::diagnostics(&config.data_dir).await;
+                value["counters"] = diag
+                    .as_ref()
+                    .and_then(|v| v.get("counters").cloned())
+                    .unwrap_or_else(|| {
+                        serde_json::to_value(furrowly_core::observability::aggregate_log(
+                            &config.data_dir,
+                        ))
+                        .unwrap_or(serde_json::Value::Null)
+                    });
+                value["provider_breakers"] = diag
+                    .as_ref()
+                    .and_then(|v| v.get("provider_breakers").cloned())
+                    .unwrap_or(serde_json::Value::Null);
                 println!("{}", serde_json::to_string_pretty(&value)?);
             } else {
                 println!("{} documents", status.documents);
@@ -749,9 +831,13 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
             dataset_cmd::run(&engine, &config, cli.config.as_deref(), action).await?;
         }
         Command::Browser { action } => api_cmd::browser(&engine, action).await?,
-        Command::Mcp => mcp::serve(engine).await?,
+        Command::Mcp { action: None } => mcp::serve(engine).await?,
+        Command::Mcp { action: Some(_) } => anyhow::bail!("dispatched before the engine opens"),
         Command::Serve { .. } => anyhow::bail!("serve is dispatched before the engine opens"),
         Command::Secret { .. }
+        | Command::Doctor { .. }
+        | Command::Backup { .. }
+        | Command::Restore { .. }
         | Command::Service { .. }
         | Command::Models { .. }
         | Command::Team { .. } => {
@@ -768,6 +854,7 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
 /// The production engine. CLI integration tests point `map` and `extract` at a wiremock site
 /// on loopback; debug builds only, so a release binary always uses the SSRF guard.
 async fn open_engine(config: Config) -> anyhow::Result<Engine> {
+    show_upgrade_progress(&config);
     #[cfg(debug_assertions)]
     {
         if std::env::var_os("FURROWLY_TEST_ALLOW_PRIVATE").is_some() {
@@ -787,6 +874,37 @@ async fn open_engine(config: Config) -> anyhow::Result<Engine> {
         }
     }
     Ok(Engine::open(config).await?)
+}
+
+/// Upgrades an old index here, before the engine opens it, so a terminal user sees progress.
+/// Only a step that runs longer than two seconds prints, and only on stderr and only on a TTY;
+/// an up-to-date index is opened and closed again at once. Errors are left for the engine open.
+fn show_upgrade_progress(config: &Config) {
+    use std::io::{IsTerminal, Write};
+    const SLOW: std::time::Duration = std::time::Duration::from_secs(2);
+    let path = config.db_path();
+    if !std::io::stderr().is_terminal() || !path.is_file() {
+        return;
+    }
+    let mut started = std::time::Instant::now();
+    let mut shown = false;
+    let _ = furrowly_core::store::Store::open_with_progress(&path, &mut |p| {
+        if p.percent == 0 {
+            started = std::time::Instant::now();
+        }
+        if started.elapsed() > SLOW {
+            eprint!(
+                "\rupgrading the index (step {} of {}, {}): {}%  ",
+                p.version, p.target, p.what, p.percent
+            );
+            shown = true;
+        }
+        if p.percent == 100 && shown {
+            eprintln!();
+            shown = false;
+        }
+    });
+    let _ = std::io::stderr().flush();
 }
 
 fn age(fetched_at: Option<i64>) -> String {

@@ -18,7 +18,7 @@ struct Repo {
     topics: Vec<String>,
 }
 
-/// Production base is `https://api.github.com`; pass the guarded `Fetcher::client()`.
+/// Production base is `https://api.github.com`; pass `Fetcher::no_redirect_client()`: a redirect must not carry the token on.
 pub async fn fetch_github_stars(
     client: &reqwest::Client,
     base: &url::Url,

@@ -13,7 +13,7 @@ use serde::Serialize;
 use crate::cjk::segment_for_index;
 use crate::docs::{Ecosystem, PackageRef};
 use crate::links::outbound_links;
-use crate::schema;
+use crate::schema::{self, MigrationProgress};
 use crate::urlnorm::{Url, content_hash, host_key};
 
 /// Default refresh interval (one week) used by the Phase 1 `upsert` wrapper.
@@ -74,6 +74,10 @@ pub enum StoreError {
     Parse(#[from] ParseEnumError),
     #[error("invalid input: {0}")]
     Invalid(String),
+    #[error(
+        "the index is locked, possibly being upgraded by another process; try again in a moment"
+    )]
+    Upgrading,
 }
 
 /// A stored enum value that is not one of the known strings.
@@ -293,13 +297,18 @@ pub struct IndexStatus {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct VectorStatus {
     pub model: String,
-    /// Documents with vectors for `model`.
+    /// Vector rows stored for `model`, current or stale (see `ready`).
     pub docs: u64,
     pub bytes: u64,
-    /// Documents with no vectors, or stale ones.
+    /// Documents with no vectors, or stale ones (pending: new, changed, or from another model
+    /// or chunker).
     pub backlog: u64,
     /// `idle`, `running`, `off: ...` or `unavailable: ...`.
     pub state: String,
+    /// Documents whose vectors are current (`documents - backlog`).
+    pub ready: u64,
+    /// Documents embedding gave up on in this process; they stay in `backlog`.
+    pub failed: u64,
 }
 
 impl IndexStatus {
@@ -374,6 +383,15 @@ pub struct Store {
 
 impl Store {
     pub fn open(path: &Path) -> Result<Store, StoreError> {
+        Store::open_with_progress(path, &mut |_| {})
+    }
+
+    /// As [`Store::open`], reporting each schema migration step to `progress` (see
+    /// [`crate::schema::MigrationProgress`]). An up-to-date index reports nothing.
+    pub fn open_with_progress(
+        path: &Path,
+        progress: &mut dyn FnMut(&MigrationProgress),
+    ) -> Result<Store, StoreError> {
         let on_disk = path != Path::new(":memory:");
         // Create the file 0600 first: SQLite gives -wal and -shm the main file's mode.
         if on_disk {
@@ -387,8 +405,9 @@ impl Store {
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
              PRAGMA cache_size = -8000;",
-        )?;
-        schema::migrate(&mut conn)?;
+        )
+        .map_err(|e| schema::upgrading_if_old(&conn, e))?;
+        schema::migrate_with(&mut conn, i64::MAX, progress)?;
         ensure_indexes(&conn)?;
         if on_disk {
             for suffix in ["", "-wal", "-shm"] {
@@ -1190,6 +1209,9 @@ fn upsert_in_tx(
             if changed {
                 delete_fts_rows(tx, &old_passages, &old_title)?;
                 tx.execute("DELETE FROM passages WHERE doc_id = ?1", [id])?;
+                // Vectors of the old text must never rank the new one; the document goes back
+                // into the embedding backlog, and keyword search serves it meanwhile.
+                tx.execute("DELETE FROM doc_vectors WHERE doc_id = ?1", [id])?;
             }
             let source = if doc.source.rank() > old_source.rank() {
                 doc.source
@@ -1844,7 +1866,7 @@ mod tests {
         let path = dir.path().join("store.db");
         drop(Store::open(&path).unwrap());
         let store = Store::open(&path).unwrap();
-        assert_eq!(user_version(&store), 8);
+        assert_eq!(user_version(&store), 10);
     }
 
     #[test]
@@ -1875,7 +1897,7 @@ mod tests {
 
         let store = Store::open(&path).unwrap();
 
-        assert_eq!(user_version(&store), 8);
+        assert_eq!(user_version(&store), 10);
         let hits = crate::local::search_docs(&store, "タワー", 10).unwrap();
         assert_eq!(hits.len(), 1);
     }
@@ -2090,6 +2112,35 @@ mod tests {
     }
 
     #[test]
+    fn delete_doc_takes_links_and_vectors_too() {
+        let (_dir, mut store) = open_store();
+        let id = store.upsert(&doc("https://a.test/", "t", 100)).unwrap();
+        store
+            .conn()
+            .execute(
+                "INSERT INTO links (src_doc_id, dst_url, anchor) VALUES (?1, 'https://b.test/', 'a')",
+                [id],
+            )
+            .unwrap();
+        store
+            .conn()
+            .execute(
+                "INSERT INTO doc_vectors (doc_id, model, content_hash, dims, count, vecs)
+                 VALUES (?1, 'm', 'h', 1, 1, x'00')",
+                [id],
+            )
+            .unwrap();
+        store.delete_doc(id).unwrap();
+        for table in ["links", "doc_vectors"] {
+            let n: i64 = store
+                .conn()
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 0, "{table} outlived its document");
+        }
+    }
+
+    #[test]
     fn clear_domain_removes_only_that_host() {
         let (_dir, mut store) = open_store();
         let mut a = doc("https://a.test/one", "aardvarkterm", 1);
@@ -2264,7 +2315,7 @@ mod tests {
 
         let store = Store::open(&path).unwrap();
 
-        assert_eq!(user_version(&store), 8);
+        assert_eq!(user_version(&store), 10);
         assert_eq!(doc_count(&store), 1);
         let tables: i64 = store
             .conn()
@@ -2317,7 +2368,7 @@ mod tests {
 
         let mut store = Store::open(&path).unwrap();
 
-        assert_eq!(user_version(&store), 8);
+        assert_eq!(user_version(&store), 10);
         let row: (String, String, i64, i64, i64, Option<String>) = store
             .conn()
             .query_row(
@@ -2422,6 +2473,59 @@ mod tests {
     }
 
     #[test]
+    fn deleting_a_document_removes_every_derived_row() {
+        let (_dir, mut store) = open_store();
+        let mut new = doc("https://a.test/", "cascadeterm [b](https://b.test/)", 100);
+        new.passages = vec!["cascadeterm".to_owned()];
+        new.markdown = "cascadeterm [b](https://b.test/)".to_owned();
+        let id = store.upsert(&new).unwrap();
+        store
+            .put_doc_vectors(
+                id,
+                "m",
+                &store.test_hash(id),
+                &[0; crate::semantic::codec::BYTES_PER_VECTOR],
+            )
+            .unwrap();
+        store
+            .conn()
+            .execute(
+                "INSERT INTO snapshots (doc_id, fetched_at, content_hash, markdown_zstd)
+                 VALUES (?1, 1, 'h', x'00')",
+                [id],
+            )
+            .unwrap();
+        let count = |s: &Store, t: &str| -> i64 {
+            s.conn()
+                .query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        for t in ["passages", "doc_vectors", "links", "snapshots"] {
+            assert_eq!(count(&store, t), 1, "{t} before");
+        }
+        store.delete_doc(id).unwrap();
+        for t in ["passages", "doc_vectors", "links", "snapshots", "documents"] {
+            assert_eq!(count(&store, t), 0, "{t} after delete_doc");
+        }
+        assert!(match_rowids(&store, "cascadeterm").is_empty());
+
+        // The bulk path (clear all / eviction) removes the same rows.
+        let id = store.upsert(&new).unwrap();
+        store
+            .put_doc_vectors(
+                id,
+                "m",
+                &store.test_hash(id),
+                &[0; crate::semantic::codec::BYTES_PER_VECTOR],
+            )
+            .unwrap();
+        store.delete_documents(&ClearScope::All).unwrap();
+        for t in ["passages", "doc_vectors", "links", "documents"] {
+            assert_eq!(count(&store, t), 0, "{t} after clear");
+        }
+    }
+
+    #[test]
     fn deleting_monitor_cascades_events() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("store.db")).unwrap();
@@ -2471,7 +2575,7 @@ mod tests {
 
         let store = Store::open(&path).unwrap();
 
-        assert_eq!(user_version(&store), 8);
+        assert_eq!(user_version(&store), 10);
         assert_eq!(doc_count(&store), 2);
         let tables: i64 = store
             .conn()

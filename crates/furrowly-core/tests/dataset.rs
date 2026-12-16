@@ -516,6 +516,68 @@ async fn dataset_resumes_after_restart_without_duplicates() {
     assert!(hits(&site, "/list").await <= 1);
 }
 
+/// A dataset job's first stop reason is saved while it runs; a restart must keep it and the
+/// finished job must still report it.
+#[tokio::test]
+async fn a_saved_stop_reason_survives_recovery_and_the_final_state() {
+    let site = MockServer::start().await;
+    serve_entities(&site, Duration::from_millis(300)).await;
+    let seeds: Vec<String> = (0..30).map(|i| format!("{}/co/{i}", site.uri())).collect();
+    let dir = TempDir::new().unwrap();
+    let a = engine_with(&dir, config(&dir, 100)).await;
+    let id = a
+        .start_dataset(
+            spec(json!({"seed_urls": seeds, "max_fetches": 10})),
+            &Caller::local(),
+        )
+        .await
+        .unwrap();
+    let first = Running::start(&a);
+    wait_for(&a, &id, |r| r.counts.done >= 2 && r.counts.running >= 1).await;
+    first.shutdown().await;
+    let mid = a.job(&id, &Caller::local()).await.unwrap().unwrap();
+    assert_eq!(mid.error.as_deref(), Some("stopped: max_fetches reached"));
+    // The requested stop paused the job without counting a recovery (R19).
+    assert_eq!(
+        (mid.status, mid.recoveries, mid.counts.running),
+        (JobStatus::Interrupted, 0, 0)
+    );
+    drop(a);
+
+    // Then a crash: the job is found `running` at the next start and counts one recovery.
+    let db = config(&dir, 0).db_path();
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute("UPDATE jobs SET status = 'running' WHERE id = ?1", [&id])
+        .unwrap();
+    let mut store = furrowly_core::store::Store::open(&db).unwrap();
+    assert_eq!(store.recover_jobs().unwrap(), 1);
+    let recovered = store.job(&id).unwrap().unwrap();
+    assert_eq!(recovered.status, JobStatus::Interrupted);
+    assert_eq!(recovered.recoveries, 1);
+    assert_eq!(
+        recovered.error.as_deref(),
+        Some("stopped: max_fetches reached"),
+        "recovery keeps the saved stop reason"
+    );
+    drop(store);
+
+    let b = engine_with(&dir, config(&dir, 100)).await;
+    let second = Running::start(&b);
+    let row = wait_for(&b, &id, finished).await;
+    second.shutdown().await;
+    assert_eq!(row.status, JobStatus::Completed);
+    assert_eq!(row.error.as_deref(), Some("stopped: max_fetches reached"));
+    assert_eq!(row.counts.done, 10);
+    assert_eq!(total(&row), 10);
+    let view = b.dataset(&id, &Caller::local()).await.unwrap().unwrap();
+    assert_eq!(
+        view.stopped.as_deref(),
+        Some("stopped: max_fetches reached")
+    );
+    assert_eq!(view.dataset.rows.len(), 10);
+}
+
 #[tokio::test]
 async fn start_dataset_refuses_bad_specs_and_the_active_cap() {
     let dir = TempDir::new().unwrap();
@@ -599,4 +661,36 @@ async fn max_seconds_counts_from_the_first_run() {
     assert_eq!(row.status, JobStatus::Completed);
     assert_eq!(row.error.as_deref(), Some("stopped: max_seconds reached"));
     assert!(row.counts.done < 7, "pending pages were skipped");
+}
+
+/// A job that stops (here `max_seconds`) while an item waits to retry must still finish: the
+/// waiting item is skipped, not left `running`.
+#[tokio::test]
+async fn a_stop_while_an_item_waits_for_a_retry_finishes_the_job() {
+    let site = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/list"))
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "120"))
+        .mount(&site)
+        .await;
+    let dir = TempDir::new().unwrap();
+    let clock = Arc::new(ManualClock::new(1_000_000));
+    let options = EngineOptions {
+        clock: Arc::clone(&clock) as _,
+        ..EngineOptions::default()
+    };
+    let engine = engine_with_options(&dir, config(&dir, 0), options).await;
+    let id = engine
+        .start_dataset(
+            spec(json!({"seed_urls": [format!("{}/list", site.uri())], "max_seconds": 60})),
+            &Caller::local(),
+        )
+        .await
+        .unwrap();
+    let running = Running::start(&engine);
+    let row = wait_for(&engine, &id, finished).await;
+    assert_eq!(row.status, JobStatus::Completed);
+    assert_eq!(row.error.as_deref(), Some("stopped: max_seconds reached"));
+    assert_eq!(row.counts.running, 0);
+    running.shutdown().await;
 }
