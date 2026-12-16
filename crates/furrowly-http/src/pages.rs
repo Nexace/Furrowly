@@ -392,10 +392,7 @@ async fn search(
     if let Ok(mut slot) = st.last_search.lock() {
         *slot = Some(cached.clone());
     }
-    html(
-        StatusCode::OK,
-        &results_page(q, mode, &cached, st.port),
-    )
+    html(StatusCode::OK, &results_page(q, mode, &cached, st.port))
 }
 
 fn cached_search(st: &ApiState, q: &str, mode: Mode) -> Option<CachedSearch> {
@@ -637,7 +634,10 @@ async fn feedback(
             else {
                 return vote_redirect(q, mode, false);
             };
-            if let Some(result) = cached.results.iter_mut().find(|r| r.url.as_str() == url.as_str())
+            if let Some(result) = cached
+                .results
+                .iter_mut()
+                .find(|r| r.url.as_str() == url.as_str())
             {
                 result.vote = vote;
             }
@@ -653,11 +653,7 @@ fn vote_redirect(q: &str, mode: Mode, cached: bool) -> Response {
     let location = if cached {
         format!(
             "/search?{}",
-            encoded(&[
-                ("q", q),
-                ("mode", labels::mode_param(mode)),
-                ("voted", "1"),
-            ])
+            encoded(&[("q", q), ("mode", labels::mode_param(mode)), ("voted", "1"),])
         )
     } else if mode != Mode::Hybrid {
         search_href(q, mode)

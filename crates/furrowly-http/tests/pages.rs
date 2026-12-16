@@ -1011,10 +1011,7 @@ async fn voting_reuses_cached_results_without_search_or_history() {
     assert_eq!(e.history().await, ["ownership"]);
 
     let vote_url = "https://a.example/1";
-    let body = format!(
-        "q=ownership&url={}&vote=up&mode=live",
-        urlencode(vote_url)
-    );
+    let body = format!("q=ownership&url={}&vote=up&mode=live", urlencode(vote_url));
     let resp = e.send(with(form("/feedback", &body), &body)).await;
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
     let location = header(&resp, "location");

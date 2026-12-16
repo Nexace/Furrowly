@@ -912,8 +912,7 @@ async fn fetch_and_index(
             // Politeness counts from the response; parsing happens after.
             host_done(ctx, &t.host, now_ms, true, None).await?;
             let mut out = out;
-            let out = match check_destination(ctx, t, &mut out, &page.final_url, scope, now)
-                .await?
+            let out = match check_destination(ctx, t, &mut out, &page.final_url, scope, now).await?
             {
                 Destination::Allowed => index(ctx, t, page, out, now).await?,
                 Destination::Skipped => {
