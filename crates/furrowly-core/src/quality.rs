@@ -135,13 +135,17 @@ static SCANNERS: std::sync::Mutex<Vec<(usize, std::thread::ThreadId)>> =
 /// templates) do not build a page.
 fn runs_code(lower: &[u8]) -> bool {
     let mut at = 0;
+    // First `>` at or after the current `<script`; only moves forward, so the scan stays linear.
+    let mut gt = 0;
     while let Some(i) = lower[at..].windows(7).position(|w| w == b"<script") {
         let start = at + i;
-        let tag_end = lower[start..]
-            .iter()
-            .position(|&b| b == b'>')
-            .map_or(lower.len(), |n| start + n);
-        let tag = &lower[start..tag_end];
+        if gt < start {
+            gt = start;
+        }
+        while gt < lower.len() && lower[gt] != b'>' {
+            gt += 1;
+        }
+        let tag = &lower[start..gt];
         let data = [&b"json"[..], b"importmap", b"template", b"speculationrules"]
             .iter()
             .any(|t| find(tag, t));
@@ -557,6 +561,19 @@ mod tests {
             assess("Doc", &long(""), ContentKind::Html, &big),
             Verdict::Ok
         );
+    }
+
+    #[test]
+    fn malformed_script_tags_scan_in_linear_time() {
+        // Many data-block `<script` starts with no `>` used to rescan the rest for every tag.
+        let html = "<script json".repeat(20_000);
+        let started = std::time::Instant::now();
+        let signals = HtmlSignals::of(&html);
+        assert!(started.elapsed().as_secs() < 2, "{:?}", started.elapsed());
+        assert!(!signals.scripted);
+        // Still finds a real script tag after a long data block.
+        let html = format!("<script json{}<script>go()</script>", " ".repeat(1000));
+        assert!(HtmlSignals::of(&html).scripted);
     }
 
     #[test]

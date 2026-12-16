@@ -971,6 +971,50 @@ async fn redirect_to_uncrawlable_target_not_downloaded() {
 }
 
 #[tokio::test]
+async fn redirect_to_robots_disallowed_path_skipped() {
+    let h = Harness::new();
+    let site = MockServer::start().await;
+    serve(
+        &site,
+        "/robots.txt",
+        ResponseTemplate::new(200)
+            .set_body_raw(b"User-agent: *\nDisallow: /private".to_vec(), "text/plain"),
+    )
+    .await;
+    serve(&site, "/public", redirect("/private")).await;
+    serve(
+        &site,
+        "/private",
+        html(&page("Private", "Private page must not be stored.", "")),
+    )
+    .await;
+    h.enqueue(&format!("{}/public", site.uri()));
+    let report = h.foreground().await;
+    assert_eq!((report.indexed, report.skipped), (0, 1), "{report:?}");
+    assert_eq!(h.documents(), 0);
+    assert_eq!(h.frontier(), 0);
+}
+
+#[tokio::test]
+async fn scoped_redirect_outside_prefix_skipped() {
+    let h = Harness::new();
+    let site = MockServer::start().await;
+    serve(&site, "/a/1.0/", redirect("/b/")).await;
+    serve(&site, "/b/", html(&page("B", "Outside the scope.", ""))).await;
+    let base = site.uri();
+    let scope = CrawlScope {
+        seed: Url::parse(&format!("{base}/a/1.0/")).unwrap(),
+        prefix: format!("{base}/a/1.0/"),
+        exclude: Vec::new(),
+        max_pages: 10,
+        max_depth: 2,
+    };
+    let report = h.run(RunMode::Scoped(scope)).await;
+    assert_eq!((report.indexed, report.skipped), (0, 1), "{report:?}");
+    assert_eq!(h.documents(), 0);
+}
+
+#[tokio::test]
 async fn mutual_canonicals_terminate() {
     let h = Harness::new();
     let site = MockServer::start().await;

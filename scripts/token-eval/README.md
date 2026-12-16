@@ -43,8 +43,11 @@ fetch with `FURROWLY_TEST_ALLOW_PRIVATE=1`). It checks the plumbing, metrics and
 counts are character estimates, not measurements.
 
 `run` reads the key from the environment (`ANTHROPIC_AUTH_TOKEN` can come from
-`ant auth print-credentials --access-token`) and never prints it. It stops starting new runs once
-`--max-usd` is spent. Results append to `<out>/results.jsonl`; `<out>/summary.md` is rewritten.
+`ant auth print-credentials --access-token`) and never prints it. Before each paid request it
+reserves the request's worst-case cost (prompt bytes plus the 16,000-token output cap) against
+`--max-usd`, and refuses a request that could exceed it. Every finished response is charged to
+the cap, including responses of a task that later fails. Results append to
+`<out>/results.jsonl`; `<out>/summary.md` is rewritten.
 
 ## Cost estimate (prices listed 2026-11-03; check before running)
 
@@ -53,9 +56,9 @@ counts are character estimates, not measurements.
 
 | model | expected USD | worst case USD (every run hits the 6-turn cap with full tool results) |
 |---|---|---|
-| claude-opus-5-5 | 7.42 | 124.85 |
-| claude-sonnet-5-5 | 3.71 | 62.42 |
-| claude-haiku-5-5 | 0.19 | 3.12 |
+| claude-opus-5-5 | 7.42 | 280.37 |
+| claude-sonnet-5-5 | 3.71 | 140.18 |
+| claude-haiku-5-5 | 0.19 | 7.01 |
 
 `--max-usd` bounds the real spend whatever happens.
 

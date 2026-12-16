@@ -36,6 +36,7 @@ async fn state_on(port: u16) -> (ApiState, TempDir) {
         port,
         jobs_notify: Arc::new(tokio::sync::Notify::new()),
         hook: None,
+        last_search: Default::default(),
     };
     (state, dir)
 }

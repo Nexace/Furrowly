@@ -7,6 +7,7 @@ use url::Url;
 pub const MAX_FEED_ENTRIES: usize = 1_000;
 pub const MAX_SITEMAP_DECOMPRESSED: usize = 50 * 1024 * 1024;
 pub const MAX_SITEMAP_URLS: usize = 50_000;
+const MAX_OPML_ATTRIBUTES: usize = 64;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FeedError {
@@ -173,7 +174,7 @@ pub fn parse_opml(bytes: &[u8]) -> Result<Vec<Url>, FeedError> {
             Event::Start(e) | Event::Empty(e) => match e.local_name().as_ref() {
                 "opml" => seen_root = true,
                 "outline" => {
-                    for a in e.attributes().flatten() {
+                    for a in e.attributes().flatten().take(MAX_OPML_ATTRIBUTES) {
                         if a.key.as_ref() == "xmlUrl"
                             && let Some(u) = a
                                 .normalized_value_with(
@@ -371,6 +372,22 @@ mod tests {
     #[test]
     fn opml_nested_outlines() {
         assert_eq!(parse_opml(&fx("subs.opml")).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn opml_outline_attributes_are_capped() {
+        let outline = |n: usize, url: &str| {
+            let mut x = String::from("<opml><body><outline");
+            for i in 0..n {
+                x.push_str(&format!(" extra{i}=\"x\""));
+            }
+            x.push_str(&format!(" xmlUrl=\"{url}\"/></body></opml>"));
+            x
+        };
+        let early = outline(40, "https://early.example/feed");
+        assert_eq!(parse_opml(early.as_bytes()).unwrap().len(), 1);
+        let late = outline(200, "https://late.example/feed");
+        assert!(parse_opml(late.as_bytes()).unwrap().is_empty());
     }
 
     #[test]

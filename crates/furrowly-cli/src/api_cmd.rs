@@ -79,6 +79,7 @@ pub async fn api(engine: Engine, config: &Config, port: Option<u16>) -> Result<(
         port,
         jobs_notify: Arc::new(tokio::sync::Notify::new()),
         hook: None,
+        last_search: Default::default(),
     };
     let server = run_http(state, listener, shutdown.clone(), |_, _| {
         println!(

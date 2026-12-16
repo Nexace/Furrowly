@@ -78,6 +78,8 @@ pub struct ApiState {
     pub jobs_notify: Arc<tokio::sync::Notify>,
     /// Activity reporting for an embedding process; `None` for `furrowly api` and tests.
     pub hook: Option<Arc<dyn RequestHook>>,
+    /// The last search page shown, reused after a vote so the redirect costs no new search.
+    pub last_search: Arc<std::sync::Mutex<Option<pages::CachedSearch>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

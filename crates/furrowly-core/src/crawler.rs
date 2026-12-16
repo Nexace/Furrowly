@@ -510,7 +510,7 @@ fn absorb(report: &mut CrawlReport, done: Joined) -> Result<(), EngineError> {
 /// One leased URL, start to finish: fetch and index, follow links, then release the lease.
 async fn crawl_lease(ctx: Arc<Ctx>, lease: Lease) -> Result<CrawlReport, EngineError> {
     let target = Target::from(lease);
-    let processed = process(&ctx, &target).await?;
+    let processed = process(&ctx, &target, None).await?;
     let now = ctx.deps.clock.now();
     if let Some((page, signals)) = processed.signals {
         follow(&ctx, &target, page, signals, now).await?;
@@ -677,7 +677,7 @@ async fn run_scoped(
             failures: doc.as_ref().map_or(0, |d| d.fail_count),
             via_canonical,
         };
-        let processed = process(ctx, &target).await?;
+        let processed = process(ctx, &target, Some(scope)).await?;
         report.absorb(processed.report);
         let mut push = |url: Url, depth: u8, hop: bool| {
             if queue.len() < MAX_SCOPED_QUEUE
@@ -815,8 +815,12 @@ impl Processed {
 /// (complete, defer, link enqueues) is the caller's. A finished URL whose own document was
 /// not written (redirected, canonical elsewhere, noindex, duplicate, skipped) has that
 /// document's refresh pushed out as if unchanged, so it is not queued again every run.
-async fn process(ctx: &Ctx, t: &Target) -> Result<Processed, EngineError> {
-    let out = fetch_and_index(ctx, t).await?;
+async fn process(
+    ctx: &Ctx,
+    t: &Target,
+    scope: Option<&CrawlScope>,
+) -> Result<Processed, EngineError> {
+    let out = fetch_and_index(ctx, t, scope).await?;
     let finished = matches!(out.next, Next::Complete | Next::Canonical(_));
     if let Some(doc_id) = t.doc_id
         && finished
@@ -834,7 +838,11 @@ async fn process(ctx: &Ctx, t: &Target) -> Result<Processed, EngineError> {
     Ok(out)
 }
 
-async fn fetch_and_index(ctx: &Ctx, t: &Target) -> Result<Processed, EngineError> {
+async fn fetch_and_index(
+    ctx: &Ctx,
+    t: &Target,
+    scope: Option<&CrawlScope>,
+) -> Result<Processed, EngineError> {
     let deps = &ctx.deps;
     let clock = &*deps.clock;
     let mut out = Processed::new();
@@ -889,11 +897,30 @@ async fn fetch_and_index(ctx: &Ctx, t: &Target) -> Result<Processed, EngineError
 
     let (mut host_ok, mut backoff) = (true, None);
     let out = match result {
-        Ok(FetchOutcome::NotModified { .. }) => not_modified(ctx, t, out, now).await?,
+        Ok(FetchOutcome::NotModified { final_url, .. }) => {
+            let mut out = out;
+            match check_destination(ctx, t, &mut out, &final_url, scope, now).await? {
+                Destination::Allowed => not_modified(ctx, t, out, now).await?,
+                Destination::Skipped => {
+                    out.skip();
+                    out
+                }
+                Destination::Deferred => out,
+            }
+        }
         Ok(FetchOutcome::Fetched(page)) => {
             // Politeness counts from the response; parsing happens after.
             host_done(ctx, &t.host, now_ms, true, None).await?;
-            let out = index(ctx, t, page, out, now).await?;
+            let mut out = out;
+            let out = match check_destination(ctx, t, &mut out, &page.final_url, scope, now).await?
+            {
+                Destination::Allowed => index(ctx, t, page, out, now).await?,
+                Destination::Skipped => {
+                    out.skip();
+                    out
+                }
+                Destination::Deferred => out,
+            };
             pace(ctx, bytes).await;
             return Ok(out);
         }
@@ -937,6 +964,50 @@ async fn fetch_and_index(ctx: &Ctx, t: &Target) -> Result<Processed, EngineError
     host_done(ctx, &t.host, now_ms, host_ok, backoff).await?;
     pace(ctx, bytes).await;
     Ok(out)
+}
+
+enum Destination {
+    Allowed,
+    Skipped,
+    Deferred,
+}
+
+/// A redirect can land on a path robots.txt forbids, outside a scoped crawl, or on a URL
+/// policy refuses: check the final URL as the requested URL was checked.
+async fn check_destination(
+    ctx: &Ctx,
+    t: &Target,
+    out: &mut Processed,
+    final_url: &Url,
+    scope: Option<&CrawlScope>,
+    now: i64,
+) -> Result<Destination, EngineError> {
+    if final_url == &t.url {
+        return Ok(Destination::Allowed);
+    }
+    if !is_crawlable(final_url)
+        || blocked(&ctx.prefs, final_url)
+        || scope.is_some_and(|scope| !in_scope(scope, final_url))
+    {
+        return Ok(Destination::Skipped);
+    }
+    let Some(cap) = out.grant(ctx.reserve(ROBOTS_MAX_BYTES).await?, now) else {
+        return Ok(Destination::Deferred);
+    };
+    let robots = ctx
+        .deps
+        .robots
+        .policy_metered(&ctx.deps.fetcher, final_url, cap)
+        .await;
+    ctx.charge(&mut out.report, robots.bytes_read, cap).await?;
+    Ok(match robots.policy {
+        Some(policy) if policy.allowed => Destination::Allowed,
+        Some(_) => Destination::Skipped,
+        None => {
+            out.defer(next_day(now), true);
+            Destination::Deferred
+        }
+    })
 }
 
 async fn host_failures(ctx: &Ctx, host: &str) -> Result<u32, EngineError> {
