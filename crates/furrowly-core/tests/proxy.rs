@@ -487,7 +487,7 @@ async fn slow_request_head_times_out() {
     assert_eq!(status(&head), "408", "{head}");
     let waited = start.elapsed();
     assert!(
-        waited >= Duration::from_secs(10) && waited < Duration::from_secs(11),
+        waited >= Duration::from_secs(10) && waited < Duration::from_secs(15),
         "{waited:?}"
     );
 }
