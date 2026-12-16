@@ -310,10 +310,10 @@ fn read_file(path: &Path) -> Result<Secrets, SecretsError> {
 /// Stores one token (trimmed), keeping the other. Atomic: temp file in the same
 /// directory (0600 from creation on Unix), fsync, rename.
 ///
-/// Known limits: read-modify-write is not locked, so two concurrent saves can
-/// lose one update (last rename wins). A crash between temp creation and rename
-/// leaves a `.credentials.toml.*.tmp` file behind; it is 0600 and holds a token,
-/// and is removed best-effort on every failure path inside this function.
+/// The whole read-modify-write holds an exclusive lock on the sibling `credentials.toml.lock`
+/// file, so concurrent saves in different processes cannot lose each other's updates. A crash
+/// between temp creation and rename leaves a `.credentials.toml.*.tmp` file behind; it is 0600
+/// and holds a token, and is removed best-effort on every failure path inside this function.
 pub fn save_secret(path: &Path, key: SecretKey, value: &str) -> Result<(), SecretsError> {
     let value = clean("token", value)?.ok_or(SecretsError::Empty)?;
     let dir = path
@@ -321,6 +321,7 @@ pub fn save_secret(path: &Path, key: SecretKey, value: &str) -> Result<(), Secre
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     create_private_dir(dir)?;
+    let _lock = lock_credentials(dir)?;
     let mut secrets = read_file(path)?;
     *secrets.slot(key) = Some(value);
     let text = toml::to_string(&FileRepr {
@@ -348,6 +349,21 @@ pub fn save_secret(path: &Path, key: SecretKey, value: &str) -> Result<(), Secre
         return Err(io_err(&e));
     }
     Ok(())
+}
+
+fn lock_credentials(dir: &Path) -> Result<File, SecretsError> {
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts
+        .open(dir.join(format!("{FILE_NAME}.lock")))
+        .map_err(|e| io_err(&e))?;
+    file.lock().map_err(|e| io_err(&e))?;
+    Ok(file)
 }
 
 fn write_private(tmp: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -515,11 +531,53 @@ mod tests {
         let s = load_secrets_with(&path, &no_env).unwrap();
         assert_eq!(s.raindrop_token.as_deref(), Some("r_tok"));
         assert_eq!(s.github_token.as_deref(), Some("g_tok"));
-        let names: Vec<_> = fs::read_dir(tmp.path())
+        let mut names: Vec<_> = fs::read_dir(tmp.path())
             .unwrap()
             .map(|e| e.unwrap().file_name())
             .collect();
-        assert_eq!(names.len(), 1, "temp file left behind: {names:?}");
+        names.sort();
+        assert_eq!(
+            names,
+            ["credentials.toml", "credentials.toml.lock"],
+            "temp file left behind or lock missing: {names:?}"
+        );
+    }
+
+    #[test]
+    fn concurrent_saves_keep_both_keys() {
+        use std::sync::{Arc, Barrier};
+        let tmp = tempfile::tempdir().unwrap();
+        let path = secrets_path(tmp.path());
+        let barrier = Arc::new(Barrier::new(2));
+        let rounds = 25;
+        std::thread::scope(|scope| {
+            let raindrop = {
+                let path = path.clone();
+                let barrier = barrier.clone();
+                scope.spawn(move || {
+                    for i in 0..rounds {
+                        barrier.wait();
+                        save_secret(&path, SecretKey::Raindrop, &format!("r{i}")).unwrap();
+                    }
+                })
+            };
+            let github = {
+                let path = path.clone();
+                let barrier = barrier.clone();
+                scope.spawn(move || {
+                    for i in 0..rounds {
+                        barrier.wait();
+                        save_secret(&path, SecretKey::Github, &format!("g{i}")).unwrap();
+                    }
+                })
+            };
+            raindrop.join().unwrap();
+            github.join().unwrap();
+        });
+        let s = load_secrets_with(&path, &no_env).unwrap();
+        let (r, g) = (format!("r{}", rounds - 1), format!("g{}", rounds - 1));
+        assert_eq!(s.raindrop_token.as_deref(), Some(r.as_str()));
+        assert_eq!(s.github_token.as_deref(), Some(g.as_str()));
     }
 
     #[test]
