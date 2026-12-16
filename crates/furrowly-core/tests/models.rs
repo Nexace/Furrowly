@@ -256,6 +256,30 @@ async fn reinstall_replaces_existing() {
 }
 
 #[tokio::test]
+async fn reinstall_cleans_a_stale_old_directory() {
+    let server = MockServer::start().await;
+    serve_ok(&server).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let stale = tmp.path().join("test-model.old-999");
+    std::fs::create_dir_all(&stale).unwrap();
+    std::fs::write(stale.join("old.bin"), "old").unwrap();
+    install_model(
+        tmp.path(),
+        &manifest(&server),
+        "x86_64",
+        &client(),
+        &mut no_progress(),
+    )
+    .await
+    .unwrap();
+    assert!(!stale.exists());
+    assert!(matches!(
+        model_state(tmp.path(), "test-model"),
+        ModelState::Installed { .. }
+    ));
+}
+
+#[tokio::test]
 async fn unsupported_arch_refused() {
     let server = MockServer::start().await;
     serve_ok(&server).await;

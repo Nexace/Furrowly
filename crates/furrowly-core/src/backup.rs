@@ -498,14 +498,29 @@ fn carry_staged(
     }
 }
 
-/// Whether the staged `copy` may move in: it must be one file, as it was staged and verified.
-/// A copy the carry could not set back to journal mode DELETE, or that kept a sidecar, stops
-/// the restore here, before anything was renamed.
+/// Whether the staged `copy` may move in: the team key state must have been carried (or there
+/// must have been no previous index), and the copy must be one file, as it was staged and
+/// verified. A carry that could not read the replaced index or update the copy, a copy the
+/// carry could not set back to journal mode DELETE, or one that kept a sidecar stops the
+/// restore here, before anything was renamed.
 fn stage_verdict(copy: &Path, staged: &Staged) -> Result<(), BackupError> {
-    if let Staged::NotOneFile(e) = staged {
-        return Err(BackupError::Io(io::Error::other(format!(
-            "the restored copy's team keys were updated, but it could not be set back to one file ({e}); nothing was changed"
-        ))));
+    match staged {
+        Staged::NoPrevious | Staged::Carried(_) => {}
+        Staged::Unreadable(e) => {
+            return Err(BackupError::Io(io::Error::other(format!(
+                "the team key state of the index being replaced could not be read ({e}), so keys revoked since the backup was made could become live again; nothing was changed. To restore anyway, move the existing index and any -wal, -shm or -journal files aside first, then revoke any team keys that should not work"
+            ))));
+        }
+        Staged::Failed(e) => {
+            return Err(BackupError::Io(io::Error::other(format!(
+                "the restored copy's team keys could not be updated from the index being replaced ({e}), so keys revoked since the backup was made could become live again; nothing was changed. Check free disk space and the index, then retry"
+            ))));
+        }
+        Staged::NotOneFile(e) => {
+            return Err(BackupError::Io(io::Error::other(format!(
+                "the restored copy's team keys were updated, but it could not be set back to one file ({e}); nothing was changed"
+            ))));
+        }
     }
     match ["-wal", "-shm", "-journal"]
         .iter()
@@ -1165,6 +1180,25 @@ mod tests {
         assert!(matches!(failed, Staged::Failed(_)));
     }
 
+    #[test]
+    fn an_unreadable_or_failed_carry_stops_the_restore_with_a_clear_error() {
+        let copy = Path::new("/tmp/furrowly.db.restore-x.tmp");
+        for staged in [
+            Staged::Unreadable("not a SQLite database".to_owned()),
+            Staged::Failed("disk I/O error".to_owned()),
+        ] {
+            let Err(error) = stage_verdict(copy, &staged) else {
+                panic!("a key carry that did not happen must stop the restore");
+            };
+            let text = error.to_string();
+            assert!(text.contains("team key"), "{text}");
+            assert!(text.contains("nothing was changed"), "{text}");
+            assert!(text.contains("revoked since the backup"), "{text}");
+        }
+        stage_verdict(copy, &Staged::NoPrevious).unwrap();
+        stage_verdict(copy, &Staged::Carried(Default::default())).unwrap();
+    }
+
     /// Fails the `n`th file operation (1-based; renames, links and unlinks count alike) or the
     /// open, so every step of the swap can be cut.
     struct Faulty {
@@ -1431,27 +1465,20 @@ mod tests {
     }
 
     #[test]
-    fn a_damaged_live_index_is_replaced_and_kept_with_its_sidecars() {
+    fn a_damaged_live_index_is_refused_and_kept_with_its_sidecars() {
         let (_dir, file, live) = setup();
-        std::fs::write(&live, b"not a database at all, ".repeat(200)).unwrap();
+        let damaged = b"not a database at all, ".repeat(200);
+        std::fs::write(&live, &damaged).unwrap();
         std::fs::write(sidecar(&live, "-wal"), b"junk wal").unwrap();
         std::fs::write(sidecar(&live, "-shm"), b"junk shm").unwrap();
-        let outcome = restore(&file, &live, RestoreOptions::default()).unwrap();
-        let previous = outcome.previous.unwrap();
-        assert_eq!(count(&live), 3);
-        assert!(
-            std::fs::read(&previous)
-                .unwrap()
-                .starts_with(b"not a database")
-        );
-        assert_eq!(
-            std::fs::read(sidecar(&previous, "-wal")).unwrap(),
-            b"junk wal"
-        );
-        assert_eq!(
-            std::fs::read(sidecar(&previous, "-shm")).unwrap(),
-            b"junk shm"
-        );
+        let error = restore(&file, &live, RestoreOptions::default()).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("team key"), "{message}");
+        assert!(message.contains("nothing was changed"), "{message}");
+        assert_eq!(std::fs::read(&live).unwrap(), damaged);
+        assert_eq!(std::fs::read(sidecar(&live, "-wal")).unwrap(), b"junk wal");
+        assert_eq!(std::fs::read(sidecar(&live, "-shm")).unwrap(), b"junk shm");
+        assert!(kept(&live).is_empty());
     }
 
     #[test]
@@ -1644,45 +1671,32 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_restore_puts_a_damaged_index_back_with_its_sidecars() {
-        // Operations: link the index, move -wal, move -shm, move the copy in. Then the open
-        // fails, with or without a failing step while the restored file is set aside.
-        let cases = (1..=4)
-            .map(|n| (Some(n), false))
-            .chain([(None, true), (Some(5), true)]);
-        for (failing, fail_open) in cases {
+    fn a_damaged_index_with_sidecars_is_left_alone_before_any_rename() {
+        for (failing, fail_open) in [(Some(1), false), (None, true)] {
             let (_dir, file, live) = setup();
             let before = damage(&live);
             let faulty = Faulty::new(failing, fail_open).watching(&live);
             let result = restore_with(&file, &live, RestoreOptions::default(), &faulty);
             let case = format!("op {failing:?}, open fails: {fail_open}");
-            assert!(result.is_err(), "{case}");
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("team key"), "{case}: {error}");
             let after = SIDECARS.map(|s| std::fs::read(sidecar(&live, s)).unwrap());
             assert_eq!(after, before, "{case}");
+            assert_eq!(faulty.renames.get(), 0, "{case}");
             assert!(kept(&live).is_empty(), "{case}: {:?}", kept(&live));
-            // Op 5 is the second name for the restored file; when that fails it is renamed
-            // aside instead, the one step that leaves the live name absent for a moment.
-            if failing != Some(5) {
-                assert!(!faulty.absent.get(), "{case}: the live name was absent");
-            }
+            assert!(!faulty.absent.get(), "{case}: the live name was absent");
         }
     }
 
     #[test]
     fn the_live_name_is_never_absent_during_a_restore() {
-        // A good restore, one whose open fails, and one over a damaged index with sidecars.
-        for (fail_open, damaged) in [(false, false), (true, false), (false, true)] {
+        // A good restore, and one whose open fails.
+        for fail_open in [false, true] {
             let (_dir, file, live) = setup();
-            if damaged {
-                damage(&live);
-            }
             let faulty = Faulty::new(None, fail_open).watching(&live);
             let result = restore_with(&file, &live, RestoreOptions::default(), &faulty);
             assert_eq!(result.is_ok(), !fail_open);
-            assert!(
-                !faulty.absent.get(),
-                "open fails: {fail_open}, damaged: {damaged}"
-            );
+            assert!(!faulty.absent.get(), "open fails: {fail_open}");
         }
     }
 

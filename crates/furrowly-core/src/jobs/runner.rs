@@ -84,6 +84,10 @@ const GATE_WAIT_MAX: Duration = Duration::from_secs(15 * 60);
 /// Retries of a job that hit a store error, with a doubling pause.
 const STORE_RETRIES: u32 = 3;
 const RETRY_PAUSE: Duration = Duration::from_millis(500);
+/// Tries to record a clean stop's `interrupted` pause before warning that the job may be
+/// counted as a crash recovery at the next start; busy/locked writes are retried.
+const INTERRUPT_RETRIES: u32 = 4;
+const INTERRUPT_BACKOFF: Duration = Duration::from_millis(100);
 /// Links taken from one page; the rest are dropped.
 const MAX_LINKS_PER_PAGE: usize = 2_000;
 /// Jobs looked at per pass (at most 20 are active).
@@ -502,17 +506,62 @@ async fn supervise(ctx: Arc<Ctx>, row: JobRow) {
         .unwrap_or_else(PoisonError::into_inner)
         .contains(&id);
     if ctx.shutdown.is_cancelled() && !crashed {
-        let paused = id.clone();
-        let _ = ctx
-            .engine
-            .with_store(move |s| s.interrupt_job(&paused))
-            .await;
+        interrupt_on_shutdown(&ctx, &id).await;
     }
     ctx.active
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .remove(&id);
     ctx.wake.notify_one();
+}
+
+/// Records a clean shutdown's pause for a job, retrying a busy or locked index a few times.
+/// A drain that still cannot write the pause is reported: the job stays `running` and the next
+/// start would count a crash recovery (and may fail a job at its recovery limit).
+async fn interrupt_on_shutdown(ctx: &Ctx, id: &str) {
+    interrupt_with_retries(
+        id,
+        || {
+            let paused = id.to_owned();
+            let engine = Arc::clone(&ctx.engine);
+            async move { engine.with_store(move |s| s.interrupt_job(&paused)).await }
+        },
+        INTERRUPT_BACKOFF,
+    )
+    .await;
+}
+
+fn is_busy_store_error(error: &EngineError) -> bool {
+    matches!(
+        error,
+        EngineError::Store(StoreError::Database(rusqlite::Error::SqliteFailure(e, _)))
+            if matches!(
+                e.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
+}
+
+async fn interrupt_with_retries<F, Fut>(id: &str, mut attempt: F, mut pause: Duration)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<bool, EngineError>>,
+{
+    for attempt_no in 0..=INTERRUPT_RETRIES {
+        match attempt().await {
+            Ok(_) => return,
+            Err(error) if is_busy_store_error(&error) && attempt_no < INTERRUPT_RETRIES => {
+                tokio::time::sleep(pause).await;
+                pause = pause.saturating_mul(2).min(Duration::from_secs(1));
+            }
+            Err(error) => {
+                eprintln!(
+                    "furrowly: warning: job runner shutdown could not mark job {id} interrupted ({error}); the next start may count it as a crash recovery"
+                );
+                return;
+            }
+        }
+    }
 }
 
 async fn supervise_inner(ctx: &Arc<Ctx>, row: JobRow) {
@@ -1703,6 +1752,76 @@ fn document(out: &ScrapeOutput, formats: &Formats, links: &[Url]) -> Value {
 mod tests {
     use super::*;
     use crate::scrape::test_output;
+
+    fn sqlite_error(code: i32) -> EngineError {
+        EngineError::Store(StoreError::Database(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(code),
+            None,
+        )))
+    }
+
+    #[tokio::test]
+    async fn shutdown_interrupt_retries_busy_and_locked_writes_then_succeeds() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        interrupt_with_retries(
+            "job-1",
+            || {
+                let seen = Arc::clone(&seen);
+                async move {
+                    match seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                        0 => Err(sqlite_error(rusqlite::ffi::SQLITE_BUSY)),
+                        1 => Err(sqlite_error(rusqlite::ffi::SQLITE_LOCKED)),
+                        _ => Ok(true),
+                    }
+                }
+            },
+            Duration::from_millis(1),
+        )
+        .await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn shutdown_interrupt_gives_up_with_a_warning_after_busy_retries() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        interrupt_with_retries(
+            "job-2",
+            || {
+                let seen = Arc::clone(&seen);
+                async move {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Err(sqlite_error(rusqlite::ffi::SQLITE_BUSY))
+                }
+            },
+            Duration::from_millis(1),
+        )
+        .await;
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            INTERRUPT_RETRIES as usize + 1
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_interrupt_does_not_retry_other_store_errors() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        interrupt_with_retries(
+            "job-3",
+            || {
+                let seen = Arc::clone(&seen);
+                async move {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Err(sqlite_error(rusqlite::ffi::SQLITE_IOERR))
+                }
+            },
+            Duration::from_millis(1),
+        )
+        .await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn document_maps_screenshots_like_a_sync_scrape() {
