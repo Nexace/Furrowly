@@ -31,6 +31,6 @@ Parked (R24): H1-A minors N5, O1-O3, m6-m8 have no description in the repo; they
 
 1. Done 2026-12-16: the user confirmed rulings R19, R25, R27 and R28 as written in the ledger. R24 stays parked.
 2. On the Mac, last and alone: final-tree stripped size vs 18,000,000 B; models; 10K keyword/semantic p95 warm; idle RSS (>= 3 runs); 300-URL live fetch; 100K scale run; 4-8 h soak; clean macOS install/upgrade/uninstall and the macOS re-run of the scripts; OpenCode config-shape check; read-only-directory fault tests as a non-root user. (The macOS `migration_progress` test failure is fixed: afe4144 holds the upgrade lock until the second open returns.)
-3. Needs approval or money: Firecrawl Local comparison (Docker), token-savings evaluation (paid model runs), beta cohort.
+3. Needs approval or money: Firecrawl Local comparison (Docker; approved 2026-12-16, needs the Mac), token-savings evaluation (approved 2026-12-16; harness ready in `scripts/token-eval/`, run it on the Mac per its README; expected $7.42 on Opus 5.5, stop for a yes before spending more than a few US dollars), beta cohort.
 4. Deferred minors: see the ledger entries "deferred minors" (h4r, h8f, D2, D5, F1).
 5. Done 2026-12-16: PR #15 merged into `phase-8` (3576c44).
