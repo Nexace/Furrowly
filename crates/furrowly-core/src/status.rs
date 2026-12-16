@@ -186,6 +186,7 @@ pub fn status_of_error(error: &EngineError) -> StatusInfo {
             | BrowserError::Refused(_)
             | BrowserError::Disabled
             | BrowserError::BadProfileName
+            | BrowserError::NamedProfileDevToolsRefused
             | BrowserError::UnknownProfile
             | BrowserError::ProfileInUse(_) => StatusInfo::permanent(ScrapeStatus::SkippedPolicy),
             BrowserError::NotFound
@@ -365,6 +366,12 @@ mod tests {
         );
         assert_eq!(
             of(EngineError::Browser(BrowserError::Blocked("x".into()))),
+            (SkippedPolicy, false)
+        );
+        assert_eq!(
+            of(EngineError::Browser(
+                BrowserError::NamedProfileDevToolsRefused
+            )),
             (SkippedPolicy, false)
         );
         assert_eq!(
