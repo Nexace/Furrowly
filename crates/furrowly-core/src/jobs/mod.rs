@@ -32,6 +32,7 @@ str_enum! {
     JobStatus {
         Queued => "queued",
         Running => "running",
+        Interrupted => "interrupted",
         Completed => "completed",
         Failed => "failed",
         Cancelled => "cancelled",
@@ -88,7 +89,14 @@ pub struct JobRow {
     pub expires_at: Option<i64>,
     pub counts: ItemCounts,
     pub owner: Option<String>,
+    /// How many times a restart found this job `running` and put it back in the queue. At
+    /// [`MAX_RECOVERIES`] the next restart fails it instead.
+    pub recoveries: u32,
 }
+
+/// Restarts a job may survive. A job found `running` after this many recoveries is failed with
+/// an explicit `interrupted: exceeded 3 recoveries` error rather than retried forever.
+pub const MAX_RECOVERIES: u32 = 3;
 
 /// A job item leased for processing.
 #[derive(Debug, Clone, PartialEq)]

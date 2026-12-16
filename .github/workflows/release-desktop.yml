@@ -324,7 +324,7 @@ jobs:
           else
             verify=(); [[ $GITHUB_REF_TYPE == tag ]] && verify=(--verify-tag)
             gh release create "$TAG" --draft "${verify[@]}" --target "$GITHUB_SHA" \
-              --title "Furrowly $TAG" --generate-notes
+              --title "Furrowly $TAG" --notes-file docs/release/release-notes-header.md --generate-notes
           fi
           gh release upload "$TAG" --clobber dist/*
           # SHA256SUMS covers every asset of the draft (macOS too); the last job to run wins.

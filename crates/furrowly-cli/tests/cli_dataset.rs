@@ -490,3 +490,59 @@ fn export_force_refuses_a_symlink_and_files_are_private() {
         .assert()
         .code(2);
 }
+
+/// The status surface says an interrupted job will resume, and a job that ran out of recoveries
+/// failed and why.
+#[test]
+fn jobs_status_shows_recovery_states() {
+    use furrowly_core::jobs::JobStatus;
+    let dir = tempfile::tempdir().unwrap();
+    let id = stdout(
+        &cmd(&dir)
+            .args(START)
+            .arg("https://example.com/list")
+            .args(["--query", "companies", "--field", "name:string"])
+            .assert()
+            .success(),
+    );
+    let id = id
+        .lines()
+        .next()
+        .unwrap()
+        .trim_start_matches("Started dataset ")
+        .to_owned();
+    let mut store = furrowly_core::store::Store::open(&dir.path().join("furrowly.db")).unwrap();
+    let mut crash = || {
+        store
+            .set_job_status(&id, JobStatus::Running, None, 1, 60)
+            .unwrap();
+        store.recover_jobs().unwrap();
+    };
+    crash();
+    let text = stdout(&cmd(&dir).args(["jobs", "status", &id]).assert().success());
+    assert!(text.contains("status: interrupted"), "{text}");
+    assert!(text.contains("recoveries: 1 of 3"), "{text}");
+    assert!(text.contains("resumes the remaining items"), "{text}");
+
+    crash();
+    crash();
+    crash();
+    let text = stdout(&cmd(&dir).args(["jobs", "status", &id]).assert().success());
+    assert!(text.contains("status: failed"), "{text}");
+    assert!(text.contains("recoveries: 3 of 3"), "{text}");
+    assert!(
+        text.contains("error: interrupted: exceeded 3 recoveries"),
+        "{text}"
+    );
+    let json = stdout(
+        &cmd(&dir)
+            .args(["jobs", "status", &id, "--json"])
+            .assert()
+            .success(),
+    );
+    let job: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        (job["recoveries"].as_u64(), job["max_recoveries"].as_u64()),
+        (Some(3), Some(3))
+    );
+}

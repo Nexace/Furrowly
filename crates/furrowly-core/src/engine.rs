@@ -1,6 +1,6 @@
 //! The engine: hybrid search, robots-aware fetching, agent-fed indexing and index management.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -36,11 +36,12 @@ use crate::imports::{ImportError, ImportItem, ImportKind};
 use crate::local::{self, LocalFilter, PassageHit};
 use crate::merge::{Origin, SearchResult, rrf_fuse_local, rrf_merge};
 use crate::models::{ModelState, model_state, models_dir};
+use crate::observability::{self, Counters, CountersSnapshot};
 use crate::pack::PackError;
 use crate::poller::FeedKind;
 use crate::prefs::{Prefs, RuleAction, Topic, apply_ranking_boosted};
 use crate::provider::specialist::{self, SourceName, Specialist, for_category, interleave};
-use crate::provider::{Provider, ProviderChain, ProviderError};
+use crate::provider::{BreakerState, Provider, ProviderChain, ProviderError};
 use crate::quality::{HtmlSignals, Unusable, Verdict, assess};
 use crate::rerank::proto::MAX_DOCS;
 use crate::rerank::{Reranker, RerankerSpec, RerankerState, RerankerStatus};
@@ -229,6 +230,34 @@ impl EngineError {
             .take(300)
             .collect()
     }
+
+    /// [`EngineError::public_message`] as a caller that is `remote` may read it
+    /// ([`public_text_for`]).
+    pub fn public_message_for(&self, remote: bool) -> String {
+        public_text_for(remote, self.public_message())
+    }
+}
+
+/// What a refusal for an excluded domain says to the owner; engine, fetch and index-skip texts
+/// carry it.
+pub const EXCLUDED_TEXT: &str = "excluded domain";
+/// What a refusal for a host under a block rule says to the owner (`map_site`); a remote
+/// caller reads [`REMOTE_POLICY_REFUSAL`] instead, as for an exclusion.
+pub const BLOCKED_TEXT: &str = "the domain is blocked by a domain rule";
+/// The text a remote (team key) caller reads instead of any text that names the exclusion
+/// list: the list is the owner's private browsing exclusions, and a key must not be able to
+/// probe which hosts are on it.
+pub const REMOTE_POLICY_REFUSAL: &str = "the URL is refused by this server's policy";
+
+/// `message` as `remote` may read it: unchanged for the owner, the generic policy refusal for
+/// a remote caller when it names the exclusion list. The one mapping every route that shows
+/// an error to a team key uses.
+pub fn public_text_for(remote: bool, message: String) -> String {
+    if remote && (message.contains(EXCLUDED_TEXT) || message.contains(BLOCKED_TEXT)) {
+        REMOTE_POLICY_REFUSAL.to_owned()
+    } else {
+        message
+    }
 }
 
 /// Replaces every whitespace-separated word holding `://` with `[url]`, so text that quotes
@@ -274,7 +303,9 @@ pub struct SearchResponse {
 }
 
 /// How much of the index backs a search. Ages and `stale_results` describe the local results
-/// returned; `local_matches` counts every matching document, blocked hosts included.
+/// returned; `local_matches` counts the matching documents search could return, so no document
+/// on a blocked or excluded host (for every caller); `index_documents` counts every stored
+/// document, hidden ones included (a total that says nothing about their text).
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
 pub struct Coverage {
     pub local_matches: u64,
@@ -424,6 +455,7 @@ pub struct CrawlSummary {
 
 pub struct Engine {
     pub(crate) config: Arc<Config>,
+    pub(crate) counters: Arc<Counters>,
     pub(crate) fetcher: Arc<Fetcher>,
     pub(crate) robots: Arc<RobotsCache>,
     pub(crate) store: Arc<Mutex<Store>>,
@@ -449,8 +481,10 @@ pub struct Engine {
     reranker: Mutex<RerankerSlot>,
     /// The embedding client; see [`Engine::embedder`].
     embedder: Mutex<EmbedderSlot>,
-    /// Documents whose embedding failed in this process; see [`Engine::embed_backlog_tick`].
-    embed_skip: Mutex<HashSet<i64>>,
+    /// Documents whose embedding failed in this process, with the content hash that failed; see
+    /// [`Engine::embed_backlog_tick`]. An entry ends when the document changes, is deleted or is
+    /// embedded, and on [`Engine::clear_vectors`].
+    embed_skip: Mutex<HashMap<i64, String>>,
     /// The embedding backlog size and when it was taken (a document write does not end its
     /// life: counting is O(documents) under the store lock, so a count is reused for
     /// [`BACKLOG_COUNT_TTL`]); see [`Engine::backlog_count`].
@@ -600,6 +634,7 @@ impl Engine {
         }))
         .await??;
         let doc_writes = store.doc_writes();
+        fetcher.set_exclusions(store.list_excluded_domains()?);
         let browser = BrowserManager::new(
             config.browser.clone(),
             config.data_dir.clone(),
@@ -613,9 +648,11 @@ impl Engine {
             built: build_embedder(&config, None),
             tried: Instant::now(),
         };
+        let counters = Arc::new(Counters::new());
         Ok(Engine {
             browser,
             config: Arc::new(config),
+            counters,
             fetcher: Arc::new(fetcher),
             robots: Arc::new(RobotsCache::new()),
             store: Arc::new(Mutex::new(store)),
@@ -632,7 +669,7 @@ impl Engine {
             docs_endpoints: DocsEndpoints::default(),
             reranker: Mutex::new(reranker),
             embedder: Mutex::new(embedder),
-            embed_skip: Mutex::new(HashSet::new()),
+            embed_skip: Mutex::new(HashMap::new()),
             backlog_count: Mutex::new(None),
             backlog_idle: Mutex::new(None),
             doc_writes,
@@ -667,10 +704,11 @@ impl Engine {
     pub fn with_semantic_worker(mut self, exe: PathBuf, env: Vec<(String, String)>) -> Self {
         self.semantic_worker = Some((exe, env));
         let built = build_embedder(&self.config, self.semantic_worker.as_ref());
-        self.embedder
+        let slot = self
+            .embedder
             .get_mut()
-            .unwrap_or_else(PoisonError::into_inner)
-            .built = built;
+            .unwrap_or_else(PoisonError::into_inner);
+        slot.built = built;
         self
     }
 
@@ -834,15 +872,18 @@ impl Engine {
                 let Some(doc) = s.doc_by_url(&url)? else {
                     return Ok(None);
                 };
-                Ok(s.vector_state(doc.id, &model)?.map(|st| (doc.id, st)))
+                Ok(s.vector_state(doc.id, &model)?
+                    .map(|st| (doc.id, doc.content_hash, st)))
             })
             .await?;
-        Ok(found.map(|(id, state)| {
+        Ok(found.map(|(id, hash, state)| {
+            // Failed only for the text that failed: a changed page is pending again.
             let failed = self
                 .embed_skip
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .contains(&id);
+                .get(&id)
+                == Some(&hash);
             match state {
                 VectorState::Ready => DocVectorState::Ready,
                 _ if failed => DocVectorState::Failed,
@@ -869,8 +910,9 @@ impl Engine {
     /// stores a document or 10 minutes have passed (a document another process stored is found
     /// then); [`Engine::embed_backlog_manual`] always scans.
     ///
-    /// A document whose embedding fails with a timeout, a crash or a bad reply is skipped for the
-    /// rest of this process, so one poison document cannot stall the backlog. A bad reply
+    /// A document whose embedding fails with a timeout, a crash or a bad reply is skipped while
+    /// its text stays the same (until it changes, is deleted or embedded, or the vectors are
+    /// cleared), so one poison document cannot stall the backlog. A bad reply
     /// (`Protocol`) is about that text alone and the tick goes on with the next document (it
     /// fails with the last one only if nothing at all was stored); a timeout or crash ends the
     /// tick with the error. Any other error ends it too. Documents
@@ -895,7 +937,11 @@ impl Engine {
             .backlog_count
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = None;
-        // Every document is back in the backlog.
+        // Every document is back in the backlog, and a rebuild tries failed ones again.
+        self.embed_skip
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         *self
             .backlog_idle
             .lock()
@@ -948,7 +994,8 @@ impl Engine {
         let listed = backlog.len();
         let todo: Vec<_> = backlog
             .into_iter()
-            .filter(|(id, _, _)| !skipped.contains(id))
+            // Skipped only while the text is the one that failed.
+            .filter(|(id, _, hash)| skipped.get(id) != Some(hash))
             .take(max_docs)
             .collect();
         // Nothing to embed (or only documents that failed): trust that until something is written.
@@ -972,12 +1019,12 @@ impl Engine {
                 match embedder.embed_documents(&passages).await {
                     Ok(vectors) => vectors,
                     Err(error @ SemanticError::Protocol(_)) => {
-                        self.skip_embedding(doc_id);
+                        self.skip_embedding(doc_id, hash);
                         bad_reply = Some(error);
                         continue;
                     }
                     Err(error @ (SemanticError::Timeout | SemanticError::Crashed(_))) => {
-                        self.skip_embedding(doc_id);
+                        self.skip_embedding(doc_id, hash);
                         return Err(error.into());
                     }
                     Err(error) => return Err(error.into()),
@@ -990,6 +1037,10 @@ impl Engine {
                 .await?;
             if stored {
                 done += 1;
+                self.embed_skip
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&doc_id);
             }
         }
         // A listing shorter than asked for was the whole backlog: its size is known without a
@@ -1031,11 +1082,50 @@ impl Engine {
         Ok(n)
     }
 
-    fn skip_embedding(&self, doc_id: i64) {
+    fn skip_embedding(&self, doc_id: i64, hash: String) {
         self.embed_skip
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(doc_id);
+            .insert(doc_id, hash);
+    }
+
+    /// Documents this process gave up on that still wait with the text that failed. Entries for
+    /// documents changed, deleted or embedded since (here or by another process) are dropped
+    /// first; if that check fails, the set is counted as it stands.
+    async fn failed_count(&self, model: &str) -> u64 {
+        let failed: Vec<(i64, String)> = self
+            .embed_skip
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(id, hash)| (*id, hash.clone()))
+            .collect();
+        if !failed.is_empty() {
+            let model = model.to_owned();
+            let check = failed.clone();
+            if let Ok(gone) = self
+                .with_store(move |s| s.failures_resolved(&model, &check))
+                .await
+            {
+                let mut skip = self
+                    .embed_skip
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                for id in gone {
+                    // Unless it failed again, with other text, meanwhile.
+                    if failed
+                        .iter()
+                        .any(|(i, h)| *i == id && skip.get(&id) == Some(h))
+                    {
+                        skip.remove(&id);
+                    }
+                }
+            }
+        }
+        self.embed_skip
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len() as u64
     }
 
     /// Points docs indexing at other docs.rs, sparse-index and npm registry hosts (tests).
@@ -1116,8 +1206,12 @@ impl Engine {
         discover: bool,
     ) -> Result<SearchResponse, EngineError> {
         // A caller that may not grow the index does not move its access signals either.
-        self.search_inner(query, mode, limit, f, discover, discover)
-            .await
+        let started = Instant::now();
+        let result = self
+            .search_inner(query, mode, limit, f, discover, discover)
+            .await;
+        self.record_search_latency(started.elapsed()).await;
+        result
     }
 
     /// [`Engine::search_filtered`] for callers that are not the user: it neither refreshes
@@ -1131,7 +1225,21 @@ impl Engine {
         limit: usize,
         f: &SearchFilters,
     ) -> Result<SearchResponse, EngineError> {
-        self.search_inner(query, mode, limit, f, false, false).await
+        let started = Instant::now();
+        let result = self.search_inner(query, mode, limit, f, false, false).await;
+        self.record_search_latency(started.elapsed()).await;
+        result
+    }
+
+    /// Counts the search and logs its latency. The log write runs off the runtime thread.
+    async fn record_search_latency(&self, latency: Duration) {
+        self.counters.record_search(latency);
+        observability::record_async(
+            &self.config.data_dir,
+            "search",
+            serde_json::json!({"latency_ms": latency.as_secs_f64() * 1000.0}),
+        )
+        .await;
     }
 
     /// `discover`: queue live results for the crawler. `touch`: count the local results as
@@ -1216,31 +1324,43 @@ impl Engine {
                     let bm25_depth = HYBRID_BM25_DEPTH.max(depth);
                     let vector_depth = self.config.semantic.candidates.max(depth);
                     let only = local_filter.scan_filter();
-                    let (bm25, path) = {
+                    let (bm25, path, hidden) = {
                         let (q, prefs, filter) =
                             (q.clone(), Arc::clone(&prefs), local_filter.clone());
                         self.with_store(move |store| {
+                            let blocked = |host: &str| prefs.is_blocked(host);
                             let bm25 = local::candidates_untouched(
-                                store,
-                                &q,
-                                bm25_depth,
-                                &filter,
-                                &|host| prefs.is_blocked(host),
+                                store, &q, bm25_depth, &filter, &blocked,
                             )?;
-                            Ok((bm25, store.db_path()))
+                            // Hidden pages near the query must not use up the vector depth: the
+                            // scan asks for that many more and drops them.
+                            let hidden = if prefs.hides_anything() {
+                                local::hidden_doc_ids(store, &blocked)?
+                            } else {
+                                HashSet::new()
+                            };
+                            Ok((bm25, store.db_path(), hidden))
                         })
                         .await?
                     };
                     let model = self.config.semantic.model.clone();
                     let scan = self
-                        .vector_ids(path, model.clone(), vector.clone(), vector_depth, only)
+                        .vector_ids(
+                            path,
+                            model.clone(),
+                            vector.clone(),
+                            vector_depth.saturating_add(hidden.len()),
+                            only,
+                        )
                         .await;
                     // A failed scan leaves the keyword results, with the notice.
                     let scan_failed = scan.is_err();
-                    let ids = scan.unwrap_or_else(|_| {
+                    let mut ids = scan.unwrap_or_else(|_| {
                         notices.push(unavailable_notice("the vector scan failed"));
                         Vec::new()
                     });
+                    ids.retain(|(id, _)| !hidden.contains(id));
+                    ids.truncate(vector_depth);
                     let (fused, lookup_failed) = self
                         .with_store(move |store| {
                             // Failing to read the vector hits back must not lose the keyword
@@ -1269,12 +1389,11 @@ impl Engine {
                     }
                     // Never embedded here: a search only reports the documents still waiting.
                     // Documents this process gave up on are left out: a build cannot fix them.
-                    if let Ok(pending) = self.backlog_count(&self.config.semantic.model).await {
-                        let failed = self
-                            .embed_skip
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .len() as u64;
+                    // The failed set is checked against the store only when something waits.
+                    if let Ok(pending) = self.backlog_count(&self.config.semantic.model).await
+                        && pending > 0
+                    {
+                        let failed = self.failed_count(&self.config.semantic.model).await;
                         if pending > failed {
                             notices.push(pending_notice(pending - failed));
                         }
@@ -1354,10 +1473,10 @@ impl Engine {
                 offline = !reached
                     && chain.provider.is_none()
                     && !chain.errors.is_empty()
-                    && chain
-                        .errors
-                        .iter()
-                        .all(|(_, err)| matches!(err, ProviderError::Network(_)));
+                    && chain.errors.iter().all(|(_, err)| {
+                        // A refused redirect reached the server: not offline.
+                        matches!(err, ProviderError::Network(_)) && !err.is_redirect_refused()
+                    });
                 if offline {
                     notices.push(OFFLINE_NOTICE.to_owned());
                 }
@@ -1501,8 +1620,13 @@ impl Engine {
             .filter(|r| !matches!(r.origin, Origin::Live { .. }))
             .map(|r| r.url.as_str().to_owned())
             .collect();
+        let prefs = self.prefs().await?;
         self.with_store(move |store| {
-            let local_matches = local::count_matches(store, &query)?;
+            let blocked = |host: &str| prefs.is_blocked(host);
+            let hidden = prefs
+                .hides_anything()
+                .then_some(&blocked as &dyn Fn(&str) -> bool);
+            let local_matches = local::count_matches(store, &query, hidden)?;
             let documents: i64 =
                 store
                     .conn()
@@ -1581,11 +1705,15 @@ impl Engine {
             Err(EngineError::Refused(why)) => return Ok((IndexOutcome::Skipped(why), None)),
             Err(other) => return Err(other),
         };
+        let prefs = self.prefs().await?;
+        if prefs.is_excluded_url(&url) {
+            return Ok((IndexOutcome::Skipped(EXCLUDED_TEXT.into()), None));
+        }
         if !self.robots.allowed(&self.fetcher, &url).await {
             return Ok((IndexOutcome::Skipped("robots.txt".into()), None));
         }
         let (final_url, page) = self.fetch_raw(&url).await?;
-        if !final_indexable(&page, &final_url) {
+        if !final_indexable(&page, &final_url) || prefs.is_excluded_url(&final_url) {
             return Ok((IndexOutcome::Skipped(REDIRECT_REFUSED.into()), None));
         }
         if final_url != url && !self.robots.allowed(&self.fetcher, &final_url).await {
@@ -1614,6 +1742,21 @@ impl Engine {
             .await
     }
 
+    /// One stored passage by stable ref parts (`doc:{doc_id}#p{ordinal}`); `None` when the
+    /// document or passage is gone, or when its host is blocked or excluded (the same check
+    /// search makes), so a ref of a hidden page reads exactly like a missing one.
+    pub async fn get_passage(
+        &self,
+        doc_id: i64,
+        ordinal: usize,
+    ) -> Result<Option<PassageHit>, EngineError> {
+        let prefs = self.prefs().await?;
+        let hit = self
+            .with_store(move |store| local::passage_at(store, doc_id, ordinal))
+            .await?;
+        Ok(hit.filter(|hit| !prefs.is_blocked(hit.url.host_str().unwrap_or_default())))
+    }
+
     /// [`Engine::search_passages`]; `touch: false` leaves `last_accessed` and `access_count`
     /// alone (a caller that may not write to the shared index).
     pub async fn search_passages_as(
@@ -1639,6 +1782,21 @@ impl Engine {
     /// [`Engine::search_passages_as`] that hands the reranker notice back (reranking is on but
     /// could not run) instead of printing it, for callers that can show it to their user.
     pub async fn search_passages_notice(
+        &self,
+        query: &str,
+        token_budget: usize,
+        max_passages: usize,
+        touch: bool,
+    ) -> Result<(Vec<PassageHit>, Option<String>), EngineError> {
+        let started = Instant::now();
+        let result = self
+            .search_passages_inner(query, token_budget, max_passages, touch)
+            .await;
+        self.record_search_latency(started.elapsed()).await;
+        result
+    }
+
+    async fn search_passages_inner(
         &self,
         query: &str,
         token_budget: usize,
@@ -1746,6 +1904,7 @@ impl Engine {
                 self.with_store(move |s| s.vector_stats(&model)).await?
             };
             let backlog = self.backlog_count(&model).await?;
+            let failed = self.failed_count(&model).await;
             let state = match self.embedder().map(|e| e.state()) {
                 Ok(RerankerState::Idle) => "idle".to_owned(),
                 Ok(RerankerState::Running { .. }) => "running".to_owned(),
@@ -1760,11 +1919,7 @@ impl Engine {
                 backlog,
                 state,
                 ready: status.documents.saturating_sub(backlog),
-                failed: self
-                    .embed_skip
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .len() as u64,
+                failed,
             });
         }
         let rerank = &self.config.rerank;
@@ -1783,6 +1938,19 @@ impl Engine {
         if let ModelState::Installed { bytes, .. } = installed {
             status.model_bytes = bytes;
         }
+        let queued = self
+            .with_store(|store| {
+                store
+                    .conn()
+                    .query_row(
+                        "SELECT COUNT(*) FROM jobs WHERE status = 'queued'",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .map_err(StoreError::from)
+            })
+            .await?;
+        self.counters.set_queue_depth(queued as u64);
         Ok(status)
     }
 
@@ -2032,9 +2200,25 @@ impl Engine {
     }
 
     /// Outbound links, backlinks and co-cited pages of `url`, each capped at `limit`.
+    ///
+    /// Pages on a blocked or excluded host (the same check search makes) are dropped from
+    /// every list, and such a `url` answers exactly as an unknown one (`indexed: false`, empty
+    /// lists). The cap applies after the drop, and a co-citation counts only citing pages that
+    /// are not hidden, so no part of the answer comes from a hidden page's links.
     pub async fn related(&self, url: &str, limit: usize) -> Result<Related, EngineError> {
         let url = canonicalize(url)?;
-        self.with_store(move |store| store.related(&url, limit))
+        let prefs = self.prefs().await?;
+        let hidden = move |url: &Url| prefs.is_blocked(url.host_str().unwrap_or_default());
+        if hidden(&url) {
+            return Ok(Related {
+                url,
+                indexed: false,
+                outbound: Vec::new(),
+                inbound: Vec::new(),
+                cocited: Vec::new(),
+            });
+        }
+        self.with_store(move |store| store.related_visible(&url, limit, &hidden))
             .await
     }
 
@@ -2256,6 +2440,37 @@ impl Engine {
 
     // ---- preferences and crawl domains ---------------------------------------------------
 
+    pub async fn add_excluded_domain(&self, domain: &str) -> Result<String, EngineError> {
+        let domain = domain.to_owned();
+        let now = self.clock.now();
+        let added = self
+            .with_store(move |store| store.add_excluded_domain(&domain, now))
+            .await?;
+        self.refresh_exclusions().await?;
+        Ok(added)
+    }
+
+    /// Re-reads the excluded domains into the fetcher, so a change made here or by another
+    /// process stops requests (redirect hops included) from the next one on.
+    pub(crate) async fn refresh_exclusions(&self) -> Result<(), EngineError> {
+        let domains = self.excluded_domains().await?;
+        self.fetcher.set_exclusions(domains);
+        Ok(())
+    }
+
+    pub async fn remove_excluded_domain(&self, domain: &str) -> Result<bool, EngineError> {
+        let domain = domain.to_owned();
+        let removed = self
+            .with_store(move |store| store.remove_excluded_domain(&domain))
+            .await?;
+        self.refresh_exclusions().await?;
+        Ok(removed)
+    }
+
+    pub async fn excluded_domains(&self) -> Result<Vec<String>, EngineError> {
+        self.with_store(|store| store.list_excluded_domains()).await
+    }
+
     pub async fn set_rule(&self, domain: &str, action: RuleAction) -> Result<(), EngineError> {
         let domain = domain.to_owned();
         self.with_store(move |store| store.set_rule(&domain, action))
@@ -2280,8 +2495,12 @@ impl Engine {
 
     pub async fn prefs(&self) -> Result<Prefs, EngineError> {
         let personalize = self.config.ranking.personalize;
-        self.with_store(move |store| store.load_prefs(personalize))
-            .await
+        let prefs = self
+            .with_store(move |store| store.load_prefs(personalize))
+            .await?;
+        // Every fetch starts from these preferences, so the fetcher follows them.
+        self.fetcher.set_exclusions(prefs.excluded.clone());
+        Ok(prefs)
     }
 
     pub async fn reset_prefs(&self) -> Result<(), EngineError> {
@@ -2457,6 +2676,14 @@ impl Engine {
         self.read_live(|live| live.storage_budget_bytes)
     }
 
+    pub fn counters_snapshot(&self) -> CountersSnapshot {
+        self.counters.snapshot()
+    }
+
+    pub fn provider_breakers(&self) -> Vec<BreakerState> {
+        self.read_live(|live| live.chain.breaker_states())
+    }
+
     fn live_chain(&self) -> Arc<ProviderChain> {
         self.read_live(|live| Arc::clone(&live.chain))
     }
@@ -2513,7 +2740,10 @@ impl Engine {
         let mut signals_of_html = HtmlSignals::default();
         let job = match body {
             Body::Html(html) => {
-                signals_of_html = HtmlSignals::of(&html);
+                let (html, signals) = crate::quality::signals_off_thread(html)
+                    .await
+                    .map_err(|e| EngineError::Join(e.to_string()))?;
+                signals_of_html = signals;
                 Job::ExtractHtml {
                     html,
                     base: base.clone(),
@@ -2960,7 +3190,7 @@ impl HostMatch {
 }
 
 /// Splits a host key into host and port.
-fn split_host_key(key: &str) -> (&str, Option<&str>) {
+pub(crate) fn split_host_key(key: &str) -> (&str, Option<&str>) {
     match key.rsplit_once(':') {
         Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
             (host, Some(port))
@@ -3127,6 +3357,30 @@ mod tests {
     use super::*;
     use wiremock::matchers::method;
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn engine_records_scrape_and_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            data_dir: dir.path().to_path_buf(),
+            ..Config::default()
+        };
+        let engine = Engine::open_with_options(config, EngineOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(engine.counters_snapshot().source, "in_process");
+        assert!(
+            engine
+                .scrape("not a url", &ScrapeOptions::default())
+                .await
+                .is_err()
+        );
+        let _ = engine.search("test", Mode::Local, 1).await;
+        let counters = engine.counters_snapshot();
+        assert_eq!(counters.scrape_latency_ms.count, 1);
+        assert_eq!(counters.cache_misses, 1);
+        assert_eq!(counters.search_latency_ms.count, 1);
+    }
 
     #[tokio::test]
     async fn vector_scan_does_not_need_the_store_lock() {

@@ -95,11 +95,19 @@ impl ProviderOutcome {
 }
 
 impl ProviderError {
+    /// A SearXNG redirect the policy refused: a configuration problem, not a network one.
+    pub fn is_redirect_refused(&self) -> bool {
+        matches!(self, ProviderError::Network(m)
+            if m == searxng::REDIRECT_REFUSED || m == searxng::REDIRECT_LIMIT)
+    }
+
     /// The text that may leave the process: `Display` without the reqwest text (which carries
     /// the request URL) and without whatever the provider's page said.
     pub fn public_message(&self) -> String {
         match self {
             ProviderError::Parse(_) => "failed to parse results".to_owned(),
+            // Fixed text with no URL or query: safe to show, and it names the fix.
+            ProviderError::Network(m) if self.is_redirect_refused() => m.clone(),
             ProviderError::Network(_) => "network error".to_owned(),
             other => other.to_string(),
         }
@@ -112,6 +120,9 @@ impl ProviderError {
                 retry_after: *retry_after,
             },
             ProviderError::AuthFailed => ProviderOutcome::AuthFailed,
+            // A refused redirect is the configured URL, not a passing outage: retrying
+            // cannot help, so the breaker does not count it.
+            error if error.is_redirect_refused() => ProviderOutcome::Unavailable,
             ProviderError::Network(_) | ProviderError::Parse(_) => ProviderOutcome::Outage,
             ProviderError::Http(408 | 500..=599) => ProviderOutcome::Outage,
             ProviderError::Http(_) | ProviderError::NotConfigured | ProviderError::CircuitOpen => {
@@ -235,10 +246,11 @@ impl Default for Breaker {
     }
 }
 
-/// Whether a provider may be called now. `Probe` claims the single half-open slot.
+/// Whether a provider may be called now. `Probe` claims the single half-open slot and carries
+/// the lease (`probe_until`) it set.
 enum Admission {
     Go,
-    Probe,
+    Probe(i64),
     Skip(ProviderOutcome),
 }
 
@@ -248,7 +260,45 @@ pub struct ProviderChain {
     clock: Arc<dyn Clock>,
 }
 
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub struct BreakerState {
+    pub name: String,
+    pub state: &'static str,
+    pub cooldown_remaining_secs: u64,
+    pub auth_failed: bool,
+}
+
 impl ProviderChain {
+    pub fn breaker_states(&self) -> Vec<BreakerState> {
+        let now = self.clock.now();
+        self.providers
+            .iter()
+            .zip(&self.breakers)
+            .map(|(provider, breaker)| {
+                let breaker = lock(breaker);
+                // Any expired cooldown, including a rate limit, admits a single probe.
+                let state =
+                    if breaker.auth_failed || breaker.open_until.is_some_and(|until| until > now) {
+                        "open"
+                    } else if breaker.open_until.is_some()
+                        || breaker.probe_until.is_some_and(|until| until > now)
+                    {
+                        "half_open"
+                    } else {
+                        "closed"
+                    };
+                BreakerState {
+                    name: provider.name().to_owned(),
+                    state,
+                    cooldown_remaining_secs: breaker
+                        .open_until
+                        .map_or(0, |until| until.saturating_sub(now).max(0) as u64),
+                    auth_failed: breaker.auth_failed,
+                }
+            })
+            .collect()
+    }
+
     pub fn new(providers: Vec<Provider>) -> Self {
         Self::with_clock(providers, Arc::new(SystemClock))
     }
@@ -290,9 +340,9 @@ impl ProviderChain {
         let mut errors = Vec::new();
         let mut failures = Vec::new();
         for (index, provider) in self.providers.iter().enumerate() {
-            let probe = match self.admit(index) {
-                Admission::Go => false,
-                Admission::Probe => true,
+            let lease = match self.admit(index) {
+                Admission::Go => ProbeLease::none(self, index),
+                Admission::Probe(lease) => ProbeLease::held(self, index, lease),
                 Admission::Skip(outcome) => {
                     errors.push((provider.name(), skipped_error(outcome)));
                     failures.push((provider.name(), outcome));
@@ -301,7 +351,7 @@ impl ProviderChain {
             };
             match provider.search_with(query, limit, f).await {
                 Ok(found) if !found.results.is_empty() => {
-                    self.record(index, ProviderOutcome::Success, probe);
+                    lease.settle(ProviderOutcome::Success);
                     return ChainResult {
                         results: found.results,
                         provider: Some(provider.name()),
@@ -311,10 +361,10 @@ impl ProviderChain {
                         notes: found.notes,
                     };
                 }
-                Ok(_) => self.record(index, ProviderOutcome::Empty, probe),
+                Ok(_) => lease.settle(ProviderOutcome::Empty),
                 Err(error) => {
                     let outcome = error.outcome();
-                    self.record(index, outcome, probe);
+                    lease.settle(outcome);
                     failures.push((provider.name(), outcome));
                     errors.push((provider.name(), error));
                 }
@@ -352,8 +402,9 @@ impl ProviderChain {
         if breaker.probe_until.is_some_and(|until| now < until) {
             return Admission::Skip(breaker.open_outcome);
         }
-        breaker.probe_until = Some(now + 60);
-        Admission::Probe
+        let lease = now + 60;
+        breaker.probe_until = Some(lease);
+        Admission::Probe(lease)
     }
 
     fn record(&self, index: usize, outcome: ProviderOutcome, probe: bool) {
@@ -393,6 +444,55 @@ impl ProviderChain {
                 }
             }
             ProviderOutcome::Unavailable => {}
+        }
+    }
+}
+
+/// One provider call's claim on its breaker. For a half-open probe it holds the lease that
+/// [`ProviderChain::admit`] set; dropped without [`ProbeLease::settle`] (the search was
+/// cancelled, for example by a caller's deadline) it frees that lease, so the next search
+/// probes at once instead of waiting out the 60 s lease (M4). It frees only its own lease,
+/// never a later claim.
+struct ProbeLease<'a> {
+    chain: &'a ProviderChain,
+    index: usize,
+    /// The `probe_until` this call set, while it is unsettled.
+    lease: Option<i64>,
+}
+
+impl<'a> ProbeLease<'a> {
+    fn none(chain: &'a ProviderChain, index: usize) -> Self {
+        ProbeLease {
+            chain,
+            index,
+            lease: None,
+        }
+    }
+
+    /// The guard of a probe, built from the lease [`ProviderChain::admit`] returned (never
+    /// re-read, so an older call's `record` in between cannot turn it into a plain call).
+    fn held(chain: &'a ProviderChain, index: usize, lease: i64) -> Self {
+        ProbeLease {
+            chain,
+            index,
+            lease: Some(lease),
+        }
+    }
+
+    /// Records the call's outcome (which clears the lease).
+    fn settle(mut self, outcome: ProviderOutcome) {
+        let probe = self.lease.take().is_some();
+        self.chain.record(self.index, outcome, probe);
+    }
+}
+
+impl Drop for ProbeLease<'_> {
+    fn drop(&mut self) {
+        if let Some(lease) = self.lease {
+            let mut breaker = lock(&self.chain.breakers[self.index]);
+            if breaker.probe_until == Some(lease) {
+                breaker.probe_until = None;
+            }
         }
     }
 }
@@ -759,6 +859,7 @@ mod tests {
             .await;
         let clock = Arc::new(ManualClock::new(1_700_000_000));
         let chain = manual_chain(vec![searxng(&server)], &clock);
+        assert_eq!(chain.breaker_states()[0].state, "closed");
 
         for _ in 0..3 {
             let result = chain.search("rust", 5).await;
@@ -771,11 +872,56 @@ mod tests {
             );
         }
         assert_eq!(sent(&server).await, 3);
+        let state = &chain.breaker_states()[0];
+        assert_eq!(
+            (state.name.as_str(), state.state, state.auth_failed),
+            ("searxng", "open", false)
+        );
+        assert!(state.cooldown_remaining_secs > 0);
 
         let result = chain.search("rust", 5).await;
         assert_eq!(sent(&server).await, 3, "an open breaker sends nothing");
         assert_eq!(result.failures, [("searxng", ProviderOutcome::Outage)]);
         assert!(matches!(result.errors[0].1, ProviderError::CircuitOpen));
+        clock.advance(3600);
+        assert_eq!(chain.breaker_states()[0].state, "half_open");
+    }
+
+    #[tokio::test]
+    async fn searxng_cross_origin_redirect_is_unavailable_and_falls_through() {
+        let target = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(SEARX_BODY, "application/json"))
+            .mount(&target)
+            .await;
+        let base = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", format!("{}/search", target.uri())),
+            )
+            .mount(&base)
+            .await;
+        let ok = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(SEARX_BODY, "application/json"))
+            .mount(&ok)
+            .await;
+        let redirected = Provider::Searxng(Searxng::new(searxng::trusted_client(), base.uri()));
+        let clock = Arc::new(ManualClock::new(1_700_000_000));
+        let chain = manual_chain(vec![redirected, searxng(&ok)], &clock);
+
+        let result = chain.search("rust", 5).await;
+        assert_eq!(result.results.len(), 1, "the next provider answers");
+        assert_eq!(result.failures, [("searxng", ProviderOutcome::Unavailable)]);
+        match &result.errors[0].1 {
+            ProviderError::Network(message) => {
+                assert_eq!(message, searxng::REDIRECT_REFUSED);
+                assert!(!message.contains(&target.uri()), "no URL in the error");
+            }
+            other => panic!("expected Network, got {other:?}"),
+        }
+        assert!(target.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -808,6 +954,85 @@ mod tests {
         assert_eq!(sent(&server).await, 5, "a closed breaker sends normally");
     }
 
+    /// M4: a search dropped while it holds the half-open probe (a caller's deadline) frees
+    /// the slot, so the next search probes instead of waiting out the 60 s lease.
+    #[tokio::test]
+    async fn a_dropped_probe_frees_the_half_open_slot() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(SeqResponder {
+                calls: AtomicUsize::new(0),
+                fails: 3,
+                delay: Duration::from_secs(30),
+            })
+            .mount(&server)
+            .await;
+        let clock = Arc::new(ManualClock::new(1_700_000_000));
+        let chain = manual_chain(vec![searxng(&server)], &clock);
+        for _ in 0..3 {
+            chain.search("rust", 5).await;
+        }
+        clock.advance(3600);
+        // The probe goes out and is dropped by the deadline before the slow answer arrives.
+        let cut = tokio::time::timeout(Duration::from_millis(200), chain.search("rust", 5)).await;
+        assert!(cut.is_err(), "the probe must still be in flight");
+        assert_eq!(sent(&server).await, 4, "the probe was sent");
+        assert!(
+            matches!(chain.admit(0), Admission::Probe(_)),
+            "a dropped probe frees the slot"
+        );
+        assert_eq!(chain.breaker_states()[0].state, "half_open");
+    }
+
+    /// A probe that finishes settles its own lease only: a later claim stays exclusive.
+    #[tokio::test]
+    async fn a_settled_probe_does_not_free_a_later_claim() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let clock = Arc::new(ManualClock::new(1_700_000_000));
+        let chain = manual_chain(vec![searxng(&server)], &clock);
+        for _ in 0..3 {
+            chain.search("rust", 5).await;
+        }
+        clock.advance(3600);
+        // A failed probe re-opens the breaker; after that cooldown one claim is exclusive.
+        chain.search("rust", 5).await;
+        clock.advance(3600);
+        assert!(matches!(chain.admit(0), Admission::Probe(_)));
+        assert!(matches!(chain.admit(0), Admission::Skip(_)));
+    }
+
+    /// N4: the probe guard holds the lease `admit` set, even when an older call's `record`
+    /// cleared `probe_until` in between; a failed probe then still re-opens the breaker.
+    #[tokio::test]
+    async fn a_probe_keeps_its_lease_when_an_older_call_records_in_between() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let clock = Arc::new(ManualClock::new(1_700_000_000));
+        let chain = manual_chain(vec![searxng(&server)], &clock);
+        for _ in 0..3 {
+            chain.search("rust", 5).await;
+        }
+        clock.advance(3600);
+        let Admission::Probe(lease) = chain.admit(0) else {
+            panic!("the half-open slot is free");
+        };
+        assert_eq!(lease, clock.now() + 60);
+        // An older call that was admitted before the breaker opened finishes now.
+        chain.record(0, ProviderOutcome::Unavailable, false);
+        ProbeLease::held(&chain, 0, lease).settle(ProviderOutcome::Outage);
+        assert!(
+            matches!(chain.admit(0), Admission::Skip(ProviderOutcome::Outage)),
+            "a failed probe re-opens the breaker"
+        );
+    }
+
     #[tokio::test]
     async fn abandoned_half_open_probe_expires() {
         let server = MockServer::start().await;
@@ -826,7 +1051,7 @@ mod tests {
             chain.search("rust", 5).await;
         }
         clock.advance(3600);
-        assert!(matches!(chain.admit(0), Admission::Probe));
+        assert!(matches!(chain.admit(0), Admission::Probe(_)));
 
         clock.advance(59);
         assert!(chain.search("rust", 5).await.results.is_empty());

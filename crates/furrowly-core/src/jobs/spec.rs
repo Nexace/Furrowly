@@ -10,7 +10,7 @@ use serde_json::Value;
 use super::webhook::WebhookTarget;
 use super::{ItemResult, JobKind, JobPage, JobRow, JobStatus, NewJob};
 use crate::dataset::{DEFAULT_MAX_FETCHES, DatasetError, DatasetSpec};
-use crate::engine::{Engine, EngineError, Mode, indexable};
+use crate::engine::{Engine, EngineError, Mode, indexable, public_text_for};
 use crate::filters::host_matches;
 use crate::map::{MapOptions, SitemapMode};
 use crate::scrape::ScrapeOptions;
@@ -68,6 +68,16 @@ impl From<EngineError> for JobsError {
         match e {
             EngineError::Store(e) => JobsError::Store(e),
             other => JobsError::Invalid(other.public_message()),
+        }
+    }
+}
+
+impl JobsError {
+    /// `self` as a caller that is `remote` may read it ([`public_text_for`]).
+    fn for_caller(self, remote: bool) -> Self {
+        match self {
+            JobsError::Invalid(message) => JobsError::Invalid(public_text_for(remote, message)),
+            other => other,
         }
     }
 }
@@ -369,7 +379,8 @@ impl Engine {
             {
                 return Ok(Err(JobsError::TooManyForKey));
             }
-            if job.owner.is_some() && store.active_remote_job_count()? >= REMOTE_MAX_ACTIVE_JOBS {
+            if job.owner.is_some() && store.active_remote_job_count(now)? >= REMOTE_MAX_ACTIVE_JOBS
+            {
                 return Ok(Err(JobsError::TooManyRemote));
             }
             if store.active_job_count(None)? >= MAX_ACTIVE_JOBS {
@@ -437,7 +448,11 @@ impl Engine {
         let mut req = spec.request;
         let schema = parse_schema(&req)?;
         self.check_extract_inputs(schema.as_ref(), &req)?;
-        let urls = self.extract_urls(&req).await?;
+        // A glob is mapped now, so a refusal reaches the caller here: hide the exclusion list.
+        let urls = self
+            .extract_urls(&req)
+            .await
+            .map_err(|e| e.for_caller(caller.remote))?;
         if urls.is_empty() {
             return invalid("no URLs to extract from");
         }
@@ -595,6 +610,7 @@ impl Engine {
         max_bytes: usize,
         caller: &Caller,
     ) -> Result<JobPage, JobsError> {
+        let remote = caller.remote;
         let (id, caller) = (id.to_owned(), caller.clone());
         self.with_store(move |s| {
             if visible_job(s, &id, &caller)?.is_none() {
@@ -603,6 +619,10 @@ impl Engine {
             Ok(Some(s.job_results(&id, skip, max_items, max_bytes)?))
         })
         .await?
+        .map(|mut page| {
+            hide_exclusions(remote, &mut page.items);
+            page
+        })
         .ok_or(JobsError::NotFound)
     }
 
@@ -612,6 +632,7 @@ impl Engine {
         id: &str,
         caller: &Caller,
     ) -> Result<Vec<ItemResult>, JobsError> {
+        let remote = caller.remote;
         let (id, caller) = (id.to_owned(), caller.clone());
         self.with_store(move |s| {
             if visible_job(s, &id, &caller)?.is_none() {
@@ -620,6 +641,10 @@ impl Engine {
             Ok(Some(s.job_errors(&id)?))
         })
         .await?
+        .map(|mut items| {
+            hide_exclusions(remote, &mut items);
+            items
+        })
         .ok_or(JobsError::NotFound)
     }
 
@@ -702,4 +727,15 @@ pub struct ExtractJobResult {
     pub untrusted: bool,
     /// The job completed; before that the result is partial.
     pub finished: bool,
+}
+
+/// The exclusion list is the owner's private list: a team key reads the generic policy
+/// refusal that any other refused URL gets, not that the domain is excluded.
+fn hide_exclusions(remote: bool, items: &mut [ItemResult]) {
+    if !remote {
+        return;
+    }
+    for error in items.iter_mut().filter_map(|i| i.error.as_mut()) {
+        *error = public_text_for(remote, std::mem::take(error));
+    }
 }

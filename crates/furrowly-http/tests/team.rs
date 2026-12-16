@@ -211,7 +211,7 @@ impl Team {
     async fn key_with(&self, scope: Scope, rate: Option<u32>) -> String {
         self.st
             .engine
-            .create_api_key("test".to_owned(), scope, rate)
+            .create_api_key("test".to_owned(), scope, rate, None)
             .await
             .unwrap()
             .key
@@ -1068,7 +1068,7 @@ async fn ipv6_peer_in_the_failure_window() {
     let _server = tokio::spawn(serve_team_on(st.clone(), cfg, listener, shutdown.clone()));
     let good = st
         .engine
-        .create_api_key("v6".to_owned(), Scope::Search, None)
+        .create_api_key("v6".to_owned(), Scope::Search, None, None)
         .await
         .unwrap()
         .key;
@@ -2058,7 +2058,7 @@ async fn a_revoked_key_is_refused_on_its_next_request() {
     let (key, id) = {
         let k =
             t.st.engine
-                .create_api_key("doomed".to_owned(), Scope::Search, None)
+                .create_api_key("doomed".to_owned(), Scope::Search, None, None)
                 .await
                 .unwrap();
         (k.key, k.id)
@@ -2112,4 +2112,56 @@ async fn a_tool_the_listener_never_serves_looks_like_an_unknown_one() {
         b.replace("browser_open", "X"),
         u.replace("no_such_tool", "X")
     );
+}
+
+/// A team key does not read from the Firecrawl or Tavily routes that a host is excluded: it
+/// gets the same generic policy refusal everywhere (it can still infer an exclusion by
+/// elimination for a URL it guesses; accepted risk R23). The owner (local token) keeps the
+/// reason.
+#[tokio::test]
+async fn compat_routes_do_not_reveal_exclusions_to_a_key() {
+    let t = team().await;
+    t.st.engine.add_excluded_domain("127.0.0.1").await.unwrap();
+    let key = t.key(Scope::Index).await;
+    let page = t.page("/a");
+    let requests = [
+        ("/v2/scrape", json!({"url": page})),
+        ("/v1/scrape", json!({"url": page})),
+        ("/v2/map", json!({"url": page})),
+        ("/v1/map", json!({"url": page})),
+        ("/extract", json!({"urls": [page]})),
+        (
+            "/v2/extract",
+            json!({"urls": [t.page("/*")], "schema": {"type": "object"}}),
+        ),
+    ];
+    for (p, body) in &requests {
+        let r = t.post(&key, p, body.clone()).await;
+        let text = r.text().await.unwrap();
+        assert!(!text.contains("exclu"), "{p}: {text}");
+        assert!(
+            text.contains("refused by this server's policy"),
+            "{p}: {text}"
+        );
+    }
+    let app = router(t.st.clone());
+    for (p, body) in &requests {
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(*p)
+                    .header("host", format!("127.0.0.1:{LOCAL_PORT}"))
+                    .header("authorization", format!("Bearer {TOK}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let text =
+            String::from_utf8(to_bytes(r.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap();
+        assert!(text.contains("excluded domain"), "owner {p}: {text}");
+    }
 }

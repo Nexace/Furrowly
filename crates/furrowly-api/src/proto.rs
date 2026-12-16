@@ -35,6 +35,7 @@ pub mod method {
     pub const INDEX_ADD: &str = "index.add";
     pub const INDEX_STATUS: &str = "index.status";
     pub const INDEX_DOMAINS: &str = "index.domains";
+    pub const INDEX_EXCLUDED_DOMAINS: &str = "index.excluded_domains";
     pub const INDEX_CLEAR: &str = "index.clear";
     pub const FEEDBACK_SET: &str = "feedback.set";
     pub const FEEDBACK_RESET: &str = "feedback.reset";
@@ -78,7 +79,13 @@ pub mod method {
     ];
 
     /// Methods added to v1 later; an older core answers them `-32601`.
-    pub const ADDED: &[&str] = &[TOOLS_CALL, PROVIDERS_TEST, MODELS_STATUS, MODELS_INSTALL];
+    pub const ADDED: &[&str] = &[
+        TOOLS_CALL,
+        PROVIDERS_TEST,
+        MODELS_STATUS,
+        MODELS_INSTALL,
+        INDEX_EXCLUDED_DOMAINS,
+    ];
 }
 
 /// Capability names a core lists in `hello` for the later additions to v1.
@@ -92,10 +99,12 @@ pub mod capability {
     /// `semantic_enabled`, `reranker_status` and `team` in the settings, and
     /// `semantic_enabled` in a settings patch.
     pub const SETTINGS_EXTENDED: &str = "settings_extended";
+    /// `index.excluded_domains`.
+    pub const EXCLUSIONS: &str = "exclusions";
 }
 
 /// The core tools `tools.call` runs; any other name is refused.
-pub const TOOLS_CALL_ALLOWED: [&str; 9] = [
+pub const TOOLS_CALL_ALLOWED: [&str; 10] = [
     "monitor_add",
     "monitor_check",
     "monitor_list",
@@ -105,6 +114,7 @@ pub const TOOLS_CALL_ALLOWED: [&str; 9] = [
     "dataset_get",
     "dataset_cancel",
     "find_similar",
+    "get_passage",
 ];
 
 // Envelope ------------------------------------------------------------------
@@ -377,6 +387,54 @@ pub struct IndexStatusDto {
     /// Present only while semantic search is switched on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vectors: Option<VectorsDto>,
+    #[cfg(feature = "server")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counters: Option<furrowly_core::observability::CountersSnapshot>,
+    #[cfg(not(feature = "server"))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counters: Option<serde_json::Value>,
+    /// Circuit-breaker state of each live provider; left out when none is configured.
+    #[cfg(feature = "server")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_breakers"
+    )]
+    pub provider_breakers: Vec<furrowly_core::provider::BreakerState>,
+    #[cfg(not(feature = "server"))]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provider_breakers: Vec<serde_json::Value>,
+}
+
+#[cfg(feature = "server")]
+fn deserialize_breakers<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<furrowly_core::provider::BreakerState>, D::Error> {
+    #[derive(Deserialize)]
+    struct WireBreaker {
+        name: String,
+        state: String,
+        cooldown_remaining_secs: u64,
+        auth_failed: bool,
+    }
+    Vec::<WireBreaker>::deserialize(deserializer)?
+        .into_iter()
+        .map(|b| {
+            let state = match b.state.as_str() {
+                "open" => "open",
+                "closed" => "closed",
+                "half_open" => "half_open",
+                // A newer core may add a state; an older client still reads the rest.
+                _ => "unknown",
+            };
+            Ok(furrowly_core::provider::BreakerState {
+                name: b.name,
+                state,
+                cooldown_remaining_secs: b.cooldown_remaining_secs,
+                auth_failed: b.auth_failed,
+            })
+        })
+        .collect()
 }
 
 /// The semantic index as `index.status` reports it.

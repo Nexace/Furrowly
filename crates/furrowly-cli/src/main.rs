@@ -4,9 +4,11 @@ mod activation;
 mod api_cmd;
 mod dataset_cmd;
 mod docs_pack;
+mod exclude_cmd;
 mod imports;
 mod manage;
 mod mcp;
+mod mcp_config;
 mod models_cmd;
 mod monitor_cmd;
 mod ops_cmd;
@@ -302,6 +304,11 @@ enum Command {
         #[command(subcommand)]
         action: Option<PrefsAction>,
     },
+    /// Manage domains excluded from fetching and results.
+    Exclude {
+        #[command(subcommand)]
+        action: exclude_cmd::ExcludeAction,
+    },
     /// Install the background crawl job.
     Service {
         #[command(subcommand)]
@@ -316,6 +323,12 @@ enum Command {
         /// Print the report as JSON.
         #[arg(long)]
         json: bool,
+        /// Probe configured providers over the network (default: no network calls).
+        #[arg(long)]
+        network: bool,
+        /// Also write a redacted local diagnostics file to FILE. Refuses to overwrite; nothing is sent anywhere.
+        #[arg(long, value_name = "FILE")]
+        export: Option<PathBuf>,
     },
     /// Create or verify a backup of the index.
     Backup {
@@ -385,7 +398,10 @@ enum Command {
         action: api_cmd::BrowserAction,
     },
     /// Serve the MCP interface.
-    Mcp,
+    Mcp {
+        #[command(subcommand)]
+        action: Option<mcp_config::McpAction>,
+    },
     /// Run the core: the local API socket, the background crawl, and exit when idle.
     Serve {
         /// Start the core in the background and return once it answers.
@@ -536,6 +552,12 @@ async fn run_main(cli: Cli, inherited: Option<std::net::TcpListener>) -> ExitCod
 
 async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Result<()> {
     // Commands that must not open the database (or need no config at all) run first.
+    if let Command::Mcp {
+        action: Some(action),
+    } = &cli.command
+    {
+        return mcp_config::run(action);
+    }
     if let Command::Secret { action } = &cli.command {
         return manage::secret(action);
     }
@@ -571,7 +593,12 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
     }
     match &cli.command {
         Command::Service { action } => return manage::service(action, &config),
-        Command::Doctor { deep, json } => return ops_cmd::doctor(&config, *deep, *json).await,
+        Command::Doctor {
+            deep,
+            json,
+            network,
+            export,
+        } => return ops_cmd::doctor(&config, *deep, *json, *network, export.as_deref()).await,
         Command::Restore { file, dry_run } => {
             return ops_cmd::restore(&config, file.clone(), *dry_run).await;
         }
@@ -737,12 +764,27 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
         },
         Command::Topic { action } => manage::topic(&engine, action).await?,
         Command::Prefs { action } => manage::prefs(&engine, action).await?,
+        Command::Exclude { action } => exclude_cmd::run(&engine, action).await?,
         Command::Status { json } => {
             let status = engine.status().await?;
             let crawl = engine.crawl_status().await?;
             if json {
                 let mut value = serde_json::to_value(&status)?;
                 value["crawl"] = serde_json::to_value(&crawl)?;
+                let diag = serve::diagnostics(&config.data_dir).await;
+                value["counters"] = diag
+                    .as_ref()
+                    .and_then(|v| v.get("counters").cloned())
+                    .unwrap_or_else(|| {
+                        serde_json::to_value(furrowly_core::observability::aggregate_log(
+                            &config.data_dir,
+                        ))
+                        .unwrap_or(serde_json::Value::Null)
+                    });
+                value["provider_breakers"] = diag
+                    .as_ref()
+                    .and_then(|v| v.get("provider_breakers").cloned())
+                    .unwrap_or(serde_json::Value::Null);
                 println!("{}", serde_json::to_string_pretty(&value)?);
             } else {
                 println!("{} documents", status.documents);
@@ -789,7 +831,8 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
             dataset_cmd::run(&engine, &config, cli.config.as_deref(), action).await?;
         }
         Command::Browser { action } => api_cmd::browser(&engine, action).await?,
-        Command::Mcp => mcp::serve(engine).await?,
+        Command::Mcp { action: None } => mcp::serve(engine).await?,
+        Command::Mcp { action: Some(_) } => anyhow::bail!("dispatched before the engine opens"),
         Command::Serve { .. } => anyhow::bail!("serve is dispatched before the engine opens"),
         Command::Secret { .. }
         | Command::Doctor { .. }

@@ -1509,6 +1509,77 @@ async fn web_query_for_a_fetched_page_carries_only_words_the_index_knows() {
     assert_eq!(provider_queries(&provider).await.len(), 1);
 }
 
+/// N7 sweep: a word found only on a page of a block-ruled host counts as unknown, so it is not
+/// sent in the web query (its document frequency leaves out hidden pages).
+#[tokio::test]
+async fn web_query_leaves_out_words_known_only_from_hidden_pages() {
+    let provider = MockServer::start().await;
+    furrowly_testkit::mount_searxng(&provider, &[("https://web.example/x", "Web hit", "s")]).await;
+    let dir = TempDir::new().unwrap();
+    let mut docs = six_docs();
+    docs.push(("https://hid.example/h", "quuxify notes"));
+    let engine = similar_env_with(&dir, &docs, false, true, Some(provider.uri())).await;
+    engine
+        .set_rule("hid.example", furrowly_core::prefs::RuleAction::Block)
+        .await
+        .unwrap();
+    let (_site, url) = page_site(&article(
+        "Rust async tokio executor futures quuxify quuxify quuxify quuxify quuxify",
+    ))
+    .await;
+    engine
+        .find_similar(
+            &SimilarRequest {
+                url,
+                ..SimilarRequest::default()
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    let queries = provider_queries(&provider).await;
+    assert_eq!(queries.len(), 1, "{queries:?}");
+    assert!(!queries[0].contains("quuxify"), "{queries:?}");
+}
+
+/// N7 sweep: pages of a hidden host nearer to the source than every visible page do not use up
+/// the vector scan's depth, so the visible neighbour is still found.
+#[tokio::test]
+async fn hidden_neighbours_do_not_crowd_out_the_vector_method() {
+    let dir = TempDir::new().unwrap();
+    let mut docs = vec![
+        ("https://x.example/a", "async rust runtime tasks"),
+        (
+            "https://y.example/b",
+            "async rust futures runtime scheduler",
+        ),
+        ("https://z.example/c", "sourdough bread baking guide"),
+    ];
+    let hidden: Vec<String> = (0..6).map(|i| format!("https://hid.example/{i}")).collect();
+    docs.extend(
+        hidden
+            .iter()
+            .map(|u| (u.as_str(), "async rust runtime tasks")),
+    );
+    let engine = similar_env(&dir, &docs, true, false).await;
+    engine
+        .set_rule("hid.example", furrowly_core::prefs::RuleAction::Block)
+        .await
+        .unwrap();
+    let similar = engine
+        .find_similar(
+            &SimilarRequest {
+                limit: 1,
+                ..local_only("https://x.example/a")
+            },
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(similar.method, SimilarMethod::Vector);
+    assert_eq!(found(&similar), ["https://y.example/b"]);
+}
+
 #[tokio::test]
 async fn hybrid_keeps_keyword_results_when_the_hit_lookup_fails() {
     let e = embedded(|_| {}, alias()).await;
@@ -1751,4 +1822,79 @@ async fn a_poison_document_shows_as_failed() {
             .unwrap(),
         Some(DocVectorState::Failed)
     );
+}
+
+/// A document skipped as failed stops counting as failed once its text changes, is embedded or
+/// is deleted: `failed` does not overstate, and the pending notice comes back for work a build
+/// can still do.
+#[tokio::test]
+async fn a_failed_document_that_changes_is_pending_again_then_embedded() {
+    let e = env_with(
+        None,
+        true,
+        PowerState::default(),
+        None,
+        vec![("FAKE_EMBED_POISON".into(), "poison".into())],
+    )
+    .await;
+    let bad = "https://bad.example/p";
+    open_store(e.dir.path())
+        .upsert(&doc(bad, "a poison page"))
+        .unwrap();
+    assert_eq!(e.engine.embed_backlog_tick(16).await.unwrap(), 3);
+    let status = e.engine.status().await.unwrap().vectors.unwrap();
+    assert_eq!((status.backlog, status.failed), (1, 1));
+    // Only the failed document waits: no notice (a build cannot fix it).
+    let found = e.engine.search("page", Mode::Local, 10).await.unwrap();
+    assert!(found.notices.is_empty(), "{:?}", found.notices);
+
+    // The page changes: it is pending again, not failed, and the notice is back.
+    open_store(e.dir.path())
+        .upsert(&doc(bad, "a healthy page now"))
+        .unwrap();
+    let url = Url::parse(bad).unwrap();
+    assert_eq!(
+        e.engine.vector_doc_state(&url).await.unwrap(),
+        Some(DocVectorState::Pending)
+    );
+    let status = e.engine.status().await.unwrap().vectors.unwrap();
+    assert_eq!((status.backlog, status.failed), (1, 0));
+    let found = e.engine.search("page", Mode::Local, 10).await.unwrap();
+    assert_eq!(
+        found.notices,
+        [
+            "semantic search: 1 document is not embedded yet and matches on keywords only (run: furrowly vectors build)"
+        ]
+    );
+
+    // The next tick embeds it; nothing is failed or pending.
+    assert_eq!(e.engine.embed_backlog_tick(16).await.unwrap(), 1);
+    assert_eq!(
+        e.engine.vector_doc_state(&url).await.unwrap(),
+        Some(DocVectorState::Ready)
+    );
+    let status = e.engine.status().await.unwrap().vectors.unwrap();
+    assert_eq!((status.backlog, status.failed), (0, 0));
+}
+
+/// A failed document that is deleted no longer counts as failed.
+#[tokio::test]
+async fn a_deleted_failed_document_is_not_counted() {
+    let e = env_with(
+        None,
+        true,
+        PowerState::default(),
+        None,
+        vec![("FAKE_EMBED_POISON".into(), "poison".into())],
+    )
+    .await;
+    let bad = "https://bad.example/p";
+    open_store(e.dir.path())
+        .upsert(&doc(bad, "a poison page"))
+        .unwrap();
+    assert_eq!(e.engine.embed_backlog_tick(16).await.unwrap(), 3);
+    assert_eq!(e.engine.status().await.unwrap().vectors.unwrap().failed, 1);
+    let id = doc_record(&e, bad).id;
+    open_store(e.dir.path()).delete_doc(id).unwrap();
+    assert_eq!(e.engine.status().await.unwrap().vectors.unwrap().failed, 0);
 }

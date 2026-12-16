@@ -15,6 +15,7 @@ use chrono::{DateTime, SecondsFormat};
 use furrowly_core::jobs::webhook::{WebhookEvent, WebhookTarget};
 use furrowly_core::jobs::{
     BatchSpec, CrawlSpec, ExtractJobSpec, ItemStatus, JobKind, JobRow, JobStatus, JobsError,
+    MAX_RECOVERIES,
 };
 use furrowly_core::map::SitemapMode;
 use furrowly_core::structured::extract::{ExtractRequest, ExtractTargets, PageExtraction};
@@ -153,6 +154,9 @@ fn skip_param(query: Option<&str>) -> Result<u64, Fail> {
             .ok_or_else(|| bad("skip must be a whole number between 0 and 1000000")),
     }
 }
+
+/// Default job expiry reported before a job finishes, as Firecrawl does.
+const JOB_TTL_SECS: i64 = 86_400;
 
 fn iso(secs: i64) -> Option<String> {
     DateTime::from_timestamp(secs, 0).map(|d| d.to_rfc3339_opts(SecondsFormat::Secs, true))
@@ -406,7 +410,7 @@ async fn start_extract(
 
 fn status_word(s: JobStatus) -> &'static str {
     match s {
-        JobStatus::Queued | JobStatus::Running => "scraping",
+        JobStatus::Queued | JobStatus::Running | JobStatus::Interrupted => "scraping",
         JobStatus::Completed => "completed",
         JobStatus::Failed => "failed",
         JobStatus::Cancelled => "cancelled",
@@ -437,7 +441,8 @@ pub(crate) async fn status_json(
         total: u64::from(c.pending + c.running + c.done + c.skipped),
         completed: u64::from(c.done),
         credits_used: u64::from(c.done),
-        expires_at: row.expires_at.and_then(iso),
+        // Firecrawl always sends `expiresAt` (24 h after creation); the SDKs require it.
+        expires_at: iso(row.expires_at.unwrap_or(row.created_at + JOB_TTL_SECS)),
         created_at: iso(row.created_at),
         completed_at: row.finished_at.and_then(iso),
         duration: row
@@ -455,6 +460,19 @@ pub(crate) async fn status_json(
             .next_skip
             .map(|n| format!("{}?skip={n}", link(base, which.path(), &row.id)));
         o.insert("next".into(), next.map_or(Value::Null, Value::String));
+        // Additive, and only when there is something to say: how often restarts interrupted the
+        // job and why it failed, since `status` alone cannot tell the two apart.
+        if row.recoveries > 0 || row.error.is_some() || row.status == JobStatus::Interrupted {
+            o.insert(
+                "furrowly".into(),
+                json!({
+                    "state": row.status.as_str(),
+                    "recoveries": row.recoveries,
+                    "maxRecoveries": MAX_RECOVERIES,
+                    "error": row.error.as_deref().map(cap),
+                }),
+            );
+        }
     }
     sanitize_json(&mut v);
     Ok(v)
@@ -607,18 +625,21 @@ async fn extract_status(
         .ok_or_else(not_found)?;
     let spec: ExtractJobSpec =
         serde_json::from_value(row.request.clone()).map_err(|_| internal())?;
-    let running = matches!(row.status, JobStatus::Queued | JobStatus::Running);
+    let running = matches!(
+        row.status,
+        JobStatus::Queued | JobStatus::Running | JobStatus::Interrupted
+    );
     let dto = ExtractStatusDto {
         success: true,
         status: match row.status {
-            JobStatus::Queued | JobStatus::Running => "processing",
+            JobStatus::Queued | JobStatus::Running | JobStatus::Interrupted => "processing",
             JobStatus::Completed => "completed",
             JobStatus::Failed => "failed",
             JobStatus::Cancelled => "cancelled",
         }
         .into(),
         data: (!running).then(|| result.data.clone()),
-        expires_at: row.expires_at.and_then(iso),
+        expires_at: iso(row.expires_at.unwrap_or(row.created_at + JOB_TTL_SECS)),
         sources: (!running && spec.show_sources).then(|| sources(&result.pages)),
     };
     let mut v = serde_json::to_value(&dto).map_err(|_| internal())?;

@@ -1,7 +1,7 @@
 //! Scrape: fetch a page, render it in the browser when asked (or when it looks empty), shape
 //! it and, unless a named profile is involved, index it.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -15,6 +15,7 @@ use crate::engine::{
 };
 use crate::extract::{Shape, ShapeError, shaped_extract};
 use crate::fetch::{Body, FetchError, FetchOptions, FetchOutcome, RawPage, Validators};
+use crate::observability;
 use crate::office::OfficeKind;
 use crate::quality::Verdict;
 use crate::retry::{self, RetryPolicy};
@@ -123,6 +124,53 @@ impl ScrapeOptions {
         }
         o
     }
+}
+
+/// The host of a caller-supplied URL, for the log: never the path, query or userinfo. A string
+/// that does not parse is not echoed.
+/// Counts and logs a scrape whose future was dropped before it ended: `budget_exhausted` when
+/// its deadline had passed, `cancelled` otherwise (a caller that went away, a shutdown).
+struct DroppedScrape<'a> {
+    engine: &'a Engine,
+    url: &'a str,
+    started: Instant,
+    deadline: Option<tokio::time::Instant>,
+    armed: bool,
+}
+
+impl Drop for DroppedScrape<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let status = if self
+            .deadline
+            .is_some_and(|at| tokio::time::Instant::now() >= at)
+        {
+            ScrapeStatus::BudgetExhausted
+        } else {
+            ScrapeStatus::Cancelled
+        };
+        let latency = self.started.elapsed();
+        let engine = self.engine;
+        engine.counters.record_scrape(status, false, latency);
+        let fields = engine.scrape_log_fields(self.url, status, false, latency, false);
+        let dir = engine.config.data_dir.clone();
+        // Best effort and off the runtime thread when there is one, like `record_async`.
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn_blocking(move || observability::record(&dir, "scrape", fields));
+            }
+            Err(_) => observability::record(&dir, "scrape", fields),
+        }
+    }
+}
+
+fn log_host(raw: &str) -> String {
+    url::Url::parse(raw.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .unwrap_or_else(|| "<unparsed>".to_owned())
 }
 
 fn clamp_wait(w: WaitFor) -> WaitFor {
@@ -305,7 +353,103 @@ impl Engine {
             .await
     }
 
+    /// [`Engine::scrape`] for a caller that drops it at `deadline` (a request's end-to-end
+    /// timeout). It does not stop by itself; if it is dropped at or after `deadline` it is
+    /// counted and logged as `budget_exhausted` (M4). A scrape under [`crate::status::within`]
+    /// gets that deadline without passing it.
+    pub async fn scrape_until(
+        &self,
+        url: &str,
+        opts: &ScrapeOptions,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<ScrapeOutput, EngineError> {
+        self.scrape_by(
+            url,
+            opts,
+            &RetryPolicy::default(),
+            &CancellationToken::new(),
+            deadline,
+        )
+        .await
+    }
+
     pub async fn scrape_with(
+        &self,
+        url: &str,
+        opts: &ScrapeOptions,
+        retry: &RetryPolicy,
+        cancel: &CancellationToken,
+    ) -> Result<ScrapeOutput, EngineError> {
+        self.scrape_by(url, opts, retry, cancel, None).await
+    }
+
+    async fn scrape_by(
+        &self,
+        url: &str,
+        opts: &ScrapeOptions,
+        retry: &RetryPolicy,
+        cancel: &CancellationToken,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<ScrapeOutput, EngineError> {
+        let started = Instant::now();
+        // Records the scrape if this future is dropped before it ends: the code below never
+        // runs then (M4).
+        let mut dropped = DroppedScrape {
+            engine: self,
+            url,
+            started,
+            deadline: deadline.or_else(crate::status::current_deadline),
+            armed: true,
+        };
+        let result = self.scrape_inner(url, opts, retry, cancel).await;
+        dropped.armed = false;
+        let (status, cache_hit) = match &result {
+            Ok(out) => (
+                out.scrape_status,
+                out.from_cache && out.scrape_status.is_success(),
+            ),
+            Err(error) => (status_of_error(error).status, false),
+        };
+        let latency = started.elapsed();
+        self.counters.record_scrape(status, cache_hit, latency);
+        let refused_hop =
+            matches!(&result, Err(e) if e.to_string().contains(crate::engine::EXCLUDED_TEXT));
+        // Off the runtime thread, like the search log line.
+        observability::record_async(
+            &self.config.data_dir,
+            "scrape",
+            self.scrape_log_fields(url, status, cache_hit, latency, refused_hop),
+        )
+        .await;
+        result
+    }
+
+    /// The H8 log line of one scrape. Host only: the path of a page is browsing history, and
+    /// the raw caller input may carry a secret in its query or userinfo.
+    fn scrape_log_fields(
+        &self,
+        url: &str,
+        status: ScrapeStatus,
+        cache_hit: bool,
+        latency: Duration,
+        refused_hop: bool,
+    ) -> Value {
+        // An excluded domain is a "never record this" list: a refusal must not put the host
+        // (or anything else of the URL) into the log, only a generic reason.
+        // The list decides, not the error's wording: a URL to an excluded host refused for
+        // another reason first (credentials, not crawlable) logs no host either. A refused
+        // redirect hop to an excluded host keeps the start host out as well.
+        let excluded_url = url::Url::parse(url.trim()).is_ok_and(|u| self.fetcher.is_excluded(&u));
+        let host = if excluded_url || refused_hop {
+            "<refused>".to_owned()
+        } else {
+            log_host(url)
+        };
+        json!({"status": status.as_str(), "cache_hit": cache_hit,
+               "latency_ms": latency.as_secs_f64() * 1000.0, "host": host})
+    }
+
+    async fn scrape_inner(
         &self,
         url: &str,
         opts: &ScrapeOptions,
@@ -321,6 +465,9 @@ impl Engine {
         } else {
             canonicalize(url)?
         };
+        if self.prefs().await?.is_excluded_url(&url) {
+            return Err(EngineError::Refused(crate::engine::EXCLUDED_TEXT.into()));
+        }
         let f = &opts.formats;
         let cacheable = f.markdown
             && !(f.html || f.raw_html || f.links)
@@ -491,17 +638,23 @@ impl Engine {
             validators,
             ..FetchOptions::default()
         };
-        retry::run(retry, &*self.clock, cancel, || async {
-            match self.fetcher.fetch_with(url, &options).await {
-                Ok(FetchOutcome::Fetched(page)) => {
-                    let final_url = canonicalize(page.final_url.as_str())?;
-                    Ok(Some((final_url, page)))
+        retry::run(
+            retry,
+            &*self.clock,
+            cancel,
+            Some(&self.counters),
+            || async {
+                match self.fetcher.fetch_with(url, &options).await {
+                    Ok(FetchOutcome::Fetched(page)) => {
+                        let final_url = canonicalize(page.final_url.as_str())?;
+                        Ok(Some((final_url, page)))
+                    }
+                    Ok(FetchOutcome::NotModified { .. }) => Ok(None),
+                    Err(FetchError::Interrupted { cause, .. }) => Err(EngineError::Fetch(*cause)),
+                    Err(e) => Err(EngineError::Fetch(e)),
                 }
-                Ok(FetchOutcome::NotModified { .. }) => Ok(None),
-                Err(FetchError::Interrupted { cause, .. }) => Err(EngineError::Fetch(*cause)),
-                Err(e) => Err(EngineError::Fetch(e)),
-            }
-        })
+            },
+        )
         .await
     }
 
@@ -580,6 +733,11 @@ impl Engine {
             if page.parsed.verdict.is_thin() && opts.render == RenderMode::Never {
                 notices.push(THIN_NOTICE.to_owned());
             } else if wants_render && opts.render == RenderMode::Auto {
+                // The fetch refuses excluded redirect hops; this covers a URL it reports that
+                // the browser would load anyway.
+                if self.prefs().await?.is_excluded_url(&page.final_url) {
+                    return Err(EngineError::Refused(crate::engine::EXCLUDED_TEXT.into()));
+                }
                 match self.render(&page.final_url, opts, index).await {
                     Ok(r) => page = self.page_from_render(r, keep_html).await?,
                     Err(EngineError::Browser(BrowserError::NotFound)) => {
@@ -595,6 +753,9 @@ impl Engine {
             }
             page
         };
+        if self.prefs().await?.is_excluded_url(&page.final_url) {
+            return Err(EngineError::Refused(crate::engine::EXCLUDED_TEXT.into()));
+        }
         if forced {
             final_ok = final_url_indexable(&page.final_url);
             allowed = index && self.robots.allowed(&self.fetcher, &page.final_url).await;
@@ -912,6 +1073,16 @@ pub(crate) fn test_output(screenshots: usize, scrapes: usize) -> ScrapeOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_log_gets_a_host_and_never_a_path_or_secret() {
+        assert_eq!(
+            log_host("HTTPS://Example.org/a/b?api_key=SECRET#x"),
+            "example.org"
+        );
+        assert_eq!(log_host("https://u:SECRET@h.test/p"), "h.test");
+        assert_eq!(log_host("not a url SECRET"), "<unparsed>");
+    }
 
     #[test]
     fn page_screenshot_is_the_last_and_actions_keep_the_rest() {

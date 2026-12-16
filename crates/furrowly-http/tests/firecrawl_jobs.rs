@@ -566,6 +566,10 @@ async fn extract_job_status_shape() {
         (json!(true), json!("processing"))
     );
     assert!(v.get("data").is_none());
+    assert!(
+        v["expiresAt"].as_str().is_some_and(|t| t.ends_with('Z')),
+        "{v}"
+    );
 
     e.start_runner();
     e.notify.notify_one();
@@ -831,4 +835,69 @@ async fn cancelled_job_status_still_carries_success() {
     let (_, _, v) = get(&e, &uri).await;
     assert_eq!(v["status"], "cancelled", "{v}");
     assert_eq!(v["success"], true, "{v}");
+}
+
+/// firecrawl-py's v1 client validates `expiresAt` as a required datetime on every crawl status
+/// body, so a job that has not finished (no stored expiry yet) must still carry an ISO one.
+#[tokio::test]
+async fn unfinished_job_status_carries_expires_at() {
+    let e = env(false).await;
+    for (family, body) in [
+        ("crawl", json!({"url": e.url("/never"), "limit": 1})),
+        ("batch/scrape", json!({"urls": [e.url("/never")]})),
+    ] {
+        let (_, started) = post(&e, &format!("/v2/{family}"), body).await;
+        let uri = format!("/v2/{family}/{}", started["id"].as_str().unwrap());
+        let v1_uri = uri.replacen("/v2/", "/v1/", 1);
+        for uri in [uri, v1_uri] {
+            if uri.starts_with("/v1/batch") {
+                continue; // no v1 batch route
+            }
+            let (_, _, v) = get(&e, &uri).await;
+            assert_ne!(v["status"], "completed", "{uri}: {v}");
+            assert!(
+                v["expiresAt"].as_str().is_some_and(|t| t.ends_with('Z')),
+                "{uri} unfinished: {v}"
+            );
+        }
+    }
+}
+
+/// An interrupted crawl reads as still running; one that ran out of recoveries reads as
+/// failed and carries the reason and the count, additively under `furrowly`.
+#[tokio::test]
+async fn recovery_states_are_visible_in_the_status_body() {
+    let e = env(false).await;
+    let (_, v) = post(&e, "/v2/crawl", json!({"url": e.url("/")})).await;
+    let id = v["id"].as_str().unwrap().to_owned();
+    let uri = format!("/v2/crawl/{id}");
+    let (_, _, v) = get(&e, &uri).await;
+    assert!(v.get("furrowly").is_none(), "a plain job adds nothing: {v}");
+
+    let mut store = furrowly_core::store::Store::open(&e.dir.path().join("furrowly.db")).unwrap();
+    let crash = |store: &mut furrowly_core::store::Store| {
+        store
+            .set_job_status(&id, furrowly_core::jobs::JobStatus::Running, None, 1, 60)
+            .unwrap();
+        store.recover_jobs().unwrap();
+    };
+    crash(&mut store);
+    let (_, _, v) = get(&e, &uri).await;
+    assert_eq!(v["status"], "scraping", "{v}");
+    assert_eq!(v["furrowly"]["state"], "interrupted", "{v}");
+    assert_eq!(v["furrowly"]["recoveries"], 1, "{v}");
+    assert_eq!(v["furrowly"]["maxRecoveries"], 3, "{v}");
+
+    crash(&mut store);
+    crash(&mut store);
+    crash(&mut store);
+    let (_, _, v) = get(&e, &uri).await;
+    assert_eq!(v["status"], "failed", "{v}");
+    assert_eq!(v["furrowly"]["state"], "failed", "{v}");
+    assert_eq!(v["furrowly"]["recoveries"], 3, "{v}");
+    assert_eq!(
+        v["furrowly"]["error"], "interrupted: exceeded 3 recoveries",
+        "{v}"
+    );
+    assert_eq!(v["success"], true, "the status call itself worked: {v}");
 }

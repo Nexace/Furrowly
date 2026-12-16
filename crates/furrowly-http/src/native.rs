@@ -118,5 +118,11 @@ async fn run(st: &ApiState, name: &str, args: Value, caller: &Caller) -> Respons
         Err(ToolError::RateLimited(message)) => {
             error_response(Family::Native, StatusCode::TOO_MANY_REQUESTS, &message)
         }
+        // Frozen as a failed run (502, same text); `kind` is the additive not-found signal.
+        Err(ToolError::NotFound(message)) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": message, "kind": "not_found"})),
+        )
+            .into_response(),
     }
 }

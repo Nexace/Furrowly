@@ -16,6 +16,7 @@ use crate::scrape::RenderMode;
 use crate::store::{
     LEDGER_TTL_SECS, Ledgers, ParseEnumError, Store, StoreError, now as wall_now, str_enum,
 };
+use crate::team::keys::inactive_key_ids_sql;
 use crate::team::{KEY_MAX_MONITORS, REMOTE_MAX_MONITORS};
 use crate::urlnorm::{Url, canonicalize};
 use std::sync::atomic::Ordering;
@@ -485,9 +486,12 @@ impl Store {
             }
             let remote: i64 = tx
                 .query_row(
-                    "SELECT count(*) FROM monitors WHERE owner IS NOT NULL
-                       AND owner NOT IN (SELECT id FROM api_keys WHERE revoked_at IS NOT NULL)",
-                    [],
+                    &format!(
+                        "SELECT count(*) FROM monitors WHERE owner IS NOT NULL
+                           AND owner NOT IN ({})",
+                        inactive_key_ids_sql("?1")
+                    ),
+                    [now],
                     |r| r.get(0),
                 )
                 .map_err(StoreError::from)?;
@@ -646,19 +650,19 @@ impl Store {
     }
 
     /// Ids of enabled, unmuted monitors due at `now`, most overdue first, never one of a
-    /// revoked key. A time further out than a monitor could have scheduled (its interval
+    /// revoked key or of a key that has expired at `now`. A time further out than a monitor could have scheduled (its interval
     /// plus a mute) came from a clock that was wrong at the time: that monitor is due, not
     /// stalled.
     pub fn due_monitors(&self, now: i64, limit: usize) -> Result<Vec<String>, StoreError> {
-        let mut stmt = self.conn().prepare(
+        let mut stmt = self.conn().prepare(&format!(
             "SELECT id FROM monitors
              WHERE enabled = 1
                AND (next_check_at <= ?1 OR next_check_at > ?1 + interval_secs + ?3)
                AND (muted_until IS NULL OR muted_until <= ?1 OR muted_until > ?1 + ?3)
-               AND (owner IS NULL OR owner NOT IN
-                    (SELECT id FROM api_keys WHERE revoked_at IS NOT NULL))
+               AND (owner IS NULL OR owner NOT IN ({}))
              ORDER BY next_check_at, id LIMIT ?2",
-        )?;
+            inactive_key_ids_sql("?1")
+        ))?;
         let ids = stmt
             .query_map(
                 params![
@@ -809,18 +813,26 @@ impl Store {
 
     /// Change and error events since `since` of monitors with a webhook that were never
     /// delivered (both sent flags clear): what a process that died mid-delivery left. Oldest
-    /// first.
-    pub fn unsent_events(&self, since: i64, limit: usize) -> Result<Vec<MonitorEvent>, StoreError> {
-        let mut stmt = self.conn().prepare(
+    /// first. A monitor whose key is revoked or expired at `now` is skipped, swept or not.
+    pub fn unsent_events(
+        &self,
+        since: i64,
+        now: i64,
+        limit: usize,
+    ) -> Result<Vec<MonitorEvent>, StoreError> {
+        let sql = format!(
             "SELECT e.id, e.monitor_id, e.at, e.kind, e.summary, e.added, e.removed, e.diff
              FROM monitor_events e JOIN monitors m ON m.id = e.monitor_id
              WHERE e.kind IN ('change', 'error') AND e.desktop_sent = 0 AND e.webhook_sent = 0
                AND e.at >= ?1 AND m.webhook IS NOT NULL AND m.enabled = 1
+               AND (m.owner IS NULL OR m.owner NOT IN ({}))
              ORDER BY e.at, e.id LIMIT ?2",
-        )?;
+            inactive_key_ids_sql("?3")
+        );
+        let mut stmt = self.conn().prepare(&sql)?;
         let rows = stmt
             .query_map(
-                params![since, i64::try_from(limit).unwrap_or(i64::MAX)],
+                params![since, i64::try_from(limit).unwrap_or(i64::MAX), now],
                 event_row,
             )?
             .collect::<Result<Vec<_>, _>>()?;

@@ -284,3 +284,165 @@ fn restore_refuses_while_a_core_runs() {
     );
     assert_eq!(doc_count(&db(&dir)), 2);
 }
+
+fn configured(extra: &str) -> TempDir {
+    let dir = setup();
+    std::fs::write(
+        dir.path().join("furrowly.toml"),
+        format!("[api]\nport = {}\n{extra}\n", free_port()),
+    )
+    .unwrap();
+    dir
+}
+
+const PROVIDERS: &str = r#"
+[[providers]]
+type = "brave"
+api_key = "FAKEBRAVEKEY-not-a-real-key-12345"
+[[providers]]
+type = "searxng"
+base_url = "http://127.0.0.1:9/search?api_key=FAKESEARXKEY-not-real"
+"#;
+
+fn check_status<'a>(value: &'a Value, name: &str) -> &'a Value {
+    &value["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == name)
+        .unwrap()["status"]
+}
+
+#[test]
+fn doctor_offline_untested_and_redacted() {
+    let dir = configured(PROVIDERS);
+    add_docs(&dir, 0, 1);
+    let result = cmd(&dir).args(["doctor", "--json"]).assert().code(0);
+    let output = out(&result);
+    let value: Value = serde_json::from_str(&output).unwrap();
+    for name in ["core_socket", "provider_probe", "provider_breaker"] {
+        assert_eq!(check_status(&value, name), "UNTESTED");
+    }
+    assert_eq!(check_status(&value, "providers"), "OK");
+    assert!(value["counters"].is_object());
+    for secret in ["FAKEBRAVEKEY-not-a-real-key-12345", "FAKESEARXKEY-not-real"] {
+        assert!(!format!("{}{}", output, err(&result)).contains(secret));
+    }
+}
+
+#[test]
+fn doctor_export_redacted_and_no_overwrite() {
+    let dir = configured(PROVIDERS);
+    add_docs(&dir, 0, 1);
+    let path = dir.path().join("diag.json");
+    cmd(&dir)
+        .args(["doctor", "--export"])
+        .arg(&path)
+        .assert()
+        .code(0);
+    let contents = std::fs::read_to_string(&path).unwrap();
+    let value: Value = serde_json::from_str(&contents).unwrap();
+    assert!(value.get("doctor").is_some() && value.get("logs").is_some());
+    for secret in [
+        "FAKEBRAVEKEY-not-a-real-key-12345",
+        "FAKESEARXKEY-not-real",
+        "api_key=FAKESEARX",
+    ] {
+        assert!(!contents.contains(secret));
+    }
+    cmd(&dir)
+        .args(["doctor", "--export"])
+        .arg(&path)
+        .assert()
+        .code(3);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
+}
+
+#[test]
+fn doctor_network_probe_broken_provider_degraded() {
+    let dir = configured("[[providers]]\ntype = \"searxng\"\nbase_url = \"http://127.0.0.1:9\"\n");
+    add_docs(&dir, 0, 1);
+    let result = cmd(&dir)
+        .args(["doctor", "--json", "--network"])
+        .assert()
+        .code(1);
+    let value: Value = serde_json::from_str(&out(&result)).unwrap();
+    assert_eq!(check_status(&value, "provider_probe"), "DEGRADED");
+}
+
+#[test]
+fn doctor_missing_models_degraded() {
+    let dir = configured("[semantic]\nenabled = true\n[rerank]\nenabled = true\n");
+    add_docs(&dir, 0, 1);
+    let result = cmd(&dir).args(["doctor", "--json"]).assert().code(1);
+    let value: Value = serde_json::from_str(&out(&result)).unwrap();
+    assert_eq!(check_status(&value, "models_workers"), "DEGRADED");
+}
+
+#[test]
+fn doctor_broken_db_never_panics() {
+    let dir = setup();
+    std::fs::write(db(&dir), "this is not a sqlite database at all........").unwrap();
+    let result = cmd(&dir).args(["doctor", "--json"]).assert();
+    let code = result.get_output().status.code().unwrap();
+    assert!((2..=3).contains(&code));
+    let all = format!("{}{}", out(&result), err(&result));
+    assert!(!all.contains("panic"), "{all}");
+}
+
+#[test]
+fn doctor_network_probe_hides_a_secret_in_the_provider_url() {
+    let dir = configured(
+        "[[providers]]\ntype = \"searxng\"\nbase_url = \"http://127.0.0.1:9/?api_key=FAKEPROBEKEY-not-real\"\n",
+    );
+    add_docs(&dir, 0, 1);
+    let path = dir.path().join("probe.json");
+    let result = cmd(&dir)
+        .args(["doctor", "--json", "--network", "--export"])
+        .arg(&path)
+        .assert()
+        .code(1);
+    let all = format!(
+        "{}{}{}",
+        out(&result),
+        err(&result),
+        std::fs::read_to_string(&path).unwrap()
+    );
+    assert!(!all.contains("FAKEPROBEKEY"), "{all}");
+}
+
+#[test]
+fn doctor_export_redacts_secrets_already_in_the_log() {
+    let dir = configured(PROVIDERS);
+    add_docs(&dir, 0, 1);
+    let logs = dir.path().join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let lines = [
+        r#"{"ts":1,"event":"scrape","host":"h","url":"HTTPS://h/p?token=FAKELOGSECRET1","brave_api_key":"FAKELOGSECRET2"}"#,
+        "plain line: Authorization: Basic FAKELOGSECRET3 and (https://u:FAKELOGSECRET4@h/x?k=FAKELOGSECRET5)",
+        r#"{"ts":2,"event":"x","message":"x-subscription-token: FAKELOGSECRET6"}"#,
+    ];
+    std::fs::write(logs.join("furrowly.jsonl"), lines.join("\n") + "\n").unwrap();
+    let path = dir.path().join("diag.json");
+    cmd(&dir)
+        .args(["doctor", "--export"])
+        .arg(&path)
+        .assert()
+        .code(0);
+    let contents = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        contents.contains("scrape"),
+        "the log lines were not exported"
+    );
+    assert!(!contents.contains("FAKELOGSECRET"), "{contents}");
+}
+
+#[test]
+fn status_json_includes_counters() {
+    let dir = setup();
+    add_docs(&dir, 0, 1);
+    let result = cmd(&dir).args(["status", "--json"]).assert().code(0);
+    let value: Value = serde_json::from_str(&out(&result)).unwrap();
+    assert!(value["counters"].is_object());
+    assert!(value["counters"].get("cache_hits").is_some());
+}

@@ -492,3 +492,121 @@ async fn browser_launch_failure_hides_path_and_os_text() {
     assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
     assert!(!msg.contains("/bin/false"), "{msg}");
 }
+
+/// R28 golden (I3): a login wall is an unusable page, answered 502 with the fixed verdict
+/// text on both scrape routes, never 200 with the wall's text (docs/contracts/firecrawl.md).
+#[tokio::test]
+async fn a_login_wall_is_a_502_with_the_documented_body() {
+    let e = env().await;
+    let wall = "<html><head><title>Sign in</title></head><body><form>Please sign in \
+                to continue. <input type=\"password\" name=\"p\"></form></body></html>";
+    Mock::given(method("GET"))
+        .and(path("/login"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(wall.as_bytes().to_vec(), "text/html; charset=utf-8"),
+        )
+        .mount(&e.site)
+        .await;
+    let url = format!("{}/login", e.site.uri());
+    for route in ["/v1/scrape", "/v2/scrape"] {
+        let (status, resp) = call(&e.app, route, json!({"url": url})).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{route}");
+        assert_eq!(
+            body_json(resp).await,
+            json!({"success": false, "error": "the page is a login wall"}),
+            "{route}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn timeout_is_end_to_end_for_a_slow_page() {
+    let e = env().await;
+    Mock::given(method("GET"))
+        .and(path("/slow"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(ARTICLE.as_bytes().to_vec(), "text/html; charset=utf-8")
+                .set_delay(Duration::from_secs(3)),
+        )
+        .mount(&e.site)
+        .await;
+    let url = format!("{}/slow", e.site.uri());
+    for route in ["/v2/scrape", "/v1/scrape"] {
+        let started = std::time::Instant::now();
+        let (status, resp) = call(&e.app, route, json!({"url": url, "timeout": 1000})).await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(2_000),
+            "{route}: {elapsed:?}"
+        );
+        assert_eq!(status, StatusCode::REQUEST_TIMEOUT, "{route}");
+        let v = body_json(resp).await;
+        assert_eq!(v["success"], false);
+        assert!(
+            v["error"].as_str().unwrap().contains("budget_exhausted"),
+            "{route}: {v}"
+        );
+    }
+    // M4: both timed-out scrapes are counted as budget_exhausted (H8), not lost.
+    let counters = e.engine.counters_snapshot();
+    assert_eq!(counters.budget_exhausted, 2, "{counters:?}");
+    assert_eq!(
+        counters.scrape_outcomes["budget_exhausted"], 2,
+        "{counters:?}"
+    );
+}
+
+#[tokio::test]
+async fn timeout_covers_json_extraction_and_keeps_the_scraped_page() {
+    let llm = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(
+                    json!({"choices": [{"message": {"content": "{\"summary\":\"x\"}"}}]}),
+                )
+                .set_delay(Duration::from_secs(3)),
+        )
+        .mount(&llm)
+        .await;
+    let llm_uri = llm.uri();
+    let e = env_with(move |c| {
+        c.llm.base_url = Some(format!("{llm_uri}/v1").parse().unwrap());
+        c.llm.model = Some("test-model".into());
+        c.llm.timeout_secs = 30;
+    })
+    .await;
+    let url = format!("{}/a", e.site.uri());
+    let schema = json!({"type": "object", "properties": {"summary": {"type": "string"}}});
+    let started = std::time::Instant::now();
+    let v = ok(
+        &e,
+        "/v2/scrape",
+        json!({
+            "url": url,
+            "timeout": 1000,
+            "formats": ["markdown", {"type": "json", "schema": schema, "prompt": "Summarize"}]
+        }),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_millis(2_000), "{elapsed:?}");
+    assert!(
+        v["data"]["markdown"]
+            .as_str()
+            .unwrap()
+            .contains("Ownership"),
+        "{v}"
+    );
+    assert!(v["data"].get("json").is_none_or(Value::is_null), "{v}");
+    assert!(
+        v["data"]["warning"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("budget_exhausted"),
+        "{v}"
+    );
+}

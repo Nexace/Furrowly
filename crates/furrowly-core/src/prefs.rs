@@ -79,6 +79,8 @@ pub struct Prefs {
     pub rules: Vec<DomainRule>,
     pub topics: Vec<Topic>,
     pub personalize: bool,
+    #[serde(default)]
+    pub excluded: Vec<String>,
 }
 
 impl Prefs {
@@ -91,8 +93,24 @@ impl Prefs {
             .map(|rule| rule.action)
     }
 
+    /// True if the host is blocked by a rule or excluded.
     pub fn is_blocked(&self, host: &str) -> bool {
-        self.rule_for(host) == Some(RuleAction::Block)
+        self.rule_for(host) == Some(RuleAction::Block) || self.is_excluded(host)
+    }
+
+    /// True if some host can be hidden: there is an exclusion or a Block rule.
+    pub fn hides_anything(&self) -> bool {
+        !self.excluded.is_empty() || self.rules.iter().any(|r| r.action == RuleAction::Block)
+    }
+
+    pub fn is_excluded(&self, host: &str) -> bool {
+        self.excluded
+            .iter()
+            .any(|domain| host_in_domain(host, domain))
+    }
+
+    pub fn is_excluded_url(&self, url: &url::Url) -> bool {
+        url.host_str().is_some_and(|host| self.is_excluded(host))
     }
 
     pub fn domain_multiplier(&self, host: &str) -> f64 {
@@ -134,6 +152,34 @@ fn clamp_weight(weight: f64) -> f64 {
 }
 
 impl Store {
+    pub fn add_excluded_domain(&mut self, domain: &str, now: i64) -> Result<String, StoreError> {
+        let domain = crate::urlpolicy::normalize_domain(domain)
+            .ok_or_else(|| StoreError::Invalid("invalid domain".into()))?;
+        self.conn().execute(
+            "INSERT OR IGNORE INTO excluded_domains (domain, created_at) VALUES (?1, ?2)",
+            params![domain, now],
+        )?;
+        Ok(domain)
+    }
+
+    pub fn remove_excluded_domain(&mut self, domain: &str) -> Result<bool, StoreError> {
+        let domain = crate::urlpolicy::normalize_domain(domain)
+            .ok_or_else(|| StoreError::Invalid("invalid domain".into()))?;
+        Ok(self
+            .conn()
+            .execute("DELETE FROM excluded_domains WHERE domain = ?1", [domain])?
+            > 0)
+    }
+
+    pub fn list_excluded_domains(&self) -> Result<Vec<String>, StoreError> {
+        let mut stmt = self
+            .conn()
+            .prepare("SELECT domain FROM excluded_domains ORDER BY domain")?;
+        Ok(stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?)
+    }
+
     pub fn set_rule(&mut self, domain: &str, action: RuleAction) -> Result<(), StoreError> {
         self.conn().execute(
             "INSERT OR REPLACE INTO domain_rules (domain, action) VALUES (?1, ?2)",
@@ -203,6 +249,7 @@ impl Store {
             rules,
             topics,
             personalize,
+            excluded: self.list_excluded_domains()?,
         })
     }
 
@@ -338,6 +385,7 @@ mod tests {
                 .collect(),
             topics: Vec::new(),
             personalize: true,
+            excluded: vec![],
         }
     }
 
@@ -403,6 +451,7 @@ mod tests {
             rules: Vec::new(),
             topics: vec![rust.clone()],
             personalize: true,
+            excluded: vec![],
         };
         assert_eq!(
             urls(&apply_ranking(results(), &personalized, 0, 10)),
@@ -413,6 +462,7 @@ mod tests {
             rules: Vec::new(),
             topics: vec![rust.clone()],
             personalize: false,
+            excluded: vec![],
         };
         assert_eq!(
             urls(&apply_ranking(results(), &plain, 0, 10)),
@@ -434,6 +484,7 @@ mod tests {
                 },
             ],
             personalize: true,
+            excluded: vec![],
         };
         assert!((clamped.topic_multiplier("rust and cargo") - 4.0).abs() < 1e-9);
         assert!((clamped.topic_multiplier("nothing") - 1.0).abs() < 1e-9);
@@ -446,6 +497,7 @@ mod tests {
                 weight: 0.0,
             }],
             personalize: true,
+            excluded: vec![],
         };
         assert!((zero.topic_multiplier("spam") - 0.25).abs() < 1e-9);
     }
@@ -477,6 +529,7 @@ mod tests {
             rules: Vec::new(),
             topics: Vec::new(),
             personalize: false,
+            excluded: vec![],
         };
         let ranked = apply_ranking(results, &prefs, 0, 10);
 

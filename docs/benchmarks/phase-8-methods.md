@@ -58,6 +58,7 @@ External services, live benchmarks, and model downloads require explicit opt-in.
 Resources:
 
 - Metric: Core RSS, bare binary size, and worker, model, desktop, and browser memory recorded separately and combined.
+- Status: PARTIAL. A 10-minute, 1-run macOS smoke exists in phase-8.md; it is not a gate result.
 - Acceptance: Core RSS <= 30 MB (required gate) and <= 20 MB (stretch target). Bare binary <= 18,000,000 B, per the Phase 7 Gate B update. No sustained idle RSS growth > 10 MB after warm-up.
 
 Soak:
@@ -81,5 +82,5 @@ Soak:
 | H1 live acceptance |  |  |  |  |  |  |  | NOT RUN |
 | H2 relevance |  |  |  |  |  |  |  | NOT RUN |
 | H2 latency and scale |  |  |  |  |  |  |  | NOT RUN |
-| H6 resources and soak |  |  |  |  |  |  |  | NOT RUN |
+| H6 resources and soak |  |  |  |  |  |  |  | PARTIAL (smoke only, see phase-8.md); soak NOT RUN |
 | H9 Firecrawl Local comparison |  |  |  |  |  |  |  | NOT RUN |

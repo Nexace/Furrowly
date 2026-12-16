@@ -298,7 +298,7 @@ Models and data are listed in `NOTICE`.
 - levenshtein_automata 0.2.1: MIT
 - libc 0.2.191: MIT OR Apache-2.0
 - libredox 0.1.25: MIT
-- libsqlite3-sys 0.38.2: MIT
+- libsqlite3-sys 0.39.1: MIT
 - linux-raw-sys 0.12.1: Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
 - litemap 0.8.3: Unicode-3.0
 - lock_api 0.4.14: MIT OR Apache-2.0
@@ -368,7 +368,7 @@ Models and data are listed in `NOTICE`.
 - phf_generator 0.14.0: MIT
 - phf_macros 0.14.0: MIT
 - phf_shared 0.14.0: MIT
-- pin-project-lite 0.2.18: Apache-2.0 OR MIT
+- pin-project-lite 0.2.19: Apache-2.0 OR MIT
 - piper 0.2.5: MIT OR Apache-2.0
 - pkg-config 0.3.34: MIT OR Apache-2.0
 - plist 1.10.5: MIT
@@ -412,7 +412,7 @@ Models and data are listed in `NOTICE`.
 - rmcp 2.2.0: Apache-2.0
 - rmcp-macros 2.2.0: Apache-2.0
 - rsqlite-vfs 0.1.1: MIT
-- rusqlite 0.40.2: MIT
+- rusqlite 0.41.1: MIT
 - rustc-hash 2.1.3: Apache-2.0 OR MIT
 - rustc_version 0.4.1: MIT OR Apache-2.0
 - rustix 1.1.6: Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
@@ -434,19 +434,19 @@ Models and data are listed in `NOTICE`.
 - security-framework-sys 2.17.0: MIT OR Apache-2.0
 - selectors 0.41.0: MPL-2.0
 - semver 1.0.28: MIT OR Apache-2.0
-- serde 1.0.229: MIT OR Apache-2.0
+- serde 1.0.230: MIT OR Apache-2.0
 - serde-tuple-vec-map 1.0.1: MIT
-- serde_core 1.0.229: MIT OR Apache-2.0
-- serde_derive 1.0.229: MIT OR Apache-2.0
+- serde_core 1.0.230: MIT OR Apache-2.0
+- serde_derive 1.0.230: MIT OR Apache-2.0
 - serde_derive_internals 0.30.0: MIT OR Apache-2.0
-- serde_json 1.0.154: MIT OR Apache-2.0
+- serde_json 1.0.157: MIT OR Apache-2.0
 - serde_path_to_error 0.1.20: MIT OR Apache-2.0
 - serde_repr 0.1.21: MIT OR Apache-2.0
 - serde_spanned 1.1.3: MIT OR Apache-2.0
 - servo_arc 0.5.0: MIT OR Apache-2.0
 - sha1 0.11.0: MIT OR Apache-2.0
 - sha2 0.10.9: MIT OR Apache-2.0
-- sha2 0.11.2: MIT OR Apache-2.0
+- sha2 0.11.3: MIT OR Apache-2.0
 - shlex 2.0.1: MIT OR Apache-2.0
 - signal-hook-registry 1.4.8: MIT OR Apache-2.0
 - simd-adler32 0.3.10: MIT
@@ -888,7 +888,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-Used by: adler2 2.0.1, allocator-api2 0.2.22, anyhow 1.0.105, async-channel 2.5.0, async-executor 1.14.1, async-io 2.6.0, async-lock 3.5.0, async-process 2.6.0, async-recursion 1.2.0, async-signal 0.2.15, async-task 4.8.0, async-trait 0.1.92, atomic-waker 1.1.2, blocking 1.7.0, concurrent-queue 2.5.0, dary_heap 0.3.9, displaydoc 0.2.7, dtoa 1.0.11, dyn-clone 1.0.20, endi 1.1.1, erased-serde 0.4.11, event-listener 5.4.2, event-listener-strategy 0.5.4, fastrand 2.5.0, futures-lite 2.7.0, hermit-abi 0.5.3, inventory 0.3.25, itoa 1.0.19, lazy_static 1.5.1, linux-raw-sys 0.12.1, minimal-lexical 0.2.1, monostate 0.1.18, monostate-impl 0.1.18, once_cell 1.21.4, oneshot 0.1.13, ordered-stream 0.2.0, parking 2.2.1, paste 1.0.15, pastey 0.2.3, pin-project-lite 0.2.18, piper 0.2.5, polling 3.12.0, portable-atomic 1.15.0, portable-atomic-util 0.2.8, prettyplease 0.3.0, proc-macro-crate 3.5.0, proc-macro2 1.0.107, quote 1.0.47, ref-cast 1.0.27, ref-cast-impl 1.0.27, rustc-hash 2.1.3, rustix 1.1.6, rustversion 1.0.23, semver 1.0.28, serde 1.0.229, serde_core 1.0.229, serde_derive 1.0.229, serde_derive_internals 0.30.0, serde_json 1.0.154, serde_path_to_error 0.1.20, serde_repr 0.1.21, servo_arc 0.5.0, simd_cesu8 1.2.0, syn 2.0.119, syn 3.0.10, thiserror 1.0.69, thiserror 2.0.21, thiserror-impl 1.0.69, thiserror-impl 2.0.21, typed-path 0.13.0, typeid 1.0.3, typetag 0.2.23, typetag-impl 0.2.23, unicode-ident 1.0.27, utf8-zero 0.8.1, wasi 0.11.1+wasi-snapshot-preview1, wasip2 1.0.4+wasi-0.2.12, wiremock 0.6.5, wit-bindgen 0.57.1, zmij 1.0.23, zvariant_utils 4.2.0
+Used by: adler2 2.0.1, allocator-api2 0.2.22, anyhow 1.0.105, async-channel 2.5.0, async-executor 1.14.1, async-io 2.6.0, async-lock 3.5.0, async-process 2.6.0, async-recursion 1.2.0, async-signal 0.2.15, async-task 4.8.0, async-trait 0.1.92, atomic-waker 1.1.2, blocking 1.7.0, concurrent-queue 2.5.0, dary_heap 0.3.9, displaydoc 0.2.7, dtoa 1.0.11, dyn-clone 1.0.20, endi 1.1.1, erased-serde 0.4.11, event-listener 5.4.2, event-listener-strategy 0.5.4, fastrand 2.5.0, futures-lite 2.7.0, hermit-abi 0.5.3, inventory 0.3.25, itoa 1.0.19, lazy_static 1.5.1, linux-raw-sys 0.12.1, minimal-lexical 0.2.1, monostate 0.1.18, monostate-impl 0.1.18, once_cell 1.21.4, oneshot 0.1.13, ordered-stream 0.2.0, parking 2.2.1, paste 1.0.15, pastey 0.2.3, pin-project-lite 0.2.19, piper 0.2.5, polling 3.12.0, portable-atomic 1.15.0, portable-atomic-util 0.2.8, prettyplease 0.3.0, proc-macro-crate 3.5.0, proc-macro2 1.0.107, quote 1.0.47, ref-cast 1.0.27, ref-cast-impl 1.0.27, rustc-hash 2.1.3, rustix 1.1.6, rustversion 1.0.23, semver 1.0.28, serde 1.0.230, serde_core 1.0.230, serde_derive 1.0.230, serde_derive_internals 0.30.0, serde_json 1.0.157, serde_path_to_error 0.1.20, serde_repr 0.1.21, servo_arc 0.5.0, simd_cesu8 1.2.0, syn 2.0.119, syn 3.0.10, thiserror 1.0.69, thiserror 2.0.21, thiserror-impl 1.0.69, thiserror-impl 2.0.21, typed-path 0.13.0, typeid 1.0.3, typetag 0.2.23, typetag-impl 0.2.23, unicode-ident 1.0.27, utf8-zero 0.8.1, wasi 0.11.1+wasi-snapshot-preview1, wasip2 1.0.4+wasi-0.2.12, wiremock 0.6.5, wit-bindgen 0.57.1, zmij 1.0.23, zvariant_utils 4.2.0
 
 ```text
 Apache License
@@ -1069,7 +1069,7 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
 END OF TERMS AND CONDITIONS
 ```
 
-Used by: allocator-api2 0.2.22, anyhow 1.0.105, async-trait 0.1.92, bon 3.10.3, bon-macros 3.10.3, constant_time_eq 0.6.2, dary_heap 0.3.9, dtoa 1.0.11, dyn-clone 1.0.20, erased-serde 0.4.11, inventory 0.3.25, itoa 1.0.19, libc 0.2.191, monostate 0.1.18, monostate-impl 0.1.18, oneshot 0.1.13, paste 1.0.15, pastey 0.2.3, prettyplease 0.3.0, proc-macro2 1.0.107, quote 1.0.47, ref-cast 1.0.27, ref-cast-impl 1.0.27, rustc-hash 2.1.3, rustversion 1.0.23, ryu 1.0.23, semver 1.0.28, serde 1.0.229, serde_core 1.0.229, serde_derive 1.0.229, serde_derive_internals 0.30.0, serde_json 1.0.154, serde_path_to_error 0.1.20, serde_repr 0.1.21, syn 2.0.119, syn 3.0.10, thiserror 1.0.69, thiserror 2.0.21, thiserror-impl 1.0.69, thiserror-impl 2.0.21, typed-path 0.13.0, typeid 1.0.3, typetag 0.2.23, typetag-impl 0.2.23, unicode-ident 1.0.27, utf8-zero 0.8.1, utf8parse 0.2.2
+Used by: allocator-api2 0.2.22, anyhow 1.0.105, async-trait 0.1.92, bon 3.10.3, bon-macros 3.10.3, constant_time_eq 0.6.2, dary_heap 0.3.9, dtoa 1.0.11, dyn-clone 1.0.20, erased-serde 0.4.11, inventory 0.3.25, itoa 1.0.19, libc 0.2.191, monostate 0.1.18, monostate-impl 0.1.18, oneshot 0.1.13, paste 1.0.15, pastey 0.2.3, prettyplease 0.3.0, proc-macro2 1.0.107, quote 1.0.47, ref-cast 1.0.27, ref-cast-impl 1.0.27, rustc-hash 2.1.3, rustversion 1.0.23, ryu 1.0.23, semver 1.0.28, serde 1.0.230, serde_core 1.0.230, serde_derive 1.0.230, serde_derive_internals 0.30.0, serde_json 1.0.157, serde_path_to_error 0.1.20, serde_repr 0.1.21, syn 2.0.119, syn 3.0.10, thiserror 1.0.69, thiserror 2.0.21, thiserror-impl 1.0.69, thiserror-impl 2.0.21, typed-path 0.13.0, typeid 1.0.3, typetag 0.2.23, typetag-impl 0.2.23, unicode-ident 1.0.27, utf8-zero 0.8.1, utf8parse 0.2.2
 
 ```text
 Apache License
@@ -1481,7 +1481,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-Used by: aes 0.8.4, base64ct 1.8.3, block-buffer 0.10.4, block-buffer 0.12.1, block-padding 0.3.3, cbc 0.1.2, chacha20 0.10.2, cipher 0.4.4, const-oid 0.10.3, cpufeatures 0.2.17, cpufeatures 0.3.1, crypto-common 0.1.7, crypto-common 0.2.2, der 0.8.3, digest 0.10.7, digest 0.11.3, hybrid-array 0.4.15, inout 0.1.4, md-5 0.10.6, pem-rfc7468 1.0.0, sha1 0.11.0, sha2 0.10.9, sha2 0.11.2
+Used by: aes 0.8.4, base64ct 1.8.3, block-buffer 0.10.4, block-buffer 0.12.1, block-padding 0.3.3, cbc 0.1.2, chacha20 0.10.2, cipher 0.4.4, const-oid 0.10.3, cpufeatures 0.2.17, cpufeatures 0.3.1, crypto-common 0.1.7, crypto-common 0.2.2, der 0.8.3, digest 0.10.7, digest 0.11.3, hybrid-array 0.4.15, inout 0.1.4, md-5 0.10.6, pem-rfc7468 1.0.0, sha1 0.11.0, sha2 0.10.9, sha2 0.11.3
 
 ```text
 Apache License
@@ -2298,7 +2298,7 @@ Apache License
    END OF TERMS AND CONDITIONS
 ```
 
-Used by: miniz_oxide 0.9.1, num-conv 0.2.2, pin-project-lite 0.2.18, portable-atomic 1.15.0, portable-atomic-util 0.2.8, simdutf8 0.1.5, sync_wrapper 1.0.2, time 0.3.55, time-core 0.1.9
+Used by: miniz_oxide 0.9.1, num-conv 0.2.2, pin-project-lite 0.2.19, portable-atomic 1.15.0, portable-atomic-util 0.2.8, simdutf8 0.1.5, sync_wrapper 1.0.2, time 0.3.55, time-core 0.1.9
 
 ```text
 Apache License
@@ -6075,7 +6075,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
-Used by: libsqlite3-sys 0.38.2, rusqlite 0.40.2
+Used by: libsqlite3-sys 0.39.1, rusqlite 0.41.1
 
 ```text
 Copyright (c) 2014-2019 Geoffroy Couprie
@@ -6271,7 +6271,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-Used by: sha1 0.11.0, sha2 0.11.2
+Used by: sha1 0.11.0, sha2 0.11.3
 
 ```text
 Copyright (c) 2017 The foreign-types Developers

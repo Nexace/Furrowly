@@ -303,6 +303,7 @@ impl Crawler {
         }
         let personalize = config.ranking.personalize;
         let prefs = blocking(&deps.store, move |s| s.load_prefs(personalize)).await?;
+        deps.fetcher.set_exclusions(prefs.excluded.clone());
         let ctx = Arc::new(Ctx {
             deps: deps.clone(),
             prefs: Arc::new(prefs),
@@ -1056,7 +1057,10 @@ async fn index(
     let mut quality = crate::quality::HtmlSignals::default();
     let job = match page.body {
         Body::Html(html) => {
-            quality = crate::quality::HtmlSignals::of(&html);
+            let (html, signals) = crate::quality::signals_off_thread(html)
+                .await
+                .map_err(|e| EngineError::Join(e.to_string()))?;
+            quality = signals;
             Job::ExtractHtml {
                 html,
                 base: url.clone(),

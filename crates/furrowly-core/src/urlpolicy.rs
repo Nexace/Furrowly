@@ -69,6 +69,30 @@ fn normalize_host(host: &str) -> String {
         .unwrap_or_else(|| host.to_ascii_lowercase())
 }
 
+/// Normalize a domain or URL for a domain-wide exclusion.
+pub fn normalize_domain(input: &str) -> Option<String> {
+    let input = input.trim();
+    let parsed = Url::parse(&if input.contains("://") {
+        input.to_owned()
+    } else {
+        format!("http://{input}")
+    })
+    .ok()?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host = parsed.host_str()?.trim_end_matches('.');
+    // `*.example.com` and `.example.com` mean "the domain and its subdomains", which is what an
+    // exclusion always covers; strip the marker instead of storing a name that matches nothing.
+    let host = host
+        .strip_prefix("*.")
+        .or_else(|| host.strip_prefix('.'))
+        .unwrap_or(host);
+    let valid =
+        !host.is_empty() && !host.contains('*') && host.split('.').all(|label| !label.is_empty());
+    valid.then(|| normalize_host(host))
+}
+
 /// True when `host` equals `domain` or is a subdomain of it.
 pub fn host_in_domain(host: &str, domain: &str) -> bool {
     let (host, domain) = (normalize_host(host), normalize_host(domain));
@@ -124,6 +148,36 @@ pub fn is_crawlable(url: &Url) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalize_excluded_domains() {
+        assert_eq!(
+            normalize_domain("Example.COM.").as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(
+            normalize_domain("https://sub.Example.com/path?q=1").as_deref(),
+            Some("sub.example.com")
+        );
+        assert_eq!(
+            normalize_domain("bücher.example").as_deref(),
+            Some("xn--bcher-kva.example")
+        );
+        for input in ["", " ", "http://", "user@example.com"] {
+            assert_eq!(normalize_domain(input), None);
+        }
+        assert_eq!(
+            normalize_domain("*.Bank.example").as_deref(),
+            Some("bank.example")
+        );
+        assert_eq!(
+            normalize_domain(".bank.example").as_deref(),
+            Some("bank.example")
+        );
+        for input in ["*", "*.", "a.*.b.example", "x*.example", "a..example", ".."] {
+            assert_eq!(normalize_domain(input), None, "{input:?}");
+        }
+    }
 
     fn u(s: &str) -> Url {
         Url::parse(s).unwrap()

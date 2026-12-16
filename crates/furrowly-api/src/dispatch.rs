@@ -56,7 +56,7 @@ const PINS_LIMIT: usize = 200;
 /// Longest error or skip text relayed from the engine or from the HTTP listener.
 const MAX_TEXT: usize = 200;
 /// Capabilities this core advertises; each only when its method table is present.
-const CAPABILITIES: [&str; 7] = [
+const CAPABILITIES: [&str; 8] = [
     "pins",
     "crawl_queue",
     "resources_live",
@@ -64,6 +64,7 @@ const CAPABILITIES: [&str; 7] = [
     capability::PROVIDER_TEST,
     capability::MODELS,
     capability::SETTINGS_EXTENDED,
+    capability::EXCLUSIONS,
 ];
 /// How long `providers.test` waits for its one search.
 const PROVIDER_TEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -492,6 +493,7 @@ fn required_capability(name: &str) -> Option<&'static str> {
         method::TOOLS_CALL => Some(capability::TOOLS),
         method::PROVIDERS_TEST => Some(capability::PROVIDER_TEST),
         method::MODELS_STATUS | method::MODELS_INSTALL => Some(capability::MODELS),
+        method::INDEX_EXCLUDED_DOMAINS => Some(capability::EXCLUSIONS),
         _ => None,
     }
 }
@@ -514,7 +516,10 @@ async fn call(inner: &Inner, name: &str, params: Value) -> Result<Value, RpcErro
         }
         method::INDEX_STATUS => {
             let s = engine.status().await.map_err(engine_error)?;
-            reply(index_status_dto(&s))
+            let mut dto = index_status_dto(&s);
+            dto.counters = Some(engine.counters_snapshot());
+            dto.provider_breakers = engine.provider_breakers();
+            reply(dto)
         }
         method::INDEX_DOMAINS => {
             let p: DomainsParams = parse(params)?;
@@ -523,6 +528,9 @@ async fn call(inner: &Inner, name: &str, params: Value) -> Result<Value, RpcErro
                 .await
                 .map_err(engine_error)?;
             reply(rows.iter().map(DomainDto::from).collect::<Vec<_>>())
+        }
+        method::INDEX_EXCLUDED_DOMAINS => {
+            reply(engine.excluded_domains().await.map_err(engine_error)?)
         }
         method::INDEX_CLEAR => {
             let scope = match parse(params)? {
@@ -725,11 +733,7 @@ async fn settings(inner: &Inner, config: &Config) -> Result<SettingsDto, RpcErro
     if extended(inner) {
         // Status fields are extras: a failure to read one leaves it out, not the settings.
         let reranker = engine.status().await.ok().map(|s| s.reranker);
-        let live_keys = engine
-            .list_api_keys()
-            .await
-            .ok()
-            .map(|keys| keys.iter().filter(|k| k.revoked_at.is_none()).count() as u64);
+        let live_keys = engine.live_api_key_count().await.ok();
         extend_settings(&mut dto, config, reranker, live_keys);
     }
     Ok(dto)
@@ -770,6 +774,11 @@ async fn tools_call(engine: &Engine, p: ToolsCallParams) -> Result<ToolResultDto
             ToolError::InvalidArgs(message) => rpc(code::INVALID_PARAMS, &clean(&message)),
             ToolError::Failed(message) => rpc(code::UPSTREAM, &clean(&message)),
             ToolError::RateLimited(message) => rpc(code::BUSY, &clean(&message)),
+            // Frozen as UPSTREAM with the same text; `data` adds the kind.
+            ToolError::NotFound(message) => RpcError {
+                data: Some(serde_json::json!({"kind": "not_found"})),
+                ..rpc(code::UPSTREAM, &clean(&message))
+            },
             // Neither happens for the local caller and an allowlisted name.
             ToolError::UnknownTool(_) | ToolError::Forbidden(_) => invalid_params(),
         })?;
@@ -803,6 +812,8 @@ fn provider_error_class(error: &ProviderError) -> ProviderErrorClass {
     match error {
         ProviderError::AuthFailed | ProviderError::NotConfigured => ProviderErrorClass::Auth,
         ProviderError::RateLimited { .. } => ProviderErrorClass::RateLimited,
+        // A refused SearXNG redirect: the URL needs changing, the network is fine.
+        error if error.is_redirect_refused() => ProviderErrorClass::Other,
         ProviderError::Network(_) => ProviderErrorClass::Network,
         ProviderError::CircuitOpen | ProviderError::Http(_) | ProviderError::Parse(_) => {
             ProviderErrorClass::Other
@@ -1059,6 +1070,8 @@ fn index_status_dto(s: &furrowly_core::store::IndexStatus) -> IndexStatusDto {
         passages: s.passages,
         db_bytes: s.index_bytes(),
         budget_bytes: s.budget_bytes,
+        counters: None,
+        provider_breakers: Vec::new(),
         vectors: s.vectors.as_ref().map(|v| VectorsDto {
             model: v.model.clone(),
             docs: v.docs,
@@ -1378,6 +1391,16 @@ mod tests {
             class(ProviderError::Network("x".into())),
             ProviderErrorClass::Network
         );
+        // A refused SearXNG redirect is the configured URL, not the network.
+        for text in [
+            furrowly_core::provider::searxng::REDIRECT_REFUSED,
+            furrowly_core::provider::searxng::REDIRECT_LIMIT,
+        ] {
+            assert_eq!(
+                class(ProviderError::Network(text.into())),
+                ProviderErrorClass::Other
+            );
+        }
         assert_eq!(class(ProviderError::Http(500)), ProviderErrorClass::Other);
         assert_eq!(
             class(ProviderError::Parse("x".into())),

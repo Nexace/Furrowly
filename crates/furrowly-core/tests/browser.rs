@@ -502,8 +502,9 @@ async fn sweep_spares_a_live_browser_and_shutdown_stops_it() {
     drop(page);
     e.mgr.shutdown().await;
     assert!(!e.mgr.status().running);
-    // The waiter task deletes the throwaway dir once the browser has exited.
-    for _ in 0..100 {
+    // The waiter task deletes the throwaway dir once the browser has exited, retrying for up
+    // to 10 s while exiting helper processes still write into it: wait out that whole window.
+    for _ in 0..240 {
         if !live[0].exists() {
             break;
         }
