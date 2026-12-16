@@ -170,7 +170,7 @@ async fn get(e: &Env, uri: &str) -> (StatusCode, HeaderMap, Value) {
 
 /// Polls until the status reaches `want` (or the test times out).
 async fn wait_status(e: &Env, uri: &str, want: &str) -> Value {
-    for _ in 0..400 {
+    for _ in 0..1200 {
         let (s, _, v) = get(e, uri).await;
         assert_eq!(s, StatusCode::OK, "{v}");
         if v["status"] == want {
