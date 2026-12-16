@@ -41,6 +41,8 @@ UI-only checks are out of scope for this phase (the user rebuilds the UI separat
 
 ## Release-candidate acceptance checklist
 
+This is the release-candidate manual checklist carried over from Phase 7; the Phase 8 table above is the current non-UI status.
+
 Record the version, machine, architecture, and any differences in Notes. Set each Result to Pass, Fail, or Not run. Log every failure below as a fix or known issue. Do not record tokens or API keys.
 
 Install paths have not yet been tested on clean machines, and the release pipeline has not been run on a real tag. Windows and Linux desktop bundles are planned, not present in this branch; test the release artifacts actually available. See [install](install.md) and [known issues](known-issues.md).
