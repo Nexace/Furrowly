@@ -1,7 +1,7 @@
 //! Pinned list of downloadable models, parsed once from `models.toml`.
 
 use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -157,12 +157,52 @@ fn dir_bytes(dir: &Path) -> u64 {
         .sum()
 }
 
+/// Directories left by a model replacement (`<name>.old-<pid>`).
+fn old_dirs(models_dir: &Path, name: &str) -> Vec<PathBuf> {
+    let exact = format!("{name}.old");
+    let prefix = format!("{name}.old-");
+    let Ok(entries) = fs::read_dir(models_dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == exact || n.starts_with(&prefix))
+        })
+        .collect()
+}
+
+/// Cleans directories left aside by a replacement that crashed, or puts one back when the live
+/// directory is missing (a crash between moving the old model aside and moving the new one in).
+fn recover_old_dirs(models_dir: &Path, name: &str, dir: &Path) {
+    let old = old_dirs(models_dir, name);
+    if !dir.exists()
+        && let Some(first) = old.first()
+        && fs::rename(first, dir).is_ok()
+    {
+        for rest in old.iter().skip(1) {
+            let _ = fs::remove_dir_all(rest);
+        }
+        return;
+    }
+    for path in old {
+        let _ = fs::remove_dir_all(path);
+    }
+}
+
 /// Deletes the model and its leftovers; returns the bytes freed (0 if nothing was there).
 pub fn remove_model(models_dir: &Path, name: &str) -> Result<u64, ModelError> {
     let dir = model_dir(models_dir, name)?;
     let partial = models_dir.join(format!("{name}.partial"));
+    let old = old_dirs(models_dir, name);
     let mut freed = 0;
-    for d in [dir, partial] {
+    for d in std::iter::once(dir)
+        .chain(std::iter::once(partial))
+        .chain(old)
+    {
         if d.exists() {
             freed += dir_bytes(&d);
             fs::remove_dir_all(&d)?;
@@ -234,6 +274,27 @@ async fn download_files(
     Ok(listing)
 }
 
+/// Moves `partial` into `dir`. An existing model is renamed to `old` first and moved back if
+/// moving the new one in fails, so a failed replacement never leaves the model missing.
+fn promote(
+    partial: &Path,
+    dir: &Path,
+    old: &Path,
+    rename: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    if dir.exists() {
+        rename(dir, old)?;
+        if let Err(error) = rename(partial, dir) {
+            let _ = rename(old, dir);
+            return Err(error);
+        }
+        let _ = fs::remove_dir_all(old);
+    } else {
+        rename(partial, dir)?;
+    }
+    Ok(())
+}
+
 /// Downloads and verifies every file for `arch`, then swaps the result in as `<models_dir>/<name>`.
 /// Nothing is installed unless every file passes; `progress` gets (bytes done, bytes total).
 pub async fn install_model(
@@ -264,15 +325,14 @@ pub async fn install_model(
         }
         Err(fs::TryLockError::Error(e)) => return Err(e.into()),
     }
+    recover_old_dirs(models_dir, &m.name, &dir);
     let _ = fs::remove_dir_all(&partial);
     fs::create_dir_all(&partial)?;
+    let old = models_dir.join(format!("{}.old-{}", m.name, std::process::id()));
     let result = async {
         let listing = download_files(&partial, &files, client, progress).await?;
         fs::write(partial.join(MANIFEST_SHA256), listing)?;
-        if dir.exists() {
-            fs::remove_dir_all(&dir)?;
-        }
-        fs::rename(&partial, &dir)?;
+        promote(&partial, &dir, &old, &mut |from, to| fs::rename(from, to))?;
         Ok(dir)
     }
     .await;
@@ -287,6 +347,64 @@ pub async fn install_model(
 mod tests {
     use super::*;
     use regex::Regex;
+
+    #[test]
+    fn promote_restores_the_old_model_when_the_new_one_cannot_move_in() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("m");
+        let old = tmp.path().join("m.old-1");
+        let partial = tmp.path().join("m.partial");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("f"), "old").unwrap();
+        fs::create_dir_all(&partial).unwrap();
+        fs::write(partial.join("f"), "new").unwrap();
+        let error = promote(&partial, &dir, &old, &mut |from, to| {
+            if from == partial {
+                return Err(io::Error::other("injected rename failure"));
+            }
+            fs::rename(from, to)
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "injected rename failure");
+        assert_eq!(fs::read_to_string(dir.join("f")).unwrap(), "old");
+        assert!(!old.exists());
+        assert!(partial.join("f").exists());
+        promote(&partial, &dir, &old, &mut |from, to| fs::rename(from, to)).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("f")).unwrap(), "new");
+        assert!(!old.exists());
+        assert!(!partial.exists());
+    }
+
+    #[test]
+    fn stale_old_dirs_are_cleaned_and_a_missing_model_is_recovered() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("m");
+        let old = tmp.path().join("m.old-123");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("f"), "live").unwrap();
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("f"), "old").unwrap();
+        recover_old_dirs(tmp.path(), "m", &dir);
+        assert!(!old.exists());
+        assert_eq!(fs::read_to_string(dir.join("f")).unwrap(), "live");
+
+        // A crash after moving the old model aside but before the new one moved in.
+        fs::remove_dir_all(&dir).unwrap();
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("f"), "recovered").unwrap();
+        recover_old_dirs(tmp.path(), "m", &dir);
+        assert!(!old.exists());
+        assert_eq!(fs::read_to_string(dir.join("f")).unwrap(), "recovered");
+
+        let stale = tmp.path().join("m.old-456");
+        fs::create_dir_all(&stale).unwrap();
+        fs::write(stale.join("f"), "stale").unwrap();
+        let plain = tmp.path().join("m.old");
+        fs::create_dir_all(&plain).unwrap();
+        fs::write(plain.join("f"), "stale").unwrap();
+        remove_model(tmp.path(), "m").unwrap();
+        assert!(!dir.exists() && !stale.exists() && !plain.exists());
+    }
 
     #[test]
     fn manifest_is_pinned() {
