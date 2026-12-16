@@ -16,53 +16,68 @@ struct BlockView: View {
         case .heading(let level, let text):
             Text(text)
                 .font(headingFont(level))
+                .foregroundStyle(Nebula.text)
+                .padding(.top, 6)
                 .textSelection(.enabled)
                 .accessibilityAddTraits(.isHeader)
                 .frame(maxWidth: .infinity, alignment: .leading)
         case .paragraph(let text):
             Text(text)
+                .font(Nebula.body(16, .regular))
+                .foregroundStyle(Nebula.text)
+                .lineSpacing(4)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
         case .code(let code):
             ScrollView(.horizontal) {
                 Text(verbatim: code)
-                    .font(.system(.callout, design: .monospaced))
+                    .font(Nebula.mono(13))
+                    .foregroundStyle(Nebula.text)
                     .fixedSize(horizontal: true, vertical: false)
-                    .padding(10)
+                    .padding(12)
             }
-            .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
+            .background(Nebula.chrome.opacity(0.7), in: RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous))
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(Text("Code block"))
             .accessibilityValue(Text(verbatim: code))
         case .listItem(let depth, let ordinal, let text):
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(verbatim: ordinal.map { "\($0)." } ?? "•")
+                    .foregroundStyle(Nebula.mutedStrong)
                 Text(text)
             }
+            .font(Nebula.body(16, .regular))
+            .foregroundStyle(Nebula.text)
             .padding(.leading, CGFloat(max(0, depth)) * 16)
         case .quote(let text):
-            HStack(alignment: .top, spacing: 8) {
-                RoundedRectangle(cornerRadius: 1.5)
-                    .fill(.secondary)
+            HStack(alignment: .top, spacing: 12) {
+                // A 3 pt rule: with a 12 pt radius it reads as a capsule.
+                RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous)
+                    .fill(Nebula.mutedStrong)
                     .frame(width: 3)
                 Text(text)
+                    .font(Nebula.body(16, .regular))
+                    .foregroundStyle(Nebula.text)
                     .textSelection(.enabled)
             }
+            .padding(16)
+            .background(Nebula.tint, in: RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous))
         case .rule:
-            Divider()
+            Divider().overlay(Nebula.line)
         }
     }
 
     private func headingFont(_ level: Int) -> Font {
         switch level {
-        case 1: .title
-        case 2: .title2
-        case 3: .title3
-        default: .headline
+        case 1: Nebula.display(30)
+        case 2: Nebula.display(22)
+        case 3: Nebula.display(18)
+        default: Nebula.display(16)
         }
     }
 }
 
+#if DEBUG
 #Preview("Blocks") {
     ScrollView {
         LazyVStack(alignment: .leading, spacing: 12) {
@@ -76,3 +91,4 @@ struct BlockView: View {
     }
     .frame(width: 768, height: 640)
 }
+#endif
