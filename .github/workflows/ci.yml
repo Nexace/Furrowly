@@ -16,8 +16,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-audit,cargo-deny
-      # rmcp's affected OAuth and HTTP clients are not enabled; see deny.toml.
-      - run: cargo audit --ignore RUSTSEC-2026-0457 --ignore RUSTSEC-2026-0462
+      - run: cargo audit
       - run: cargo deny check
 
   msrv:
