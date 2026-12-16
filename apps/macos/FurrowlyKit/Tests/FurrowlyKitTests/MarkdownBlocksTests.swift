@@ -158,7 +158,8 @@ final class MarkdownBlocksTests: XCTestCase {
         guard case .paragraph(let first) = blocks[0] else { return XCTFail("not a paragraph") }
         XCTAssertLessThanOrEqual(first.unicodeScalars.count, MarkdownBlocks.maxBlockChars + 1)
         XCTAssertLessThanOrEqual(blocks.count, 3)
-        XCTAssertLessThan(Date().timeIntervalSince(start), 2)
+        // Catches quadratic behaviour (minutes); a loaded CI runner took 2.1 s against the old 2 s.
+        XCTAssertLessThan(Date().timeIntervalSince(start), 10)
     }
 
     func testTotalCharacterBudget() {

@@ -30,6 +30,16 @@
     "record_history": true,
     "browsing_integration": false,
     "http_enabled": true,
-    "http_port": 47615
+    "http_port": 47615,
+    "semantic_enabled": false,
+    "reranker_status": {
+      "enabled": true,
+      "installed": true,
+      "running": false
+    },
+    "team": {
+      "bound": false,
+      "key_count": 0
+    }
   }
 }

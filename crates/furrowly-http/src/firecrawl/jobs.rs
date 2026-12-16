@@ -18,6 +18,7 @@ use furrowly_core::jobs::{
 };
 use furrowly_core::map::SitemapMode;
 use furrowly_core::structured::extract::{ExtractRequest, ExtractTargets, PageExtraction};
+use furrowly_core::team::{Caller, restrict_scrape};
 use furrowly_core::urlnorm::{Url, canonicalize};
 use furrowly_core::urlpolicy::{has_credentials, is_crawlable};
 use serde_json::{Map, Value, json};
@@ -27,8 +28,11 @@ use super::dto::{
     JobStartedDto, JobStatusDto, ScrapeOptionsDto, WebhookDto, batch_ignored_and_rejected,
     crawl_ignored_and_rejected, extract_ignored_and_rejected,
 };
-use super::v2::{Fail, bad, check_url, decode, join, json_object, to_scrape_options, untrusted};
+use super::v2::{
+    Fail, bad, check_url, decode, join, json_object, sanitize_json, to_scrape_options, untrusted,
+};
 use crate::ApiState;
+use crate::team::{Base, Who, with_target};
 use furrowly_core::scrape::ScrapeOptions;
 
 /// One status page: at most this many items and bytes (Global Constraints).
@@ -95,6 +99,14 @@ fn jobs_fail(e: JobsError) -> Fail {
             StatusCode::TOO_MANY_REQUESTS,
             "too many active jobs; wait for one to finish".into(),
         ),
+        JobsError::TooManyForKey => Fail(
+            StatusCode::TOO_MANY_REQUESTS,
+            "job limit for this key reached".into(),
+        ),
+        JobsError::TooManyRemote => Fail(
+            StatusCode::TOO_MANY_REQUESTS,
+            "job limit for remote callers reached".into(),
+        ),
         JobsError::OverBudget => Fail(
             StatusCode::INSUFFICIENT_STORAGE,
             "the index or the stored job results are over their storage budget; jobs are refused"
@@ -146,15 +158,18 @@ fn iso(secs: i64) -> Option<String> {
     DateTime::from_timestamp(secs, 0).map(|d| d.to_rfc3339_opts(SecondsFormat::Secs, true))
 }
 
-fn link(st: &ApiState, path: &str, id: &str) -> String {
-    format!("http://127.0.0.1:{}/v2/{path}/{id}", st.port)
+fn link(base: &str, path: &str, id: &str) -> String {
+    format!("{base}/v2/{path}/{id}")
 }
 
-async fn load(st: &ApiState, id: &str, kind: JobKind) -> Result<JobRow, Fail> {
+/// The job `id` of `kind` that `caller` may see. Every status, cancel and errors route (v1
+/// and v2) loads its job here, so an unknown id, another owner's job and a job of another
+/// kind all answer the same 404.
+async fn load(st: &ApiState, id: &str, kind: JobKind, caller: &Caller) -> Result<JobRow, Fail> {
     if !is_uuid(id) {
         return Err(not_found());
     }
-    match st.engine.job(id).await.map_err(jobs_fail)? {
+    match st.engine.job(id, caller).await.map_err(jobs_fail)? {
         Some(row) if row.kind == kind => Ok(row),
         _ => Err(not_found()),
     }
@@ -203,7 +218,7 @@ fn split_urls(
 
 /// Scrape options for items of a job. Jobs keep their results, so `json` (a per-page LLM or
 /// structured call) is not available; the core refuses profiles.
-fn job_scrape(dto: Option<&ScrapeOptionsDto>) -> Result<ScrapeOptions, Fail> {
+fn job_scrape(dto: Option<&ScrapeOptionsDto>, caller: &Caller) -> Result<ScrapeOptions, Fail> {
     let default = ScrapeOptionsDto::default();
     let dto = dto.unwrap_or(&default);
     if dto
@@ -215,7 +230,9 @@ fn job_scrape(dto: Option<&ScrapeOptionsDto>) -> Result<ScrapeOptions, Fail> {
             "Unsupported by Furrowly: json format in crawl and batch jobs",
         ));
     }
-    to_scrape_options(dto).map_err(bad)
+    let mut opts = to_scrape_options(dto).map_err(bad)?;
+    restrict_scrape(caller, &mut opts).map_err(bad)?;
+    Ok(opts)
 }
 
 fn webhook(dto: Option<&WebhookDto>) -> Result<Option<WebhookTarget>, Fail> {
@@ -231,6 +248,7 @@ fn webhook(dto: Option<&WebhookDto>) -> Result<Option<WebhookTarget>, Fail> {
             "page" => Ok(WebhookEvent::Page),
             "completed" => Ok(WebhookEvent::Completed),
             "failed" => Ok(WebhookEvent::Failed),
+            "change" => Ok(WebhookEvent::Change),
             _ => Err(bad("webhook.events holds an unsupported event")),
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -239,11 +257,13 @@ fn webhook(dto: Option<&WebhookDto>) -> Result<Option<WebhookTarget>, Fail> {
         headers: dto.headers.clone().unwrap_or_default(),
         metadata: dto.metadata.clone().unwrap_or(Value::Null),
         events,
+        remote: false,
     }))
 }
 
 fn started(
     st: &ApiState,
+    base: &str,
     id: String,
     path: Option<&str>,
     invalid: Option<Vec<String>>,
@@ -251,7 +271,7 @@ fn started(
     st.jobs_notify.notify_one();
     serde_json::to_value(JobStartedDto {
         success: true,
-        url: path.map(|p| link(st, p, &id)),
+        url: path.map(|p| link(base, p, &id)),
         id,
         invalid_urls: invalid,
     })
@@ -260,17 +280,29 @@ fn started(
 
 async fn start_crawl(
     State(st): State<ApiState>,
+    Who(caller): Who,
+    Base(base): Base,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, Fail> {
     let req: CrawlRequestDto = decode(json_object(body)?)?;
-    Ok(Json(crawl_json(&st, req).await?).into_response())
+    let url = req.url.clone();
+    let resp = match crawl_json(&st, req, &caller, &base).await {
+        Ok(started) => Json(started).into_response(),
+        Err(fail) => fail.into_response(),
+    };
+    Ok(with_target(resp, Some(&url)))
 }
 
 /// Starts a crawl from an already-decoded request (shared with the v1 mapper).
-pub(crate) async fn crawl_json(st: &ApiState, req: CrawlRequestDto) -> Result<Value, Fail> {
+pub(crate) async fn crawl_json(
+    st: &ApiState,
+    req: CrawlRequestDto,
+    caller: &Caller,
+    base: &str,
+) -> Result<Value, Fail> {
     reject(&crawl_ignored_and_rejected(&req).1)?;
     let mut spec = CrawlSpec::new(parse_url(&req.url)?);
-    spec.scrape = job_scrape(req.scrape_options.as_ref())?;
+    spec.scrape = job_scrape(req.scrape_options.as_ref(), caller)?;
     spec.include = req.include_paths;
     spec.exclude = req.exclude_paths;
     spec.regex_on_full_url = req.regex_on_full_url;
@@ -298,12 +330,18 @@ pub(crate) async fn crawl_json(st: &ApiState, req: CrawlRequestDto) -> Result<Va
         spec.delay_ms = (delay * 1000.0).min(MAX_DELAY_MS) as u64;
     }
     let hook = webhook(req.webhook.as_ref())?;
-    let id = st.engine.start_crawl(spec, hook).await.map_err(jobs_fail)?;
-    started(st, id, Some("crawl"), None)
+    let id = st
+        .engine
+        .start_crawl(spec, hook, caller)
+        .await
+        .map_err(jobs_fail)?;
+    started(st, base, id, Some("crawl"), None)
 }
 
 async fn start_batch(
     State(st): State<ApiState>,
+    Who(caller): Who,
+    Base(base): Base,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, Fail> {
     let req: BatchScrapeRequestDto = decode(json_object(body)?)?;
@@ -314,20 +352,33 @@ async fn start_batch(
         .map(|u| canonicalize(u).map_err(|_| internal()))
         .collect::<Result<Vec<_>, _>>()?;
     let mut spec = BatchSpec::new(urls);
-    spec.scrape = job_scrape(req.scrape_options.as_ref())?;
+    spec.scrape = job_scrape(req.scrape_options.as_ref(), &caller)?;
     let hook = webhook(req.webhook.as_ref())?;
-    let id = st.engine.start_batch(spec, hook).await.map_err(jobs_fail)?;
-    Ok(Json(started(&st, id, Some("batch/scrape"), Some(invalid))?).into_response())
+    let id = st
+        .engine
+        .start_batch(spec, hook, &caller)
+        .await
+        .map_err(jobs_fail)?;
+    Ok(Json(started(
+        &st,
+        &base,
+        id,
+        Some("batch/scrape"),
+        Some(invalid),
+    )?)
+    .into_response())
 }
 
 async fn start_extract(
     State(st): State<ApiState>,
+    Who(caller): Who,
+    Base(base): Base,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, Fail> {
     let req: ExtractRequestDto = decode(json_object(body)?)?;
     reject(&extract_ignored_and_rejected(&req).1)?;
     // Only the render mode of the scrape options applies to extraction.
-    let render = job_scrape(req.scrape_options.as_ref())?.render;
+    let render = job_scrape(req.scrape_options.as_ref(), &caller)?.render;
     let (valid, invalid) = split_urls(&req.urls, req.ignore_invalid_urls, true)?;
     let spec = ExtractJobSpec {
         request: ExtractRequest {
@@ -338,11 +389,17 @@ async fn start_extract(
             render,
             include_subdomains: req.include_subdomains,
             use_sitemap: !req.ignore_sitemap,
+            index: true,
+            use_llm: true,
         },
         show_sources: req.show_sources,
     };
-    let id = st.engine.start_extract(spec).await.map_err(jobs_fail)?;
-    Ok(Json(started(&st, id, None, Some(invalid))?).into_response())
+    let id = st
+        .engine
+        .start_extract(spec, &caller)
+        .await
+        .map_err(jobs_fail)?;
+    Ok(Json(started(&st, &base, id, None, Some(invalid))?).into_response())
 }
 
 // ---- crawl and batch status ----
@@ -362,12 +419,14 @@ pub(crate) async fn status_json(
     id: &str,
     which: Which,
     query: Option<&str>,
+    caller: &Caller,
+    base: &str,
 ) -> Result<Value, Fail> {
-    let row = load(st, id, which.kind()).await?;
+    let row = load(st, id, which.kind(), caller).await?;
     let skip = skip_param(query)?;
     let page = st
         .engine
-        .job_results(&row.id, skip, PAGE_ITEMS, PAGE_BYTES)
+        .job_results(&row.id, skip, PAGE_ITEMS, PAGE_BYTES, caller)
         .await
         .map_err(jobs_fail)?;
     let c = row.counts;
@@ -394,33 +453,47 @@ pub(crate) async fn status_json(
         o.insert("data".into(), Value::Array(data));
         let next = page
             .next_skip
-            .map(|n| format!("{}?skip={n}", link(st, which.path(), &row.id)));
+            .map(|n| format!("{}?skip={n}", link(base, which.path(), &row.id)));
         o.insert("next".into(), next.map_or(Value::Null, Value::String));
     }
+    sanitize_json(&mut v);
     Ok(v)
 }
 
 async fn crawl_status(
     State(st): State<ApiState>,
+    Who(caller): Who,
+    Base(base): Base,
     Path(id): Path<String>,
     RawQuery(q): RawQuery,
 ) -> Result<Response, Fail> {
-    let v = status_json(&st, &id, Which::Crawl, q.as_deref()).await?;
+    let v = status_json(&st, &id, Which::Crawl, q.as_deref(), &caller, &base).await?;
     Ok(untrusted(Json(v)))
 }
 
 async fn batch_status(
     State(st): State<ApiState>,
+    Who(caller): Who,
+    Base(base): Base,
     Path(id): Path<String>,
     RawQuery(q): RawQuery,
 ) -> Result<Response, Fail> {
-    let v = status_json(&st, &id, Which::Batch, q.as_deref()).await?;
+    let v = status_json(&st, &id, Which::Batch, q.as_deref(), &caller, &base).await?;
     Ok(untrusted(Json(v)))
 }
 
-pub(crate) async fn cancel(st: &ApiState, id: &str, which: Which) -> Result<Response, Fail> {
-    let row = load(st, id, which.kind()).await?;
-    let cancelled = st.engine.cancel_job(&row.id).await.map_err(jobs_fail)?;
+pub(crate) async fn cancel(
+    st: &ApiState,
+    id: &str,
+    which: Which,
+    caller: &Caller,
+) -> Result<Response, Fail> {
+    let row = load(st, id, which.kind(), caller).await?;
+    let cancelled = st
+        .engine
+        .cancel_job(&row.id, caller)
+        .await
+        .map_err(jobs_fail)?;
     st.jobs_notify.notify_one();
     if cancelled {
         Ok(Json(json!({"status": "cancelled"})).into_response())
@@ -431,21 +504,32 @@ pub(crate) async fn cancel(st: &ApiState, id: &str, which: Which) -> Result<Resp
 
 async fn crawl_cancel(
     State(st): State<ApiState>,
+    Who(caller): Who,
     Path(id): Path<String>,
 ) -> Result<Response, Fail> {
-    cancel(&st, &id, Which::Crawl).await
+    cancel(&st, &id, Which::Crawl, &caller).await
 }
 
 async fn batch_cancel(
     State(st): State<ApiState>,
+    Who(caller): Who,
     Path(id): Path<String>,
 ) -> Result<Response, Fail> {
-    cancel(&st, &id, Which::Batch).await
+    cancel(&st, &id, Which::Batch, &caller).await
 }
 
-pub(crate) async fn errors(st: ApiState, id: String, which: Which) -> Result<Response, Fail> {
-    let row = load(&st, &id, which.kind()).await?;
-    let items = st.engine.job_errors(&row.id).await.map_err(jobs_fail)?;
+pub(crate) async fn errors(
+    st: ApiState,
+    id: String,
+    which: Which,
+    caller: &Caller,
+) -> Result<Response, Fail> {
+    let row = load(&st, &id, which.kind(), caller).await?;
+    let items = st
+        .engine
+        .job_errors(&row.id, caller)
+        .await
+        .map_err(jobs_fail)?;
     let (mut failed, mut robots) = (Vec::new(), Vec::new());
     for item in items {
         match (item.status, item.error.as_deref()) {
@@ -473,16 +557,18 @@ pub(crate) async fn errors(st: ApiState, id: String, which: Which) -> Result<Res
 
 async fn crawl_errors(
     State(st): State<ApiState>,
+    Who(caller): Who,
     Path(id): Path<String>,
 ) -> Result<Response, Fail> {
-    errors(st, id, Which::Crawl).await
+    errors(st, id, Which::Crawl, &caller).await
 }
 
 async fn batch_errors(
     State(st): State<ApiState>,
+    Who(caller): Who,
     Path(id): Path<String>,
 ) -> Result<Response, Fail> {
-    errors(st, id, Which::Batch).await
+    errors(st, id, Which::Batch, &caller).await
 }
 
 // ---- extract status ----
@@ -509,12 +595,13 @@ fn sources(pages: &[PageExtraction]) -> Value {
 
 async fn extract_status(
     State(st): State<ApiState>,
+    Who(caller): Who,
     Path(id): Path<String>,
 ) -> Result<Response, Fail> {
-    let row = load(&st, &id, JobKind::Extract).await?;
+    let row = load(&st, &id, JobKind::Extract, &caller).await?;
     let result = st
         .engine
-        .extract_job_result(&row.id)
+        .extract_job_result(&row.id, &caller)
         .await
         .map_err(jobs_fail)?
         .ok_or_else(not_found)?;
@@ -548,6 +635,7 @@ async fn extract_status(
             }),
         );
     }
+    sanitize_json(&mut v);
     let body = serde_json::to_vec(&v).map_err(|_| internal())?;
     if body.len() > PAGE_BYTES {
         return Err(Fail(

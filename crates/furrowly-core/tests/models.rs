@@ -80,6 +80,25 @@ fn no_progress() -> impl FnMut(u64, u64) {
 }
 
 #[tokio::test]
+async fn a_concurrent_install_is_refused_until_the_lock_is_free() {
+    let server = MockServer::start().await;
+    serve_ok(&server).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let m = manifest(&server);
+    let held = std::fs::File::create(tmp.path().join("test-model.lock")).unwrap();
+    held.lock().unwrap();
+    let err = install_model(tmp.path(), &m, "x86_64", &client(), &mut no_progress())
+        .await
+        .unwrap_err();
+    assert_eq!(err, ModelError::AlreadyInstalling("test-model".into()));
+    assert!(!tmp.path().join("test-model.partial").exists());
+    drop(held);
+    install_model(tmp.path(), &m, "x86_64", &client(), &mut no_progress())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn installs_and_verifies() {
     let server = MockServer::start().await;
     serve_ok(&server).await;
@@ -171,7 +190,12 @@ async fn oversize_body_aborts() {
     .await
     .unwrap_err();
     assert!(matches!(err, ModelError::SizeMismatch { .. }), "{err:?}");
-    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    // Only the (empty) advisory lock file may remain.
+    let left: Vec<_> = std::fs::read_dir(tmp.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["test-model.lock"]);
 }
 
 #[tokio::test]
@@ -199,7 +223,12 @@ async fn interrupted_download_leaves_no_installed_model() {
         model_state(tmp.path(), "test-model"),
         ModelState::NotInstalled
     );
-    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    // Only the (empty) advisory lock file may remain.
+    let left: Vec<_> = std::fs::read_dir(tmp.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["test-model.lock"]);
 }
 
 #[tokio::test]

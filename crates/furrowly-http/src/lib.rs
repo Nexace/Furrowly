@@ -6,6 +6,7 @@ pub mod pages;
 pub mod tavily;
 
 pub mod guard;
+pub mod team;
 pub mod token;
 
 use std::convert::Infallible;
@@ -31,7 +32,7 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 const BODY_LIMIT: usize = 1_048_576;
-const MAX_IN_FLIGHT: usize = 16;
+pub(crate) const MAX_IN_FLIGHT: usize = 16;
 /// Longer than the largest research `max_seconds`, so the route never cuts off a call the tool
 /// still allows (research finishes within about `max_seconds` plus a short grace).
 const TIMEOUT: Duration = Duration::from_secs(ResearchBudget::MAX_SECONDS + 30);
@@ -66,7 +67,7 @@ impl Drop for Busy {
     }
 }
 /// Longest a shutdown waits for in-flight requests; the rest are dropped.
-const DRAIN: Duration = Duration::from_secs(10);
+pub(crate) const DRAIN: Duration = Duration::from_secs(10);
 
 /// Shared server state. Deliberately not `Debug`: it holds the API token.
 #[derive(Clone)]
@@ -125,6 +126,8 @@ pub fn error_response(f: Family, status: StatusCode, msg: &str) -> Response {
 pub enum HttpError {
     PortInUse(u16),
     Io(String),
+    /// The team listener could not start (bind, certificate, key file); fixed text.
+    Team(String),
 }
 
 impl fmt::Display for HttpError {
@@ -132,6 +135,7 @@ impl fmt::Display for HttpError {
         match self {
             HttpError::PortInUse(p) => write!(f, "port {p} on 127.0.0.1 is already in use"),
             HttpError::Io(e) => write!(f, "HTTP server I/O error: {e}"),
+            HttpError::Team(e) => write!(f, "team listener: {e}"),
         }
     }
 }
@@ -147,23 +151,38 @@ pub fn router(state: ApiState) -> Router {
             .merge(tavily::routes::routes())
             .merge(native::routes())
             .merge(api::routes())
-            .merge(pages::routes()),
+            .merge(pages::routes())
+            .merge(team::admin::routes()),
     )
 }
 
 /// `router` plus extra routes that sit behind the same guard (tests, Phase 4 mounting).
 /// Routes must be mounted here, never merged onto a finished `router()`: that skips the guard.
 pub fn router_with(state: ApiState, routes: Router<ApiState>) -> Router {
-    let in_flight = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
-    Router::new()
-        .route("/api/v1/ping", get(ping))
-        .merge(routes)
-        .fallback(not_found)
-        .layer(from_fn_with_state(state.clone(), guard))
-        // Outside the guard so the Tavily body-key read is limited too.
-        .layer(DefaultBodyLimit::max(BODY_LIMIT))
-        .layer(from_fn_with_state(in_flight, outer))
-        .with_state(state)
+    let guarded = from_fn_with_state(state.clone(), guard);
+    assemble(state, routes, MAX_IN_FLIGHT, |r| r.layer(guarded))
+}
+
+/// What every listener shares around its guard: `ping`, the not-found fallback, the body
+/// limit and `outer` (at most `in_flight` requests, timeout, security headers). `guard` adds
+/// the listener's own guard layer to the routed app.
+pub(crate) fn assemble(
+    state: ApiState,
+    routes: Router<ApiState>,
+    in_flight: usize,
+    guard: impl FnOnce(Router<ApiState>) -> Router<ApiState>,
+) -> Router {
+    let in_flight = Arc::new(Semaphore::new(in_flight));
+    guard(
+        Router::new()
+            .route("/api/v1/ping", get(ping))
+            .merge(routes)
+            .fallback(not_found),
+    )
+    // Outside the guard so the Tavily body-key read is limited too.
+    .layer(DefaultBodyLimit::max(BODY_LIMIT))
+    .layer(from_fn_with_state(in_flight, outer))
+    .with_state(state)
 }
 
 async fn ping() -> Json<serde_json::Value> {
@@ -173,7 +192,7 @@ async fn ping() -> Json<serde_json::Value> {
     }))
 }
 
-async fn not_found(method: Method, uri: Uri) -> Response {
+pub(crate) async fn not_found(method: Method, uri: Uri) -> Response {
     let path = uri.path();
     let msg = format!("Not supported by Furrowly: {path}");
     error_response(family_of(&method, path), StatusCode::NOT_FOUND, &msg)
@@ -266,11 +285,21 @@ async fn outer(State(in_flight): State<Arc<Semaphore>>, req: Request, next: Next
     resp
 }
 
+/// The current API token (it can be rotated while the server runs).
+pub(crate) fn current_token(st: &ApiState) -> String {
+    st.token
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
 /// Host (421) → Origin / Sec-Fetch-Site (403) → OPTIONS (405) → token (401).
-/// Page routes (`guard::is_page_route`) stop after Host and Origin: no token, and
-/// `Sec-Fetch-Site` is the handler's call through `UserInitiated`. The two form posts
-/// (`guard::is_form_route`) stop after `guard::form_post_check`: no token either, but the
-/// same-origin proof is required here, never left to a handler.
+/// Page routes (`guard::is_page_route`) stop after Host, Origin and the page session (the
+/// cookie `POST /login` sets, or the bearer; `guard::PUBLIC_PAGES` need none), and
+/// `Sec-Fetch-Site` is the handler's call through `UserInitiated`. The form posts
+/// (`guard::is_form_route`) need `guard::form_post_check`, required here, never left to a
+/// handler, then the page session too, except `POST /login`. A page request without a
+/// session gets the sign-in page with 401.
 async fn guard(State(st): State<ApiState>, req: Request, next: Next) -> Response {
     let path = req.uri().path().to_owned();
     let page = guard::is_page_route(req.method(), &path);
@@ -280,10 +309,13 @@ async fn guard(State(st): State<ApiState>, req: Request, next: Next) -> Response
         return error_response(fam, StatusCode::MISDIRECTED_REQUEST, "Host not allowed");
     }
     if form {
-        return match guard::form_post_check(req.headers(), req.uri(), st.port) {
-            Ok(()) => admitted(&st, next, req).await,
-            Err((status, msg)) => error_response(fam, status, msg),
-        };
+        if let Err((status, msg)) = guard::form_post_check(req.headers(), req.uri(), st.port) {
+            return error_response(fam, status, msg);
+        }
+        if path != "/login" && !guard::page_session_ok(req.headers(), &current_token(&st)) {
+            return pages::sign_in(StatusCode::UNAUTHORIZED, None);
+        }
+        return admitted(&st, next, req).await;
     }
     if page {
         if !guard::page_origin_ok(req.headers(), st.port) {
@@ -300,6 +332,11 @@ async fn guard(State(st): State<ApiState>, req: Request, next: Next) -> Response
             .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
         if declared.is_some_and(|n| n > SMALL_BODY_LIMIT as u64) {
             return error_response(fam, StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+        }
+        if !guard::PUBLIC_PAGES.contains(&path.as_str())
+            && !guard::page_session_ok(req.headers(), &current_token(&st))
+        {
+            return pages::sign_in(StatusCode::UNAUTHORIZED, None);
         }
         // A cross-site navigation only gets the handler's confirmation page: not use.
         if guard::user_initiated(req.headers()) {
@@ -320,11 +357,7 @@ async fn guard(State(st): State<ApiState>, req: Request, next: Next) -> Response
     if req.method() == Method::GET && path == "/api/v1/ping" {
         return next.run(req).await;
     }
-    let token = st
-        .token
-        .read()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone();
+    let token = current_token(&st);
     if guard::bearer(req.headers()).is_some_and(|b| guard::token_eq(b, token.as_bytes())) {
         return admitted(&st, next, req).await;
     }
@@ -352,7 +385,7 @@ async fn guard(State(st): State<ApiState>, req: Request, next: Next) -> Response
 }
 
 /// Runs a request the guard admitted, counted by the [`RequestHook`] while it runs.
-async fn admitted(st: &ApiState, next: Next, req: Request) -> Response {
+pub(crate) async fn admitted(st: &ApiState, next: Next, req: Request) -> Response {
     let _busy = st.hook.clone().map(Busy::start);
     next.run(req).await
 }

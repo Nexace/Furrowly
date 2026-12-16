@@ -71,11 +71,20 @@ async fn pages() -> (Router, TempDir) {
     (router_with(st, page_routes()), dir)
 }
 
+/// A request from a browser signed in to the pages: it carries the page session cookie, which
+/// opens the page routes and nothing else.
 fn req(method: &str, path: &str) -> axum::http::request::Builder {
     Request::builder()
         .method(method)
         .uri(path)
         .header("host", HOST)
+        .header(
+            "cookie",
+            format!(
+                "furrowly_session={}",
+                furrowly_http::guard::session_value(TOK)
+            ),
+        )
 }
 
 fn authed(method: &str, path: &str) -> axum::http::request::Builder {
@@ -552,6 +561,9 @@ async fn hook_sees_only_requests_the_guard_admits() {
         empty(req("GET", "/search").header("host", "evil.example")),
     )
     .await;
+    // Nor a page request without the session (it gets the sign-in page).
+    let signed_out = Request::builder().uri("/search").header("host", HOST);
+    send(&app, empty(signed_out)).await;
     assert_eq!(counter.started.load(Ordering::SeqCst), 2);
     assert_eq!(counter.finished.load(Ordering::SeqCst), 2);
 }

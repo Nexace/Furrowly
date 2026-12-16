@@ -1797,6 +1797,7 @@ dependencies = [
  "assert_cmd",
  "chrono",
  "clap",
+ "escargot",
  "furrowly-api",
  "furrowly-core",
  "furrowly-http",
@@ -1814,6 +1815,7 @@ dependencies = [
  "tokio-util",
  "url",
  "wiremock",
+ "zip",
 ]
 
 [[package]]
@@ -1834,6 +1836,7 @@ dependencies = [
  "feed-rs",
  "flate2",
  "furrowly-testkit",
+ "furrowly-vecdot",
  "futures-util",
  "getrandom 0.3.4",
  "htmd",
@@ -1859,6 +1862,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.2",
  "similar",
+ "subtle",
  "sysinfo",
  "tar",
  "tempfile",
@@ -1873,6 +1877,7 @@ dependencies = [
  "uuid",
  "windows-sys 0.61.2",
  "wiremock",
+ "zip",
  "zstd",
 ]
 
@@ -1903,18 +1908,25 @@ dependencies = [
  "askama",
  "axum",
  "base64 0.23.1",
+ "blake3",
  "chrono",
  "form_urlencoded",
  "furrowly-api",
  "furrowly-core",
  "furrowly-testkit",
  "getrandom 0.3.4",
+ "hyper",
+ "hyper-util",
  "quick-xml",
+ "reqwest",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "subtle",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
  "tower",
  "wiremock",
@@ -1950,10 +1962,15 @@ dependencies = [
 name = "furrowly-testkit"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "furrowly-core",
  "serde_json",
  "wiremock",
 ]
+
+[[package]]
+name = "furrowly-vecdot"
+version = "0.1.0"
 
 [[package]]
 name = "futures"

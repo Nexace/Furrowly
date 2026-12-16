@@ -1,0 +1,22 @@
+{
+  "total_count": 2,
+  "incomplete_results": false,
+  "items": [
+    {
+      "full_name": "rust-lang/rust",
+      "html_url": "https://github.com/rust-lang/rust",
+      "description": "Empowering everyone to build <reliable> software.",
+      "stargazers_count": 98000,
+      "language": "Rust",
+      "pushed_at": "2026-01-10T08:00:00Z"
+    },
+    {
+      "full_name": "example/nodesc",
+      "html_url": "https://github.com/example/nodesc",
+      "description": null,
+      "stargazers_count": 3,
+      "language": null,
+      "pushed_at": null
+    }
+  ]
+}

@@ -341,6 +341,29 @@ fn secret_set_reads_stdin() {
 }
 
 #[test]
+fn secret_set_tavily_reads_stdin_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let token = "tavily-test-secret";
+    let mut command = cmd(&dir);
+    command
+        .args(["secret", "set", "tavily"])
+        .write_stdin(format!(" {token} \n"));
+    assert!(
+        command
+            .get_args()
+            .all(|arg| !arg.to_string_lossy().contains(token))
+    );
+    let result = command.assert().success();
+    assert!(!stdout(&result).contains(token) && !stderr(&result).contains(token));
+    let secrets = furrowly_core::secrets::load_secrets_with(
+        &dir.path().join("cfg/credentials.toml"),
+        &|_| None,
+    )
+    .unwrap();
+    assert_eq!(secrets.tavily_api_key.as_deref(), Some(token));
+}
+
+#[test]
 fn secret_set_github_keeps_other_token() {
     let dir = tempfile::tempdir().unwrap();
     cmd(&dir)

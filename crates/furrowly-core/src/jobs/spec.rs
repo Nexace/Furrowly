@@ -9,11 +9,12 @@ use serde_json::Value;
 
 use super::webhook::WebhookTarget;
 use super::{ItemResult, JobKind, JobPage, JobRow, JobStatus, NewJob};
+use crate::dataset::{DEFAULT_MAX_FETCHES, DatasetError, DatasetSpec};
 use crate::engine::{Engine, EngineError, Mode, indexable};
 use crate::filters::host_matches;
 use crate::map::{MapOptions, SitemapMode};
 use crate::scrape::ScrapeOptions;
-use crate::store::StoreError;
+use crate::store::{Store, StoreError};
 use crate::structured::Layer;
 use crate::structured::extract::{
     ExtractRequest, ExtractTargets, MAX_EXTRACT_URLS, PageExtraction, QUERY_EXTRACT_URLS,
@@ -21,6 +22,7 @@ use crate::structured::extract::{
 };
 use crate::structured::jschema::ExtractSchema;
 use crate::structured::mapping::{Fill, apply_selectors};
+use crate::team::{Caller, KEY_MAX_ACTIVE_JOBS, REMOTE_MAX_ACTIVE_JOBS};
 use crate::urlnorm::{Url, canonicalize};
 use crate::urlpolicy::{has_credentials, is_crawlable};
 
@@ -47,6 +49,10 @@ const MIN_JOB_BYTES_CAP: u64 = 50_000_000;
 pub enum JobsError {
     #[error("too many active jobs (at most {MAX_ACTIVE_JOBS} queued or running)")]
     TooManyActive,
+    #[error("job limit for this key reached")]
+    TooManyForKey,
+    #[error("job limit for remote callers reached")]
+    TooManyRemote,
     #[error("the index or the stored job results are over their storage budget; jobs are refused")]
     OverBudget,
     #[error("{0}")]
@@ -298,15 +304,32 @@ fn parse_schema(req: &ExtractRequest) -> Result<Option<ExtractSchema>, JobsError
         .transpose()
 }
 
+/// The owner a new job records: the caller's key, `None` for the local user.
+fn owner_of(caller: &Caller) -> Option<String> {
+    caller.owner().map(str::to_owned)
+}
+
+/// The job `id` when `caller` may see it (the only ownership check on jobs).
+fn visible_job(s: &Store, id: &str, caller: &Caller) -> Result<Option<JobRow>, StoreError> {
+    s.job_for(id, caller.only_owner())
+}
+
 impl Engine {
-    fn retention_secs(&self) -> i64 {
+    pub(crate) fn retention_secs(&self) -> i64 {
         i64::from(self.config.api.job_retention_hours) * 3600
     }
 
-    fn check_webhook(&self, hook: Option<WebhookTarget>) -> Result<Option<Value>, JobsError> {
-        let Some(hook) = hook else {
+    /// A key's webhook may not use the operator's local allow-list: it is validated as if the
+    /// list were empty, so a private address fails like any other (and again at delivery).
+    fn check_webhook(
+        &self,
+        hook: Option<WebhookTarget>,
+        caller: &Caller,
+    ) -> Result<Option<Value>, JobsError> {
+        let Some(mut hook) = hook else {
             return Ok(None);
         };
+        hook.remote = caller.owner().is_some();
         hook.validate(&self.config.api.webhook_allow_local)
             .map_err(|e| JobsError::Invalid(e.to_string()))?;
         serde_json::to_value(&hook)
@@ -332,26 +355,33 @@ impl Engine {
     }
 
     /// Refuses when over budget, when stored job results reach their cap, or at the active-job
-    /// cap, then stores the job and its first items under one store lock.
+    /// caps (the data dir's, and a key's own), then stores the job and its first items under one store lock.
     async fn create_job(&self, job: NewJob, items: Vec<(Url, u8)>) -> Result<String, JobsError> {
         let status = self.status().await?;
         if status.index_bytes() > status.budget_bytes || status.job_bytes >= self.job_bytes_cap() {
             return Err(JobsError::OverBudget);
         }
         let now = self.clock.now();
-        let id = self
-            .with_store(move |store| {
-                if store.active_job_count()? >= MAX_ACTIVE_JOBS {
-                    return Ok(None);
-                }
-                let id = store.create_job(&job, now)?;
-                if !items.is_empty() {
-                    store.add_job_items(&id, &items)?;
-                }
-                Ok(Some(id))
-            })
-            .await?;
-        id.ok_or(JobsError::TooManyActive)
+        self.with_store(move |store| {
+            // A key's own cap first, so it learns which limit it hit.
+            if let Some(key) = job.owner.as_deref()
+                && store.active_job_count(Some(key))? >= KEY_MAX_ACTIVE_JOBS
+            {
+                return Ok(Err(JobsError::TooManyForKey));
+            }
+            if job.owner.is_some() && store.active_remote_job_count()? >= REMOTE_MAX_ACTIVE_JOBS {
+                return Ok(Err(JobsError::TooManyRemote));
+            }
+            if store.active_job_count(None)? >= MAX_ACTIVE_JOBS {
+                return Ok(Err(JobsError::TooManyActive));
+            }
+            let id = store.create_job(&job, now)?;
+            if !items.is_empty() {
+                store.add_job_items(&id, &items)?;
+            }
+            Ok(Ok(id))
+        })
+        .await?
     }
 
     fn request_value<T: Serialize>(spec: &T) -> Result<Value, JobsError> {
@@ -363,14 +393,16 @@ impl Engine {
         &self,
         spec: CrawlSpec,
         webhook: Option<WebhookTarget>,
+        caller: &Caller,
     ) -> Result<String, JobsError> {
         Scope::compile(&spec)?;
-        let webhook = self.check_webhook(webhook)?;
+        let webhook = self.check_webhook(webhook, caller)?;
         let job = NewJob {
             kind: JobKind::Crawl,
             request: Self::request_value(&spec)?,
             webhook,
             max_items: spec.limit,
+            owner: owner_of(caller),
         };
         self.create_job(job, Vec::new()).await
     }
@@ -379,22 +411,28 @@ impl Engine {
         &self,
         spec: BatchSpec,
         webhook: Option<WebhookTarget>,
+        caller: &Caller,
     ) -> Result<String, JobsError> {
         spec.validate()?;
-        let webhook = self.check_webhook(webhook)?;
+        let webhook = self.check_webhook(webhook, caller)?;
         let items: Vec<(Url, u8)> = spec.urls.iter().map(|u| (u.clone(), 0)).collect();
         let job = NewJob {
             kind: JobKind::BatchScrape,
             request: Self::request_value(&spec)?,
             webhook,
             max_items: u32::try_from(spec.urls.len()).unwrap_or(u32::MAX),
+            owner: owner_of(caller),
         };
         self.create_job(job, items).await
     }
 
     /// Queues an extraction over at most 20 URLs. Globs and `query` targets are expanded now,
     /// and the stored request lists the resulting URLs.
-    pub async fn start_extract(&self, spec: ExtractJobSpec) -> Result<String, JobsError> {
+    pub async fn start_extract(
+        &self,
+        spec: ExtractJobSpec,
+        caller: &Caller,
+    ) -> Result<String, JobsError> {
         let show_sources = spec.show_sources;
         let mut req = spec.request;
         let schema = parse_schema(&req)?;
@@ -412,9 +450,33 @@ impl Engine {
             })?,
             webhook: None,
             max_items: u32::try_from(urls.len()).unwrap_or(u32::MAX),
+            owner: owner_of(caller),
         };
         let items = urls.into_iter().map(|u| (u, 0)).collect();
         self.create_job(job, items).await
+    }
+
+    /// Queues a dataset. The runner seeds it from `seed_urls` and the queries' search results,
+    /// so nothing is fetched here.
+    pub async fn start_dataset(
+        &self,
+        spec: DatasetSpec,
+        caller: &Caller,
+    ) -> Result<String, JobsError> {
+        let spec = spec
+            .validated()
+            .map_err(|DatasetError::Invalid(m)| JobsError::Invalid(m))?;
+        let schema = ExtractSchema::parse(&spec.schema)
+            .map_err(|e| JobsError::Invalid(format!("schema: {e}")))?;
+        self.check_extract_inputs(Some(&schema), &spec.extract_request())?;
+        let job = NewJob {
+            kind: JobKind::Dataset,
+            request: Self::request_value(&spec)?,
+            webhook: None,
+            max_items: spec.max_fetches.unwrap_or(DEFAULT_MAX_FETCHES),
+            owner: owner_of(caller),
+        };
+        self.create_job(job, Vec::new()).await
     }
 
     /// The same up-front checks `Engine::extract` makes before fetching anything.
@@ -507,13 +569,21 @@ impl Engine {
             .collect())
     }
 
-    pub async fn job(&self, id: &str) -> Result<Option<JobRow>, JobsError> {
-        let id = id.to_owned();
-        Ok(self.with_store(move |s| s.job(&id)).await?)
+    /// The job `id`, if `caller` may see it. Another owner's job answers exactly as an
+    /// unknown id does (every reader and `cancel_job` go through this).
+    pub async fn job(&self, id: &str, caller: &Caller) -> Result<Option<JobRow>, JobsError> {
+        let (id, caller) = (id.to_owned(), caller.clone());
+        Ok(self
+            .with_store(move |s| visible_job(s, &id, &caller))
+            .await?)
     }
 
-    pub async fn jobs(&self, limit: usize) -> Result<Vec<JobRow>, JobsError> {
-        Ok(self.with_store(move |s| s.jobs(limit)).await?)
+    /// Newest first: every job for a caller that sees all, else the caller's own.
+    pub async fn jobs(&self, limit: usize, caller: &Caller) -> Result<Vec<JobRow>, JobsError> {
+        let only = caller.only_owner().map(str::to_owned);
+        Ok(self
+            .with_store(move |s| s.jobs(limit, only.as_deref()))
+            .await?)
     }
 
     /// Done items from `skip`, at most `max_items` and about `max_bytes`.
@@ -523,10 +593,11 @@ impl Engine {
         skip: u64,
         max_items: usize,
         max_bytes: usize,
+        caller: &Caller,
     ) -> Result<JobPage, JobsError> {
-        let id = id.to_owned();
+        let (id, caller) = (id.to_owned(), caller.clone());
         self.with_store(move |s| {
-            if s.job(&id)?.is_none() {
+            if visible_job(s, &id, &caller)?.is_none() {
                 return Ok(None);
             }
             Ok(Some(s.job_results(&id, skip, max_items, max_bytes)?))
@@ -536,10 +607,14 @@ impl Engine {
     }
 
     /// Failed and skipped items.
-    pub async fn job_errors(&self, id: &str) -> Result<Vec<ItemResult>, JobsError> {
-        let id = id.to_owned();
+    pub async fn job_errors(
+        &self,
+        id: &str,
+        caller: &Caller,
+    ) -> Result<Vec<ItemResult>, JobsError> {
+        let (id, caller) = (id.to_owned(), caller.clone());
         self.with_store(move |s| {
-            if s.job(&id)?.is_none() {
+            if visible_job(s, &id, &caller)?.is_none() {
                 return Ok(None);
             }
             Ok(Some(s.job_errors(&id)?))
@@ -548,11 +623,18 @@ impl Engine {
         .ok_or(JobsError::NotFound)
     }
 
-    /// Cancels a queued or running job. False for an unknown or finished job.
-    pub async fn cancel_job(&self, id: &str) -> Result<bool, JobsError> {
-        let (id, now, keep) = (id.to_owned(), self.clock.now(), self.retention_secs());
+    /// Cancels a queued or running job. False for an unknown or finished job, and for another
+    /// owner's.
+    pub async fn cancel_job(&self, id: &str, caller: &Caller) -> Result<bool, JobsError> {
+        let (id, caller) = (id.to_owned(), caller.clone());
+        let (now, keep) = (self.clock.now(), self.retention_secs());
         Ok(self
-            .with_store(move |s| s.cancel_job(&id, now, keep))
+            .with_store(move |s| {
+                if visible_job(s, &id, &caller)?.is_none() {
+                    return Ok(false);
+                }
+                s.cancel_job(&id, now, keep)
+            })
             .await?)
     }
 
@@ -560,8 +642,9 @@ impl Engine {
     pub async fn extract_job_result(
         &self,
         id: &str,
+        caller: &Caller,
     ) -> Result<Option<ExtractJobResult>, JobsError> {
-        let Some(row) = self.job(id).await? else {
+        let Some(row) = self.job(id, caller).await? else {
             return Ok(None);
         };
         if row.kind != JobKind::Extract {
@@ -572,7 +655,7 @@ impl Engine {
         let schema = parse_schema(&spec.request)?;
         let (mut pages, mut skip) = (Vec::new(), 0u64);
         loop {
-            let page = self.job_results(id, skip, 100, 10 << 20).await?;
+            let page = self.job_results(id, skip, 100, 10 << 20, caller).await?;
             skip += page.items.len() as u64;
             pages.extend(
                 page.items

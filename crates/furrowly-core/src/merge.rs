@@ -1,12 +1,12 @@
 //! Reciprocal rank fusion of local and live search results.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 
 use crate::feedback::Vote;
-use crate::local::LocalHit;
+use crate::local::{Candidate, LocalHit};
 use crate::provider::WebResult;
 use crate::urlnorm::{Url, canonicalize};
 
@@ -105,6 +105,41 @@ pub fn rrf_merge(
     scored.sort_by(|a, b| b.0.total_cmp(&a.0));
     scored.truncate(limit);
     scored.into_iter().map(|(_, result)| result).collect()
+}
+
+/// Fuses the BM25 and vector candidate lists by reciprocal rank ([`RRF_K`]), one candidate per
+/// document (by `doc_id` and by canonical URL), best first, cut to `limit`. A document counts once
+/// per list, at its best rank there. Equal scores keep BM25 order first (stable sort), and a
+/// document in both lists keeps the BM25 candidate, so its passage is the BM25 one.
+pub fn rrf_fuse_local(bm25: Vec<Candidate>, vec: Vec<Candidate>, limit: usize) -> Vec<Candidate> {
+    let mut scored: Vec<(f64, Candidate)> = Vec::new();
+    let mut by_id: HashMap<i64, usize> = HashMap::new();
+    let mut by_url: HashMap<Url, usize> = HashMap::new();
+    for list in [bm25, vec] {
+        let mut counted = HashSet::new();
+        for (index, candidate) in list.into_iter().enumerate() {
+            let url = canonical_key(&candidate.hit.url);
+            let known = by_id
+                .get(&candidate.doc_id)
+                .or_else(|| by_url.get(&url))
+                .copied();
+            let slot = known.unwrap_or_else(|| {
+                let slot = scored.len();
+                by_id.insert(candidate.doc_id, slot);
+                by_url.insert(url, slot);
+                scored.push((0.0, candidate));
+                slot
+            });
+            if counted.insert(slot)
+                && let Some((score, _)) = scored.get_mut(slot)
+            {
+                *score += reciprocal_rank(index);
+            }
+        }
+    }
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    scored.truncate(limit);
+    scored.into_iter().map(|(_, c)| c).collect()
 }
 
 fn reciprocal_rank(index: usize) -> f64 {
@@ -226,5 +261,60 @@ mod tests {
     #[test]
     fn empty_inputs_give_empty() {
         assert!(rrf_merge(&[], &[], None, 10).is_empty());
+    }
+
+    fn cand(doc_id: i64, url: &str, passage: &str) -> Candidate {
+        Candidate {
+            doc_id,
+            hit: local(url, passage),
+            passage: passage.to_owned(),
+        }
+    }
+
+    fn ids(fused: &[Candidate]) -> Vec<i64> {
+        fused.iter().map(|c| c.doc_id).collect()
+    }
+
+    #[test]
+    fn rrf_fuse_local_orders_and_dedupes() {
+        let (a, b, c, d) = (1, 2, 3, 4);
+        let bm25 = || {
+            vec![
+                cand(a, "https://a.test/", "a"),
+                cand(b, "https://b.test/", "b"),
+                cand(c, "https://c.test/", "c bm25"),
+            ]
+        };
+        let vec = || {
+            vec![
+                cand(c, "https://c.test/", "c vec"),
+                cand(d, "https://d.test/", "d"),
+            ]
+        };
+        // c = 1/63 + 1/61, a = 1/61, then b and d tie at 1/62 and BM25 (b) stays ahead.
+        let fused = rrf_fuse_local(bm25(), vec(), 10);
+        assert_eq!(ids(&fused), [c, a, b, d]);
+        assert_eq!(
+            fused[0].passage, "c bm25",
+            "a shared doc keeps the BM25 candidate"
+        );
+        assert_eq!(ids(&rrf_fuse_local(bm25(), vec(), 3)), [c, a, b]);
+        // Same result on every call.
+        assert_eq!(ids(&rrf_fuse_local(bm25(), vec(), 10)), [c, a, b, d]);
+
+        // Another doc id at the same canonical URL is one hit, counted once per list.
+        let dup = rrf_fuse_local(
+            vec![
+                cand(a, "https://a.test/page", "a"),
+                cand(9, "https://A.test/page#frag", "a again"),
+            ],
+            vec![
+                cand(8, "https://a.test/page", "a vec"),
+                cand(d, "https://d.test/", "d"),
+            ],
+            10,
+        );
+        assert_eq!(ids(&dup), [a, d]);
+        assert!(rrf_fuse_local(Vec::new(), Vec::new(), 10).is_empty());
     }
 }

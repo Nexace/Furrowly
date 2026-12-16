@@ -70,19 +70,23 @@ jobs:
       - name: Locate the test model cache
         shell: bash
         run: echo "FURROWLY_TEST_CACHE=$(cd ~ && (pwd -W 2>/dev/null || pwd))/.cache/furrowly-test-model" >> "$GITHUB_ENV"
-      - name: Cache the rerank test model
+      - name: Cache the test models (rerank and embed)
         id: test-model
         uses: actions/cache@v4
         with:
           path: ${{ env.FURROWLY_TEST_CACHE }}
           key: furrowly-test-model-${{ runner.os }}-${{ hashFiles('crates/furrowly-core/src/models.toml') }}
-      - name: Install the rerank test model
+      - name: Install the rerank and embed test models
         if: steps.test-model.outputs.cache-hit != 'true'
         shell: bash
-        run: FURROWLY_DATA_DIR="$FURROWLY_TEST_CACHE" cargo run -p furrowly-cli -- models install minilm-l6-int8 --yes --no-worker-check
-      - name: Point tests at the test model
+        run: |
+          FURROWLY_DATA_DIR="$FURROWLY_TEST_CACHE" cargo run -p furrowly-cli -- models install minilm-l6-int8 --yes --no-worker-check
+          FURROWLY_DATA_DIR="$FURROWLY_TEST_CACHE" cargo run -p furrowly-cli -- models install minilm-l6-embed-int8 --yes --no-worker-check
+      - name: Point tests at the test models
         shell: bash
-        run: echo "FURROWLY_TEST_MODEL_DIR=$FURROWLY_TEST_CACHE/models/minilm-l6-int8" >> "$GITHUB_ENV"
+        run: |
+          echo "FURROWLY_TEST_MODEL_DIR=$FURROWLY_TEST_CACHE/models/minilm-l6-int8" >> "$GITHUB_ENV"
+          echo "FURROWLY_TEST_EMBED_MODEL_DIR=$FURROWLY_TEST_CACHE/models/minilm-l6-embed-int8" >> "$GITHUB_ENV"
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
       # Workspace builds unify features, so furrowly-cli's `server` hides a broken build of
@@ -93,6 +97,8 @@ jobs:
         run: |
           cargo check -p furrowly-api --no-default-features --tests
           cargo check -p furrowly-krunner
+      # acceptance_phase7 starts fake_rerank_worker from target/debug and fails under CI without it.
+      - run: cargo build -p furrowly-testkit --bins
       - run: cargo test --workspace
 
   macos-app:
@@ -150,3 +156,31 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: dotnet test apps/powertoys/Furrowly.Tests
+
+  licenses:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: cargo fetch --locked
+      - name: THIRD_PARTY_LICENSES.md is up to date
+        run: node scripts/third-party-licenses.mjs --check
+
+  release-scripts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash scripts/release-checksums.sh --self-check
+
+  doc-links:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node --test scripts/check-links.test.mjs
+      - run: node scripts/check-links.mjs

@@ -11,9 +11,30 @@ cask "furrowly" do
 
   app "Furrowly.app"
   binary "#{appdir}/Furrowly.app/Contents/MacOS/furrowly"
+  # The reranker worker is looked up beside the furrowly executable, so link it into the same directory.
+  binary "#{appdir}/Furrowly.app/Contents/MacOS/furrowly-rerank"
 
   uninstall quit:      "dev.furrowly.app",
             launchctl: "dev.furrowly.core"
 
   zap trash: "~/Library/Application Support/dev.furrowly.furrowly"
+
+  # Furrowly ships unsigned: ad-hoc signed, no Apple Developer ID, not notarized. Homebrew already
+  # checks the DMG against the sha256 above; there is no --no-quarantine flag in the install line,
+  # so Gatekeeper still asks, and the user decides.
+  caveats <<~EOS
+    Furrowly is not signed with an Apple Developer ID and is not notarized, so macOS blocks the
+    first launch of the app. Try to open it once, then:
+
+      - Open System Settings > Privacy & Security and click "Open Anyway" next to Furrowly
+        (the button appears only after the first attempt). On macOS 14 you can instead
+        right-click Furrowly in /Applications, choose Open, then Open again.
+
+    If macOS also blocks the `furrowly` command in Terminal, remove the quarantine flag from the
+    app (this removes the Gatekeeper check for that app only, so do it only for a download you trust):
+
+      xattr -dr com.apple.quarantine /Applications/Furrowly.app
+
+    The reranker worker (furrowly-rerank) runs on Apple Silicon only.
+  EOS
 end

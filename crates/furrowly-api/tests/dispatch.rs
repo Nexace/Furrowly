@@ -86,6 +86,16 @@ impl Env {
     }
 
     async fn start(tweak: impl FnOnce(&mut Config), caps: Option<Vec<&'static str>>) -> Env {
+        Env::start_full(tweak, caps, false).await
+    }
+
+    /// `worker`: the engine gets a stand-in embedding worker (never started), so switching
+    /// semantic search on is not refused for a missing `furrowly-rerank`.
+    async fn start_full(
+        tweak: impl FnOnce(&mut Config),
+        caps: Option<Vec<&'static str>>,
+        worker: bool,
+    ) -> Env {
         let dir = TempDir::new().unwrap();
         let live = MockServer::start().await;
         let mut config = Config {
@@ -101,12 +111,14 @@ impl Env {
             timeout: Duration::from_secs(10),
             ..FetchLimits::default()
         };
-        let engine = Arc::new(
-            Engine::open_with(config, limits)
-                .await
-                .unwrap()
-                .with_config_path(dir.path().join("furrowly.toml")),
-        );
+        let mut engine = Engine::open_with(config, limits)
+            .await
+            .unwrap()
+            .with_config_path(dir.path().join("furrowly.toml"));
+        if worker {
+            engine = engine.with_semantic_worker(dir.path().join("no-such-worker"), Vec::new());
+        }
+        let engine = Arc::new(engine);
         let status = Arc::new(RwLock::new(HttpStatus {
             listening: true,
             port: 47615,
@@ -880,4 +892,437 @@ async fn responses_match_fixture_shapes() {
     for name in method::ALL {
         assert!(seen.contains(name), "{name} is not covered");
     }
+}
+
+// Later v1 additions: tools.call, providers.test, models.*, extended settings -----------------
+
+const BASE_CAPS: [&str; 3] = ["pins", "crawl_queue", "resources_live"];
+
+#[tokio::test]
+async fn hello_lists_the_added_capabilities() {
+    let env = Env::new().await;
+    let caps = env.hello["capabilities"].as_array().unwrap().clone();
+    for want in ["tools", "provider_test", "models", "settings_extended"] {
+        assert!(caps.contains(&json!(want)), "{caps:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_core_without_the_additions_still_answers_the_old_methods() {
+    let mut env = Env::start(|_| {}, Some(BASE_CAPS.to_vec())).await;
+    assert_eq!(env.hello["capabilities"], json!(BASE_CAPS));
+    for m in method::ADDED {
+        let e = env.err(m, json!({})).await;
+        assert_eq!(e.code, code::UNAVAILABLE, "{m}");
+    }
+    let got = env.ok(method::SETTINGS_GET, json!({})).await;
+    for key in ["semantic_enabled", "reranker_status", "team"] {
+        assert!(got.get(key).is_none(), "{key}: {got}");
+    }
+    let e = env
+        .err(method::SETTINGS_UPDATE, json!({"semantic_enabled": false}))
+        .await;
+    assert_eq!(e.code, code::UNAVAILABLE);
+    for (m, params) in [
+        (method::INDEX_STATUS, json!({})),
+        (method::PINS_LIST, json!({})),
+        (method::CRAWL_QUEUE, json!({})),
+        (method::RESOURCES_GET, json!({})),
+        (method::HISTORY_LIST, json!({})),
+        (method::SETTINGS_UPDATE, json!({"record_history": false})),
+    ] {
+        env.ok(m, params).await;
+    }
+}
+
+#[tokio::test]
+async fn tools_call_runs_allowlisted_tools_as_the_local_user() {
+    let mut env = Env::new().await;
+    let page = env.serve_page("/watched", ARTICLE).await;
+    let listed = env
+        .ok(method::TOOLS_CALL, json!({"name": "monitor_list"}))
+        .await;
+    assert_eq!(listed["structured"]["monitors"], json!([]));
+    let added = env
+        .ok(
+            method::TOOLS_CALL,
+            json!({"name": "monitor_add", "args": {"url": page}}),
+        )
+        .await;
+    let id = added["structured"]["monitor"]["id"].clone();
+    assert!(id.is_string(), "{added}");
+    assert_eq!(added["content"][0]["type"], "text");
+    let listed = env
+        .ok(
+            method::TOOLS_CALL,
+            json!({"name": "monitor_list", "args": {}}),
+        )
+        .await;
+    assert_eq!(
+        listed["structured"]["monitors"].as_array().unwrap().len(),
+        1
+    );
+    let removed = env
+        .ok(
+            method::TOOLS_CALL,
+            json!({"name": "monitor_remove", "args": {"id": id}}),
+        )
+        .await;
+    assert_eq!(removed["structured"]["removed"], true);
+
+    // Bad arguments are the caller's fault; an unknown dataset is the tool failing.
+    let e = env
+        .err(
+            method::TOOLS_CALL,
+            json!({"name": "monitor_remove", "args": {}}),
+        )
+        .await;
+    assert_eq!(e.code, code::INVALID_PARAMS);
+    let e = env
+        .err(
+            method::TOOLS_CALL,
+            json!({"name": "dataset_get", "args": {"id": "nope"}}),
+        )
+        .await;
+    assert_eq!(e.code, code::UPSTREAM, "{e:?}");
+}
+
+#[tokio::test]
+async fn tools_call_refuses_tools_outside_the_allowlist() {
+    let mut env = Env::new().await;
+    let long = "x".repeat(10_000);
+    for name in [
+        "fetch_page",
+        "browser_open",
+        "index_url",
+        "research",
+        "web_search",
+        "Monitor_List",
+        "MONITOR_LIST",
+        " monitor_list",
+        "monitor_list ",
+        "monitor_list\n",
+        "",
+        long.as_str(),
+    ] {
+        let e = env
+            .err(method::TOOLS_CALL, json!({"name": name, "args": {}}))
+            .await;
+        assert_eq!(e.code, code::INVALID_PARAMS, "{name}");
+        assert!(!e.message.contains("xxxx"), "{}", e.message);
+    }
+    let e = env.err(method::TOOLS_CALL, json!({"args": {}})).await;
+    assert_eq!(e.code, code::INVALID_PARAMS);
+}
+
+/// `providers.test` for a SearXNG candidate at `url`.
+async fn test_searxng(env: &mut Env, url: &str) -> Value {
+    env.ok(
+        method::PROVIDERS_TEST,
+        json!({"provider": {"type": "searxng", "base_url": url}}),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn providers_test_reports_the_error_class() {
+    let mut env = Env::new().await;
+
+    // Success: the configured provider by index, and a candidate.
+    env.serve_live().await;
+    let ok = env.ok(method::PROVIDERS_TEST, json!({"index": 0})).await;
+    assert_eq!(ok["ok"], true, "{ok}");
+    assert!(ok.get("error_class").is_none(), "{ok}");
+    let live = env.live.uri();
+    assert_eq!(test_searxng(&mut env, &live).await["ok"], true);
+
+    for (status, class) in [
+        (401, "auth"),
+        (403, "auth"),
+        (429, "rate_limited"),
+        (500, "other"),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(http_method("GET"))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&server)
+            .await;
+        let got = test_searxng(&mut env, &server.uri()).await;
+        assert_eq!(got["ok"], false, "{got}");
+        assert_eq!(got["error_class"], class, "{status}: {got}");
+        assert!(got["message"].as_str().is_some_and(|m| !m.is_empty()));
+    }
+
+    // Connection refused: a port that was free a moment ago.
+    let closed = {
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", socket.local_addr().unwrap())
+    };
+    let got = test_searxng(&mut env, &closed).await;
+    assert_eq!(got["error_class"], "network", "{got}");
+
+    for bad in ["ftp://x", "not a url", "http://"] {
+        let got = test_searxng(&mut env, bad).await;
+        assert_eq!(got["error_class"], "bad_url", "{bad}: {got}");
+        assert!(!got["message"].as_str().unwrap().contains(bad), "{got}");
+    }
+
+    // No key: nothing is sent anywhere.
+    for candidate in [
+        json!({"type": "brave"}),
+        json!({"type": "tavily", "api_key": "  \n"}),
+    ] {
+        let got = env
+            .ok(method::PROVIDERS_TEST, json!({ "provider": candidate }))
+            .await;
+        assert_eq!(got["error_class"], "not_configured", "{got}");
+    }
+
+    // Exactly one of index and provider; an index that is not there.
+    for params in [
+        json!({}),
+        json!({"index": 0, "provider": {"type": "brave"}}),
+        json!({"index": 9}),
+        json!({"provider": {"type": "nope"}}),
+    ] {
+        let e = env.err(method::PROVIDERS_TEST, params.clone()).await;
+        assert_eq!(e.code, code::INVALID_PARAMS, "{params}");
+    }
+
+    // A test never saves anything.
+    assert!(!env._dir.path().join("furrowly.toml").exists());
+    assert_eq!(
+        env.ok(method::SETTINGS_GET, json!({})).await["providers"],
+        json!([{"type": "searxng", "base_url": format!("{live}/")}])
+    );
+}
+
+#[tokio::test]
+async fn providers_test_trims_the_key_and_never_echoes_it() {
+    let server = MockServer::start().await;
+    Mock::given(http_method("GET"))
+        .and(path("/search"))
+        .and(wiremock::matchers::header("api-key", "sekrit-key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": []})))
+        .mount(&server)
+        .await;
+    Mock::given(http_method("GET"))
+        .respond_with(ResponseTemplate::new(401).set_body_string("bad key sekrit-wrong"))
+        .mount(&server)
+        .await;
+    let base = server.uri();
+    let mut env = Env::start(
+        move |c| {
+            c.providers = vec![ProviderConfig::Marginalia {
+                api_key: Some(" sekrit-key \n".into()),
+                base_url: Some(base),
+            }];
+        },
+        None,
+    )
+    .await;
+    let ok = env.ok(method::PROVIDERS_TEST, json!({"index": 0})).await;
+    assert_eq!(ok["ok"], true, "{ok}");
+
+    let wrong = env
+        .ok(
+            method::PROVIDERS_TEST,
+            json!({"provider": {"type": "marginalia", "api_key": "\tsekrit-wrong "}}),
+        )
+        .await;
+    assert_eq!(wrong["error_class"], "auth", "{wrong}");
+    for got in [&ok, &wrong] {
+        assert!(!got.to_string().contains("sekrit"), "{got}");
+    }
+    // The candidate was not saved: the stored key still works.
+    let again = env.ok(method::PROVIDERS_TEST, json!({"index": 0})).await;
+    assert_eq!(again["ok"], true);
+}
+
+/// Makes `name` look installed: `model_state` checks the listing and that each file exists.
+fn fake_install(data_dir: &std::path::Path, name: &str) {
+    let dir = data_dir.join("models").join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("model.onnx"), b"onnx").unwrap();
+    std::fs::write(dir.join("manifest.sha256"), "00  model.onnx\n").unwrap();
+}
+
+#[tokio::test]
+async fn models_status_lists_every_model() {
+    let mut env = Env::new().await;
+    let models = env.ok(method::MODELS_STATUS, json!({})).await;
+    let models = models.as_array().unwrap().clone();
+    assert_eq!(models.len(), 2, "{models:?}");
+    let by_name = |name: &str| models.iter().find(|m| m["name"] == name).unwrap().clone();
+    let rerank = by_name("minilm-l6-int8");
+    let embed = by_name("minilm-l6-embed-int8");
+    assert_eq!(
+        (rerank["kind"].clone(), embed["kind"].clone()),
+        (json!("reranker"), json!("embed"))
+    );
+    for m in [&rerank, &embed] {
+        assert_eq!(m["installed"], false);
+        assert_eq!(m["licence"], "Apache-2.0");
+        assert!(m["size_bytes"].as_u64().unwrap() > 1_000_000, "{m}");
+        assert!(m["worker_present"].is_boolean());
+        assert!(m.get("installing").is_none());
+    }
+    fake_install(env._dir.path(), "minilm-l6-embed-int8");
+    let models = env.ok(method::MODELS_STATUS, json!({})).await;
+    let embed = models
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == "minilm-l6-embed-int8")
+        .unwrap();
+    assert_eq!(embed["installed"], true);
+    assert_eq!(embed["size_bytes"], 4);
+}
+
+#[tokio::test]
+async fn models_install_refuses_unknown_models_and_a_missing_worker() {
+    let mut env = Env::new().await;
+    for name in ["nope", "../minilm-l6-int8", &"m".repeat(500)] {
+        let e = env
+            .err(method::MODELS_INSTALL, json!({ "name": name }))
+            .await;
+        assert_eq!(e.code, code::INVALID_PARAMS, "{name}");
+    }
+    // Test binaries live in target/*/deps, where no furrowly-rerank worker is built.
+    let e = env
+        .err(method::MODELS_INSTALL, json!({"name": "minilm-l6-int8"}))
+        .await;
+    assert_eq!(e.code, code::UNAVAILABLE, "{e:?}");
+    assert!(e.message.contains("furrowly-rerank"), "{}", e.message);
+    // An installed model is not downloaded again over files a worker may hold open.
+    fake_install(env._dir.path(), "minilm-l6-int8");
+    let e = env
+        .err(method::MODELS_INSTALL, json!({"name": "minilm-l6-int8"}))
+        .await;
+    assert_eq!(e.code, code::INVALID_PARAMS);
+    assert!(e.message.contains("already installed"), "{}", e.message);
+    let models = env.ok(method::MODELS_STATUS, json!({})).await;
+    assert!(
+        models
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m.get("installing").is_none() && m.get("install_error").is_none())
+    );
+}
+
+#[tokio::test]
+async fn extended_settings_show_semantic_reranker_and_team_without_secrets() {
+    let mut env = Env::new().await;
+    let got = env.ok(method::SETTINGS_GET, json!({})).await;
+    assert_eq!(got["semantic_enabled"], false);
+    assert_eq!(got["reranker_status"]["enabled"], false);
+    assert_eq!(got["reranker_status"]["installed"], false);
+    assert_eq!(got["team"], json!({"bound": false, "key_count": 0}));
+
+    let key = env
+        .engine
+        .create_api_key("ci".into(), furrowly_core::team::Scope::Search, None)
+        .await
+        .unwrap();
+    let got = env.ok(method::SETTINGS_GET, json!({})).await;
+    assert_eq!(got["team"]["key_count"], 1);
+    assert!(!got.to_string().contains(&key.key), "{got}");
+}
+
+#[tokio::test]
+async fn semantic_switch_needs_the_model_and_never_half_saves() {
+    let mut env = Env::start_full(|_| {}, None, true).await;
+    let config_file = env._dir.path().join("furrowly.toml");
+    env.ok(method::SETTINGS_UPDATE, json!({"record_history": true}))
+        .await;
+    let before = std::fs::read_to_string(&config_file).unwrap();
+
+    // One bad field fails the whole patch: nothing is saved or applied.
+    let e = env
+        .err(
+            method::SETTINGS_UPDATE,
+            json!({"record_history": false, "semantic_enabled": true}),
+        )
+        .await;
+    assert_eq!(e.code, code::INVALID_PARAMS);
+    assert!(e.message.contains("not installed"), "{}", e.message);
+    assert_eq!(std::fs::read_to_string(&config_file).unwrap(), before);
+    let got = env.ok(method::SETTINGS_GET, json!({})).await;
+    assert_eq!(
+        (
+            got["record_history"].clone(),
+            got["semantic_enabled"].clone()
+        ),
+        (json!(true), json!(false))
+    );
+
+    fake_install(env._dir.path(), "minilm-l6-embed-int8");
+    let on = env
+        .ok(method::SETTINGS_UPDATE, json!({"semantic_enabled": true}))
+        .await;
+    assert_eq!(on["semantic_enabled"], true);
+    assert!(env.engine.semantic_enabled());
+    let saved = std::fs::read_to_string(&config_file).unwrap();
+    assert!(saved.contains("[semantic]\nenabled = true"), "{saved}");
+    let off = env
+        .ok(method::SETTINGS_UPDATE, json!({"semantic_enabled": false}))
+        .await;
+    assert_eq!(off["semantic_enabled"], false);
+    assert!(!env.engine.semantic_enabled());
+}
+
+#[tokio::test]
+async fn added_methods_match_their_fixture_shapes() {
+    let mut env = Env::new().await;
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v1/added");
+    let read = |name: String| -> Value {
+        serde_json::from_str(&std::fs::read_to_string(dir.join(name)).unwrap()).unwrap()
+    };
+    env.serve_live().await;
+    let mut gaps = Vec::new();
+    // models.install would download: its refusal is covered above, its result is `{}`.
+    for name in [
+        method::TOOLS_CALL,
+        method::PROVIDERS_TEST,
+        method::MODELS_STATUS,
+    ] {
+        let params = read(format!("{name}.request.json"))["params"].clone();
+        let params = if name == method::PROVIDERS_TEST {
+            json!({"index": 0})
+        } else {
+            params
+        };
+        let live = env.ok(name, params).await;
+        let want = read(format!("{name}.response.json"));
+        missing(&want["result"], &live, name, &mut gaps);
+    }
+    assert!(
+        gaps.is_empty(),
+        "live responses lack fixture keys: {gaps:?}"
+    );
+}
+
+#[tokio::test]
+async fn semantic_switch_needs_the_worker() {
+    let mut env = Env::new().await;
+    fake_install(env._dir.path(), "minilm-l6-embed-int8");
+    env.ok(method::SETTINGS_UPDATE, json!({"record_history": true}))
+        .await;
+    let config_file = env._dir.path().join("furrowly.toml");
+    let before = std::fs::read_to_string(&config_file).unwrap();
+    // Test binaries live in target/*/deps, where no furrowly-rerank worker is built.
+    let e = env
+        .err(
+            method::SETTINGS_UPDATE,
+            json!({"record_history": false, "semantic_enabled": true}),
+        )
+        .await;
+    assert_eq!(e.code, code::UNAVAILABLE, "{e:?}");
+    assert!(e.message.contains("furrowly-rerank"), "{}", e.message);
+    assert_eq!(std::fs::read_to_string(&config_file).unwrap(), before);
+    assert!(!env.engine.semantic_enabled());
+    // Switching off never needs the worker.
+    env.ok(method::SETTINGS_UPDATE, json!({"semantic_enabled": false}))
+        .await;
 }

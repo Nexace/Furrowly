@@ -34,7 +34,6 @@ use crate::schedule::{
 use crate::snapshots::record_snapshot;
 use crate::store::{
     Change, ContentKind, CrawlStatus, DocSource, EvictionReport, FetchMeta, NewDocument, Store,
-    index_bytes,
 };
 use crate::urlnorm::{Url, canonicalize, content_hash, host_key};
 use crate::urlpolicy::{host_in_domain, is_crawlable};
@@ -164,7 +163,7 @@ pub struct CrawlDeps {
     pub power: Arc<dyn PowerProbe>,
     pub clock: Arc<dyn Clock>,
     pub config: Arc<Config>,
-    /// Parse PDFs in this process when the pool is not isolated (tests only).
+    /// Parse PDF and Office files in this process when the pool is not isolated (tests only).
     pub allow_in_process_pdf: bool,
 }
 
@@ -876,6 +875,7 @@ async fn fetch_and_index(ctx: &Ctx, t: &Target) -> Result<Processed, EngineError
         validators: t.validators.clone(),
         max_bytes: cap,
         crawl_prefs: Some(Arc::clone(&ctx.prefs)),
+        ..FetchOptions::default()
     };
     let result = deps.fetcher.fetch_with(&t.url, &options).await;
     let bytes = match &result {
@@ -1069,6 +1069,18 @@ async fn index(
             bytes,
             base: url.clone(),
         },
+        Body::Office { .. }
+            if !ctx.deps.workers.is_isolated() && !ctx.deps.allow_in_process_pdf =>
+        {
+            out.skip();
+            out.report
+                .note(&format!("{url}: Office files require isolated worker"));
+            return Ok(out);
+        }
+        Body::Office { bytes, .. } => Job::ExtractOffice {
+            bytes,
+            base: url.clone(),
+        },
         Body::Text(text) => {
             let extracted = Extracted {
                 title: url.to_string(),
@@ -1118,6 +1130,16 @@ async fn index(
             (extracted, ContentKind::Html)
         }
         Ok(JobOutput::Pdf { extracted }) => (extracted, ContentKind::Pdf),
+        Ok(JobOutput::Office {
+            extracted,
+            kind,
+            notices,
+        }) => {
+            for notice in notices {
+                out.report.note(&format!("{url}: {notice}"));
+            }
+            (extracted, kind.content_kind())
+        }
         Err(error) => return fail(ctx, t, out, &error.to_string(), false, now).await,
     };
     store(
@@ -1252,7 +1274,7 @@ async fn enforce(
         prune_snapshots: prune_due,
     };
     let eviction = blocking(&ctx.deps.store, move |s| {
-        if !wrote && !prune_due && index_bytes(s.conn())? <= budget {
+        if !wrote && !prune_due && s.index_bytes_cached()? <= budget {
             return Ok(None);
         }
         s.enforce_budget_with(budget, &policy, now).map(Some)

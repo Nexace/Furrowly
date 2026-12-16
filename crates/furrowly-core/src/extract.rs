@@ -91,7 +91,7 @@ pub const MAX_SHAPE_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_SHAPE_DEPTH: usize = 512;
 /// Most selectors in `include_tags` and `exclude_tags` together, and longest one.
 const MAX_SELECTORS: usize = 32;
-const MAX_SELECTOR_BYTES: usize = 256;
+pub(crate) const MAX_SELECTOR_BYTES: usize = 256;
 
 /// Elements removed with their content: executable, embedded or non-content.
 const DROP: &str = "script, style, iframe, frame, frameset, object, embed, applet, noscript, \

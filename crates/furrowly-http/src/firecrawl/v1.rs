@@ -5,7 +5,7 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
 use axum::extract::{Path, RawQuery, State};
-use axum::response::{Json, Response};
+use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -14,6 +14,7 @@ use super::dto::{CrawlRequestDto, FormatSpec, ScrapeRequestDto, ScrapeResponseDt
 use super::jobs::{self, Which};
 use super::v2::{self, Fail, decode, json_object, untrusted};
 use crate::ApiState;
+use crate::team::{Base, Who, with_target};
 
 pub fn routes() -> Router<ApiState> {
     Router::new()
@@ -52,6 +53,7 @@ fn v1_links(v: &mut Value) {
 
 async fn scrape(
     State(st): State<ApiState>,
+    Who(caller): Who,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, Fail> {
     let mut v = json_object(body)?;
@@ -71,7 +73,7 @@ async fn scrape(
             };
         }
     }
-    let data = v2::scrape_document(&st.engine, &req.url, &req.opts).await?;
+    let data = v2::scrape_document(&st.engine, &req.url, &req.opts, &caller).await?;
     Ok(untrusted(Json(ScrapeResponseDto {
         success: true,
         data,
@@ -106,6 +108,8 @@ async fn map(
 
 async fn start_crawl(
     State(st): State<ApiState>,
+    Who(caller): Who,
+    Base(base): Base,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, Fail> {
     let mut v = json_object(body)?;
@@ -117,17 +121,25 @@ async fn start_crawl(
         }
     }
     let req: CrawlRequestDto = decode(v)?;
-    let mut started = jobs::crawl_json(&st, req).await?;
-    v1_links(&mut started);
-    Ok(untrusted(Json(started)))
+    let url = req.url.clone();
+    let resp = match jobs::crawl_json(&st, req, &caller, &base).await {
+        Ok(mut started) => {
+            v1_links(&mut started);
+            untrusted(Json(started))
+        }
+        Err(fail) => fail.into_response(),
+    };
+    Ok(with_target(resp, Some(&url)))
 }
 
 async fn crawl_status(
     State(st): State<ApiState>,
+    Who(caller): Who,
+    Base(base): Base,
     Path(id): Path<String>,
     RawQuery(q): RawQuery,
 ) -> Result<Response, Fail> {
-    let mut v = jobs::status_json(&st, &id, Which::Crawl, q.as_deref()).await?;
+    let mut v = jobs::status_json(&st, &id, Which::Crawl, q.as_deref(), &caller, &base).await?;
     if let Value::Object(o) = &mut v {
         // v1 has no job timing fields.
         for key in ["createdAt", "completedAt", "duration"] {
@@ -140,16 +152,18 @@ async fn crawl_status(
 
 async fn crawl_cancel(
     State(st): State<ApiState>,
+    Who(caller): Who,
     Path(id): Path<String>,
 ) -> Result<Response, Fail> {
-    let resp = jobs::cancel(&st, &id, Which::Crawl).await?;
+    let resp = jobs::cancel(&st, &id, Which::Crawl, &caller).await?;
     Ok(untrusted(resp))
 }
 
 /// The same body as v2's: `{errors: [{id, timestamp, url, error}], robotsBlocked}`.
 async fn crawl_errors(
     State(st): State<ApiState>,
+    Who(caller): Who,
     Path(id): Path<String>,
 ) -> Result<Response, Fail> {
-    jobs::errors(st, id, Which::Crawl).await
+    jobs::errors(st, id, Which::Crawl, &caller).await
 }

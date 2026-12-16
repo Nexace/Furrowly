@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/">
+  <title type="html">ArXiv Query: search_query=all:nothing</title>
+  <id>http://arxiv.org/api/query</id>
+  <updated>2026-01-15T00:00:00-05:00</updated>
+  <opensearch:totalResults>0</opensearch:totalResults>
+</feed>

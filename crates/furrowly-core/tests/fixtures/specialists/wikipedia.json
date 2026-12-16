@@ -1,0 +1,20 @@
+{
+  "batchcomplete": "",
+  "query": {
+    "searchinfo": {"totalhits": 2},
+    "search": [
+      {
+        "ns": 0,
+        "title": "Rust (programming language)",
+        "pageid": 29414838,
+        "snippet": "<span class=\"searchmatch\">Rust</span> is a general-purpose language &amp; more"
+      },
+      {
+        "ns": 0,
+        "title": "C & Rust interop/FFI",
+        "pageid": 2,
+        "snippet": "Plain snippet"
+      }
+    ]
+  }
+}

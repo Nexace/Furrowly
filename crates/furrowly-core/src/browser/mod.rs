@@ -21,8 +21,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 use tokio::sync::oneshot;
 use url::Url;
 
@@ -66,8 +65,16 @@ pub enum BrowserError {
     /// Only `login` creates a profile; a scrape or session must name one that exists.
     #[error("browser profile does not exist (create it with \"furrowly browser login\")")]
     UnknownProfile,
+    #[error(
+        "named browser profiles are disabled on Windows because DevTools would listen on a local port; set browser.allow_devtools_port = true to allow it (any program on this PC could then control the browser)"
+    )]
+    NamedProfileDevToolsRefused,
     #[error("browser protocol error: {0}")]
     Cdp(String),
+}
+
+fn devtools_port_allowed(is_windows: bool, named_profile: bool, opt_in: bool) -> bool {
+    !(is_windows && named_profile && !opt_in)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -234,6 +241,13 @@ impl BrowserManager {
         if profile.is_some_and(|n| !inner.profiles_root().join(n).is_dir()) {
             return Err(BrowserError::UnknownProfile);
         }
+        if !devtools_port_allowed(
+            cfg!(windows),
+            profile.is_some(),
+            inner.cfg.allow_devtools_port,
+        ) {
+            return Err(BrowserError::NamedProfileDevToolsRefused);
+        }
         inner.found()?;
         if inner.sessions.fetch_add(1, Ordering::SeqCst) >= inner.cfg.max_sessions {
             inner.sessions.fetch_sub(1, Ordering::SeqCst);
@@ -267,7 +281,7 @@ impl BrowserManager {
     }
 
     /// A headed window on the named profile, behind the same proxy and flags (minus
-    /// `--headless` and the DevTools port, which nothing drives). Returns when it exits.
+    /// `--headless` and DevTools, which nothing drives). Returns when it exits.
     pub async fn login(&self, profile: &str, start_url: Option<&Url>) -> Result<(), BrowserError> {
         let inner = &self.inner;
         if !valid_profile_name(profile) {
@@ -509,50 +523,21 @@ impl Inner {
                 (t.path().to_path_buf(), Some((t, owner)))
             }
         };
-        let mut child = Command::new(&found.path)
-            .args(flags(true, proxy.addr(), &dir, "about:blank"))
+        let mut cmd = Command::new(&found.path);
+        cmd.args(flags(true, proxy.addr(), &dir, "about:blank"))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| {
-                BrowserError::Launch(format!("could not start the browser: {}", e.kind()))
-            })?;
-        let Some(stderr) = child.stderr.take() else {
-            return Err(BrowserError::Launch("the browser has no stderr".into()));
-        };
-        let mut lines = BufReader::new(stderr).lines();
-        let ws = tokio::time::timeout(LAUNCH_TIMEOUT, async {
-            while let Ok(Some(line)) = lines.next_line().await {
-                if let Some((_, url)) = line.split_once("DevTools listening on ") {
-                    return Some(url.trim().to_owned());
-                }
-            }
-            None
-        })
-        .await;
-        let ws = match ws {
-            Ok(Some(ws)) if ws.starts_with("ws://127.0.0.1:") || ws.starts_with("ws://[::1]:") => {
-                ws
-            }
-            other => {
-                let _ = child.kill().await;
-                return Err(BrowserError::Launch(match other {
-                    Err(_) => "the browser did not start within 30 s".into(),
-                    _ => {
-                        "the browser exited during startup (is the profile open elsewhere?)".into()
-                    }
-                }));
-            }
-        };
-        // Keep draining stderr so the browser never blocks on a full pipe.
-        tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+            .kill_on_drop(true);
+        let (mut child, conn) = spawn_with_devtools(cmd).await?;
         let (kill, kill_rx) = oneshot::channel::<()>();
         let alive = Arc::new(AtomicBool::new(true));
         let setup = async {
-            let conn = Arc::new(CdpConn::connect(&ws).await?);
-            let version = conn.call(None, "Browser.getVersion", json!({})).await?;
+            let conn = Arc::new(conn);
+            // Over the pipe this first reply is the sign that the browser has started.
+            let version = conn
+                .call_within(LAUNCH_TIMEOUT, None, "Browser.getVersion", json!({}))
+                .await
+                .map_err(|e| startup_failed(e == BrowserError::Timeout))?;
             let ua = format!("{}{UA_SUFFIX}", version["userAgent"].as_str().unwrap_or(""));
             let targets = conn.call(None, "Target.getTargets", json!({})).await?;
             let default_ctx = targets["targetInfos"]
@@ -631,6 +616,94 @@ impl Inner {
     }
 }
 
+fn startup_failed(timed_out: bool) -> BrowserError {
+    BrowserError::Launch(if timed_out {
+        "the browser did not start within 30 s".into()
+    } else {
+        "the browser exited during startup (is the profile open elsewhere?)".into()
+    })
+}
+
+fn spawn_failed(e: std::io::Error) -> BrowserError {
+    BrowserError::Launch(format!("could not start the browser: {}", e.kind()))
+}
+
+/// Starts the browser with DevTools on a pipe pair it gets as fds 3 (it reads) and 4 (it
+/// writes), matching `--remote-debugging-pipe` in [`flags`].
+#[cfg(unix)]
+async fn spawn_with_devtools(mut cmd: Command) -> Result<(Child, CdpConn), BrowserError> {
+    use std::os::fd::AsRawFd;
+    let pipe_failed =
+        |e: std::io::Error| BrowserError::Launch(format!("DevTools pipe: {}", e.kind()));
+    // std creates both ends close-on-exec, so no other child inherits them.
+    let (from_browser, browser_write) = std::io::pipe().map_err(pipe_failed)?;
+    let (browser_read, to_browser) = std::io::pipe().map_err(pipe_failed)?;
+    let (read, write) = (browser_read.as_raw_fd(), browser_write.as_raw_fd());
+    // SAFETY: the closure runs between fork and exec and calls only async-signal-safe
+    // functions (fcntl, dup2, errno); it touches no memory shared with other threads.
+    unsafe {
+        cmd.pre_exec(move || {
+            // Moved off fd 3 first, or dup2(read, 3) would close it.
+            let write = if write == 3 {
+                libc::fcntl(write, libc::F_DUPFD_CLOEXEC, 5)
+            } else {
+                write
+            };
+            // dup2 onto the same fd keeps close-on-exec, so clear it on both explicitly.
+            if write < 0
+                || libc::dup2(read, 3) < 0
+                || libc::dup2(write, 4) < 0
+                || libc::fcntl(3, libc::F_SETFD, 0) < 0
+                || libc::fcntl(4, libc::F_SETFD, 0) < 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = cmd.stderr(Stdio::null()).spawn().map_err(spawn_failed)?;
+    // Only the browser holds its ends now, so its exit is an EOF here.
+    drop((browser_read, browser_write));
+    let conn = CdpConn::over_pipe(from_browser, to_browser).map_err(pipe_failed)?;
+    Ok((child, conn))
+}
+
+/// Starts the browser and connects to the loopback DevTools port it prints on stderr.
+#[cfg(not(unix))]
+async fn spawn_with_devtools(mut cmd: Command) -> Result<(Child, CdpConn), BrowserError> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut child = cmd.stderr(Stdio::piped()).spawn().map_err(spawn_failed)?;
+    let Some(stderr) = child.stderr.take() else {
+        return Err(BrowserError::Launch("the browser has no stderr".into()));
+    };
+    let mut lines = BufReader::new(stderr).lines();
+    let ws = tokio::time::timeout(LAUNCH_TIMEOUT, async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Some((_, url)) = line.split_once("DevTools listening on ") {
+                return Some(url.trim().to_owned());
+            }
+        }
+        None
+    })
+    .await;
+    let ws = match ws {
+        Ok(Some(ws)) if ws.starts_with("ws://127.0.0.1:") || ws.starts_with("ws://[::1]:") => ws,
+        other => {
+            let _ = child.kill().await;
+            return Err(startup_failed(other.is_err()));
+        }
+    };
+    // Keep draining stderr so the browser never blocks on a full pipe.
+    tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+    match CdpConn::connect(&ws).await {
+        Ok(conn) => Ok((child, conn)),
+        Err(e) => {
+            let _ = child.kill().await;
+            Err(e)
+        }
+    }
+}
+
 /// Marks a throwaway profile dir as in use: the lock lives as long as the browser's waiter task
 /// and the OS drops it when the process dies, however it dies.
 const OWNER_LOCK: &str = ".furrowly-owner";
@@ -695,6 +768,13 @@ fn flags(headless: bool, proxy: SocketAddr, dir: &Path, start: &str) -> Vec<OsSt
     let mut args: Vec<OsString> = Vec::new();
     if headless {
         args.push("--headless=new".into());
+        // A loopback port has no authentication: any local process could drive the browser
+        // (cookies, file:// reads). The pipe is held by the browser and Furrowly only.
+        #[cfg(unix)]
+        args.push("--remote-debugging-pipe".into());
+        // shortcut: Windows still uses a loopback port (the pipe needs inherited handles via
+        // --remote-debugging-io-pipes, unverified); upgrade when it can be tested on Windows.
+        #[cfg(not(unix))]
         args.push("--remote-debugging-port=0".into());
     }
     args.push(user_data);
@@ -715,6 +795,10 @@ fn flags(headless: bool, proxy: SocketAddr, dir: &Path, start: &str) -> Vec<OsSt
         "--password-store=basic",
         "--use-mock-keychain",
         "--mute-audio",
+        // Headless needs no GPU, and a small /dev/shm (containers, CI runners) stalls Chrome's
+        // startup under load.
+        "--disable-gpu",
+        "--disable-dev-shm-usage",
         "--window-size=1280,800",
     ] {
         args.push(a.into());
@@ -1108,6 +1192,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn devtools_port_policy() {
+        assert!(devtools_port_allowed(false, false, false));
+        assert!(devtools_port_allowed(false, false, true));
+        assert!(devtools_port_allowed(false, true, false));
+        assert!(devtools_port_allowed(false, true, true));
+        assert!(devtools_port_allowed(true, false, false));
+        assert!(devtools_port_allowed(true, false, true));
+        assert!(!devtools_port_allowed(true, true, false));
+        assert!(devtools_port_allowed(true, true, true));
+    }
+
+    #[test]
     fn profile_names() {
         for ok in ["a", "work", "a_b-c", "0", &"x".repeat(32)] {
             assert!(valid_profile_name(ok), "{ok}");
@@ -1186,5 +1282,50 @@ mod tests {
             assert!(args.contains(&"--proxy-bypass-list=<-loopback>".to_owned()));
             assert_eq!(args.contains(&"--headless=new".to_owned()), headless);
         }
+    }
+
+    /// Regression (C1): an unauthenticated loopback DevTools port let any local process drive
+    /// the browser. On Unix DevTools is a pipe only the browser holds.
+    #[cfg(unix)]
+    #[test]
+    fn unix_devtools_is_a_pipe_never_a_port() {
+        let addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        for headless in [true, false] {
+            let args: Vec<String> = flags(headless, addr, Path::new("/d"), "about:blank")
+                .into_iter()
+                .map(|a| a.into_string().unwrap())
+                .collect();
+            assert!(
+                !args
+                    .iter()
+                    .any(|a| a.starts_with("--remote-debugging-port"))
+            );
+            assert!(!args.iter().any(|a| a.starts_with("--remote-allow-origins")));
+            assert_eq!(
+                args.contains(&"--remote-debugging-pipe".to_owned()),
+                headless
+            );
+        }
+    }
+
+    /// The child gets the DevTools pipe as fds 3 (it reads) and 4 (it writes), and its exit
+    /// is an EOF at once: the parent keeps none of the child's ends.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn devtools_pipe_reaches_the_child_as_fds_3_and_4() {
+        let sh = |script: &str| {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script]).kill_on_drop(true);
+            cmd
+        };
+        // `cat` echoes the request back, which reads as a response with no error.
+        let (_child, conn) = spawn_with_devtools(sh("cat <&3 >&4")).await.unwrap();
+        let got = conn.call(None, "A.a", json!({})).await.unwrap();
+        assert_eq!(got, Value::Null);
+        let (_child, conn) = spawn_with_devtools(sh("exit 0")).await.unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(5), conn.call(None, "A.a", json!({})))
+            .await
+            .expect("the child's exit must close the pipe");
+        assert!(matches!(got, Err(BrowserError::Cdp(_))), "{got:?}");
     }
 }

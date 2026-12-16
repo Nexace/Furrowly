@@ -121,12 +121,23 @@ impl LlmClient {
         // The same excerpt build_messages sends: answers are grounded in what the model saw.
         let page = excerpt(req.page_text, req.max_input_tokens);
         let nonce = nonce_for(req.page_text, || uuid::Uuid::new_v4().simple().to_string());
+        let buf = self.chat(build_messages(req, &nonce), MAX_TOKENS).await?;
+        Ok(accept(req, &page, &output_object(&buf)?))
+    }
+
+    /// One JSON-mode chat completion at temperature 0, no tools, no retries; the raw
+    /// response body (at most 1 MiB). Callers parse it with [`output_object`].
+    pub(crate) async fn chat(
+        &self,
+        messages: Vec<Value>,
+        max_tokens: u32,
+    ) -> Result<Vec<u8>, LlmError> {
         let body = json!({
             "model": self.model,
             "temperature": 0,
-            "max_tokens": MAX_TOKENS,
+            "max_tokens": max_tokens,
             "response_format": {"type": "json_object"},
-            "messages": build_messages(req, &nonce),
+            "messages": messages,
         });
         let mut rb = self
             .http
@@ -147,7 +158,7 @@ impl LlmClient {
             }
             buf.extend_from_slice(&c);
         }
-        Ok(accept(req, &page, &output_object(&buf)?))
+        Ok(buf)
     }
 }
 
@@ -164,7 +175,7 @@ fn bad(why: &str) -> LlmError {
 }
 
 /// The first JSON object in `choices[0].message.content` (tolerates ```json fences).
-fn output_object(body: &[u8]) -> Result<Map<String, Value>, LlmError> {
+pub(crate) fn output_object(body: &[u8]) -> Result<Map<String, Value>, LlmError> {
     let v: Value = serde_json::from_slice(body).map_err(|_| bad("response is not JSON"))?;
     let content = v
         .pointer("/choices/0/message/content")
@@ -296,7 +307,7 @@ fn excerpt(text: &str, max_tokens: usize) -> String {
 }
 
 /// A nonce that does not occur in the page, so the page cannot close the fence.
-fn nonce_for(page: &str, mut next: impl FnMut() -> String) -> String {
+pub(crate) fn nonce_for(page: &str, mut next: impl FnMut() -> String) -> String {
     loop {
         let n = next();
         if !page.contains(&n) {

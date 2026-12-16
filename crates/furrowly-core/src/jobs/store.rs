@@ -21,7 +21,8 @@ j.result_bytes, j.created_at, j.updated_at, j.finished_at, j.expires_at, \
 (SELECT COUNT(*) FROM job_items i WHERE i.job_id = j.id AND i.status = 'running'), \
 (SELECT COUNT(*) FROM job_items i WHERE i.job_id = j.id AND i.status = 'done'), \
 (SELECT COUNT(*) FROM job_items i WHERE i.job_id = j.id AND i.status = 'failed'), \
-(SELECT COUNT(*) FROM job_items i WHERE i.job_id = j.id AND i.status = 'skipped')";
+(SELECT COUNT(*) FROM job_items i WHERE i.job_id = j.id AND i.status = 'skipped'), \
+j.owner";
 
 fn to_limit(n: usize) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
@@ -49,6 +50,7 @@ struct RawJob {
     finished_at: Option<i64>,
     expires_at: Option<i64>,
     counts: [i64; 5],
+    owner: Option<String>,
 }
 
 fn raw_job(row: &Row<'_>) -> rusqlite::Result<RawJob> {
@@ -73,6 +75,7 @@ fn raw_job(row: &Row<'_>) -> rusqlite::Result<RawJob> {
             row.get(16)?,
             row.get(17)?,
         ],
+        owner: row.get(18)?,
     })
 }
 
@@ -104,6 +107,7 @@ impl RawJob {
                 failed: count(self.counts[3]),
                 skipped: count(self.counts[4]),
             },
+            owner: self.owner,
         })
     }
 }
@@ -179,9 +183,9 @@ impl Store {
         let request = serde_json::to_string(&j.request)?;
         let webhook = j.webhook.as_ref().map(serde_json::to_string).transpose()?;
         self.conn().execute(
-            "INSERT INTO jobs (id, kind, status, request, webhook, max_items, created_at, updated_at)
-             VALUES (?1, ?2, 'queued', ?3, ?4, ?5, ?6, ?6)",
-            params![&id, j.kind.as_str(), request, webhook, i64::from(j.max_items), now],
+            "INSERT INTO jobs (id, kind, status, request, webhook, max_items, created_at, updated_at, owner)
+             VALUES (?1, ?2, 'queued', ?3, ?4, ?5, ?6, ?6, ?7)",
+            params![&id, j.kind.as_str(), request, webhook, i64::from(j.max_items), now, j.owner],
         )?;
         Ok(id)
     }
@@ -319,19 +323,33 @@ impl Store {
 
     /// Returns one job, or `None` when it is unknown.
     pub fn job(&self, id: &str) -> Result<Option<JobRow>, StoreError> {
-        let sql = format!("SELECT {JOB_FIELDS} FROM jobs j WHERE j.id = ?1");
-        query_raw(self.conn(), &sql, [id])?
+        self.job_for(id, None)
+    }
+
+    /// Returns one job, or `None` when it is unknown or not `only_owner`'s (`None` = anyone's).
+    /// The owner is part of the lookup, so another key's id costs what an unknown id does.
+    pub fn job_for(
+        &self,
+        id: &str,
+        only_owner: Option<&str>,
+    ) -> Result<Option<JobRow>, StoreError> {
+        let sql = format!(
+            "SELECT {JOB_FIELDS} FROM jobs j WHERE j.id = ?1 AND (?2 IS NULL OR j.owner = ?2)"
+        );
+        query_raw(self.conn(), &sql, params![id, only_owner])?
             .pop()
             .map(RawJob::decode)
             .transpose()
     }
 
-    /// Returns jobs newest first, skipping rows that no longer decode.
-    pub fn jobs(&self, limit: usize) -> Result<Vec<JobRow>, StoreError> {
+    /// Returns jobs newest first, skipping rows that no longer decode. `owner` limits them to
+    /// one key's; `None` lists every job.
+    pub fn jobs(&self, limit: usize, owner: Option<&str>) -> Result<Vec<JobRow>, StoreError> {
         let sql = format!(
-            "SELECT {JOB_FIELDS} FROM jobs j ORDER BY j.created_at DESC, j.rowid DESC LIMIT ?1"
+            "SELECT {JOB_FIELDS} FROM jobs j WHERE (?2 IS NULL OR j.owner = ?2)
+             ORDER BY j.created_at DESC, j.rowid DESC LIMIT ?1"
         );
-        Ok(read_jobs_lossy(self.conn(), &sql, [to_limit(limit)])?.0)
+        Ok(read_jobs_lossy(self.conn(), &sql, params![to_limit(limit), owner])?.0)
     }
 
     /// Returns done items in `seq` order, capped by count and serialized result bytes. A single
@@ -453,11 +471,13 @@ impl Store {
         Ok(true)
     }
 
-    /// Returns queued or running jobs, oldest first. A row that no longer decodes is failed as
+    /// Returns queued or running jobs, oldest first, never one of a revoked key. A row that no longer decodes is failed as
     /// `corrupt job` so it cannot block the runner.
     pub fn runnable_jobs(&self, limit: usize) -> Result<Vec<JobRow>, StoreError> {
         let sql = format!(
             "SELECT {JOB_FIELDS} FROM jobs j WHERE j.status IN ('queued', 'running')
+             AND (j.owner IS NULL OR j.owner NOT IN
+                  (SELECT id FROM api_keys WHERE revoked_at IS NOT NULL))
              ORDER BY j.created_at, j.rowid LIMIT ?1"
         );
         let (rows, corrupt) = read_jobs_lossy(self.conn(), &sql, [to_limit(limit)])?;
@@ -530,10 +550,21 @@ impl Store {
         crate::store::job_bytes(self.conn())
     }
 
-    /// Number of queued and running jobs.
-    pub fn active_job_count(&self) -> Result<u32, StoreError> {
+    /// Number of queued and running jobs; `owner` counts one key's only.
+    pub fn active_job_count(&self, owner: Option<&str>) -> Result<u32, StoreError> {
         let count: i64 = self.conn().query_row(
-            "SELECT COUNT(*) FROM jobs WHERE status IN ('queued', 'running')",
+            "SELECT COUNT(*) FROM jobs WHERE status IN ('queued', 'running')
+               AND (?1 IS NULL OR owner = ?1)",
+            [owner],
+            |row| row.get(0),
+        )?;
+        Ok(u32::try_from(count).unwrap_or(u32::MAX))
+    }
+
+    /// Number of queued and running jobs that belong to a key (any key).
+    pub fn active_remote_job_count(&self) -> Result<u32, StoreError> {
+        let count: i64 = self.conn().query_row(
+            "SELECT COUNT(*) FROM jobs WHERE status IN ('queued', 'running') AND owner IS NOT NULL",
             [],
             |row| row.get(0),
         )?;
@@ -579,6 +610,7 @@ mod tests {
                     request: json!({ "url": "https://a.test/" }),
                     webhook: Some(json!({ "url": "https://hook.test/" })),
                     max_items,
+                    owner: None,
                 },
                 NOW,
             )
@@ -591,6 +623,26 @@ mod tests {
             .map(|url| (Url::parse(url).unwrap(), 0))
             .collect();
         store.add_job_items(id, &items).unwrap()
+    }
+
+    #[test]
+    fn dataset_kind_accepted_and_owner_stored() {
+        let (_dir, mut store) = open();
+        let id = store
+            .create_job(
+                &NewJob {
+                    kind: JobKind::Dataset,
+                    request: json!({}),
+                    webhook: None,
+                    max_items: 1,
+                    owner: Some("key1".into()),
+                },
+                NOW,
+            )
+            .unwrap();
+        let row = store.job(&id).unwrap().unwrap();
+        assert_eq!(row.kind, JobKind::Dataset);
+        assert_eq!(row.owner.as_deref(), Some("key1"));
     }
 
     #[test]
@@ -634,7 +686,7 @@ mod tests {
         let (_dir, mut store) = open();
         let url = Url::parse("https://a.test/").unwrap();
         assert_eq!(store.add_job_items("missing", &[(url, 0)]).unwrap(), 0);
-        assert_eq!(store.active_job_count().unwrap(), 0);
+        assert_eq!(store.active_job_count(None).unwrap(), 0);
     }
 
     #[test]
@@ -859,7 +911,7 @@ mod tests {
             .unwrap();
 
         let listed: Vec<String> = store
-            .jobs(10)
+            .jobs(10, None)
             .unwrap()
             .into_iter()
             .map(|row| row.id)
@@ -879,7 +931,7 @@ mod tests {
             assert_eq!(status, "failed");
             assert_eq!(error.as_deref(), Some("corrupt job"));
         }
-        assert_eq!(store.active_job_count().unwrap(), 1);
+        assert_eq!(store.active_job_count(None).unwrap(), 1);
     }
 
     #[test]
@@ -1029,6 +1081,7 @@ mod tests {
                     request: json!({}),
                     webhook: None,
                     max_items: 1,
+                    owner: None,
                 },
                 NOW - 8 * 86_400,
             )

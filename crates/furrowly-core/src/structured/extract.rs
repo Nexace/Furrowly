@@ -17,6 +17,7 @@ use super::mapping::{Fill, apply_selectors, is_filled, map_structured, read_all}
 use super::{Layer, Provenance};
 use crate::chunk::chunk;
 use crate::engine::{Engine, EngineError, Mode};
+use crate::filters::SearchFilters;
 use crate::local::est_tokens;
 use crate::map::{MapOptions, SitemapMode};
 use crate::scrape::{Formats, RenderMode, ScrapeOptions};
@@ -62,6 +63,14 @@ pub struct ExtractRequest {
     pub include_subdomains: bool,
     #[serde(default = "yes")]
     pub use_sitemap: bool,
+    /// Add the scraped pages to the local index (false for a `search`-scope team key).
+    #[serde(default = "yes")]
+    pub index: bool,
+    /// Let the configured LLM fill fields the page's structured data left empty. False:
+    /// no LLM request at all, candidate passages only (a dataset's default: a call per page
+    /// is the user's money).
+    #[serde(default = "yes")]
+    pub use_llm: bool,
 }
 
 fn yes() -> bool {
@@ -208,7 +217,15 @@ impl Engine {
                 self.expand_targets(list, req, &mut notices).await
             }
             ExtractTargets::Query(q) => {
-                let found = self.search(q, Mode::Hybrid, QUERY_EXTRACT_URLS).await?;
+                let found = self
+                    .search_with_discovery(
+                        q,
+                        Mode::Hybrid,
+                        QUERY_EXTRACT_URLS,
+                        &SearchFilters::default(),
+                        req.index,
+                    )
+                    .await?;
                 notices.extend(found.notices);
                 found
                     .results
@@ -350,6 +367,45 @@ impl Engine {
         if let Err(e) = self.extract_precheck(schema, req) {
             return failed_page(url, schema, e.public_message());
         }
+        let opts = ScrapeOptions {
+            formats: Formats {
+                raw_html: true,
+                ..Formats::default()
+            },
+            render: req.render,
+            index: req.index,
+            ..ScrapeOptions::default()
+        };
+        let out = match self.scrape(url, &opts).await {
+            Ok(o) => o,
+            Err(e) => {
+                let mut page = failed_page(url, schema, e.public_message());
+                page.browser_busy = e.is_browser_busy();
+                return page;
+            }
+        };
+        let html = out.raw_html.as_deref().unwrap_or_default();
+        let mut page = self
+            .extract_from_html(&out.final_url, html, &out.markdown, schema, req)
+            .await;
+        let mut notices = out.notices;
+        notices.append(&mut page.notices);
+        page.notices = notices;
+        page
+    }
+
+    /// The fill half of [`Engine::extract_page`] for a page already fetched: `html` is its
+    /// raw HTML, `markdown` its page text (for the LLM and candidate passages). Never fetches.
+    /// `schema: None` is prompt-only, like `extract_page`. `req.use_llm` false sends no LLM
+    /// request. Inputs are not re-checked: callers run `extract_precheck` or validate first.
+    pub(crate) async fn extract_from_html(
+        &self,
+        url: &Url,
+        html: &str,
+        markdown: &str,
+        schema: Option<&ExtractSchema>,
+        req: &ExtractRequest,
+    ) -> PageExtraction {
         let synthetic;
         let (schema, prompt_only) = match schema {
             Some(s) => (s, false),
@@ -358,27 +414,14 @@ impl Engine {
                 (&synthetic, true)
             }
         };
-        let mut page = failed_page(url, (!prompt_only).then_some(schema), String::new());
+        let mut page = failed_page(
+            url.as_str(),
+            (!prompt_only).then_some(schema),
+            String::new(),
+        );
         page.error = None;
-        let opts = ScrapeOptions {
-            formats: Formats {
-                raw_html: true,
-                ..Formats::default()
-            },
-            render: req.render,
-            ..ScrapeOptions::default()
-        };
-        let out = match self.scrape(url, &opts).await {
-            Ok(o) => o,
-            Err(e) => {
-                page.browser_busy = e.is_browser_busy();
-                page.error = Some(e.public_message());
-                return page;
-            }
-        };
-        page.url = out.final_url.clone();
-        page.notices = out.notices;
-        let base = &out.final_url;
+        page.url = url.clone();
+        let base = url;
 
         let mut fill = if prompt_only {
             Fill {
@@ -386,7 +429,6 @@ impl Engine {
                 ..Fill::default()
             }
         } else {
-            let html = out.raw_html.as_deref().unwrap_or_default();
             // shortcut: readers run inline; they are size-capped, move to a blocking task if slow.
             let mut f = map_structured(&read_all(html, base), schema, base);
             if let Err(e) = apply_selectors(html, base, &req.selectors, schema, &mut f, base) {
@@ -396,12 +438,12 @@ impl Engine {
             f
         };
         let missing = std::mem::take(&mut fill.missing);
-        if !missing.is_empty() {
+        if !missing.is_empty() && req.use_llm {
             match self.llm_client() {
                 Ok(Some(client)) => {
                     let fr = FillRequest {
                         url: base,
-                        page_text: &out.markdown,
+                        page_text: markdown,
                         missing: &missing,
                         schema,
                         instructions: req.instructions.as_deref(),
@@ -443,7 +485,7 @@ impl Engine {
             .collect();
         page.missing = still.iter().map(|f| f.path.join(".")).collect();
         let extra = prompt_only.then_some(req.instructions.as_deref()).flatten();
-        page.candidates = candidates(&still, &out.markdown, base, extra);
+        page.candidates = candidates(&still, markdown, base, extra);
         page.data = fill.data;
         page.provenance = fill.provenance;
         page.untrusted = prompt_only

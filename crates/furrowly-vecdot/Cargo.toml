@@ -1,0 +1,10 @@
+[package]
+name = "furrowly-vecdot"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+# No dependencies: the int8 x f32 scan kernel, kept in its own crate with `forbid(unsafe_code)`.
+[dependencies]

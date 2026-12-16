@@ -1,0 +1,40 @@
+{
+  "meta": {"count": 2, "db_response_time_ms": 20, "page": 1, "per_page": 2},
+  "results": [
+    {
+      "id": "https://openalex.org/W1111",
+      "doi": "https://doi.org/10.1000/rust.1",
+      "display_name": "Fearless Concurrency in Rust",
+      "publication_year": 2021,
+      "publication_date": "2021-05-04",
+      "primary_location": {"landing_page_url": "https://example.org/landing/1"},
+      "authorships": [
+        {"author": {"display_name": "Ann One"}},
+        {"author": {"display_name": "Bob Two"}},
+        {"author": {"display_name": "Cy Three"}},
+        {"author": {"display_name": "Di Four"}}
+      ],
+      "abstract_inverted_index": {"Rust": [0, 4], "makes": [1], "concurrency": [2], "safe.": [3], "fast": [5]}
+    },
+    {
+      "id": "https://openalex.org/W2222",
+      "doi": null,
+      "display_name": "No DOI Paper",
+      "publication_year": 2020,
+      "publication_date": "2020-01-01",
+      "primary_location": {"landing_page_url": "https://example.org/landing/2"},
+      "authorships": [],
+      "abstract_inverted_index": null
+    },
+    {
+      "id": "https://openalex.org/W3333",
+      "doi": null,
+      "display_name": "No Landing Page",
+      "publication_year": null,
+      "publication_date": null,
+      "primary_location": null,
+      "authorships": [],
+      "abstract_inverted_index": null
+    }
+  ]
+}

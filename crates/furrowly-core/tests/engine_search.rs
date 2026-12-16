@@ -316,6 +316,40 @@ async fn discover_from_search_enqueues_top3_when_enabled() {
     assert_eq!(queued(&env).await.len(), before);
 }
 
+/// A `search`-scope team key may not steer the crawler: its searches enqueue nothing.
+#[tokio::test]
+async fn remote_search_key_does_not_discover() {
+    use furrowly_core::team::{Caller, Scope};
+    use furrowly_core::tools::{call_tool, call_tool_as};
+    let live = live().await;
+    let env = Env::new(&live.uri(), |c| c.crawl.discover_from_search = true).await;
+    let remote = Caller {
+        key_id: Some("abcdefgh".to_owned()),
+        scope: Scope::Search,
+        remote: true,
+    };
+    let args = serde_json::json!({"query": "rust"});
+    call_tool_as(&env.engine, "web_search", args.clone(), &remote)
+        .await
+        .unwrap();
+    let research = serde_json::json!({"query": "rust", "max_seconds": 5});
+    let _ = call_tool_as(&env.engine, "research", research, &remote).await;
+    env.engine
+        .search_with_discovery("rust", Mode::Live, 10, &Default::default(), false)
+        .await
+        .unwrap();
+    assert!(queued(&env).await.is_empty());
+    let index_key = Caller {
+        scope: Scope::Index,
+        ..remote
+    };
+    call_tool_as(&env.engine, "web_search", args.clone(), &index_key)
+        .await
+        .unwrap();
+    assert_eq!(queued(&env).await.len(), 3, "an index key still discovers");
+    call_tool(&env.engine, "web_search", args).await.unwrap();
+}
+
 #[tokio::test]
 async fn discover_off_by_default() {
     let live = live().await;
@@ -370,4 +404,119 @@ async fn personalize_off_keeps_recency_but_not_access_counts() {
         assert_eq!(count, expected * 2, "personalize={personalize}");
         assert!(accessed > 0, "last_accessed still updated for LRU");
     }
+}
+
+#[tokio::test]
+async fn untracked_search_neither_touches_nor_discovers() {
+    let live = live().await;
+    let env = Env::new(&live.uri(), |c| c.crawl.discover_from_search = true).await;
+    let (_site, url) = site(&article("Okapi guide", "The okapi lives in forests.")).await;
+    env.index(&url).await;
+    let url = Url::parse(&url).unwrap().as_str().to_owned();
+    let stamps = |env: &Env| -> (i64, i64) {
+        env.db()
+            .query_row(
+                "SELECT access_count, last_accessed FROM documents WHERE url = ?1",
+                [&url],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    };
+    env.db()
+        .execute(
+            "UPDATE documents SET last_accessed = 0, access_count = 0",
+            [],
+        )
+        .unwrap();
+    let before = queued(&env).await.len();
+
+    for mode in [Mode::Hybrid, Mode::Local, Mode::Live] {
+        let found = env
+            .engine
+            .search_untracked("okapi", mode, 10, &Default::default())
+            .await
+            .unwrap();
+        assert!(!found.results.is_empty(), "{mode:?}");
+        assert!(!found.degraded, "{mode:?}");
+    }
+    assert_eq!(stamps(&env), (0, 0), "an untracked search is no access");
+    assert_eq!(queued(&env).await.len(), before, "nothing is discovered");
+
+    // The tracked search does both, so the check above proves something.
+    env.engine.search("okapi", Mode::Hybrid, 10).await.unwrap();
+    let (count, accessed) = stamps(&env);
+    assert_eq!(count, 1);
+    assert!(accessed > 0);
+    assert!(queued(&env).await.len() > before);
+}
+
+#[tokio::test]
+async fn degraded_follows_provider_health() {
+    let good = live().await;
+    let broken = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/search"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&broken)
+        .await;
+    let no_filters = Default::default();
+
+    let healthy = Env::new(&good.uri(), |_| {}).await;
+    let found = healthy
+        .engine
+        .search_untracked("rust", Mode::Hybrid, 10, &no_filters)
+        .await
+        .unwrap();
+    assert!(!found.degraded && !found.results.is_empty());
+
+    let down = Env::new(&broken.uri(), |_| {}).await;
+    let found = down
+        .engine
+        .search_untracked("rust", Mode::Hybrid, 10, &no_filters)
+        .await
+        .unwrap();
+    assert!(found.degraded, "every provider failed");
+
+    // The primary fails and the fallback answers: results, but not a healthy search.
+    let fallback = Env::new(&broken.uri(), |c| {
+        c.providers.push(ProviderConfig::Searxng {
+            base_url: good.uri(),
+        })
+    })
+    .await;
+    let found = fallback
+        .engine
+        .search_untracked("rust", Mode::Hybrid, 10, &no_filters)
+        .await
+        .unwrap();
+    assert!(found.degraded && !found.results.is_empty());
+
+    // The primary answers with nothing and the fallback has results: normal, not degraded.
+    let empty = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"results": []})))
+        .mount(&empty)
+        .await;
+    let rare = Env::new(&empty.uri(), |c| {
+        c.providers.push(ProviderConfig::Searxng {
+            base_url: good.uri(),
+        })
+    })
+    .await;
+    let found = rare
+        .engine
+        .search_untracked("rust", Mode::Hybrid, 10, &no_filters)
+        .await
+        .unwrap();
+    assert!(!found.degraded && !found.results.is_empty());
+
+    // No provider configured on purpose is not a failure.
+    let none = Env::new(&good.uri(), |c| c.providers.clear()).await;
+    let found = none
+        .engine
+        .search_untracked("rust", Mode::Hybrid, 10, &no_filters)
+        .await
+        .unwrap();
+    assert!(!found.degraded);
 }

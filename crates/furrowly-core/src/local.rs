@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use rusqlite::OptionalExtension;
 use rusqlite::types::Value;
 
 use crate::filters::SearchFilters;
@@ -212,10 +213,64 @@ pub fn candidates_matching(
     blocked: &dyn Fn(&str) -> bool,
     count_access: bool,
 ) -> Result<Vec<Candidate>, StoreError> {
+    let candidates = candidates_untouched(store, query, limit, f, blocked)?;
+    touch_candidates(store, &candidates, count_access);
+    Ok(candidates)
+}
+
+/// [`candidates_matching`] without the `last_accessed` refresh: for a caller that fuses the
+/// candidates with others and touches what it returns with [`touch_candidates`].
+pub fn candidates_untouched(
+    store: &Store,
+    query: &str,
+    limit: usize,
+    f: &LocalFilter,
+    blocked: &dyn Fn(&str) -> bool,
+) -> Result<Vec<Candidate>, StoreError> {
+    let rows = ranked_hits(store, &terms(query), None, f)?;
+    take_candidates(rows, limit, blocked)
+}
+
+/// What [`candidates_matching`] does to the documents it returns: refresh `last_accessed`, and
+/// count the access when `count_access` (`ranking.personalize`). Best-effort.
+pub fn touch_candidates(store: &Store, candidates: &[Candidate], count_access: bool) {
+    let ids: Vec<i64> = candidates.iter().map(|c| c.doc_id).collect();
+    touch(store, &ids, count_access);
+}
+
+/// Like [`candidates_matching`] but a document matches when it holds any one of the words of
+/// `query` (no all-words attempt first): the shape a "more like this" query needs, where the
+/// source page itself would otherwise be the only all-words match. Reads at most `8 * limit`
+/// passage rows and does not refresh `last_accessed`: "more like this" is no access signal.
+pub fn candidates_any_term(
+    store: &Store,
+    query: &str,
+    limit: usize,
+    f: &LocalFilter,
+    blocked: &dyn Fn(&str) -> bool,
+) -> Result<Vec<Candidate>, StoreError> {
+    let terms = terms(query);
+    if terms.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = ranked(
+        store,
+        &terms.join(" OR "),
+        None,
+        f,
+        Some(limit.saturating_mul(8)),
+    )?;
+    take_candidates(rows, limit, blocked)
+}
+
+fn take_candidates(
+    rows: Vec<Ranked>,
+    limit: usize,
+    blocked: &dyn Fn(&str) -> bool,
+) -> Result<Vec<Candidate>, StoreError> {
     let mut candidates = Vec::new();
     let mut seen = HashSet::new();
-    let mut ids = Vec::new();
-    for row in ranked_hits(store, &terms(query), None, f)? {
+    for row in rows {
         if candidates.len() >= limit {
             break;
         }
@@ -223,7 +278,6 @@ pub fn candidates_matching(
         if url.host_str().is_some_and(blocked) || !seen.insert(row.doc_id) {
             continue;
         }
-        ids.push(row.doc_id);
         candidates.push(Candidate {
             doc_id: row.doc_id,
             hit: LocalHit {
@@ -238,8 +292,109 @@ pub fn candidates_matching(
             passage: row.text,
         });
     }
-    touch(store, &ids, count_access);
     Ok(candidates)
+}
+
+/// Turn vector-search results `(doc_id, cosine)` into candidates, keeping input order. Applies
+/// the metadata filter and host block list like [`candidates_matching`]; a document that was
+/// deleted or filtered out is dropped. The passage is the one that scores best against `query`
+/// under `model` (the first passage when its vectors are missing or stale) and the snippet is the
+/// shared [`snippet`] of it, as in [`candidates_matching`]. Does not refresh `last_accessed`:
+/// callers touch the documents they actually return.
+pub fn hits_for_docs(
+    store: &Store,
+    model: &str,
+    query: &[f32],
+    ids: &[(i64, f32)],
+    filter: &LocalFilter,
+    blocked: &dyn Fn(&str) -> bool,
+) -> Result<Vec<Candidate>, StoreError> {
+    let (conditions, filter_args) = filter_sql(filter);
+    // `?2` is unused here (the shared filter SQL binds from `?3`); it is pinned to NULL.
+    let mut sql = String::from(
+        "SELECT url, title, fetched_at, published_at, lang FROM documents
+         WHERE id = ?1 AND ?2 IS NULL",
+    );
+    for condition in &conditions {
+        sql.push_str(" AND ");
+        sql.push_str(condition);
+    }
+    let mut meta = store.conn().prepare(&sql)?;
+    let mut vecs = store
+        .conn()
+        .prepare("SELECT vecs FROM doc_vectors WHERE doc_id = ?1 AND model = ?2")?;
+    let mut passage = store.conn().prepare(
+        "SELECT text FROM passages WHERE doc_id = ?1 ORDER BY ordinal LIMIT 1 OFFSET ?2",
+    )?;
+    let unit = crate::semantic::codec::unit_query(query);
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for &(doc_id, score) in ids {
+        if !seen.insert(doc_id) {
+            continue;
+        }
+        let args = [Value::Integer(doc_id), Value::Null]
+            .into_iter()
+            .chain(filter_args.iter().cloned());
+        let row = meta
+            .query_row(rusqlite::params_from_iter(args), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            })
+            .optional()?;
+        let Some((url, title, fetched_at, published_at, lang)) = row else {
+            continue;
+        };
+        let url = Url::parse(&url)?;
+        if url.host_str().is_some_and(blocked) {
+            continue;
+        }
+        let best = match &unit {
+            Some(unit) => vecs
+                .query_row(rusqlite::params![doc_id, model], |row| {
+                    row.get::<_, Vec<u8>>(0)
+                })
+                .optional()?
+                .and_then(|blob| crate::semantic::codec::score_packed(&blob, unit))
+                .map_or(0, |(index, _)| index),
+            None => 0,
+        };
+        let mut nth = |n: usize| {
+            passage
+                .query_row(rusqlite::params![doc_id, n as i64], |row| {
+                    row.get::<_, String>(0)
+                })
+                .optional()
+        };
+        // Stale vectors (the document changed after embedding) can point past its last passage.
+        let text = match nth(best)? {
+            Some(text) => Some(text),
+            None if best > 0 => nth(0)?,
+            None => None,
+        };
+        let Some(text) = text else {
+            continue;
+        };
+        out.push(Candidate {
+            doc_id,
+            hit: LocalHit {
+                url,
+                title,
+                snippet: snippet(&text),
+                fetched_at,
+                score: f64::from(score),
+                published_at,
+                lang,
+            },
+            passage: text,
+        });
+    }
+    Ok(out)
 }
 
 /// Best-effort: a failed recency update must not fail the search.
@@ -314,19 +469,20 @@ pub fn search_passages_filtered(
         max_passages,
         f,
         &|_| false,
-        true,
+        Some(true),
         None,
     )
 }
 
 /// Like [`search_passages`], skipping hosts for which `blocked` is true; see [`search_docs_with`].
+/// `count_access: None` leaves `last_accessed` and `access_count` untouched.
 pub fn search_passages_with(
     store: &Store,
     query: &str,
     token_budget: usize,
     max_passages: usize,
     blocked: &dyn Fn(&str) -> bool,
-    count_access: bool,
+    count_access: Option<bool>,
 ) -> Result<Vec<PassageHit>, StoreError> {
     passage_hits(
         store,
@@ -355,7 +511,7 @@ pub fn search_package_passages(
         max_passages,
         &LocalFilter::default(),
         &|_| false,
-        true,
+        Some(true),
         Some(package_id),
     )
 }
@@ -370,7 +526,7 @@ fn passage_hits(
     max_passages: usize,
     f: &LocalFilter,
     blocked: &dyn Fn(&str) -> bool,
-    count_access: bool,
+    count_access: Option<bool>,
     package_id: Option<i64>,
 ) -> Result<Vec<PassageHit>, StoreError> {
     let mut hits = Vec::new();
@@ -397,7 +553,9 @@ fn passage_hits(
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
-    touch(store, &touched, count_access);
+    if let Some(count_access) = count_access {
+        touch(store, &touched, count_access);
+    }
     Ok(hits)
 }
 
@@ -459,9 +617,9 @@ fn ranked_hits(
     if terms.is_empty() {
         return Ok(Vec::new());
     }
-    let rows = ranked(store, &terms.join(" "), package_id, filter)?;
+    let rows = ranked(store, &terms.join(" "), package_id, filter, None)?;
     if rows.is_empty() && terms.len() > 1 {
-        return ranked(store, &terms.join(" OR "), package_id, filter);
+        return ranked(store, &terms.join(" OR "), package_id, filter, None);
     }
     Ok(rows)
 }
@@ -471,6 +629,7 @@ fn ranked(
     fts: &str,
     package_id: Option<i64>,
     filter: &LocalFilter,
+    cap: Option<usize>,
 ) -> Result<Vec<Ranked>, StoreError> {
     let (conditions, filter_args) = filter_sql(filter);
     let mut sql = String::from(
@@ -488,6 +647,9 @@ fn ranked(
         sql.push_str(&conditions.join(" AND "));
     }
     sql.push_str(" ORDER BY rank");
+    if let Some(cap) = cap {
+        sql.push_str(&format!(" LIMIT {cap}"));
+    }
     let mut stmt = store.conn().prepare(&sql)?;
     let mut args = vec![
         Value::Text(fts.to_owned()),
@@ -657,6 +819,69 @@ mod tests {
 
     fn found(store: &Store, q: &str) -> usize {
         search_docs(store, q, 10).unwrap().len()
+    }
+
+    #[test]
+    fn hits_for_docs_applies_filters_and_blocks() {
+        use crate::semantic::codec::{DIMS, pack};
+
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let long = "x".repeat(500);
+        let basis = |i: usize| {
+            let mut v = vec![0.0_f32; DIMS];
+            v[i] = 1.0;
+            v
+        };
+        let urls = [
+            "https://keep.example.com/a",
+            "https://blocked.test/b",
+            "https://other.org/c",
+        ];
+        let mut ids = Vec::new();
+        for url in urls {
+            add_doc(&mut store, url, "T", &["first passage", long.as_str()], 1);
+            let id = store
+                .doc_by_url(&Url::parse(url).unwrap())
+                .unwrap()
+                .unwrap()
+                .id;
+            // Passage 1 (the long one) matches basis vector 1.
+            store
+                .put_doc_vectors(id, "m", &store.test_hash(id), &pack(&[basis(0), basis(1)]))
+                .unwrap();
+            ids.push((id, 0.5));
+        }
+        ids.push((9_999, 0.4));
+        ids.push(ids[0]);
+        let query = basis(1);
+        let run = |filter: &LocalFilter, blocked: &dyn Fn(&str) -> bool| {
+            hits_for_docs(&store, "m", &query, &ids, filter, blocked).unwrap()
+        };
+
+        let all = run(&LocalFilter::default(), &|_| false);
+        assert_eq!(all.len(), 3, "missing id and duplicate dropped");
+        assert_eq!(all[0].doc_id, ids[0].0);
+        assert_eq!(all[0].passage, long);
+        assert_eq!(all[0].hit.snippet.chars().count(), 300);
+        assert_eq!(all[0].hit.url.as_str(), urls[0]);
+
+        let blocked = run(&LocalFilter::default(), &|host| host == "blocked.test");
+        let got: Vec<_> = blocked.iter().map(|c| c.hit.url.as_str()).collect();
+        assert_eq!(got, [urls[0], urls[2]]);
+
+        let filter = LocalFilter {
+            include_domains: vec!["example.com".to_owned()],
+            ..LocalFilter::default()
+        };
+        let got = run(&filter, &|_| false);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].hit.url.as_str(), urls[0]);
+
+        let exclude = LocalFilter {
+            exclude_domains: vec!["other.org".to_owned()],
+            ..LocalFilter::default()
+        };
+        assert_eq!(run(&exclude, &|_| false).len(), 2);
     }
 
     #[test]
@@ -1325,5 +1550,46 @@ mod tests {
             document_passages(&store, &Url::parse("https://example.com/missing").unwrap()).unwrap();
 
         assert!(doc.is_none());
+    }
+
+    #[test]
+    fn hits_for_docs_survives_stale_vectors() {
+        use crate::semantic::codec::{DIMS, pack};
+
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let url = "https://stale.example.com/a";
+        let long = "y".repeat(400);
+        add_doc(&mut store, url, "T", &["one", "two", long.as_str()], 1);
+        let id = store
+            .doc_by_url(&Url::parse(url).unwrap())
+            .unwrap()
+            .unwrap()
+            .id;
+        let basis = |i: usize| {
+            let mut v = vec![0.0_f32; DIMS];
+            v[i] = 1.0;
+            v
+        };
+        store
+            .put_doc_vectors(
+                id,
+                "m",
+                &store.test_hash(id),
+                &pack(&[basis(0), basis(1), basis(2)]),
+            )
+            .unwrap();
+        // The document shrinks to one passage after embedding: the best index (2) is now past it.
+        add_doc(&mut store, url, "T", &["only passage left"], 2);
+        let got = hits_for_docs(
+            &store,
+            "m",
+            &basis(2),
+            &[(id, 0.9)],
+            &LocalFilter::default(),
+            &|_| false,
+        )
+        .unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].passage, "only passage left");
     }
 }

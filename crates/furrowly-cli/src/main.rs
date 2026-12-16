@@ -2,14 +2,19 @@
 
 mod activation;
 mod api_cmd;
+mod dataset_cmd;
 mod docs_pack;
 mod imports;
 mod manage;
 mod mcp;
 mod models_cmd;
+mod monitor_cmd;
 mod serve;
 mod service;
 mod signal;
+mod similar_cmd;
+mod team_cmd;
+mod vectors_cmd;
 mod web_cmd;
 
 use std::path::PathBuf;
@@ -71,6 +76,16 @@ enum Command {
         /// Result category.
         #[arg(long, value_enum, value_name = "CATEGORY")]
         category: Option<web_cmd::CategoryArg>,
+        /// Add an LLM-written answer from the results (needs llm.base_url): basic or advanced.
+        #[arg(
+            long,
+            value_enum,
+            value_name = "DEPTH",
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "basic"
+        )]
+        answer: Option<web_cmd::AnswerArg>,
         /// Print the response as JSON.
         #[arg(long)]
         json: bool,
@@ -239,6 +254,18 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Find pages similar to one page, in the local index and on the web. The web search sends
+    /// a few of the page's words to your configured search provider; --local avoids that.
+    Similar {
+        /// Page to find look-alikes of; fetched and indexed first if it is not indexed.
+        url: String,
+        /// Maximum results (1-50).
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+        /// Search the local index only: nothing is sent to a search provider.
+        #[arg(long)]
+        local: bool,
+    },
     /// Gather and compare web sources for a question within a budget.
     Research {
         /// Question to research.
@@ -308,6 +335,26 @@ enum Command {
         #[command(subcommand)]
         action: api_cmd::JobsAction,
     },
+    /// Watch pages and searches for changes while the core runs.
+    Monitor {
+        #[command(subcommand)]
+        action: monitor_cmd::MonitorAction,
+    },
+    /// Manage team keys and read the team listener's audit log.
+    Team {
+        #[command(subcommand)]
+        action: team_cmd::TeamAction,
+    },
+    /// Inspect, build and clear the semantic (vector) index.
+    Vectors {
+        #[command(subcommand)]
+        action: vectors_cmd::VectorsAction,
+    },
+    /// Build a table of entities from searches and pages.
+    Dataset {
+        #[command(subcommand)]
+        action: dataset_cmd::DatasetAction,
+    },
     /// Inspect and manage browser profiles.
     Browser {
         #[command(subcommand)]
@@ -364,6 +411,23 @@ pub(crate) enum Format {
 }
 
 fn main() -> ExitCode {
+    // Argument parsing and the `run` future are large (one arm per command): a debug build
+    // overflows Windows' 1 MiB main stack, so everything runs on a bigger one.
+    std::thread::Builder::new()
+        .stack_size(32 << 20)
+        .spawn(real_main)
+        .and_then(|handle| {
+            handle
+                .join()
+                .map_err(|_| std::io::Error::other("main thread panicked"))
+        })
+        .unwrap_or_else(|error| {
+            eprintln!("furrowly: {error}");
+            ExitCode::from(1)
+        })
+}
+
+fn real_main() -> ExitCode {
     let cli = Cli::parse();
     // Before any config, database or runtime: the worker only parses stdin.
     if matches!(cli.command, Command::Worker) {
@@ -487,6 +551,10 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
         } => imports::check_history_allowed(&config, cli.config.as_deref())?,
         _ => {}
     }
+    // Opens the engine itself: `team status` must still answer when the store is busy.
+    if let Command::Team { action } = cli.command {
+        return team_cmd::run(&config, action).await;
+    }
     let engine = open_engine(config.clone()).await?;
     match cli.command {
         Command::Search {
@@ -501,6 +569,7 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
             lang,
             country,
             category,
+            answer,
             json,
         } => {
             web_cmd::search(
@@ -518,6 +587,7 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
                     lang,
                     country,
                     category: category.map(Into::into),
+                    answer: answer.map(Into::into),
                 },
             )
             .await?
@@ -600,6 +670,9 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
         Command::Related { url, limit, json } => {
             manage::related(&engine, &url, limit, json).await?
         }
+        Command::Similar { url, limit, local } => {
+            similar_cmd::similar(&engine, &url, limit, local).await?
+        }
         Command::Research {
             query,
             subqueries,
@@ -655,6 +728,9 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
                     };
                     println!("reranker: {state}");
                 }
+                if let Some(v) = &status.vectors {
+                    println!("{}", manage::vectors_line(v));
+                }
                 manage::print_crawl_status(&crawl);
             }
         }
@@ -662,10 +738,23 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
         Command::Pack { action } => docs_pack::pack(&engine, action).await?,
         Command::Api { action: None, port } => api_cmd::api(engine, &config, port).await?,
         Command::Jobs { action } => api_cmd::jobs(&engine, action).await?,
+        Command::Monitor { action } => {
+            monitor_cmd::run(&engine, &config, cli.config.as_deref(), action).await?;
+        }
+        Command::Vectors { action } => {
+            let path = cli.config.clone().unwrap_or_else(Config::default_path);
+            vectors_cmd::run(&engine, &config, &path, action).await?;
+        }
+        Command::Dataset { action } => {
+            dataset_cmd::run(&engine, &config, cli.config.as_deref(), action).await?;
+        }
         Command::Browser { action } => api_cmd::browser(&engine, action).await?,
         Command::Mcp => mcp::serve(engine).await?,
         Command::Serve { .. } => anyhow::bail!("serve is dispatched before the engine opens"),
-        Command::Secret { .. } | Command::Service { .. } | Command::Models { .. } => {
+        Command::Secret { .. }
+        | Command::Service { .. }
+        | Command::Models { .. }
+        | Command::Team { .. } => {
             anyhow::bail!("dispatched before the engine opens")
         }
         Command::Api {
@@ -682,14 +771,19 @@ async fn open_engine(config: Config) -> anyhow::Result<Engine> {
     #[cfg(debug_assertions)]
     {
         if std::env::var_os("FURROWLY_TEST_ALLOW_PRIVATE").is_some() {
-            return Ok(Engine::open_with(
-                config,
-                furrowly_core::fetch::FetchLimits {
+            let mut options = furrowly_core::engine::EngineOptions {
+                limits: furrowly_core::fetch::FetchLimits {
                     allow_private: true,
                     ..furrowly_core::fetch::FetchLimits::default()
                 },
-            )
-            .await?);
+                ..furrowly_core::engine::EngineOptions::default()
+            };
+            // Opt-in: PDF and Office files parse only in the isolated `__worker` child.
+            if std::env::var_os("FURROWLY_TEST_ISOLATE").is_some() {
+                options.isolation =
+                    furrowly_core::crawler::worker_isolation(&config, std::env::current_exe()?);
+            }
+            return Ok(Engine::open_with_options(config, options).await?);
         }
     }
     Ok(Engine::open(config).await?)

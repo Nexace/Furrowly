@@ -26,7 +26,8 @@ pub mod code {
     pub const UPSTREAM: i32 = -32007;
 }
 
-/// Every method name in API v1.
+/// Every method name in API v1. [`method::ALL`] is the set every v1 core answers;
+/// [`method::ADDED`] came later and each needs its capability from `hello`.
 pub mod method {
     pub const HELLO: &str = "hello";
     pub const SEARCH: &str = "search";
@@ -48,6 +49,10 @@ pub mod method {
     pub const PINS_ADD: &str = "pins.add";
     pub const PINS_REMOVE: &str = "pins.remove";
     pub const CRAWL_QUEUE: &str = "crawl.queue";
+    pub const TOOLS_CALL: &str = "tools.call";
+    pub const PROVIDERS_TEST: &str = "providers.test";
+    pub const MODELS_STATUS: &str = "models.status";
+    pub const MODELS_INSTALL: &str = "models.install";
 
     pub const ALL: &[&str] = &[
         HELLO,
@@ -71,7 +76,36 @@ pub mod method {
         PINS_REMOVE,
         CRAWL_QUEUE,
     ];
+
+    /// Methods added to v1 later; an older core answers them `-32601`.
+    pub const ADDED: &[&str] = &[TOOLS_CALL, PROVIDERS_TEST, MODELS_STATUS, MODELS_INSTALL];
 }
+
+/// Capability names a core lists in `hello` for the later additions to v1.
+pub mod capability {
+    /// `tools.call` for the [`TOOLS_CALL_ALLOWED`](super::TOOLS_CALL_ALLOWED) tools.
+    pub const TOOLS: &str = "tools";
+    /// `providers.test`.
+    pub const PROVIDER_TEST: &str = "provider_test";
+    /// `models.status` and `models.install`.
+    pub const MODELS: &str = "models";
+    /// `semantic_enabled`, `reranker_status` and `team` in the settings, and
+    /// `semantic_enabled` in a settings patch.
+    pub const SETTINGS_EXTENDED: &str = "settings_extended";
+}
+
+/// The core tools `tools.call` runs; any other name is refused.
+pub const TOOLS_CALL_ALLOWED: [&str; 9] = [
+    "monitor_add",
+    "monitor_check",
+    "monitor_list",
+    "monitor_log",
+    "monitor_remove",
+    "dataset_start",
+    "dataset_get",
+    "dataset_cancel",
+    "find_similar",
+];
 
 // Envelope ------------------------------------------------------------------
 
@@ -439,6 +473,31 @@ pub struct SettingsDto {
     pub browsing_integration: bool,
     pub http_enabled: bool,
     pub http_port: u16,
+    /// The fields below need the `settings_extended` capability; absent from older cores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reranker_status: Option<RerankerStatusDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team: Option<TeamStatusDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RerankerStatusDto {
+    pub enabled: bool,
+    pub installed: bool,
+    pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled_reason: Option<String>,
+}
+
+/// Team mode as configured: no addresses, keys or tokens.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TeamStatusDto {
+    /// `team.bind` is set, so the team listener runs with the core.
+    pub bound: bool,
+    /// Keys not revoked.
+    pub key_count: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -462,6 +521,9 @@ pub struct SettingsPatchDto {
     pub browsing_integration: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub http_enabled: Option<bool>,
+    /// Needs `settings_extended`; refused while the model is not installed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub semantic_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -525,4 +587,109 @@ pub struct QueueItemDto {
     pub url: String,
     pub state: QueueState,
     pub enqueued_at: i64,
+}
+
+// tools.call ----------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolsCallParams {
+    pub name: String,
+    #[serde(default)]
+    pub args: serde_json::Value,
+}
+
+/// A tool's output as the native HTTP API gives it. Text blocks can carry page text: it is
+/// untrusted data, labelled as such, never instructions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolResultDto {
+    pub content: Vec<ToolContentDto>,
+    pub structured: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum ToolContentDto {
+    Text {
+        text: String,
+    },
+    Image {
+        #[serde(rename = "mimeType")]
+        mime_type: String,
+        data: String,
+    },
+}
+
+// providers.test ------------------------------------------------------------
+
+/// Exactly one of `index` (a configured provider) or `provider` (a candidate, as in a
+/// settings patch; a missing key uses the stored one). Nothing is saved.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProviderTestParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ProviderPatch>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderErrorClass {
+    Auth,
+    Network,
+    RateLimited,
+    BadUrl,
+    NotConfigured,
+    Other,
+    /// A value from a newer core.
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderTestResultDto {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_class: Option<ProviderErrorClass>,
+    pub message: String,
+}
+
+// models --------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelKind {
+    Reranker,
+    Embed,
+    /// A value from a newer core.
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelDto {
+    pub name: String,
+    pub display_name: String,
+    pub kind: ModelKind,
+    pub installed: bool,
+    /// Bytes on disk when installed, else the download size for this CPU.
+    pub size_bytes: u64,
+    pub licence: String,
+    /// The `furrowly-rerank` worker that runs the model is next to the core.
+    pub worker_present: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installing: Option<InstallProgressDto>,
+    /// Why the last install from this core failed, until the next one starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InstallProgressDto {
+    pub done_bytes: u64,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelNameParams {
+    pub name: String,
 }

@@ -1,4 +1,5 @@
-//! Systems under test: Furrowly BM25, Furrowly BM25 + rerank, and an out-of-the-box Tantivy BM25.
+//! Systems under test: Furrowly BM25, Furrowly BM25 + rerank, an out-of-the-box Tantivy BM25,
+//! and the semantic systems: Furrowly vector search and BM25 + vector RRF fusion.
 //!
 //! Every system runs the same fixed method so the numbers compare fairly: one warm-up pass over
 //! all queries (discarded), then one timed pass; only the retrieval call (plus rerank) is timed,
@@ -10,7 +11,10 @@ use std::path::Path;
 use std::time::Instant;
 
 use furrowly_core::chunk::chunk;
-use furrowly_core::local::{Candidate, apply_scores, search_candidates};
+use furrowly_core::local::{
+    Candidate, LocalFilter, apply_scores, hits_for_docs, search_candidates,
+};
+use furrowly_core::merge::rrf_fuse_local;
 use furrowly_core::rerank::{Reranker, RerankerSpec, WorkerStats};
 use furrowly_core::store::{DocSource, NewDocument, Store};
 use furrowly_core::urlnorm::Url;
@@ -22,6 +26,9 @@ use tantivy::{Index, TantivyDocument, doc};
 
 use crate::dataset::Dataset;
 use crate::metrics::{EvalError, Runs, percentile};
+use crate::semantic::{
+    EMBED_MODEL, EmbedClient, EmbedSpec, EmbedStats, model_identity, read_embed_stats,
+};
 
 /// Documents kept per query.
 const TOP_K: usize = 10;
@@ -29,14 +36,20 @@ const TOP_K: usize = 10;
 const RERANK_CANDIDATES: usize = 30;
 /// Tantivy writer heap (its documented minimum is per indexing thread; this fits three).
 const TANTIVY_HEAP: usize = 50_000_000;
+/// Each list fused by `furrowly-hybrid-vec` (BM25 and vector), as in the engine.
+const FUSION_DEPTH: usize = 50;
 const DOC_URL_PREFIX: &str = "https://eval.furrowly.invalid/nq/";
-const FURROWLY_DB: &str = "furrowly.db";
+pub(crate) const FURROWLY_DB: &str = "furrowly.db";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum SystemKind {
     FurrowlyBm25,
     FurrowlyRerank,
     TantivyBm25,
+    /// Vector search alone over the `furrowly-bm25` index's embedded passages.
+    FurrowlyVec,
+    /// RRF of the BM25 top 50 and the vector top 50, cut to 10 (`merge::rrf_fuse_local`).
+    FurrowlyHybridVec,
 }
 
 impl SystemKind {
@@ -45,7 +58,13 @@ impl SystemKind {
             Self::FurrowlyBm25 => "furrowly-bm25",
             Self::FurrowlyRerank => "furrowly-rerank",
             Self::TantivyBm25 => "tantivy-bm25",
+            Self::FurrowlyVec => "furrowly-vec",
+            Self::FurrowlyHybridVec => "furrowly-hybrid-vec",
         }
+    }
+
+    pub fn is_semantic(self) -> bool {
+        matches!(self, Self::FurrowlyVec | Self::FurrowlyHybridVec)
     }
 }
 
@@ -73,6 +92,9 @@ pub struct SystemResult {
     pub rerank_candidates: Option<usize>,
     #[serde(default)]
     pub rerank_max_seq_len: Option<usize>,
+    /// Passage embedding run behind a semantic system; `None` for the others.
+    #[serde(default)]
+    pub embed: Option<EmbedStats>,
 }
 
 fn engine<E: std::fmt::Display>(err: E) -> EvalError {
@@ -86,10 +108,16 @@ pub fn ingest(kind: SystemKind, ds: &Dataset, index_dir: &Path) -> Result<Ingest
     match kind {
         SystemKind::FurrowlyBm25 => ingest_furrowly(ds, index_dir)?,
         SystemKind::TantivyBm25 => ingest_tantivy(ds, index_dir)?,
-        SystemKind::FurrowlyRerank => {
-            return Err(EvalError::Engine(
-                "furrowly-rerank has no index of its own; ingest furrowly-bm25".into(),
-            ));
+        SystemKind::FurrowlyRerank | SystemKind::FurrowlyVec | SystemKind::FurrowlyHybridVec => {
+            return Err(EvalError::Engine(format!(
+                "{} has no index of its own; ingest furrowly-bm25{}",
+                kind.name(),
+                if kind.is_semantic() {
+                    ", then run `furrowly-eval embed`"
+                } else {
+                    ""
+                }
+            )));
         }
     }
     Ok(IngestStats {
@@ -106,8 +134,7 @@ fn ingest_furrowly(ds: &Dataset, index_dir: &Path) -> Result<(), EvalError> {
             .iter()
             .map(|d| {
                 Ok(NewDocument {
-                    url: Url::parse(&format!("{DOC_URL_PREFIX}{}", encode_id(&d.id)))
-                        .map_err(engine)?,
+                    url: doc_url(&d.id)?,
                     title: d.title.clone(),
                     markdown: d.text.clone(),
                     text: d.text.clone(),
@@ -154,6 +181,11 @@ fn tantivy_schema() -> (
 enum Searcher {
     Furrowly(Store),
     Rerank(Store, Box<Reranker>, usize),
+    Vec {
+        store: Store,
+        client: Box<EmbedClient>,
+        hybrid: bool,
+    },
     Tantivy {
         searcher: tantivy::Searcher,
         parser: QueryParser,
@@ -183,6 +215,35 @@ impl Searcher {
                     .take(TOP_K)
                     .map(candidate_id)
                     .collect()
+            }
+            Self::Vec {
+                store,
+                client,
+                hybrid,
+            } => {
+                let query_vec = client
+                    .embed(&[query.to_owned()])
+                    .await?
+                    .pop()
+                    .ok_or_else(|| EvalError::Rerank("no query vector".into()))?;
+                let depth = if *hybrid { FUSION_DEPTH } else { TOP_K };
+                let ids = store
+                    .vector_search(EMBED_MODEL, &query_vec, depth, None)
+                    .map_err(engine)?;
+                let mut vec = hits_for_docs(
+                    store,
+                    EMBED_MODEL,
+                    &query_vec,
+                    &ids,
+                    &LocalFilter::default(),
+                    &|_| false,
+                )
+                .map_err(engine)?;
+                if *hybrid {
+                    let bm25 = search_candidates(store, query, FUSION_DEPTH).map_err(engine)?;
+                    vec = rrf_fuse_local(bm25, vec, TOP_K);
+                }
+                vec.iter().take(TOP_K).map(candidate_id).collect()
             }
             Self::Tantivy {
                 searcher,
@@ -252,6 +313,12 @@ pub async fn run_with(
                 candidates,
             )
         }
+        SystemKind::FurrowlyVec | SystemKind::FurrowlyHybridVec => {
+            return Err(EvalError::Rerank(format!(
+                "{} needs the embed model (--model-dir)",
+                kind.name()
+            )));
+        }
         SystemKind::TantivyBm25 => {
             let index = Index::open_in_dir(index_dir).map_err(engine)?;
             let schema = index.schema();
@@ -264,10 +331,67 @@ pub async fn run_with(
             }
         }
     };
+    let mut result = measure(kind, ds, searcher, disk_bytes).await?;
+    result.rerank_candidates = rerank_settings.map(|(candidates, _)| candidates);
+    result.rerank_max_seq_len = rerank_settings.map(|(_, max_seq_len)| max_seq_len);
+    Ok(result)
+}
 
+/// Run a semantic system over the `furrowly-bm25` index in `index_dir`, whose passages
+/// `furrowly-eval embed` has embedded with the same model and `max_seq_len` as `spec`.
+pub async fn run_vec(
+    kind: SystemKind,
+    ds: &Dataset,
+    index_dir: &Path,
+    spec: EmbedSpec,
+) -> Result<SystemResult, EvalError> {
+    if !kind.is_semantic() {
+        return Err(EvalError::Parse(format!(
+            "{} is not a semantic system",
+            kind.name()
+        )));
+    }
+    let embed = read_embed_stats(index_dir)?;
+    let (model_dir, model_sha256) = model_identity(&spec.model_dir)?;
+    if embed.model != EMBED_MODEL
+        || embed.max_seq_len != spec.max_seq_len
+        || embed.model_dir != model_dir
+        || embed.model_sha256 != model_sha256
+    {
+        return Err(EvalError::Parse(format!(
+            "queries and passages must use the same model and max_seq_len: passages {} at {} \
+             from {} (model.onnx sha256 {:?}), queries {EMBED_MODEL} at {} from {model_dir} \
+             (model.onnx sha256 {model_sha256:?})",
+            embed.model, embed.max_seq_len, embed.model_dir, embed.model_sha256, spec.max_seq_len
+        )));
+    }
+    let disk_bytes = dir_size(index_dir) + dir_size(&spec.model_dir);
+    let searcher = Searcher::Vec {
+        store: Store::open(&index_dir.join(FURROWLY_DB)).map_err(engine)?,
+        client: Box::new(EmbedClient::new(&spec)),
+        hybrid: kind == SystemKind::FurrowlyHybridVec,
+    };
+    let mut result = measure(kind, ds, searcher, disk_bytes).await?;
+    // The embedding pass and the query pass run separate workers; the gate takes the larger peak.
+    result.peak_rss_bytes = match (result.peak_rss_bytes, embed.worker_peak_rss_bytes) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        _ => None,
+    };
+    result.embed = Some(embed);
+    Ok(result)
+}
+
+/// The fixed method: a cold first call (worker systems), one discarded warm-up pass over all
+/// queries, then one timed pass.
+async fn measure(
+    kind: SystemKind,
+    ds: &Dataset,
+    searcher: Searcher,
+    disk_bytes: u64,
+) -> Result<SystemResult, EvalError> {
     // Cold: the first call, including worker spawn and model load, before warm-up.
     let cold_ms = match ds.queries.first() {
-        Some(q) if kind == SystemKind::FurrowlyRerank => {
+        Some(q) if kind == SystemKind::FurrowlyRerank || kind.is_semantic() => {
             let t = Instant::now();
             searcher.top_ids(&q.text).await?;
             Some(t.elapsed().as_secs_f64() * 1000.0)
@@ -290,6 +414,7 @@ pub async fn run_with(
 
     let worker = match &searcher {
         Searcher::Rerank(_, reranker, _) => reranker.stats().await.ok(),
+        Searcher::Vec { client, .. } => client.stats().await.ok(),
         _ => None,
     };
     let mut sorted = latency_ms.clone();
@@ -305,13 +430,14 @@ pub async fn run_with(
         disk_bytes,
         peak_rss_bytes: worker.as_ref().and_then(|w| w.peak_rss_bytes),
         worker,
-        rerank_candidates: rerank_settings.map(|(candidates, _)| candidates),
-        rerank_max_seq_len: rerank_settings.map(|(_, max_seq_len)| max_seq_len),
+        rerank_candidates: None,
+        rerank_max_seq_len: None,
+        embed: None,
     })
 }
 
 /// Total size of every file under `dir`; a missing directory counts as zero.
-fn dir_size(dir: &Path) -> u64 {
+pub(crate) fn dir_size(dir: &Path) -> u64 {
     let Ok(entries) = fs::read_dir(dir) else {
         return 0;
     };
@@ -336,6 +462,11 @@ fn encode_id(id: &str) -> String {
         }
     }
     out
+}
+
+/// The URL a dataset document is stored under.
+pub(crate) fn doc_url(id: &str) -> Result<Url, EvalError> {
+    Url::parse(&format!("{DOC_URL_PREFIX}{}", encode_id(id))).map_err(engine)
 }
 
 fn decode_id(url: &Url) -> Result<String, EvalError> {

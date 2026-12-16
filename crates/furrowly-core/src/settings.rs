@@ -7,8 +7,11 @@ use serde::Deserialize;
 use url::Url;
 
 use crate::config::{
-    CONFIG_FILE, Config, ConfigError, ProviderConfig, config_dir, de_opt_provider_list,
+    CONFIG_FILE, Config, ConfigError, ProviderConfig, SEMANTIC_GATE_PASSED, config_dir,
+    de_opt_provider_list,
 };
+use crate::models::{ModelState, model_state, models_dir};
+use crate::secrets::{SecretKey, load_secrets, save_secret, secrets_path};
 
 /// Storage budget presets offered by the settings UI.
 pub const BUDGET_OPTIONS: [u64; 4] = [500_000_000, 1_000_000_000, 5_000_000_000, 10_000_000_000];
@@ -25,11 +28,13 @@ pub struct SettingsPatch {
     pub record_history: Option<bool>,
     pub browsing_integration: Option<bool>,
     pub http_enabled: Option<bool>,
+    /// Turning semantic search on needs the evaluation gate and the installed model.
+    pub semantic_enabled: Option<bool>,
 }
 
 /// A provider update. A client may echo the displayed (redacted) SearXNG URL back unchanged;
 /// `Config::apply` then keeps the stored URL, credentials and query included.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ProviderPatch {
     Searxng {
@@ -47,6 +52,17 @@ pub enum ProviderPatch {
     },
 }
 
+impl std::fmt::Debug for ProviderPatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Searxng { .. } => f.write_str("Searxng(<redacted>)"),
+            Self::Brave { .. } => f.write_str("Brave(<redacted>)"),
+            Self::Tavily { .. } => f.write_str("Tavily(<redacted>)"),
+            Self::Marginalia { .. } => f.write_str("Marginalia(<redacted>)"),
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum SettingsError {
     #[error("storage budget must be at least 50000000 bytes, got {0}")]
@@ -57,6 +73,25 @@ pub enum SettingsError {
     MissingKey(&'static str),
     #[error("invalid domain {0:?}")]
     InvalidDomain(String),
+    #[error("semantic search did not pass its evaluation gate")]
+    SemanticGate,
+    #[error("model {0} is not installed; install it first")]
+    ModelNotInstalled(String),
+    #[error("{}", crate::rerank::WORKER_MISSING)]
+    WorkerMissing,
+}
+
+/// Semantic search may be switched on: the gate passed and its model is installed.
+pub fn semantic_ready(config: &Config, gate_passed: bool) -> Result<(), SettingsError> {
+    if !gate_passed {
+        return Err(SettingsError::SemanticGate);
+    }
+    match model_state(&models_dir(config), &config.semantic.model) {
+        ModelState::Installed { .. } => Ok(()),
+        ModelState::NotInstalled => Err(SettingsError::ModelNotInstalled(
+            config.semantic.model.clone(),
+        )),
+    }
 }
 
 /// A provider URL without userinfo, query and fragment, which can carry credentials; empty
@@ -119,7 +154,7 @@ impl Config {
                     }
                     ProviderPatch::Brave { api_key } => ProviderConfig::Brave {
                         api_key: match api_key {
-                            Some(key) => key.clone(),
+                            Some(key) => key.trim().to_owned(),
                             None => self
                                 .providers
                                 .iter()
@@ -132,7 +167,7 @@ impl Config {
                     },
                     ProviderPatch::Tavily { api_key } => ProviderConfig::Tavily {
                         api_key: match api_key {
-                            Some(key) => key.clone(),
+                            Some(key) => key.trim().to_owned(),
                             None => self
                                 .providers
                                 .iter()
@@ -152,7 +187,11 @@ impl Config {
                         });
                         let (old_key, base_url) = stored.unwrap_or_default();
                         ProviderConfig::Marginalia {
-                            api_key: api_key.clone().or(old_key),
+                            api_key: api_key
+                                .as_deref()
+                                .map(str::trim)
+                                .map(str::to_owned)
+                                .or(old_key),
                             base_url,
                         }
                     }
@@ -182,6 +221,12 @@ impl Config {
         if let Some(http_enabled) = patch.http_enabled {
             config.http_enabled = http_enabled;
         }
+        if let Some(on) = patch.semantic_enabled {
+            if on {
+                semantic_ready(&config, SEMANTIC_GATE_PASSED)?;
+            }
+            config.semantic.enabled = on;
+        }
         Ok(config)
     }
 
@@ -189,12 +234,8 @@ impl Config {
     /// the existing file is kept.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
         let mut table = match std::fs::read_to_string(path) {
-            Ok(text) => {
-                toml::from_str::<toml::Table>(&text).map_err(|source| ConfigError::Parse {
-                    path: path.to_path_buf(),
-                    source,
-                })?
-            }
+            Ok(text) => toml::from_str::<toml::Table>(&text)
+                .map_err(|e| crate::config::parse_error(path, &text, &e))?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => toml::Table::new(),
             Err(source) => {
                 return Err(ConfigError::Read {
@@ -203,6 +244,69 @@ impl Config {
                 });
             }
         };
+        let credentials = secrets_path(path.parent().unwrap_or(Path::new(".")));
+        // A key already stored wins over an inline one (it is the newer, deliberate choice).
+        let stored = load_secrets(&credentials)?;
+        if let Some(providers) = table.get("providers").and_then(toml::Value::as_array) {
+            for provider in providers {
+                let (key, has_stored) = match provider.get("type").and_then(toml::Value::as_str) {
+                    Some("brave") => (SecretKey::Brave, stored.brave_api_key.is_some()),
+                    Some("tavily") => (SecretKey::Tavily, stored.tavily_api_key.is_some()),
+                    Some("marginalia") => {
+                        (SecretKey::Marginalia, stored.marginalia_api_key.is_some())
+                    }
+                    _ => continue,
+                };
+                if has_stored {
+                    continue;
+                }
+                if let Some(value) = provider
+                    .get("api_key")
+                    .and_then(toml::Value::as_str)
+                    .filter(|v| !v.trim().is_empty())
+                {
+                    save_secret(&credentials, key, value)?;
+                }
+            }
+        }
+        if let Some(specialists) = table
+            .get_mut("specialists")
+            .and_then(toml::Value::as_table_mut)
+            && let Some(value) = specialists
+                .remove("stackexchange_key")
+                .and_then(|v| v.as_str().map(str::to_owned))
+            && !value.trim().is_empty()
+            && stored.stackexchange_key.is_none()
+        {
+            save_secret(&credentials, SecretKey::StackExchange, &value)?;
+        }
+        let effective = load_secrets(&credentials)?;
+        for provider in &self.providers {
+            let (key, value, existing) = match provider {
+                ProviderConfig::Brave { api_key } => (
+                    SecretKey::Brave,
+                    Some(api_key.as_str()),
+                    effective.brave_api_key.as_deref(),
+                ),
+                ProviderConfig::Tavily { api_key } => (
+                    SecretKey::Tavily,
+                    Some(api_key.as_str()),
+                    effective.tavily_api_key.as_deref(),
+                ),
+                ProviderConfig::Marginalia { api_key, .. } => (
+                    SecretKey::Marginalia,
+                    api_key.as_deref(),
+                    effective.marginalia_api_key.as_deref(),
+                ),
+                ProviderConfig::Searxng { .. } => continue,
+            };
+            if let Some(value) = value
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && Some(*v) != existing)
+            {
+                save_secret(&credentials, key, value)?;
+            }
+        }
         // No providers is the default, so the key is left out: an inline `providers = []`
         // would clash with a `[[providers]]` block the user appends later.
         if self.providers.is_empty() {
@@ -233,6 +337,24 @@ impl Config {
             "http_enabled".to_owned(),
             toml::Value::Boolean(self.http_enabled),
         );
+        // `[semantic]` is otherwise file-only: only `enabled` is managed, and the section is
+        // not added for a default "off".
+        if self.semantic.enabled || table.contains_key("semantic") {
+            let section = table
+                .entry("semantic")
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            match section {
+                toml::Value::Table(semantic) => {
+                    let _ = semantic.insert(
+                        "enabled".to_owned(),
+                        toml::Value::Boolean(self.semantic.enabled),
+                    );
+                }
+                _ => {
+                    return Err(ConfigError::Invalid("semantic must be a table".into()));
+                }
+            }
+        }
         let text = toml::to_string_pretty(&table)
             .map_err(|error| ConfigError::Invalid(format!("failed to encode config: {error}")))?;
         write_atomic(path, text.as_bytes())
@@ -256,19 +378,14 @@ fn provider_value(provider: &ProviderConfig) -> toml::Value {
             let _ = table.insert("type".to_owned(), text("searxng"));
             let _ = table.insert("base_url".to_owned(), text(base_url));
         }
-        ProviderConfig::Brave { api_key } => {
+        ProviderConfig::Brave { .. } => {
             let _ = table.insert("type".to_owned(), text("brave"));
-            let _ = table.insert("api_key".to_owned(), text(api_key));
         }
-        ProviderConfig::Tavily { api_key } => {
+        ProviderConfig::Tavily { .. } => {
             let _ = table.insert("type".to_owned(), text("tavily"));
-            let _ = table.insert("api_key".to_owned(), text(api_key));
         }
-        ProviderConfig::Marginalia { api_key, base_url } => {
+        ProviderConfig::Marginalia { base_url, .. } => {
             let _ = table.insert("type".to_owned(), text("marginalia"));
-            if let Some(api_key) = api_key {
-                let _ = table.insert("api_key".to_owned(), text(api_key));
-            }
             if let Some(base_url) = base_url {
                 let _ = table.insert("base_url".to_owned(), text(base_url));
             }
@@ -283,7 +400,12 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
     {
-        std::fs::create_dir_all(parent).map_err(|source| ConfigError::Write {
+        // New config dirs are 0700 (an existing dir keeps its mode: it may be shared).
+        let mut dir = std::fs::DirBuilder::new();
+        dir.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o700);
+        dir.create(parent).map_err(|source| ConfigError::Write {
             path: path.to_path_buf(),
             source,
         })?;
@@ -331,6 +453,86 @@ mod tests {
     use super::*;
     use crate::config::{Config, ProviderConfig};
     use std::path::PathBuf;
+
+    #[test]
+    fn save_does_not_persist_environment_provider_key() {
+        let _env = crate::secrets::TEST_ENV
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("furrowly.toml");
+        write_config(&path, "[[providers]]\ntype = \"brave\"\n");
+        let sentinel = "environment-only-brave-key";
+        // SAFETY: This test keeps the environment mutation scoped to load and save.
+        unsafe { std::env::set_var("FURROWLY_BRAVE_API_KEY", sentinel) };
+        let result = Config::load(Some(&path)).and_then(|config| config.save(&path));
+        // SAFETY: Remove the test variable immediately after saving.
+        unsafe { std::env::remove_var("FURROWLY_BRAVE_API_KEY") };
+        result.unwrap();
+        let secrets =
+            crate::secrets::load_secrets_with(&dir.path().join("credentials.toml"), &|_| None)
+                .unwrap();
+        assert!(secrets.brave_api_key.is_none());
+        assert!(!std::fs::read_to_string(&path).unwrap().contains(sentinel));
+    }
+
+    #[test]
+    fn a_stored_key_is_not_overwritten_by_a_stale_inline_one() {
+        let _env = crate::secrets::TEST_ENV
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("furrowly.toml");
+        write_config(
+            &path,
+            "[[providers]]\ntype = \"brave\"\napi_key = \"stale\"\n",
+        );
+        let credentials = dir.path().join("credentials.toml");
+        crate::secrets::save_secret(&credentials, crate::secrets::SecretKey::Brave, "newer")
+            .unwrap();
+        // The stored key wins at load, and a save keeps it.
+        let config = Config::load(Some(&path)).unwrap();
+        assert_eq!(
+            config.providers,
+            vec![ProviderConfig::Brave {
+                api_key: "newer".into()
+            }]
+        );
+        config.save(&path).unwrap();
+        let stored = crate::secrets::load_secrets_with(&credentials, &|_| None).unwrap();
+        assert_eq!(stored.brave_api_key.as_deref(), Some("newer"));
+    }
+
+    #[test]
+    fn save_moves_provider_and_specialist_keys_before_config_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("furrowly.toml");
+        write_config(
+            &path,
+            "[[providers]]\ntype = \"brave\"\napi_key = \" old \"\n[specialists]\nstackexchange_key = \" stack \"\n",
+        );
+        let config = Config::load(Some(&path)).unwrap();
+        let patch = SettingsPatch {
+            providers: Some(vec![ProviderPatch::Tavily {
+                api_key: Some(" new ".into()),
+            }]),
+            ..SettingsPatch::default()
+        };
+        let next = config.apply(&patch).unwrap();
+        std::fs::create_dir(path.with_extension("toml.tmp")).unwrap();
+        assert!(next.save(&path).is_err());
+        let credentials =
+            crate::secrets::load_secrets_with(&dir.path().join("credentials.toml"), &|_| None)
+                .unwrap();
+        assert_eq!(credentials.brave_api_key.as_deref(), Some("old"));
+        assert_eq!(credentials.tavily_api_key.as_deref(), Some("new"));
+        assert_eq!(credentials.stackexchange_key.as_deref(), Some("stack"));
+        std::fs::remove_dir(path.with_extension("toml.tmp")).unwrap();
+        next.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("api_key") && !text.contains("stackexchange_key"));
+        assert_eq!(Config::load(Some(&path)).unwrap().providers, next.providers);
+    }
 
     fn write_config(path: &std::path::Path, contents: &str) {
         std::fs::write(path, contents).unwrap();
@@ -431,6 +633,100 @@ mod tests {
             Config::default().apply(&patch),
             Err(SettingsError::MissingKey("brave"))
         ));
+    }
+
+    #[test]
+    fn pasted_keys_are_trimmed() {
+        let patch = SettingsPatch {
+            providers: Some(vec![
+                ProviderPatch::Brave {
+                    api_key: Some(" b\n".into()),
+                },
+                ProviderPatch::Tavily {
+                    api_key: Some("\tt ".into()),
+                },
+                ProviderPatch::Marginalia {
+                    api_key: Some(" m ".into()),
+                },
+            ]),
+            ..SettingsPatch::default()
+        };
+        assert_eq!(
+            Config::default().apply(&patch).unwrap().providers,
+            vec![
+                ProviderConfig::Brave {
+                    api_key: "b".into()
+                },
+                ProviderConfig::Tavily {
+                    api_key: "t".into()
+                },
+                ProviderConfig::Marginalia {
+                    api_key: Some("m".into()),
+                    base_url: None
+                },
+            ]
+        );
+    }
+
+    fn install_fake_model(cfg: &Config, name: &str) {
+        let dir = crate::models::models_dir(cfg).join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("model.onnx"), b"x").unwrap();
+        std::fs::write(dir.join("manifest.sha256"), "00  model.onnx\n").unwrap();
+    }
+
+    #[test]
+    fn semantic_needs_the_gate_and_the_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            data_dir: dir.path().to_path_buf(),
+            ..Config::default()
+        };
+        let on = SettingsPatch {
+            semantic_enabled: Some(true),
+            record_history: Some(false),
+            ..SettingsPatch::default()
+        };
+        assert!(matches!(
+            semantic_ready(&cfg, true),
+            Err(SettingsError::ModelNotInstalled(_))
+        ));
+        assert!(cfg.apply(&on).is_err());
+        install_fake_model(&cfg, &cfg.semantic.model);
+        assert!(matches!(
+            semantic_ready(&cfg, false),
+            Err(SettingsError::SemanticGate)
+        ));
+        semantic_ready(&cfg, true).unwrap();
+        // `apply` follows the real gate, whichever way it is set.
+        match cfg.apply(&on) {
+            Ok(next) => assert!(next.semantic.enabled && !next.record_history),
+            Err(error) => assert!(matches!(error, SettingsError::SemanticGate)),
+        }
+        // Switching off never needs the model.
+        let off = SettingsPatch {
+            semantic_enabled: Some(false),
+            ..SettingsPatch::default()
+        };
+        assert!(!Config::default().apply(&off).unwrap().semantic.enabled);
+    }
+
+    #[test]
+    fn save_writes_semantic_enabled_and_keeps_its_other_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("furrowly.toml");
+        write_config(&path, "[semantic]\ncandidates = 40\n");
+        let mut cfg = Config::default();
+        cfg.semantic.enabled = true;
+        cfg.save(&path).unwrap();
+        let table: toml::Table = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(table["semantic"]["enabled"].as_bool(), Some(true));
+        assert_eq!(table["semantic"]["candidates"].as_integer(), Some(40));
+        // Off and never configured: no section is added.
+        let bare = dir.path().join("bare.toml");
+        Config::default().save(&bare).unwrap();
+        let table: toml::Table = toml::from_str(&std::fs::read_to_string(&bare).unwrap()).unwrap();
+        assert!(table.get("semantic").is_none());
     }
 
     #[test]
