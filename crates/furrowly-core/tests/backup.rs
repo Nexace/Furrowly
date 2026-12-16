@@ -467,10 +467,10 @@ fn restore_carries_key_revocations_over_from_the_replaced_index() {
     assert!(live.is_empty(), "{live:?}");
 }
 
-/// I2: with no replaced index to compare with, or one that does not open, nothing is revoked
-/// and the outcome says so and lists the live keys.
+/// I2: with no replaced index to compare with, nothing is revoked and the outcome says so.
+/// A replaced index whose team keys cannot be read stops the restore with nothing changed.
 #[test]
-fn restore_without_a_readable_previous_index_says_keys_were_not_checked() {
+fn restore_without_a_previous_index_says_keys_were_not_checked() {
     let dir = tempfile::tempdir().unwrap();
     let source = index_with(dir.path(), "src.db", 1);
     let (kept_id, kept) = key_in(&source, "kept");
@@ -487,32 +487,35 @@ fn restore_without_a_readable_previous_index_says_keys_were_not_checked() {
     assert_eq!(live, std::slice::from_ref(&kept_id));
     assert!(verifies(&fresh, &kept));
 
-    // A previous index that is not a database: restore still works, nothing is revoked, and
-    // the outcome says the keys were not checked.
+    // A previous index that is not a database: its team key state cannot be read, so restore
+    // aborts with nothing changed (keys revoked after the backup was made would come back).
     let damaged_dir = dir.path().join("damaged");
     std::fs::create_dir(&damaged_dir).unwrap();
     let damaged = damaged_dir.join("furrowly.db");
-    std::fs::write(&damaged, b"not a database at all, just bytes").unwrap();
+    let bytes = b"not a database at all, just bytes";
+    std::fs::write(&damaged, bytes).unwrap();
+    let error = backup::restore(&file, &damaged, RestoreOptions::default()).unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("team key"), "{message}");
+    assert!(message.contains("nothing was changed"), "{message}");
+    assert_eq!(std::fs::read(&damaged).unwrap(), bytes);
+    let leftovers: Vec<_> = std::fs::read_dir(&damaged_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| !matches!(n.as_str(), "furrowly.db" | "crawl.lock" | "vectors.lock"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+
+    // Moving the damaged index aside lets the restore run without a previous index to compare
+    // with; the restored keys are listed so the user can revoke any that should not work.
+    std::fs::remove_file(&damaged).unwrap();
     let outcome = backup::restore(&file, &damaged, RestoreOptions::default()).unwrap();
     let Some(KeyCarry::Unchecked { reason, live }) = outcome.keys else {
         panic!("{:?}", outcome.keys);
     };
-    assert!(reason.contains("could not be read"), "{reason}");
-    // The reason names where the unreadable index is now (the kept `pre-restore` file), not
-    // the live name, which holds the restored index.
-    let kept_at = outcome.previous.clone().unwrap();
-    assert!(
-        reason.contains(&kept_at.display().to_string()),
-        "{reason} / {}",
-        kept_at.display()
-    );
+    assert!(reason.contains("no previous index"), "{reason}");
     assert_eq!(live, [kept_id]);
     assert!(verifies(&damaged, &kept));
-    // The damaged previous index is kept as it was.
-    assert_eq!(
-        std::fs::read(outcome.previous.unwrap()).unwrap(),
-        b"not a database at all, just bytes"
-    );
 
     // A dry run checks nothing.
     let dry = backup::restore(
