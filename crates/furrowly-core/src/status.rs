@@ -372,6 +372,12 @@ mod tests {
             (SkippedPolicy, false)
         );
         assert_eq!(
+            of(EngineError::Browser(
+                BrowserError::NamedProfileDevToolsRefused
+            )),
+            (SkippedPolicy, false)
+        );
+        assert_eq!(
             of(EngineError::Browser(BrowserError::NotFound)),
             (ExtractionFailed, false)
         );
