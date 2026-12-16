@@ -645,6 +645,48 @@ async fn invalid_pack_writes_nothing() {
 }
 
 #[tokio::test]
+async fn a_failure_in_a_later_batch_publishes_nothing() {
+    let a = Env::source().await;
+    let (_dir, good, _) = a
+        .export("demo.fpack", packages(&["crates:demo@1.0.0"]))
+        .await;
+    let (base, _) = read_manifest(&good).unwrap();
+    let pkg = demo("1.0.0");
+    let scratch = TempDir::new().unwrap();
+    let lines: Vec<String> = (0..IMPORT_BATCH + 1)
+        .map(|i| line(&format!("https://example.com/gen/{i}"), Some(&pkg)))
+        .collect();
+    let pack = scratch.path().join("late-fail.fpack");
+    forge(&pack, &base, &lines, false);
+
+    let b = Env::empty().await;
+    // The first batch succeeds inside the import transaction; the first document of the second
+    // batch fails at the store (as a full disk or a busy database could).
+    let conn = Connection::open(b.db_path()).unwrap();
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER injected_failure BEFORE INSERT ON documents
+         WHEN NEW.url = 'https://example.com/gen/{IMPORT_BATCH}'
+         BEGIN SELECT RAISE(ABORT, 'injected failure'); END;"
+    ))
+    .unwrap();
+    let err = pack_error(b.engine.import_pack(&pack).await.unwrap_err());
+    assert!(matches!(err, PackError::Store(_)), "{err:?}");
+
+    assert_eq!(b.documents().await, 0);
+    assert!(b.packs().is_empty());
+    let counts: (i64, i64, i64, i64, i64) = conn
+        .query_row(
+            "SELECT (SELECT count(*) FROM documents), (SELECT count(*) FROM passages),
+                    (SELECT count(*) FROM passages_fts),
+                    (SELECT count(*) FROM packages), (SELECT count(*) FROM package_docs)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap();
+    assert_eq!(counts, (0, 0, 0, 0, 0));
+}
+
+#[tokio::test]
 async fn inspect_verifies_without_writing() {
     let a = Env::source().await;
     let (dir, out, report) = a.export("all.fpack", all()).await;

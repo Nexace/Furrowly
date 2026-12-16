@@ -9,6 +9,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use rusqlite::Connection;
 use serde::Serialize;
 
 use super::read::{read_documents, read_manifest};
@@ -238,9 +239,8 @@ fn package_key(p: &PackPackage) -> PackageRef {
 
 /// The package has documents indexed by something other than a pack (docs.rs, npm, a crawl).
 /// A pack may not rewrite its source or add documents to it.
-fn locally_indexed(store: &Store, key: &PackageRef) -> Result<bool, PackError> {
-    Ok(store
-        .package_row(key)?
+fn locally_indexed(conn: &Connection, key: &PackageRef) -> Result<bool, PackError> {
+    Ok(Store::package_row_in(conn, key)?
         .is_some_and(|row| !row.source.starts_with(PACK_SOURCE_PREFIX)))
 }
 
@@ -272,84 +272,89 @@ fn import(
     read_documents(path, &manifest, now, &mut |_| Ok(()))?;
 
     // Pass 2 validates every line again as it writes. If the file was swapped between the
-    // passes, only individually validated documents are stored and the final checks fail the
-    // import with `Integrity` (accepted: the pack file is the user's own, on their disk).
-    let mut tally = Tally::default();
-    {
-        let store = lock(store)?;
-        for p in &manifest.packages {
-            let key = package_key(p);
-            if locally_indexed(&store, &key)? {
-                tally.protected.insert(key);
-            }
-        }
-    }
-    let mut batch = Vec::with_capacity(IMPORT_BATCH);
-    let mut batch_bytes = 0;
-    read_documents(path, &manifest, now, &mut |doc| {
-        batch_bytes += doc.markdown.len() + doc.text.len();
-        batch.push(doc);
-        if batch_full(batch.len(), batch_bytes) {
-            write_batch(store, &mut batch, &mut tally)?;
-            batch_bytes = 0;
-        }
-        Ok(())
-    })?;
-    write_batch(store, &mut batch, &mut tally)?;
-
+    // passes, the final checks fail the import with `Integrity` and the transaction rolls back.
+    // Documents, package links and the pack record commit together or not at all, so an I/O
+    // error or a full disk in a later batch cannot leave partial pack documents searchable.
     let mut store = lock(store)?;
-    let mut packages = 0;
-    for p in &manifest.packages {
-        let key = package_key(p);
-        // A package with nothing imported (every document was the user's own) stays as it is.
-        let Some(ids) = tally.ids.get(&key) else {
-            continue;
-        };
-        // Checked again: the user may have indexed the package while the pack was being read.
-        if locally_indexed(&store, &key)? {
-            continue;
-        }
-        let source = format!(
-            "{PACK_SOURCE_PREFIX}{}@{}: {}",
-            manifest.name, manifest.pack_version, p.source
-        );
-        let id = store.upsert_package(&key, &source, "")?;
-        store.link_docs(id, ids)?;
-        packages += 1;
-    }
-    store.record_pack(&PackRecord {
-        name: manifest.name.clone(),
-        pack_version: manifest.pack_version.clone(),
-        pack_id: pack_id.clone(),
-        title: manifest.title,
-        author: manifest.author,
-        license: manifest.license,
-        created_at: manifest.created_at,
-        documents: tally.imported,
-    })?;
+    let (imported, skipped_existing, packages) =
+        store.write_transaction::<_, PackError>(|conn| {
+            let mut tally = Tally::default();
+            for p in &manifest.packages {
+                let key = package_key(p);
+                if locally_indexed(conn, &key)? {
+                    tally.protected.insert(key);
+                }
+            }
+            let mut batch = Vec::with_capacity(IMPORT_BATCH);
+            let mut batch_bytes = 0;
+            read_documents(path, &manifest, now, &mut |doc| {
+                batch_bytes += doc.markdown.len() + doc.text.len();
+                batch.push(doc);
+                if batch_full(batch.len(), batch_bytes) {
+                    write_batch(conn, &mut batch, &mut tally)?;
+                    batch_bytes = 0;
+                }
+                Ok(())
+            })?;
+            write_batch(conn, &mut batch, &mut tally)?;
+
+            let mut packages = 0;
+            for p in &manifest.packages {
+                let key = package_key(p);
+                // A package with nothing imported (every document was the user's own) stays
+                // as it is.
+                let Some(ids) = tally.ids.get(&key) else {
+                    continue;
+                };
+                // Checked again: the user may have indexed the package while the pack was read.
+                if locally_indexed(conn, &key)? {
+                    continue;
+                }
+                let source = format!(
+                    "{PACK_SOURCE_PREFIX}{}@{}: {}",
+                    manifest.name, manifest.pack_version, p.source
+                );
+                let id = Store::upsert_package_in(conn, &key, &source, "")?;
+                Store::link_docs_in(conn, id, ids)?;
+                packages += 1;
+            }
+            Store::record_pack_in(
+                conn,
+                &PackRecord {
+                    name: manifest.name.clone(),
+                    pack_version: manifest.pack_version.clone(),
+                    pack_id: pack_id.clone(),
+                    title: manifest.title.clone(),
+                    author: manifest.author.clone(),
+                    license: manifest.license.clone(),
+                    created_at: manifest.created_at,
+                    documents: tally.imported,
+                },
+            )?;
+            Ok((tally.imported, tally.skipped, packages))
+        })?;
     let over_budget = enforce_configured(&mut store, budget, policy, now)?.over_budget;
     Ok(ImportReport {
         pack_id,
         name: manifest.name,
         pack_version: manifest.pack_version,
-        imported: tally.imported,
-        skipped_existing: tally.skipped,
+        imported,
+        skipped_existing,
         packages,
         over_budget,
     })
 }
 
-/// Stores one batch under one store lock. A document the index holds from any source other
-/// than a pack is skipped untouched: `upsert_batch` would replace its content.
+/// Stores one batch inside the import transaction. A document the index holds from any
+/// source other than a pack is skipped untouched: `upsert_batch_in` would replace its content.
 fn write_batch(
-    store: &Mutex<Store>,
+    conn: &Connection,
     batch: &mut Vec<ValidDocument>,
     tally: &mut Tally,
 ) -> Result<(), PackError> {
     if batch.is_empty() {
         return Ok(());
     }
-    // Chunking is the slow part, so it happens before the lock is taken.
     let mut prepared: Vec<(NewDocument, Option<PackageRef>)> = Vec::with_capacity(batch.len());
     for doc in batch.drain(..) {
         // The user's own package: none of the pack's documents for it are stored.
@@ -372,10 +377,9 @@ fn write_batch(
         };
         prepared.push((new, doc.package));
     }
-    let mut store = lock(store)?;
     let (mut docs, mut packages) = (Vec::new(), Vec::new());
     for (doc, package) in prepared {
-        match store.source_of(&doc.url)? {
+        match Store::source_of_in(conn, &doc.url)? {
             Some(source) if source != DocSource::Pack => tally.skipped += 1,
             _ => {
                 docs.push(doc);
@@ -383,7 +387,7 @@ fn write_batch(
             }
         }
     }
-    let ids = store.upsert_batch(&docs)?;
+    let ids = Store::upsert_batch_in(conn, &docs)?;
     tally.imported += ids.len() as u64;
     for (package, id) in packages.into_iter().zip(ids) {
         if let Some(package) = package {

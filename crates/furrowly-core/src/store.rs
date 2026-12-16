@@ -469,19 +469,37 @@ impl Store {
         Ok(id)
     }
 
+    /// Runs `f` inside one immediate write transaction. Any error from `f` or the commit
+    /// rolls back every write; `doc_writes` advances once when the transaction commits.
+    pub(crate) fn write_transaction<T, E>(
+        &mut self,
+        f: impl FnOnce(&Connection) -> Result<T, E>,
+    ) -> Result<T, E>
+    where
+        E: From<StoreError>,
+    {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(StoreError::from)?;
+        let value = f(&tx)?;
+        tx.commit().map_err(StoreError::from)?;
+        self.doc_writes.fetch_add(1, Ordering::Release);
+        Ok(value)
+    }
+
     /// Stores many documents in one transaction with the same per-document semantics as
     /// `upsert`. A URL repeated in the batch is stored once; the last occurrence wins.
     pub fn upsert_batch(&mut self, docs: &[NewDocument]) -> Result<Vec<i64>, StoreError> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let ids = docs
-            .iter()
-            .map(|doc| upsert_default(&tx, doc))
-            .collect::<Result<Vec<_>, _>>()?;
-        tx.commit()?;
-        self.doc_writes.fetch_add(1, Ordering::Release);
-        Ok(ids)
+        self.write_transaction(|conn| Store::upsert_batch_in(conn, docs))
+    }
+
+    /// [`Store::upsert_batch`] inside the caller's transaction.
+    pub(crate) fn upsert_batch_in(
+        conn: &Connection,
+        docs: &[NewDocument],
+    ) -> Result<Vec<i64>, StoreError> {
+        docs.iter().map(|doc| upsert_default(conn, doc)).collect()
     }
 
     /// Inserts or refreshes a document and reports whether its content changed. Sets
@@ -930,8 +948,15 @@ fn package_row_from(row: &Row<'_>) -> rusqlite::Result<PackageRow> {
 impl Store {
     /// The stored source of a document, or `None` when the URL is not stored.
     pub fn source_of(&self, url: &Url) -> Result<Option<DocSource>, StoreError> {
-        Ok(self
-            .conn
+        Self::source_of_in(&self.conn, url)
+    }
+
+    /// [`Store::source_of`] inside the caller's transaction.
+    pub(crate) fn source_of_in(
+        conn: &Connection,
+        url: &Url,
+    ) -> Result<Option<DocSource>, StoreError> {
+        Ok(conn
             .query_row(
                 "SELECT source FROM documents WHERE url = ?1",
                 [url.as_str()],
@@ -947,7 +972,17 @@ impl Store {
         source: &str,
         source_url: &str,
     ) -> Result<i64, StoreError> {
-        Ok(self.conn.query_row(
+        Self::upsert_package_in(&self.conn, pkg, source, source_url)
+    }
+
+    /// [`Store::upsert_package`] inside the caller's transaction.
+    pub(crate) fn upsert_package_in(
+        conn: &Connection,
+        pkg: &PackageRef,
+        source: &str,
+        source_url: &str,
+    ) -> Result<i64, StoreError> {
+        Ok(conn.query_row(
             "INSERT INTO packages (ecosystem, name, version, source, source_url, indexed_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT (ecosystem, name, version) DO UPDATE
@@ -968,15 +1003,22 @@ impl Store {
 
     pub fn link_docs(&mut self, package_id: i64, doc_ids: &[i64]) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
-        {
-            let mut stmt = tx.prepare(
-                "INSERT OR IGNORE INTO package_docs (package_id, doc_id) VALUES (?1, ?2)",
-            )?;
-            for id in doc_ids {
-                stmt.execute(params![package_id, id])?;
-            }
-        }
+        Self::link_docs_in(&tx, package_id, doc_ids)?;
         Ok(tx.commit()?)
+    }
+
+    /// [`Store::link_docs`] inside the caller's transaction.
+    pub(crate) fn link_docs_in(
+        conn: &Connection,
+        package_id: i64,
+        doc_ids: &[i64],
+    ) -> Result<(), StoreError> {
+        let mut stmt = conn
+            .prepare("INSERT OR IGNORE INTO package_docs (package_id, doc_id) VALUES (?1, ?2)")?;
+        for id in doc_ids {
+            stmt.execute(params![package_id, id])?;
+        }
+        Ok(())
     }
 
     /// Links every stored document whose URL starts with `url_prefix` but not with
@@ -1001,8 +1043,15 @@ impl Store {
 
     /// `None` when the package is unknown or all its documents were evicted.
     pub fn package_row(&self, pkg: &PackageRef) -> Result<Option<PackageRow>, StoreError> {
-        Ok(self
-            .conn
+        Self::package_row_in(&self.conn, pkg)
+    }
+
+    /// [`Store::package_row`] inside the caller's transaction.
+    pub(crate) fn package_row_in(
+        conn: &Connection,
+        pkg: &PackageRef,
+    ) -> Result<Option<PackageRow>, StoreError> {
+        Ok(conn
             .query_row(
                 &format!(
                     "{PACKAGE_SELECT} WHERE p.ecosystem = ?1 AND p.name = ?2 AND p.version = ?3
@@ -1035,7 +1084,12 @@ impl Store {
     }
 
     pub fn record_pack(&mut self, rec: &PackRecord) -> Result<i64, StoreError> {
-        self.conn.execute(
+        Self::record_pack_in(&self.conn, rec)
+    }
+
+    /// [`Store::record_pack`] inside the caller's transaction.
+    pub(crate) fn record_pack_in(conn: &Connection, rec: &PackRecord) -> Result<i64, StoreError> {
+        conn.execute(
             "INSERT INTO packs (name, pack_version, pack_id, title, author, license, created_at,
                                 imported_at, documents)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -1051,7 +1105,7 @@ impl Store {
                 rec.documents as i64
             ],
         )?;
-        Ok(self.conn.last_insert_rowid())
+        Ok(conn.last_insert_rowid())
     }
 
     /// One keyset page of documents matching `filter`, ordered by id, ids greater than `after_id`.
@@ -1135,7 +1189,7 @@ impl Store {
 
 /// The write path shared by every upsert: one document inside the caller's transaction.
 fn upsert_in_tx(
-    tx: &Transaction,
+    tx: &Connection,
     doc: &NewDocument,
     meta: &FetchMeta,
 ) -> Result<UpsertOutcome, StoreError> {
@@ -1260,7 +1314,7 @@ fn upsert_in_tx(
 }
 
 /// `upsert` semantics inside a transaction: weekly refresh, and a re-store counts as an access.
-fn upsert_default(tx: &Transaction, doc: &NewDocument) -> Result<i64, StoreError> {
+fn upsert_default(tx: &Connection, doc: &NewDocument) -> Result<i64, StoreError> {
     let meta = FetchMeta {
         etag: None,
         last_modified: None,
