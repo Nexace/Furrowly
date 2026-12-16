@@ -1,6 +1,6 @@
 # Contract: MCP (stdio) — furrowly-mcp v1 (frozen 2026-12-11, Phase 8 H5)
 
-Server: `furrowly mcp` (rmcp 2.2, stdio transport). Stdout carries JSON-RPC frames only;
+Server: `furrowly mcp` (rmcp 3.15, stdio transport). Stdout carries JSON-RPC frames only;
 diagnostics go to stderr (`crates/furrowly-cli/src/mcp.rs`). Tools live in
 `furrowly_core::tools` (`tool_specs`/`call_tool`), shared with the native HTTP API.
 

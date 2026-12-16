@@ -5,7 +5,7 @@ Furrowly Search is a small, self-hosted search engine that builds a private inde
 
 ## Quickstart
 
-**1. Install.** Download a release for your system and follow [docs/install.md](docs/install.md) (macOS builds are not signed by Apple, so the first launch needs one extra step, described there). To build from source you need Rust 1.89 or newer:
+**1. Install.** Download a release for your system and follow [docs/install.md](docs/install.md) (macOS builds are not signed by Apple, so the first launch needs one extra step, described there). To build from source you need Rust 1.92 or newer:
 
 ```sh
 cargo build --release -p furrowly-cli    # the program is target/release/furrowly

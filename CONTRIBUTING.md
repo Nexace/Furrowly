@@ -8,7 +8,7 @@ Furrowly is licensed under either the Apache License 2.0 or the MIT licence, at 
 
 ## What you need
 
-- **Rust** 1.89 or newer (the workspace uses the 2024 edition). Install it with [rustup](https://rustup.rs/), with the `rustfmt` and `clippy` components.
+- **Rust** 1.92 or newer (the workspace uses the 2024 edition). Install it with [rustup](https://rustup.rs/), with the `rustfmt` and `clippy` components.
 - **macOS app:** Xcode with the macOS SDK, and [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`). Only needed for `apps/macos`.
 - **Node.js** 22 or newer. Only needed for `apps/raycast`, `extensions/browser`, the design-token generator and the licence script.
 - **.NET** for `apps/powertoys` (Windows only).
