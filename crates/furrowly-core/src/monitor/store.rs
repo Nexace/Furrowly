@@ -1128,9 +1128,16 @@ mod tests {
             .unwrap();
         let kept: i64 = s
             .conn()
-            .query_row("SELECT count(*) FROM monitor_events WHERE id = ?1", [id], |r| r.get(0))
+            .query_row(
+                "SELECT count(*) FROM monitor_events WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
             .unwrap();
-        assert_eq!(kept, 1, "the event just recorded must survive its own pruning");
+        assert_eq!(
+            kept, 1,
+            "the event just recorded must survive its own pruning"
+        );
     }
 
     #[test]

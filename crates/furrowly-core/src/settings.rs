@@ -410,7 +410,11 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
-        assert!(std::fs::read_to_string(&path).unwrap().starts_with("# writer"));
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .starts_with("# writer")
+        );
         let stray: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .filter_map(|e| e.ok())

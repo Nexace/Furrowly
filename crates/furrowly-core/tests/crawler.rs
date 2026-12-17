@@ -1090,12 +1090,21 @@ async fn an_unreadable_robots_txt_defers_the_row_instead_of_dropping_it() {
     let h = Harness::new();
     let site = MockServer::start().await;
     serve(&site, "/robots.txt", ResponseTemplate::new(503)).await;
-    serve(&site, "/page", html(&page("Page", "Behind a flaky robots.txt.", ""))).await;
+    serve(
+        &site,
+        "/page",
+        html(&page("Page", "Behind a flaky robots.txt.", "")),
+    )
+    .await;
     h.enqueue(&format!("{}/page", site.uri()));
     let report = h.foreground().await;
     assert_eq!((report.fetched, report.deferred), (0, 1), "{report:?}");
     assert_eq!(page_requests(&site, "/page").await, 0);
-    assert_eq!(h.frontier(), 1, "the queued URL must survive a robots.txt blip");
+    assert_eq!(
+        h.frontier(),
+        1,
+        "the queued URL must survive a robots.txt blip"
+    );
 }
 
 #[tokio::test]
@@ -1114,7 +1123,12 @@ async fn a_redirect_into_a_robots_disallowed_path_is_not_indexed() {
         ResponseTemplate::new(302).insert_header("Location", "/private/page"),
     )
     .await;
-    serve(&site, "/private/page", html(&page("Secret", "Forbidden by robots.", ""))).await;
+    serve(
+        &site,
+        "/private/page",
+        html(&page("Secret", "Forbidden by robots.", "")),
+    )
+    .await;
     h.enqueue(&format!("{}/start", site.uri()));
     let report = h.foreground().await;
     assert_eq!(report.indexed, 0, "{report:?}");

@@ -50,6 +50,9 @@ pub fn rrf_merge(
     let mut scored: Vec<(f64, SearchResult)> = Vec::new();
     let mut slots: HashMap<Url, usize> = HashMap::new();
 
+    // A list that repeats a canonical URL (utm variants) scores it once.
+    let mut counted: HashSet<usize> = HashSet::new();
+
     // Local first, so equal scores sort local first and shared fields stay local.
     for (index, hit) in local.iter().enumerate() {
         let url = canonical_key(&hit.url);
@@ -63,18 +66,16 @@ pub fn rrf_merge(
             vote: None,
         };
         match slots.entry(url) {
-            Entry::Occupied(entry) => {
-                if let Some((score, _)) = scored.get_mut(*entry.get()) {
-                    *score += reciprocal_rank(index);
-                }
-            }
+            Entry::Occupied(_) => {}
             Entry::Vacant(entry) => {
+                counted.insert(scored.len());
                 entry.insert(scored.len());
                 scored.push((reciprocal_rank(index), result));
             }
         }
     }
 
+    counted.clear();
     for (index, hit) in live.iter().enumerate() {
         let url = canonical_key(&hit.url);
         let result = SearchResult {
@@ -88,7 +89,9 @@ pub fn rrf_merge(
         };
         match slots.entry(url) {
             Entry::Occupied(entry) => {
-                if let Some((score, existing)) = scored.get_mut(*entry.get()) {
+                if counted.insert(*entry.get())
+                    && let Some((score, existing)) = scored.get_mut(*entry.get())
+                {
                     *score += reciprocal_rank(index);
                     if existing.origin == Origin::Local {
                         existing.origin = Origin::Both { provider };
@@ -96,6 +99,7 @@ pub fn rrf_merge(
                 }
             }
             Entry::Vacant(entry) => {
+                counted.insert(scored.len());
                 entry.insert(scored.len());
                 scored.push((reciprocal_rank(index), result));
             }
@@ -239,6 +243,24 @@ mod tests {
 
         assert_eq!(merged[0].url.as_str(), "https://b.example/");
         assert_eq!(merged[0].origin, Origin::Both { provider: "brave" });
+    }
+
+    #[test]
+    fn a_repeated_url_within_one_list_scores_once() {
+        let local = [
+            local("https://a.example/", "A"),
+            local("https://b.example/", "B"),
+        ];
+        let live = [
+            self::live("https://c.example/", "C"),
+            self::live("https://c.example/?utm_source=x", "C again"),
+            self::live("https://b.example/", "B"),
+        ];
+
+        let merged = rrf_merge(&local, &live, Some("brave"), 10);
+
+        // B is in both lists; C is live-only and must not win by being listed twice.
+        assert_eq!(merged[0].url.as_str(), "https://b.example/");
     }
 
     #[test]

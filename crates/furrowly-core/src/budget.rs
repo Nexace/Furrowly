@@ -125,7 +125,10 @@ mod tests {
         let before = clock.now_ms();
         pacer.pace(500, &clock).await;
         let waited = clock.now_ms() - before;
-        assert!(waited <= 1_000, "waited {waited} ms after a clock step back");
+        assert!(
+            waited <= 1_000,
+            "waited {waited} ms after a clock step back"
+        );
     }
 
     #[test]

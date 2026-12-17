@@ -720,9 +720,14 @@ mod tests {
     fn feed_links_are_capped_per_page() {
         let base = Url::parse("https://example.com/").unwrap();
         let links: String = (0..200)
-            .map(|i| format!(r#"<link rel="alternate" type="application/rss+xml" href="/f{i}.xml">"#))
+            .map(|i| {
+                format!(r#"<link rel="alternate" type="application/rss+xml" href="/f{i}.xml">"#)
+            })
             .collect();
-        let signals = page_signals(&format!("<html><head>{links}</head><body></body></html>"), &base);
+        let signals = page_signals(
+            &format!("<html><head>{links}</head><body></body></html>"),
+            &base,
+        );
         assert_eq!(signals.feeds.len(), MAX_FEEDS);
     }
 }

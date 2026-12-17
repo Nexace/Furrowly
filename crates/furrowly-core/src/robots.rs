@@ -238,7 +238,10 @@ mod tests {
     #[tokio::test]
     async fn a_robots_txt_over_the_reservation_is_cut_not_refused() {
         let server = MockServer::start().await;
-        let body = format!("User-agent: *\nDisallow: /private\n#{}\n", "x".repeat(600 * 1024));
+        let body = format!(
+            "User-agent: *\nDisallow: /private\n#{}\n",
+            "x".repeat(600 * 1024)
+        );
         Mock::given(path("/robots.txt"))
             .respond_with(ResponseTemplate::new(200).set_body_string(body))
             .mount(&server)
@@ -251,8 +254,13 @@ mod tests {
         let cache = RobotsCache::new();
         let url = Url::parse(&format!("{}/private", server.uri())).unwrap();
         let got = cache.policy_metered(&fetcher, &url, Some(MAX_BYTES)).await;
-        let policy = got.policy.expect("a cut file still gives a verdict, not a deferral");
-        assert!(!policy.allowed && !policy.unreachable, "the rule in the first lines applies");
+        let policy = got
+            .policy
+            .expect("a cut file still gives a verdict, not a deferral");
+        assert!(
+            !policy.allowed && !policy.unreachable,
+            "the rule in the first lines applies"
+        );
         assert_eq!(got.bytes_read, MAX_BYTES as u64);
     }
 
@@ -260,11 +268,22 @@ mod tests {
     fn the_cache_drops_expired_entries_and_stays_bounded() {
         let cache = RobotsCache::new();
         for n in 0..(MAX_ENTRIES + 10) {
-            cache.remember(format!("https://h{n}.example"), Duration::ZERO, Arc::new(Policy::AllowAll));
+            cache.remember(
+                format!("https://h{n}.example"),
+                Duration::ZERO,
+                Arc::new(Policy::AllowAll),
+            );
         }
-        assert!(cache.entries.lock().unwrap().len() <= 1, "expired entries are dropped on insert");
+        assert!(
+            cache.entries.lock().unwrap().len() <= 1,
+            "expired entries are dropped on insert"
+        );
         for n in 0..(MAX_ENTRIES + 10) {
-            cache.remember(format!("https://k{n}.example"), TTL, Arc::new(Policy::AllowAll));
+            cache.remember(
+                format!("https://k{n}.example"),
+                TTL,
+                Arc::new(Policy::AllowAll),
+            );
         }
         assert!(cache.entries.lock().unwrap().len() <= MAX_ENTRIES);
     }
