@@ -67,7 +67,7 @@ impl fmt::Debug for ProviderConfig {
         match self {
             ProviderConfig::Searxng { base_url } => f
                 .debug_struct("Searxng")
-                .field("base_url", base_url)
+                .field("base_url", &crate::settings::redact_url(base_url))
                 .finish(),
             ProviderConfig::Brave { .. } => f
                 .debug_struct("Brave")
@@ -80,7 +80,10 @@ impl fmt::Debug for ProviderConfig {
             ProviderConfig::Marginalia { api_key, base_url } => f
                 .debug_struct("Marginalia")
                 .field("api_key", &api_key.as_ref().map(|_| "<redacted>"))
-                .field("base_url", base_url)
+                .field(
+                    "base_url",
+                    &base_url.as_deref().map(crate::settings::redact_url),
+                )
                 .finish(),
         }
     }
@@ -1372,9 +1375,16 @@ base_url = "http://localhost:9"
                 api_key: Some("sekret".into()),
                 base_url: None,
             },
+            ProviderConfig::Searxng {
+                base_url: "https://u:sekret@searx.example/?token=sekret".into(),
+            },
+            ProviderConfig::Marginalia {
+                api_key: None,
+                base_url: Some("https://u:sekret@marginalia.example/?token=sekret".into()),
+            },
         ] {
             let shown = format!("{cfg:?}");
-            assert!(shown.contains("<redacted>"), "{shown}");
+            assert!(shown.contains("<redacted>") || shown.contains("searx.example/") || shown.contains("marginalia.example/"), "{shown}");
             assert!(!shown.contains("sekret"), "{shown}");
         }
     }
