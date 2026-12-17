@@ -91,6 +91,8 @@ pub const MAX_SHAPE_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_SHAPE_DEPTH: usize = 512;
 /// Most selectors in `include_tags` and `exclude_tags` together, and longest one.
 const MAX_SELECTORS: usize = 32;
+/// Feed links kept per page; the crawler follows 5 of them.
+const MAX_FEEDS: usize = 16;
 pub(crate) const MAX_SELECTOR_BYTES: usize = 256;
 
 /// Elements removed with their content: executable, embedded or non-content.
@@ -252,12 +254,17 @@ fn nests_beyond(html: &str, limit: usize) -> bool {
         }
         if !closing && (name.eq_ignore_ascii_case(b"script") || name.eq_ignore_ascii_case(b"style"))
         {
-            let end = [&b"</script"[..], b"</style"].map(|needle| {
-                b[after..]
-                    .windows(needle.len())
-                    .position(|w| w.eq_ignore_ascii_case(needle))
-            });
-            match end.into_iter().flatten().min() {
+            // Only the matching closer: searching for both rescans to the end of the
+            // input for the missing one on every opener (quadratic).
+            let closer: &[u8] = if name.eq_ignore_ascii_case(b"script") {
+                b"</script"
+            } else {
+                b"</style"
+            };
+            match b[after..]
+                .windows(closer.len())
+                .position(|w| w.eq_ignore_ascii_case(closer))
+            {
                 Some(end) => i = after + end,
                 None => return false,
             }
@@ -505,6 +512,7 @@ pub fn page_signals(html: &str, base: &Url) -> PageSignals {
                 || mime.trim().eq_ignore_ascii_case("application/atom+xml")
         });
         if is_feed
+            && signals.feeds.len() < MAX_FEEDS
             && let Some(url) = resolved(href, base)
             && !signals.feeds.contains(&url)
         {
@@ -687,4 +695,34 @@ fn strip_inline(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_nesting_scan_is_linear_on_script_openers_without_a_style_closer() {
+        let html = "<script></script>".repeat(40_000);
+        let t = std::time::Instant::now();
+        assert!(!nests_beyond(&html, 100));
+        assert!(t.elapsed().as_secs() < 2, "took {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn a_script_body_ends_at_its_own_closer() {
+        // "</style" inside a script is text; the nesting after the script still counts.
+        let html = format!("<script>x</style></script>{}", "<div>".repeat(300));
+        assert!(nests_beyond(&html, 100));
+    }
+
+    #[test]
+    fn feed_links_are_capped_per_page() {
+        let base = Url::parse("https://example.com/").unwrap();
+        let links: String = (0..200)
+            .map(|i| format!(r#"<link rel="alternate" type="application/rss+xml" href="/f{i}.xml">"#))
+            .collect();
+        let signals = page_signals(&format!("<html><head>{links}</head><body></body></html>"), &base);
+        assert_eq!(signals.feeds.len(), MAX_FEEDS);
+    }
 }

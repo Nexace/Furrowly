@@ -148,7 +148,7 @@ fn runs_code(lower: &[u8]) -> bool {
         if !data {
             return true;
         }
-        at = start + 7;
+        at = tag_end.max(start + 7);
     }
     false
 }
@@ -282,6 +282,14 @@ pub fn assess(title: &str, text: &str, kind: ContentKind, signals: &HtmlSignals)
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_code_scan_is_linear_on_unterminated_script_tags() {
+        let page = "<script json".repeat(30_000);
+        let t = std::time::Instant::now();
+        assert!(!super::runs_code(page.to_ascii_lowercase().as_bytes()));
+        assert!(t.elapsed().as_secs() < 2, "took {:?}", t.elapsed());
+    }
+
     use super::*;
 
     /// The scan runs on the blocking pool, returns the page unchanged and the same signals
