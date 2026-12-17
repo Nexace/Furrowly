@@ -3,8 +3,11 @@
 //! wiremock site on loopback. A `monitor add` would start a detached core, which these tests
 //! switch off (debug builds only) so none outlives the test.
 
+#[cfg(unix)]
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
+#[cfg(unix)]
+use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::Command;
 
