@@ -8,6 +8,8 @@ set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 licences=(LICENSE-MIT LICENSE-APACHE NOTICE THIRD_PARTY_LICENSES.md)
+onnx_licences=(third_party/onnxruntime-1.31.0/LICENSE third_party/onnxruntime-1.31.0/ThirdPartyNotices.txt)
+onnx_names=(ONNXRUNTIME-LICENSE ONNXRUNTIME-THIRD-PARTY-NOTICES.txt)
 
 if [[ ${1:-} == --self-check ]]; then
   d=$(mktemp -d)
@@ -19,6 +21,7 @@ if [[ ${1:-} == --self-check ]]; then
   [[ $before == "$(cksum <"$d/original")" ]]
   [[ -f $d/archive/furrowly-rerank ]]
   for f in "${licences[@]}"; do [[ -s $d/archive/$f ]]; done
+  for f in "${onnx_names[@]}"; do [[ -s $d/archive/$f ]]; done
   "$d/archive/furrowly" --version >/dev/null
   hasher=(shasum -a 256)
   command -v shasum >/dev/null 2>&1 || hasher=(sha256sum)
@@ -47,9 +50,17 @@ prepare() { # <src> <dest>: copy, strip, re-sign (strip invalidates the signatur
 prepare "$binary" "$out/furrowly"
 "$out/furrowly" --version >/dev/null || { echo "stripped binary does not run" >&2; exit 1; }
 files=(furrowly)
+extra=()
 if [[ -n $worker ]]; then
+  for f in "${onnx_licences[@]}"; do
+    [[ -s $repo/$f ]] || { echo "missing licence file: $f" >&2; exit 2; }
+  done
   prepare "$worker" "$out/furrowly-rerank"
   files+=(furrowly-rerank)
+  for i in "${!onnx_licences[@]}"; do
+    cp "$repo/${onnx_licences[i]}" "$out/${onnx_names[i]}"
+    extra+=("${onnx_names[i]}")
+  done
 fi
 cp "$(dirname "$0")/uninstall.sh" "$out/uninstall.sh"
 for f in "${licences[@]}"; do cp "$repo/$f" "$out/$f"; done
@@ -61,7 +72,7 @@ command -v shasum >/dev/null 2>&1 || hasher=(sha256sum)
     "$(basename "$binary")" "$(wc -c <furrowly | tr -d ' ')" \
     "$("${hasher[@]}" furrowly | cut -d ' ' -f 1)" "$(date -u +%Y-%m-%d)" \
     "$(command -v codesign >/dev/null 2>&1 && echo 'ad-hoc, not notarized' || echo 'unsigned (built without codesign)')" >manifest.txt
-  "${hasher[@]}" "${files[@]}" manifest.txt uninstall.sh "${licences[@]}" >SHA256SUMS
+  "${hasher[@]}" "${files[@]}" manifest.txt uninstall.sh "${licences[@]}" "${extra[@]}" >SHA256SUMS
 )
 parent=$(cd "$(dirname "$out")" && pwd) base=$(basename "$out")
 tar -czf "$parent/$base.tar.gz" -C "$parent" "$base"

@@ -39,6 +39,7 @@ jobs:
         run: |
           set -euo pipefail
           brew tap-new local/furrowly --no-git
+          mkdir -p "$(brew --repository local/furrowly)/Casks"
           cp furrowly.rb "$(brew --repository local/furrowly)/Casks/furrowly.rb"
           brew audit --cask --strict local/furrowly/furrowly
           brew install --cask local/furrowly/furrowly
