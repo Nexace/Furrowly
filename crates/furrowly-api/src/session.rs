@@ -97,8 +97,9 @@ where
         wr.shutdown().await?;
         Ok(())
     };
-    let (read, write) = tokio::join!(read_loop(&mut rd, handler, tx, opts), writer);
-    read.and(write).map_err(SessionError::Frame)
+    let (_, ()) = tokio::try_join!(read_loop(&mut rd, handler, tx, opts), writer)
+        .map_err(SessionError::Frame)?;
+    Ok(())
 }
 
 async fn read_loop<R, H>(
@@ -117,12 +118,10 @@ where
     let handshake_deadline = opts
         .handshake_timeout
         .map(|d| tokio::time::Instant::now() + d);
-    // Send errors mean the writer is gone; the next read then ends the loop.
+    // Send errors mean the writer is gone, so the loop ends.
     let reply = |frame: Vec<u8>| {
         let tx = tx.clone();
-        async move {
-            let _ = tx.send(frame).await;
-        }
+        async move { tx.send(frame).await.is_ok() }
     };
     loop {
         let next = read_frame_within(rd, MAX_REQUEST_FRAME, opts.frame_timeout);
@@ -141,7 +140,7 @@ where
             }
             Ok(None) => return Ok(()),
             Err(FrameError::TooLarge(_)) => {
-                reply(error(0, code::FRAME_TOO_LARGE, "Frame too large", None)).await;
+                let _ = reply(error(0, code::FRAME_TOO_LARGE, "Frame too large", None)).await;
                 return Ok(());
             }
             Err(e) => return Err(e),
@@ -149,19 +148,24 @@ where
         let value: Value = match serde_json::from_slice(&frame) {
             Ok(v) => v,
             Err(_) => {
-                reply(error(0, code::PARSE, "Parse error", None)).await;
+                if !reply(error(0, code::PARSE, "Parse error", None)).await {
+                    return Ok(());
+                }
                 continue;
             }
         };
         let raw_id = value.get("id").and_then(Value::as_u64).unwrap_or(0);
         let Ok(req) = serde_json::from_value::<Incoming>(value) else {
-            reply(error(
+            if !reply(error(
                 raw_id,
                 code::INVALID_REQUEST,
                 "Invalid request",
                 None,
             ))
-            .await;
+            .await
+            {
+                return Ok(());
+            }
             continue;
         };
         let id = req.id;
@@ -169,7 +173,7 @@ where
 
         if !greeted {
             if req.method != method::HELLO {
-                reply(error(
+                let _ = reply(error(
                     id,
                     code::HANDSHAKE_REQUIRED,
                     "Handshake required",
@@ -179,7 +183,9 @@ where
                 return Ok(());
             }
             let Ok(hello) = serde_json::from_value::<HelloParams>(params) else {
-                reply(error(id, code::INVALID_PARAMS, "Invalid params", None)).await;
+                if !reply(error(id, code::INVALID_PARAMS, "Invalid params", None)).await {
+                    return Ok(());
+                }
                 continue;
             };
             let common = hello
@@ -190,7 +196,7 @@ where
                 .max();
             let Some(version) = common else {
                 let data = json!({ "supported": API_VERSIONS });
-                reply(error(
+                let _ = reply(error(
                     id,
                     code::UNSUPPORTED_VERSION,
                     "Unsupported API version",
@@ -204,22 +210,29 @@ where
                 server: SERVER.to_string(),
                 capabilities: handler.capabilities(),
             };
-            reply(encode(
+            if !reply(encode(
                 id,
                 serde_json::to_value(result).map_err(|_| internal("Internal error")),
             ))
-            .await;
+            .await
+            {
+                return Ok(());
+            }
             greeted = true;
             continue;
         }
 
         if req.method == method::HELLO {
-            reply(error(id, code::INVALID_REQUEST, "Already greeted", None)).await;
+            if !reply(error(id, code::INVALID_REQUEST, "Already greeted", None)).await {
+                return Ok(());
+            }
             continue;
         }
         while tasks.try_join_next().is_some() {}
         if tasks.len() >= MAX_INFLIGHT {
-            reply(error(id, code::BUSY, "Too many requests in flight", None)).await;
+            if !reply(error(id, code::BUSY, "Too many requests in flight", None)).await {
+                return Ok(());
+            }
             continue;
         }
         let handler = handler.clone();

@@ -53,7 +53,10 @@ pub async fn doctor(
     let network_probe = if network {
         // `probe_providers` takes the guarded client that follows no redirects from the
         // fetcher itself: the provider keys travel on it.
-        let fetcher = Fetcher::new(FetchLimits::default())?;
+        let fetcher = Fetcher::new(FetchLimits::default()).map_err(|e| {
+            eprintln!("furrowly: doctor could not run: {e}");
+            anyhow::Error::from(ExitWith(3))
+        })?;
         Some(doctor::probe_providers(&config.providers, &fetcher).await)
     } else {
         None
@@ -135,6 +138,17 @@ fn home_relative(path: &Path) -> String {
 }
 
 fn write_export(config: &Config, report: &doctor::Report, path: &Path) -> Result<()> {
+    write_export_inner(config, report, path).map_err(|e| {
+        if e.downcast_ref::<ExitWith>().is_some() {
+            e
+        } else {
+            eprintln!("furrowly: doctor export failed: {e}");
+            ExitWith(3).into()
+        }
+    })
+}
+
+fn write_export_inner(config: &Config, report: &doctor::Report, path: &Path) -> Result<()> {
     let mut logs = VecDeque::new();
     match std::fs::File::open(observability::log_path(&config.data_dir)) {
         Ok(file) => {

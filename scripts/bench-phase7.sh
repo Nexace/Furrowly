@@ -90,7 +90,7 @@ fresh() {
 # PASS if $1 <= $2, MISS if not, n/a if $1 is not a number.
 le() {
   awk -v v="$1" -v lim="$2" 'BEGIN {
-    if (v !~ /^[0-9]+([.][0-9]+)?$/) { print "n/a"; exit }
+    if (v !~ /^-?[0-9]+([.][0-9]+)?$/) { print "n/a"; exit }
     print (v + 0 <= lim + 0) ? "PASS" : "MISS" }'
 }
 
@@ -346,7 +346,7 @@ fi
 echo "$office_out" >&2
 # office_field <file name> <key>: a key=value from office_bench's line for that file.
 office_field() {
-  echo "$office_out" | grep "^file=$1 " | tr ' ' '\n' | sed -n "s/^$2=//p"
+  { echo "$office_out" | grep "^file=$1 " || true; } | tr ' ' '\n' | sed -n "s/^$2=//p"
 }
 docx_bytes=$(office_field report-200p.docx bytes)
 docx_cold=$(office_field report-200p.docx cold_parse_ms)

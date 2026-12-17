@@ -85,7 +85,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          Invoke-RestMethod get.scoop.sh -OutFile install.ps1
+          Invoke-RestMethod https://get.scoop.sh -OutFile install.ps1
           .\install.ps1 -RunAsAdmin
           $env:Path = "$env:USERPROFILE\scoop\shims;$env:Path"
           scoop install .\out\furrowly.json

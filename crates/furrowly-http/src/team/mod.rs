@@ -458,6 +458,10 @@ async fn team_guard(State(g): State<Guard>, mut req: Request, next: Next) -> Res
     };
     entry.key_id = Some(info.id.clone());
 
+    let Ok(flight) = Arc::clone(&g.team.in_flight).try_acquire_owned() else {
+        let msg = "too many requests in flight";
+        return error_response(fam, StatusCode::SERVICE_UNAVAILABLE, msg);
+    };
     // Calls that fetch pages and call the language model cost the index bucket: `research`
     // and `extract`, and (decided from the body, read now that the key is known) an advanced
     // answer on Tavily `/search` or `web_search` and a Firecrawl scrape with the `json` format.
@@ -467,9 +471,14 @@ async fn team_guard(State(g): State<Guard>, mut req: Request, next: Next) -> Res
             Some("/search" | "/v2/scrape" | "/v1/scrape")
         ) || tool.as_deref() == Some("web_search"));
     if body_decides && body.is_none() {
-        match read_body(&mut req, None).await {
-            Ok(bytes) => body = Some(bytes),
-            Err((status, msg)) => return error_response(fam, status, &msg),
+        let read = read_body(&mut req, None);
+        match tokio::time::timeout(BODY_READ_TIMEOUT, read).await {
+            Ok(Ok(bytes)) => body = Some(bytes),
+            Ok(Err((status, msg))) => return error_response(fam, status, &msg),
+            Err(_) => {
+                let msg = "request body too slow";
+                return error_response(fam, StatusCode::REQUEST_TIMEOUT, msg);
+            }
         }
     }
     let costly = matches!(tool.as_deref(), Some("research" | "extract"))
@@ -502,10 +511,6 @@ async fn team_guard(State(g): State<Guard>, mut req: Request, next: Next) -> Res
             }
             return resp;
         }
-    };
-    let Ok(flight) = Arc::clone(&g.team.in_flight).try_acquire_owned() else {
-        let msg = "too many requests in flight";
-        return error_response(fam, StatusCode::SERVICE_UNAVAILABLE, msg);
     };
     let caller = Caller {
         key_id: Some(info.id),

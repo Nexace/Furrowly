@@ -46,18 +46,21 @@ fn finish(dot: f32, norm: f32) -> f32 {
 /// Index and cosine of the best record in `records`, each `header` bytes of metadata followed by
 /// `unit.len()` int8 values. Keeps the whole scan loop in this crate. `None` for no records or a stride that does not divide the slice.
 pub fn best_record(records: &[u8], header: usize, unit: &[f32]) -> Option<(usize, f32)> {
-    let stride = header + unit.len();
+    if unit.iter().any(|x| !x.is_finite()) {
+        return None;
+    }
+    let stride = header.checked_add(unit.len())?;
     if stride == 0 || records.is_empty() || !records.len().is_multiple_of(stride) {
         return None;
     }
-    let mut best = (0, f32::NEG_INFINITY);
+    let mut best: Option<(usize, f32)> = None;
     for (i, rec) in records.chunks_exact(stride).enumerate() {
         let s = cosine(&rec[header..], unit);
-        if s > best.1 {
-            best = (i, s);
+        if s.is_finite() && best.is_none_or(|b| s > b.1) {
+            best = Some((i, s));
         }
     }
-    Some(best)
+    best
 }
 
 #[cfg(test)]
@@ -105,6 +108,14 @@ mod tests {
         assert_eq!(best_record(&blob, 2, &u).map(|b| b.0), Some(1));
         assert!(best_record(&blob[1..], 2, &u).is_none());
         assert!(best_record(&[], 2, &u).is_none());
+    }
+
+    #[test]
+    fn best_record_rejects_overflow_and_non_finite_query() {
+        let u = unit(2);
+        assert_eq!(best_record(&[0], usize::MAX, &u), None);
+        let nan = [f32::NAN, 0.0];
+        assert_eq!(best_record(&[1, 1, 0, 0], 0, &nan), None);
     }
 
     #[test]

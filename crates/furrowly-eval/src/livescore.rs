@@ -65,7 +65,10 @@ fn qrels_of(grades: &Grades) -> Qrels {
 
 /// Cohen's kappa of two equally long grade lists; `None` when chance agreement is total.
 pub fn cohen_kappa(a: &[u8], b: &[u8]) -> Option<f64> {
-    let n = a.len().min(b.len()) as f64;
+    if a.len() != b.len() || a.iter().chain(b).any(|&grade| grade > 2) {
+        return None;
+    }
+    let n = a.len() as f64;
     if n == 0.0 {
         return None;
     }
@@ -84,7 +87,9 @@ pub fn cohen_kappa(a: &[u8], b: &[u8]) -> Option<f64> {
 pub fn fleiss_kappa(items: &[Vec<u8>]) -> Option<f64> {
     let n = items.len() as f64;
     let m = items.first()?.len() as f64;
-    if m < 2.0 {
+    if m < 2.0
+        || items.iter().any(|item| item.len() != m as usize || item.iter().any(|&g| g > 2))
+    {
         return None;
     }
     let mut totals = [0.0f64; 3];
@@ -324,6 +329,14 @@ mod tests {
         let items = vec![vec![0, 0, 0], vec![2, 2, 2], vec![0, 0, 2], vec![0, 2, 2]];
         let kappa = fleiss_kappa(&items).unwrap();
         assert!((kappa - 1.0 / 3.0).abs() < 1e-12, "{kappa}");
+    }
+
+    #[test]
+    fn kappa_rejects_ragged_and_out_of_range_grades() {
+        assert_eq!(cohen_kappa(&[0, 1], &[0, 1, 2]), None);
+        assert_eq!(cohen_kappa(&[0, 3], &[0, 3]), None);
+        assert_eq!(fleiss_kappa(&[vec![0, 1], vec![0, 1, 2]]), None);
+        assert_eq!(fleiss_kappa(&[vec![0, 3], vec![0, 1]]), None);
     }
 
     #[test]

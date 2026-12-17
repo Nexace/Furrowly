@@ -45,6 +45,9 @@ const MAX_URLS: usize = 20;
 const MAX_TIMEOUT_SECS: f64 = 60.0;
 const RAW_CONCURRENCY: usize = 4;
 const MAX_ECHO: usize = 200;
+const MAX_QUERY_CHARS: usize = 512;
+const MAX_QUERY_TERMS: usize = 64;
+const MAX_IGNORED_HEADER: usize = 512;
 
 pub fn routes() -> Router<ApiState> {
     Router::new()
@@ -146,6 +149,7 @@ fn validate_search(d: &TavilySearchDto) -> Result<(), Error> {
     if d.query.trim().is_empty() {
         return Err(Error::invalid("query", "query must not be empty"));
     }
+    validate_query(Some(&d.query))?;
     if d.max_results > MAX_RESULTS {
         return Err(Error::invalid(
             "max_results",
@@ -189,7 +193,18 @@ fn deadline(started: Instant, timeout: Option<f64>) -> Option<tokio::time::Insta
     timeout.map(|t| tokio::time::Instant::from_std(started) + Duration::from_secs_f64(t))
 }
 
+fn validate_query(query: Option<&str>) -> Result<(), Error> {
+    if query.is_some_and(|q| q.chars().count() > MAX_QUERY_CHARS) {
+        return Err(Error::invalid(
+            "query",
+            format!("query must be at most {MAX_QUERY_CHARS} characters"),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_extract(d: &TavilyExtractDto) -> Result<(), Error> {
+    validate_query(d.query.as_deref())?;
     if !(1..=MAX_CHUNKS_PER_SOURCE).contains(&d.chunks_per_source) {
         return Err(Error::invalid(
             "chunks_per_source",
@@ -279,8 +294,14 @@ fn with_notices(response: Response, notices: &[String]) -> Response {
 
 fn with_ignored(response: Response, names: &[String]) -> Response {
     let mut response = response;
-    if !names.is_empty()
-        && let Ok(value) = HeaderValue::from_str(&names.join(", "))
+    let text: String = names
+        .join(", ")
+        .chars()
+        .map(|c| if c.is_ascii_graphic() { c } else { ' ' })
+        .take(MAX_IGNORED_HEADER)
+        .collect();
+    if !text.trim().is_empty()
+        && let Ok(value) = HeaderValue::from_str(&text)
     {
         response.headers_mut().insert("x-furrowly-ignored", value);
     }
@@ -565,12 +586,23 @@ async fn extract(
                 } else {
                     page.markdown
                 });
+                let raw_content = match query {
+                    Some(query) => {
+                        let (text, query) = (text.clone(), query.to_owned());
+                        tokio::task::spawn_blocking(move || rank_chunks(&text, &query, chunks))
+                            .await
+                            .map_err(|_| {
+                                Error::Simple(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    "ranking failed".to_owned(),
+                                )
+                            })?
+                    }
+                    None => text,
+                };
                 results.push(TavilyExtracted {
                     url: urls[index].clone(),
-                    raw_content: match query {
-                        Some(query) => rank_chunks(&text, query, chunks),
-                        None => text,
-                    },
+                    raw_content,
                     images: Vec::new(),
                     favicon: dto
                         .include_favicon
@@ -660,11 +692,19 @@ async fn scrape_all(
 
 /// Up to `max` passages, best query-term overlap first; ties keep page order.
 fn rank_chunks(text: &str, query: &str, max: usize) -> String {
-    let terms: Vec<String> = query
+    let mut terms: Vec<String> = Vec::new();
+    for term in query
         .split(|c: char| !c.is_alphanumeric())
         .filter(|term| !term.is_empty())
         .map(str::to_lowercase)
-        .collect();
+    {
+        if terms.len() >= MAX_QUERY_TERMS {
+            break;
+        }
+        if !terms.contains(&term) {
+            terms.push(term);
+        }
+    }
     let mut ranked: Vec<(usize, usize, String)> = chunk(text)
         .into_iter()
         .enumerate()
@@ -689,6 +729,15 @@ fn rank_chunks(text: &str, query: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn query_length_is_capped_and_ignored_header_is_sanitized() {
+        assert!(validate_query(Some(&"a".repeat(MAX_QUERY_CHARS))).is_ok());
+        assert!(validate_query(Some(&"a".repeat(MAX_QUERY_CHARS + 1))).is_err());
+        let response = Response::default();
+        let response = with_ignored(response, &["a\nb".to_owned()]);
+        assert_eq!(response.headers()["x-furrowly-ignored"], "a b");
+    }
 
     #[test]
     fn notices_header_holds_no_page_chosen_url() {
