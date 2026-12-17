@@ -18,7 +18,13 @@ function sensitiveParams(search) {
 }
 
 function sensitivePath(pathname) {
-  const words = decodeURIComponent(pathname.replace(/%(?![0-9a-f]{2})/gi, "%25"))
+  let decoded = pathname;
+  try {
+    decoded = decodeURIComponent(pathname.replace(/%(?![0-9a-f]{2})/gi, "%25"));
+  } catch {
+    // Invalid UTF-8 percent sequences (for example %ff) keep the raw pathname.
+  }
+  const words = decoded
     .toLowerCase()
     .split(/[/\-_.\s]+/)
     .filter(Boolean);
@@ -28,6 +34,7 @@ function sensitivePath(pathname) {
 }
 
 function privateHost(host) {
+  host = host.replace(/\.+$/, "");
   if (!host.includes(".") && !host.includes(":")) return true; // intranet single label, localhost
   if (/\.(local|localhost|internal|lan|home|corp|intranet)$/.test(host)) return true;
   if (host.startsWith("[")) return /^\[(::1?|f[cd]|fe[89ab])/i.test(host);
@@ -44,8 +51,8 @@ export function blockReason(url, incognito = false) {
   try { u = new URL(url); } catch { return "not a URL"; }
   if (u.protocol !== "http:" && u.protocol !== "https:") return "only http and https pages are indexed";
   if (u.username || u.password) return "URL carries credentials";
+  if (u.port === CORE_PORT && /^(127\.|localhost|\[::1\])/.test(u.hostname.replace(/\.+$/, ""))) return "Furrowly's own page";
   if (privateHost(u.hostname)) return "private or local address";
-  if (u.port === CORE_PORT && /^(127\.|localhost|\[::1\])/.test(u.hostname)) return "Furrowly's own page";
   if (sensitiveParams(u.search) || sensitivePath(u.pathname)) return "one-time or sign-in link";
   const frag = u.hash.slice(1);
   if (frag && (sensitiveParams(frag.includes("?") ? frag.slice(frag.indexOf("?")) : frag) || sensitivePath(frag.split("?")[0]))) {

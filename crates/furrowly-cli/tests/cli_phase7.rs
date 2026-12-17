@@ -3,7 +3,11 @@
 //! wiremock site on loopback. A `monitor add` would start a detached core, which these tests
 //! switch off (debug builds only) so none outlives the test.
 
+#[cfg(unix)]
+use std::io::{Read, Write};
 use std::net::TcpListener;
+#[cfg(unix)]
+use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -365,18 +369,29 @@ mod serve_core {
         line["port = ".len()..].trim().parse().unwrap()
     }
 
-    /// The HTTP side (and with it the monitor runner) is up once the API port accepts.
+    /// The HTTP side (and with it the monitor runner) is up once `/api/v1/ping` answers.
     fn wait_ready(core: &mut Core) {
         let port = api_port(&core.dir);
         let end = Instant::now() + Duration::from_secs(10);
         while Instant::now() < end {
             assert!(core.child.try_wait().unwrap().is_none(), "serve exited");
-            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-                return;
+            if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                let req = format!(
+                    "GET /api/v1/ping HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+                );
+                if stream.write_all(req.as_bytes()).is_ok() {
+                    let mut reply = String::new();
+                    if stream.read_to_string(&mut reply).is_ok()
+                        && reply.starts_with("HTTP/1.1 200")
+                    {
+                        return;
+                    }
+                }
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        panic!("the API never listened");
+        panic!("the API never answered ping");
     }
 
     #[test]

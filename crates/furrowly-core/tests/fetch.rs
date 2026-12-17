@@ -881,8 +881,18 @@ async fn fetch_bytes_respects_cap_without_content_length() {
         .expect("bind");
     let addr = listener.local_addr().expect("addr");
     tokio::spawn(async move {
-        use tokio::io::AsyncWriteExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         if let Ok((mut sock, _)) = listener.accept().await {
+            // Drain the request first: closing a socket with unread bytes sends RST and can
+            // discard the response before the client reads its body.
+            let mut req = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                match sock.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => req.extend_from_slice(&buf[..n]),
+                }
+            }
             let _ = sock
                 .write_all(
                     b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
@@ -891,11 +901,16 @@ async fn fetch_bytes_respects_cap_without_content_length() {
                 .await;
             let chunk = vec![b'a'; 64 * 1024];
             for _ in 0..40 {
-                let _ = sock
+                if sock
                     .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
-                    .await;
-                let _ = sock.write_all(&chunk).await;
-                let _ = sock.write_all(b"\r\n").await;
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                if sock.write_all(&chunk).await.is_err() || sock.write_all(b"\r\n").await.is_err() {
+                    return;
+                }
             }
             let _ = sock.write_all(b"0\r\n\r\n").await;
         }

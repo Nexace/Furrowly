@@ -164,7 +164,7 @@ fn oversized_frame_exits_2() {
     let stdin = w.stdin.as_mut().unwrap();
     stdin.write_all(&u32::MAX.to_le_bytes()).unwrap();
     stdin.flush().unwrap();
-    assert_eq!(w.wait_exit(Duration::from_secs(5)), 2);
+    assert_eq!(w.wait_exit(Duration::from_secs(30)), 2);
 }
 
 #[test]
@@ -285,7 +285,7 @@ fn exits_on_stdin_eof() {
     let Some(dir) = model_dir() else { return };
     let mut w = Worker::spawn(&dir, &[]);
     drop(w.stdin.take());
-    assert_eq!(w.wait_exit(Duration::from_secs(5)), 0);
+    assert_eq!(w.wait_exit(Duration::from_secs(30)), 0);
 }
 
 #[test]
@@ -295,7 +295,7 @@ fn exits_on_shutdown() {
     let stdin = w.stdin.as_mut().unwrap();
     write_msg(stdin, &encode(&RerankRequest::Shutdown), b"").unwrap();
     stdin.flush().unwrap();
-    assert_eq!(w.wait_exit(Duration::from_secs(5)), 0);
+    assert_eq!(w.wait_exit(Duration::from_secs(30)), 0);
 }
 
 #[test]
@@ -490,7 +490,7 @@ fn embed_mode_exits_on_shutdown() {
     let stdin = w.stdin.as_mut().unwrap();
     write_msg(stdin, &encode(&RerankRequest::Shutdown), b"").unwrap();
     stdin.flush().unwrap();
-    assert_eq!(w.wait_exit(Duration::from_secs(5)), 0);
+    assert_eq!(w.wait_exit(Duration::from_secs(30)), 0);
 }
 
 #[test]

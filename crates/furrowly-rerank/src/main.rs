@@ -132,21 +132,21 @@ fn main() {
         });
     let model_load_ms = started.elapsed().as_millis() as u64;
 
-    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(1);
+    let (tx, rx) = mpsc::sync_channel::<Result<Vec<u8>, io::Error>>(1);
     std::thread::spawn(move || {
         let mut stdin = io::stdin().lock();
         loop {
             match read_msg(&mut stdin) {
                 Ok(Some((header, _))) => {
-                    if tx.send(header).is_err() {
+                    if tx.send(Ok(header)).is_err() {
                         return;
                     }
                 }
                 // Clean EOF drops `tx`, which ends the loop below with exit 0.
                 Ok(None) => return,
                 Err(e) => {
-                    eprintln!("furrowly-rerank: bad frame on stdin: {e}");
-                    exit(2)
+                    let _ = tx.send(Err(e));
+                    return;
                 }
             }
         }
@@ -154,7 +154,14 @@ fn main() {
 
     let mut out = io::stdout().lock();
     // recv_timeout also fails on a closed channel, so EOF and idle both exit 0.
-    while let Ok(header) = rx.recv_timeout(args.idle) {
+    while let Ok(frame) = rx.recv_timeout(args.idle) {
+        let header = match frame {
+            Ok(header) => header,
+            Err(e) => {
+                eprintln!("furrowly-rerank: bad frame on stdin: {e}");
+                exit(2)
+            }
+        };
         let reply = match decode::<RerankRequest>(&header) {
             Ok(RerankRequest::Shutdown) => return,
             Ok(RerankRequest::Stats) => RerankResponse::Stats {

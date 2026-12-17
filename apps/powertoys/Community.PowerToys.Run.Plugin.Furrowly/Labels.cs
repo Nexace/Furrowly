@@ -85,7 +85,7 @@ public static class Labels
     {
         var parts = new List<string> { "Cached" };
         var age = Retrieval(fetchedAt, now);
-        if (fetchedAt is not null) parts.Add(age);
+        if (!string.IsNullOrEmpty(age)) parts.Add(age);
         return parts;
     }
 }

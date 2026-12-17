@@ -1,4 +1,4 @@
-import { loadCfg, ping } from "./lib/api.js";
+import { checkConnection, loadCfg } from "./lib/api.js";
 
 const ext = globalThis.browser ?? globalThis.chrome;
 const $ = (id) => document.getElementById(id);
@@ -16,7 +16,8 @@ $("save").addEventListener("click", async () => {
 $("test").addEventListener("click", async () => {
   say("Testing…");
   try {
-    await ping(await loadCfg());
+    const cfg = await loadCfg();
+    await checkConnection({ ...cfg, token: $("token").value.trim() });
     say("Connected to Furrowly.");
   } catch (e) {
     say(e.message);

@@ -12,7 +12,7 @@ Please give us a reasonable time to fix a problem before you publish it.
 
 ## Supported versions
 
-Furrowly has not had a stable release yet. Until it does, only the latest release (or, before the first release, the `main` branch) receives security fixes. Once there are numbered releases, this section will say which ones are supported.
+Furrowly 1.0.x is the supported release line. Security fixes go into the latest 1.0.x release; older versions are not supported.
 
 ## What is in scope
 

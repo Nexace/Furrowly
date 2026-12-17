@@ -97,7 +97,7 @@ struct QuickSearchView: View {
 
     private var caption: some View {
         HStack {
-            if !model.results.isEmpty {
+            if !trimmed.isEmpty, !model.results.isEmpty {
                 Text(verbatim: "\(model.results.count) local \(model.results.count == 1 ? "result" : "results")")
                     .font(Nebula.body(12, .semibold))
             }

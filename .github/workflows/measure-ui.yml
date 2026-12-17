@@ -62,7 +62,7 @@ jobs:
         run: |
           $gateArgs = @()
           if ($env:NO_GPU -eq 'true') { $gateArgs += '-NoGpu' }
-          & scripts/measure-ui-memory.ps1 @args | Tee-Object -FilePath measure-ui-windows.md | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+          & scripts/measure-ui-memory.ps1 @gateArgs | Tee-Object -FilePath measure-ui-windows.md | Add-Content -Path $env:GITHUB_STEP_SUMMARY
       - uses: actions/upload-artifact@v4
         with:
           name: ui-memory-windows

@@ -87,7 +87,12 @@ impl Brave {
                     .as_ref()
                     .and_then(|value| value.as_str())
                     .and_then(parse_date);
-                web_result(&item.url, item.title, item.description).map(|mut result| {
+                web_result(
+                    &item.url,
+                    item.title.unwrap_or_default(),
+                    item.description.unwrap_or_default(),
+                )
+                .map(|mut result| {
                     result.published = published;
                     result
                 })
@@ -186,9 +191,9 @@ struct BraveWeb {
 struct BraveItem {
     url: String,
     #[serde(default)]
-    title: String,
+    title: Option<String>,
     #[serde(default)]
-    description: String,
+    description: Option<String>,
     #[serde(default)]
     page_age: Option<serde_json::Value>,
 }
@@ -240,6 +245,23 @@ mod tests {
         assert_eq!(results[0].title, "A");
         assert_eq!(results[0].snippet, "first");
         server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn null_title_and_description_do_not_fail_the_response() {
+        let server = MockServer::start().await;
+        let body = r#"{"web":{"results":[{"url":"https://example.com/a","title":null,"description":null}]}}"#;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "application/json"))
+            .mount(&server)
+            .await;
+        let results = Brave::new(client(), server.uri(), "k".into())
+            .search("rust", 5)
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].title, "");
+        assert_eq!(results[0].snippet, "");
     }
 
     #[tokio::test]

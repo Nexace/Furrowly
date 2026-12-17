@@ -1,4 +1,4 @@
-# Contract: Tavily compatibility — furrowly-tavily v1 (frozen 2026-12-11, Phase 8 H5)
+# Contract: Tavily compatibility — furrowly-tavily v1 (frozen 2026-12-11)
 
 Routes (`crates/furrowly-http/src/tavily/{routes,dto}.rs`): `POST /search`, `POST /extract`.
 Auth: bearer token, or legacy `api_key` field in the JSON body (Tavily routes only).
@@ -11,9 +11,9 @@ Honored: `query` (required), `max_results` (default 10), `chunks_per_source` (de
 `include_domains`, `exclude_domains`, `time_range`/`start_date`/`end_date`, `country`,
 `language`, `topic` (`news` → news category; `general` default), `include_answer`
 (true/`"basic"`/`"advanced"`), `include_raw_content`, `include_favicon`,
-`include_published_date`, `exact_match`, `include_usage`, `api_key`, `timeout` (D2,
-additive: seconds; a number is clamped to 1-60, never refused; a non-number is ignored and
-named in `X-Furrowly-Ignored`, as before D2 when /search ignored the field).
+`include_published_date`, `exact_match`, `include_usage`, `api_key`, `timeout` (additive:
+ seconds; a number is clamped to 1-60, never refused; a non-number is ignored and
+named in `X-Furrowly-Ignored`, as before when /search ignored the field).
 Accepted but ignored (named in `X-Furrowly-Ignored`): unknown fields, non-basic
 `search_depth`, non-general/news `topic`, and non-default values of `auto_parameters`,
 `safe_search`, `max_age_hours`, `include_domains_mode`, `filter_by_published_date`,
@@ -23,11 +23,11 @@ Accepted but ignored (named in `X-Furrowly-Ignored`): unknown fields, non-basic
 ## /extract request
 
 Honored: `urls` (string or array), `query`, `chunks_per_source` (3), `extract_depth`,
-`format`, `timeout` (seconds 1-60, else 422, as before D2), `include_favicon`,
+`format`, `timeout` (seconds 1-60, else 422, as before), `include_favicon`,
 `include_usage`, `api_key`.
 Ignored (header): `include_images`, `include_published_date`, unknown fields.
 
-## Deadline (D2)
+## Deadline
 
 `timeout`, when given, is the whole request's deadline, counted from when the request is
 read. `/search`: the provider search, local passages, `include_raw_content` fetches and the
@@ -40,12 +40,12 @@ Either way `X-Furrowly-Notices` carries `deadline reached: partial results
 (budget_exhausted)`. Without `timeout` there is no request deadline beyond the server's
 fixed 150 s route ceiling.
 
-## Unusable pages (H1, ruling R28; v1 behaviour change, not additive)
+## Unusable pages (v1 behaviour change, not additive)
 
-Since Phase 8 a scrape judges the page it got; a page that arrived but cannot be used is a
-failure, not a success with its text, and it is never stored. Phase 7 returned such pages as
+A scrape judges the page it got; a page that arrived but cannot be used is a
+failure, not a success with its text, and it is never stored. Earlier versions returned such pages as
 successes. The verdicts (the same on every surface; full text and the false-positive edges in
-[firecrawl.md](firecrawl.md#unusable-pages-h1-ruling-r28-v1-behaviour-change-not-additive)):
+[firecrawl.md](firecrawl.md#unusable-pages-v1-behaviour-change-not-additive)):
 
 | verdict | when (HTML only, after any browser render) | `scrape_status` | message (fixed text) |
 |---|---|---|---|

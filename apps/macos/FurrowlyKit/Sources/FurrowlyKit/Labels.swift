@@ -78,7 +78,8 @@ public enum Labels {
 
     private static func parts(_ leading: [String], _ fetchedAt: Int64?, _ now: Date) -> [String] {
         guard let fetchedAt else { return leading }
-        return leading + [retrieval(fetchedAt, now: now)]
+        let age = retrieval(fetchedAt, now: now)
+        return age.isEmpty ? leading : leading + [age]
     }
 
     /// The provider id as shown to the user; an id this build does not know is shown as it is.

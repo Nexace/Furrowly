@@ -106,7 +106,12 @@ impl Tavily {
                     .as_ref()
                     .and_then(|value| value.as_str())
                     .and_then(parse_date);
-                web_result(&item.url, item.title, item.content).map(|mut result| {
+                web_result(
+                    &item.url,
+                    item.title.unwrap_or_default(),
+                    item.content.unwrap_or_default(),
+                )
+                .map(|mut result| {
                     result.published = published;
                     result
                 })
@@ -154,9 +159,9 @@ struct TavilyResponse {
 struct TavilyItem {
     url: String,
     #[serde(default)]
-    title: String,
+    title: Option<String>,
     #[serde(default)]
-    content: String,
+    content: Option<String>,
     #[serde(default)]
     published_date: Option<serde_json::Value>,
 }
@@ -228,6 +233,23 @@ mod tests {
         assert_eq!(results[0].title, "A");
         assert_eq!(results[0].snippet, "first");
         server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn null_title_and_content_do_not_fail_the_response() {
+        let server = MockServer::start().await;
+        let body = r#"{"results":[{"url":"https://example.com/a","title":null,"content":null}]}"#;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "application/json"))
+            .mount(&server)
+            .await;
+        let results = Tavily::new(client(), server.uri(), "k".into())
+            .search("rust", 5)
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].title, "");
+        assert_eq!(results[0].snippet, "");
     }
 
     #[tokio::test]

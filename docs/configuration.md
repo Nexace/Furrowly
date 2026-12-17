@@ -1,6 +1,6 @@
-# Configuring and using the Phase 7 features
+# Configuring Furrowly
 
-`docs/furrowly.sample.toml` is a commented `furrowly.toml` with every Phase 7 section and its defaults. The file lives in the Furrowly config directory (or `FURROWLY_CONFIG_DIR`) and is read once when the core starts: restart `furrowly serve` after a change. Search providers and the reranker are in the [README](../README.md).
+`docs/furrowly.sample.toml` is a commented `furrowly.toml` with every section and its defaults. The file lives in the Furrowly config directory (or `FURROWLY_CONFIG_DIR`) and is read once when the core starts: restart `furrowly serve` after a change. Search providers and the reranker are in the [README](../README.md).
 
 ## Browser
 

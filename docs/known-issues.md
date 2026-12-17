@@ -1,12 +1,10 @@
 # Known issues and parked items
 
-Triage of every "later", "not verified" and "known limitation" item found in the Phase 4 to Phase 8 plans, the Phase 7 ledger (R26 accepted limits, final-review notes, Part 2 patch list, Task 22 notes), the Phase 5 to 7 benchmark docs, `docs/team-mode.md` and `docs/configuration.md`. Phase 5 and Phase 6 have no ledger files in the repository (`git log --all -- 'docs/plans/*ledger*'` finds only Phase 7); their open items come from the benchmark docs and the plans' "Deferred" sections.
+Known limitations and deferred items, with impact, effort and the reason each is parked. "Real" below means confirmed by reading the code.
 
-Triage state: code read on branch `phase-7-ui` at a66c0cb (includes the Phase 7 head 0bce6a1 and every CI fix up to ed03718). Nothing was built or run for this document; "real" below means confirmed by reading the code.
+How to read the table. **Impact** is what a user can notice: None, Low, Medium, High. **Fixed** items were addressed in follow-up work; **PARK** items are documented here with the reason. **Effort**: S under about 2 hours, M about a day, L more.
 
-How to read the table. **Impact** is what a user can notice: None, Low, Medium, High. **SHIP** means fix in Part 2; **PARK** means documented here with the reason. **Effort**: S under about 2 hours, M about a day, L more.
-
-## SHIP (fix in Part 2), ranked by user impact
+## Fixed issues, ranked by user impact
 
 | ID | Item | Source | Impact | Effort | Evidence and smallest fix |
 | --- | --- | --- | --- | --- | --- |
@@ -14,7 +12,7 @@ How to read the table. **Impact** is what a user can notice: None, Low, Medium, 
 | K2 | **Fixed in Part 2** (both waits are now 10 s). The core start window is 3 s, too short for a slow or antivirus-scanned machine | Task 26 plan list ("cold-start timeout on slow machines") | Low today; Medium once the Tauri client starts the core | S | Real: `crates/furrowly-api/src/client.rs:32` (`AUTOSTART_WAIT` 3 s; after it the first call returns `Unavailable` and `started` stays true, so that outage never re-spawns) and `crates/furrowly-cli/src/serve.rs:49` (`DETACH_WAIT` 3 s; `serve.rs:561` then prints "did not answer within 3 seconds" and exits 1 while the core is still starting). The macOS app is not hurt: `CoreClient.swift:408-428` keeps retrying with backoff up to 5 s and `CoreLauncher.swift` ignores the exit status. The Rust `Client` is used with autostart only in tests today; `apps/desktop/src-tauri/src/lib.rs:62` builds it without `with_autostart` and `apps/desktop/README.md:3` says the Tauri client does not start the core, so the Windows and Linux UI depends on this once it does. Fix: raise both constants to 10 s and the message with it. |
 | K3 | **Fixed in Part 2** (`search_passages` returns the reranker notice in its text and as `notices` in the structured output). An MCP agent calling `search_passages` is never told that the reranker was skipped | Task 26 plan list ("`search_passages` notices reaching MCP agents"); Phase 5 notice design | Low (reranker is off by default, `config.rs:328`; the result is still valid BM25 order) | S | Real: `crates/furrowly-core/src/engine.rs:1573-1580` prints the `rerank_head` notice with `eprintln!` (once per process for "model missing"), and `tools.rs:1583-1606` returns only `{"passages": ...}`. `search` and the Tavily route already return notices. Fix: make `search_passages_as` return `(hits, Option<String>)` (one more public method, keep the old one for the Tavily route), and put `"notices": [..]` in the tool's structured output. |
 
-## PARK
+## Parked items
 
 | ID | Item | Source | Impact | Effort | Reason |
 | --- | --- | --- | --- | --- | --- |
