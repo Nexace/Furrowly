@@ -98,7 +98,14 @@ public final class SettingsViewModel {
         defer { isInstallingModel = false }
         do {
             let _: Empty = try await core.call("models.install", ModelNameParams(name: name))
-            await loadModels()
+            // models.install returns before the download finishes: poll status until it settles.
+            for _ in 0..<600 {
+                await loadModels()
+                guard let model = models.first(where: { $0.name == name }) else { return }
+                if model.installed || model.installError != nil || model.installing == nil { return }
+                if Task.isCancelled { return }
+                try? await Task.sleep(for: .milliseconds(500))
+            }
         } catch {
             errorMessage = Self.message(for: error)
         }

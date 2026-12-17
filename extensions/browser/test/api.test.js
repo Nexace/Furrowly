@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { ping, indexUrl, reportVisit } from "../lib/api.js";
+import { checkConnection, ping, indexUrl, reportVisit } from "../lib/api.js";
 
 const cfg = { base: "http://127.0.0.1:47615", token: "t" };
 const reply = (status, body) => async () =>
@@ -77,4 +77,15 @@ test("ping works without a token", async () => {
   let h;
   await withFetch(async (u, init) => { h = init.headers; return reply(200, { api_version: 1 })(); }, () => ping({ base: cfg.base, token: "" }));
   assert.equal(h.Authorization, undefined);
+});
+
+test("checkConnection authenticates against a protected endpoint", async () => {
+  let seen;
+  await withFetch(async (u, init) => { seen = { u, init }; return reply(200, [])(); }, () => checkConnection(cfg));
+  assert.equal(seen.u, "http://127.0.0.1:47615/api/v1/tools");
+  assert.equal(seen.init.headers.Authorization, "Bearer t");
+  await assert.rejects(
+    withFetch(reply(401, { error: "unauthorized" }), () => checkConnection({ base: cfg.base, token: "wrong" })),
+    { message: "Pair the extension: paste the token from Furrowly › Settings › Browser." },
+  );
 });

@@ -1,4 +1,4 @@
-# Contract: native HTTP — furrowly-native v1 (frozen 2026-12-11, Phase 8 H5)
+# Contract: native HTTP — furrowly-native v1 (frozen 2026-12-11)
 
 Base: loopback HTTP on `127.0.0.1:<port>` (default 47615). Bearer-token guard on all API
 routes (401 `{"error":"missing or invalid API token"}`; Host 421, cross-origin 403,
@@ -30,7 +30,7 @@ response carries `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`,
   the same (F1, see mcp.md `get_passage`).
 - Unknown argument fields are ignored; unsupported option values use the same errors as
   MCP (e.g. `sources` > 6 → 400). Arguments are clamped to the documented maxima.
-- Deadline (D2, additive): the optional `deadline_ms` argument of `research`, `web_search`
+- Deadline (additive): the optional `deadline_ms` argument of `research`, `web_search`
   and `search_passages` works exactly as in mcp.md (partial result, 200, notice
   `deadline reached: partial results (budget_exhausted)`). The route itself still has its
   fixed 150 s ceiling.
@@ -39,12 +39,12 @@ response carries `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`,
 
 Goldens: `crates/furrowly-http/tests/h5_contract.rs`, `native.rs`, `guard.rs`, `team.rs`.
 
-## Unusable pages (H1, ruling R28; v1 behaviour change, not additive)
+## Unusable pages (v1 behaviour change, not additive)
 
-Since Phase 8 a scrape judges the page it got; a page that arrived but cannot be used is a
-failure, not a success with its text, and it is never stored. Phase 7 returned such pages as
+A scrape judges the page it got; a page that arrived but cannot be used is a
+failure, not a success with its text, and it is never stored. Earlier versions returned such pages as
 successes. The verdicts (the same on every surface; full text and the false-positive edges in
-[firecrawl.md](firecrawl.md#unusable-pages-h1-ruling-r28-v1-behaviour-change-not-additive)):
+[firecrawl.md](firecrawl.md#unusable-pages-v1-behaviour-change-not-additive)):
 
 | verdict | when (HTML only, after any browser render) | `scrape_status` | message (fixed text) |
 |---|---|---|---|

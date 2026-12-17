@@ -38,6 +38,9 @@ async function call(cfg, method, path, body) {
 
 export const ping = (cfg) => call(cfg, "GET", "/api/v1/ping");
 
+/** Authenticated check used by the options page: fails with the pairing message on a bad token. */
+export const checkConnection = (cfg) => call(cfg, "GET", "/api/v1/tools");
+
 /** Explicit save. Returns {outcome: "indexed"|"skipped"|"disabled", reason?}. */
 export async function indexUrl(cfg, url) {
   const why = blockReason(url);

@@ -63,6 +63,7 @@ export default function SearchFurrowly() {
 
   useEffect(() => {
     if (!query) {
+      latestRequest.current++;
       setResults([]);
       setError(null);
       setIsLoading(false);

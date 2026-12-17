@@ -65,7 +65,7 @@ public sealed class PipeClient : IDisposable
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
     };
 
-    private const string ClientName = "furrowly-powertoys/0.1.0";
+    private const string ClientName = "furrowly-powertoys/1.0.0";
 
     private readonly string _pipeName;
     private readonly Func<PipeStream, bool> _ownerCheck;
@@ -85,7 +85,8 @@ public sealed class PipeClient : IDisposable
     /// <summary>A client for <c>\\.\pipe\furrowly-core-&lt;current user SID&gt;</c> that checks the server owner.</summary>
     public static PipeClient ForCurrentUser()
     {
-        var sid = WindowsIdentity.GetCurrent().User ?? throw CoreException.Protocol();
+        using var identity = WindowsIdentity.GetCurrent();
+        var sid = identity.User ?? throw CoreException.Protocol();
         return new PipeClient("furrowly-core-" + sid.Value, ServerOwner.IsCurrentUser);
     }
 
@@ -166,7 +167,8 @@ public sealed class PipeClient : IDisposable
             _nextId = 1;
             var hello = await ExchangeAsync<JsonElement>("hello", new { client = ClientName, versions = new[] { 1 } }, ct)
                 .ConfigureAwait(false);
-            if (!hello.TryGetProperty("version", out var v) || v.ValueKind != JsonValueKind.Number || v.GetInt32() != 1)
+            if (!hello.TryGetProperty("version", out var v) || v.ValueKind != JsonValueKind.Number
+                || !v.TryGetInt32(out var version) || version != 1)
                 throw CoreException.Incompatible([]);
         }
         catch
@@ -261,7 +263,8 @@ internal static class ServerOwner
 
             // TOKEN_USER starts with SID_AND_ATTRIBUTES, whose first field is the SID pointer.
             var owner = new SecurityIdentifier(Marshal.ReadIntPtr(buffer));
-            return owner.Equals(WindowsIdentity.GetCurrent().User);
+            using var current = WindowsIdentity.GetCurrent();
+            return owner.Equals(current.User);
         }
         catch (Exception e) when (e is ArgumentException or InvalidOperationException or IOException)
         {

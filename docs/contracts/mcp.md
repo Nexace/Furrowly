@@ -1,4 +1,4 @@
-# Contract: MCP (stdio) — furrowly-mcp v1 (frozen 2026-12-11, Phase 8 H5)
+# Contract: MCP (stdio) — furrowly-mcp v1 (frozen 2026-12-11)
 
 Server: `furrowly mcp` (rmcp 3.15, stdio transport). Stdout carries JSON-RPC frames only;
 diagnostics go to stderr (`crates/furrowly-cli/src/mcp.rs`). Tools live in
@@ -18,7 +18,7 @@ diagnostics go to stderr (`crates/furrowly-cli/src/mcp.rs`). Tools live in
 `browser_click, browser_close, browser_navigate, browser_open, browser_press, browser_read,
 browser_screenshot, browser_scroll, browser_select, browser_snapshot, browser_type,
 browser_wait, dataset_cancel, dataset_get, dataset_start, extract, fetch_page, find_similar,
-get_passage (H5), index_docs, index_inspect, index_status, index_url, map_site, monitor_add,
+get_passage, index_docs, index_inspect, index_status, index_url, map_site, monitor_add,
 monitor_check, monitor_list, monitor_log, monitor_remove, page_changes, related_pages,
 research, search_docs, search_local_index, search_passages, web_search`
 
@@ -37,7 +37,7 @@ Key defaults/clamps (arguments are clamped, never rejected for exceeding max):
 | search_passages | token_budget / byte_budget / max_passages | 2000 / 16000 / 5 | 8000 / 64000 / 20 |
 | get_passage | byte_budget / token_budget | 8000 / 2000 | 64000 / 16000 |
 | research | max_fetches / max_tokens / max_seconds | 8 / 6000 / 45 | 25 / 16000 / 120 |
-| research, web_search, search_passages | deadline_ms (D2, optional) | none | clamped to 100..120000 |
+| research, web_search, search_passages | deadline_ms (optional) | none | clamped to 100..120000 |
 
 ## Output shape
 
@@ -61,7 +61,7 @@ Each tool result is content blocks plus structured metadata (also the last text 
   is reported in `notices`. `also_from` lists source URLs (not refs) of dropped duplicates.
 - Units: `get_passage.offset` is in characters; `bytes`/`byte_budget` are UTF-8 bytes. Each
   call returns at least one character of progress.
-- Deadlines (D2, additive): `research`, `web_search` and `search_passages` take an optional
+- Deadlines (additive): `research`, `web_search` and `search_passages` take an optional
   `deadline_ms` (a non-negative integer of milliseconds; any such value is clamped to
   100..120000, never rejected; a negative or fractional value is invalid arguments),
   counted from when the tool starts. When it passes, unfinished steps (provider search, page fetches, the answer,
@@ -113,12 +113,12 @@ Each tool result is content blocks plus structured metadata (also the last text 
   result with the same text block, plus `structuredContent: {"kind":"not_found"}`. A client
   that ignores `structuredContent` sees no change.
 
-## Unusable pages (H1, ruling R28; v1 behaviour change, not additive)
+## Unusable pages (v1 behaviour change, not additive)
 
-Since Phase 8 a scrape judges the page it got; a page that arrived but cannot be used is a
-failure, not a success with its text, and it is never stored. Phase 7 returned such pages as
+A scrape judges the page it got; a page that arrived but cannot be used is a
+failure, not a success with its text, and it is never stored. Earlier versions returned such pages as
 successes. The verdicts (the same on every surface; full text and the false-positive edges in
-[firecrawl.md](firecrawl.md#unusable-pages-h1-ruling-r28-v1-behaviour-change-not-additive)):
+[firecrawl.md](firecrawl.md#unusable-pages-v1-behaviour-change-not-additive)):
 
 | verdict | when (HTML only, after any browser render) | `scrape_status` | message (fixed text) |
 |---|---|---|---|
