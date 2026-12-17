@@ -48,6 +48,8 @@ const FEED_TYPES: [&str; 8] = [
 
 /// Cap on a PDF or Office body.
 pub const PDF_MAX_BYTES: usize = 20 * 1024 * 1024;
+/// A robots.txt cap at or above this cuts a longer file instead of refusing it (RFC 9309: parse 500 KiB).
+const ROBOTS_PARSE_MIN: usize = 500 * 1024;
 /// Cap on a feed or sitemap as sent on the wire.
 pub const FEED_MAX_BYTES: usize = 10 * 1024 * 1024;
 
@@ -575,7 +577,10 @@ impl Fetcher {
                 FetchError::TooLarge { bytes_read }
             }
         };
-        if let Some(n) = content_length.filter(|&n| n > cap as u64) {
+        // RFC 9309 asks a crawler to parse at least the first 500 KiB of robots.txt: a longer
+        // file is cut at the cap, not refused (and not mistaken for an exhausted allowance).
+        let truncate = matches!(opts.accept, Accept::Robots) && cap >= ROBOTS_PARSE_MIN;
+        if let Some(n) = content_length.filter(|&n| !truncate && n > cap as u64) {
             return Err(too_large(0, n > normal as u64));
         }
         let mut bytes = Vec::new();
@@ -586,6 +591,10 @@ impl Fetcher {
         {
             let total = bytes.len() + chunk.len();
             if total > cap {
+                if truncate {
+                    bytes.extend_from_slice(&chunk[..cap - bytes.len()]);
+                    break;
+                }
                 return Err(too_large(total as u64, total > normal));
             }
             bytes.extend_from_slice(&chunk);
