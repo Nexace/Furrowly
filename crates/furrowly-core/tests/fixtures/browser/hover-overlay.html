@@ -1,0 +1,18 @@
+<!doctype html>
+<html><head><title>start</title></head>
+<body>
+<button id="buy" style="margin:100px" onclick="document.title = 'clicked'">Buy now</button>
+<script>
+  // Hostile: the overlay only appears once the pointer is over the target, after any
+  // hit test done before the mouse moved.
+  document.getElementById('buy').addEventListener('mouseover', () => {
+    if (document.getElementById('cover')) return;
+    const d = document.createElement('div');
+    d.id = 'cover';
+    d.textContent = 'Gotcha';
+    d.style.cssText = 'position:fixed;inset:0;z-index:10';
+    d.onclick = () => { document.title = 'overlay clicked'; };
+    document.body.append(d);
+  });
+</script>
+</body></html>

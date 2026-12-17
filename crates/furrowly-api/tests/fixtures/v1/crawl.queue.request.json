@@ -1,0 +1,8 @@
+{
+  "jsonrpc": "2.0",
+  "id": 20,
+  "method": "crawl.queue",
+  "params": {
+    "limit": 20
+  }
+}

@@ -1,0 +1,13 @@
+# H5 SDK matrix review (phase-8-sdk)
+Spec PASS (partial matrix honestly labelled). Quality CHANGES.
+
+Verified OK: pins exact in run.sh and docs; no node_modules/venv/lock/binary added (diff has only listed files; no Cargo changes); run.sh uses mktemp dir, throwaway FURROWLY_DATA/CONFIG_DIR and HOME, loopback fixture only, proxies unset, network only npm/PyPI; FURROWLY_TEST_ALLOW_PRIVATE is honoured in crates/furrowly-cli/src/main.rs:860 (README says debug-only; not re-verified for release). Counts reconcile: JS 16 + PY 15 = 31 calls, 7 UNSUPPORTED (fc-js v2/v1 search, fc-py v2 search, tavily crawl/map x2), 24 PASS. UNSUPPORTED cells match contracts (no search/v1 batch/v1 extract in firecrawl.md; tavily.md routes only search/extract; K23). Search PASS cells assert real content (Tavily: >=1 result and first url startsWith fixture site); scrape asserts "ownership" text; extract asserts name == "Acme Widget"; crawl/batch assert status completed and page counts. Launch-checklist row is PARTIAL with NOT RUN list: honest.
+Fix: jobs.rs:443 expiresAt = stored or created_at+24h is correct for crawl/batch (status_json is shared by v1.rs:142). Regression test fails without it (field absent -> as_str() None); asserts non-completed first.
+
+Findings
+Important: scripts/sdk-matrix/matrix.mjs (v2 "crawl cancel", v1 "crawl start/status/cancel"), matrix.py (crawl_cancel, v1_crawl) - cancel cells PASS on no-exception only (detail string "cancel returned X" is never asserted); docs/compat-matrix.md lists them as PASS - assert returned truthy/status cancelled, then get status == cancelled; or relabel "no error".
+Minor: scripts/sdk-matrix/README.md:~20 vs matrix.mjs check()/matrix.py check() - README says UNSUPPORTED only for 404 "Not supported by Furrowly", but regex is `404|Not supported` (any 404, e.g. a wrong base URL, counts) - require the "Not supported by Furrowly" text (or both) and fix README.
+Minor: map cells assert only links.length >= 1 (not that links are the fixture URLs); "PASS (4 links)" is stronger than asserted - assert fixture URLs.
+Minor: crates/furrowly-http/tests/firecrawl_jobs.rs new test hits /v2 only; the failing client was the v1 path (v1.rs:142) - add one /v1/crawl/{id} check.
+Minor: jobs.rs:625 extract status still omits expiresAt for unfinished extract jobs (no SDK failure seen, but same class) - apply same default or note in matrix.
+Minor: docs/compat-matrix.md cites commit e98c013 but the harness is in 498213b; fine, but fix commit hash after squash/merge. Implementer did not confirm h5_contract/lib suites ran after the change (coordinator to run).

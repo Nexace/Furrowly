@@ -1,0 +1,28 @@
+{
+  "jsonrpc": "2.0",
+  "id": 32,
+  "result": [
+    {
+      "name": "minilm-l6-int8",
+      "display_name": "ms-marco-MiniLM-L6-v2 cross-encoder (int8 ONNX)",
+      "kind": "reranker",
+      "installed": false,
+      "size_bytes": 23912112,
+      "licence": "Apache-2.0",
+      "worker_present": true
+    },
+    {
+      "name": "minilm-l6-embed-int8",
+      "display_name": "all-MiniLM-L6-v2 sentence embeddings (int8 ONNX)",
+      "kind": "embed",
+      "installed": false,
+      "size_bytes": 23380000,
+      "licence": "Apache-2.0",
+      "worker_present": true,
+      "installing": {
+        "done_bytes": 1048576,
+        "total_bytes": 23380000
+      }
+    }
+  ]
+}

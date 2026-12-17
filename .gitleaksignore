@@ -1,0 +1,8 @@
+# Test fixtures only; none of these is a real credential.
+# Throwaway TLS private key generated for the team-mode listener tests (furrowly-http tests, acceptance_phase7).
+103f20a453c04297489c450ee143efb87fcc7e49:crates/furrowly-http/tests/fixtures/team-key.pem:private-key:1
+# Counting-sequence token strings in the local API response fixtures.
+3af9eae14943498bc9dc29b4d6a2c3e193320a85:crates/furrowly-api/tests/fixtures/v1/http.rotate_token.response.json:generic-api-key:5
+3af9eae14943498bc9dc29b4d6a2c3e193320a85:crates/furrowly-api/tests/fixtures/v1/http.token.response.json:generic-api-key:5
+# A literal fake token used by a CLI test with a mock server.
+2bfee7c299953785bd68d2534741fbf1f8f1512c:crates/furrowly-cli/tests/cli_phase2.rs:generic-api-key:312

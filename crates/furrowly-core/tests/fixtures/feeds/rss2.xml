@@ -1,0 +1,5 @@
+<?xml version="1.0"?>
+<rss version="2.0"><channel><title>Blog</title><link>https://example.com/</link><description>d</description>
+<item><title>First</title><link>https://example.com/posts/1</link><pubDate>Sat, 01 Mar 2025 00:00:00 GMT</pubDate></item>
+<item><title>Second</title><link>https://example.com/posts/2</link><pubDate>Sun, 02 Mar 2025 00:00:00 GMT</pubDate></item>
+</channel></rss>

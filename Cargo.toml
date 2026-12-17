@@ -1,11 +1,26 @@
 [workspace]
 resolver = "3"
-members = ["crates/furrowly-core", "crates/furrowly-cli"]
+members = [
+    "crates/furrowly-core",
+    "crates/furrowly-cli",
+    "crates/furrowly-http",
+    "crates/furrowly-api",
+    "crates/furrowly-krunner",
+    "crates/furrowly-testkit",
+    "crates/furrowly-eval",
+    "crates/furrowly-rerank",
+    "crates/furrowly-vecdot",
+]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.92"
+license = "MIT OR Apache-2.0"
+
+# Line tables only: full debuginfo for the test binaries filled the CI disk.
+[profile.dev]
+debug = "line-tables-only"
 
 [profile.release]
 lto = true
@@ -14,3 +29,16 @@ opt-level = "s"
 strip = true
 # No panic = "abort": an unwinding panic in html5ever/htmd inside spawn_blocking surfaces as
 # EngineError::Join instead of killing the long-lived MCP server.
+
+# Dependencies are size-optimised ("z"). Of the workspace crates, furrowly-http/-api/-cli are "z"
+# too (measured -1,225,248 B on the release binary); furrowly-core and furrowly-vecdot keep "s":
+# "z" for furrowly-core slowed keyword search by ~4-5% (see H6-size report). Measured: the local
+# search benchmark is unchanged (median ratio 0.995 with SQLite at "s" versus "z").
+[profile.release.package."*"]
+opt-level = "z"
+[profile.release.package.furrowly-http]
+opt-level = "z"
+[profile.release.package.furrowly-api]
+opt-level = "z"
+[profile.release.package.furrowly-cli]
+opt-level = "z"

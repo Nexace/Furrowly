@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block title %}Confirm — Furrowly{% endblock %}
+{% block content %}
+<section class="confirm">
+<h1>{{ lead }} “{{ subject }}”</h1>
+<p class="notice">This page was opened from another site, so Furrowly has not run it. Nothing was searched, fetched or saved.</p>
+<p><a class="button" href="{{ href }}" rel="noopener noreferrer nofollow">{{ button }}</a></p>
+</section>
+{% endblock %}

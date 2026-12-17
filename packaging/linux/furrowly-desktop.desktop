@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Furrowly
+Comment=Private, self-growing local web search
+Exec=furrowly-desktop
+Icon=furrowly
+Categories=Network;Utility;
+Terminal=false

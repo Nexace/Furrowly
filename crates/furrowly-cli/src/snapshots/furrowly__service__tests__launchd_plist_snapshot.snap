@@ -1,0 +1,32 @@
+---
+source: crates/furrowly-cli/src/service.rs
+expression: "launchd_plist(Path::new(\"/opt/furrowly/bin/furrowly\"), 900,\nPath::new(\"/opt/furrowly/logs/crawl.log\"),)"
+---
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>dev.furrowly.crawl</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/opt/furrowly/bin/furrowly</string>
+        <string>crawl</string>
+        <string>--background</string>
+    </array>
+    <key>StartInterval</key>
+    <integer>900</integer>
+    <key>RunAtLoad</key>
+    <false/>
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>LowPriorityIO</key>
+    <true/>
+    <key>Nice</key>
+    <integer>10</integer>
+    <key>StandardOutPath</key>
+    <string>/opt/furrowly/logs/crawl.log</string>
+    <key>StandardErrorPath</key>
+    <string>/opt/furrowly/logs/crawl.log</string>
+</dict>
+</plist>

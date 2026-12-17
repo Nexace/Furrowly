@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block title %}Not in your index — Furrowly{% endblock %}
+{% block content %}
+<section class="not-cached">
+<h1>Not in your index</h1>
+<p class="url">{{ shown_url }}</p>
+{% if let Some(message) = message %}<p class="error" role="alert">{{ message }}</p>
+{% endif %}<form action="/read" method="post">
+<input type="hidden" name="url" value="{{ url }}">
+<button type="submit">Fetch and read this page</button>
+</form>
+<p class="note">Furrowly downloads the page once and keeps a text copy in your local index.</p>
+</section>
+{% endblock %}

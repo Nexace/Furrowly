@@ -1,0 +1,6 @@
+{
+  "jsonrpc": "2.0",
+  "id": 17,
+  "method": "pins.list",
+  "params": {}
+}

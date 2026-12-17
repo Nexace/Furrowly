@@ -1,0 +1,11 @@
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "hello",
+  "params": {
+    "client": "furrowly-macos/0.1.0",
+    "versions": [
+      1
+    ]
+  }
+}

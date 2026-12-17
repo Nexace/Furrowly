@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <title>Shaping fixture</title>
+  <style>.hidden { display: none; }</style>
+  <script>window.evil = 1;</script>
+</head>
+<body>
+  <nav class="site-nav"><a href="/home">Home navigation</a></nav>
+  <div class="ads">Buy our sponsored product</div>
+  <aside class="sidebar"><p>Sidebar subscription pitch</p></aside>
+  <article>
+    <h1>Content shaping</h1>
+    <p>The article body explains how content shaping works.</p>
+    <h2>First section</h2>
+    <p>First section detail text.</p>
+    <h2>Second section</h2>
+    <p>Second section detail text.</p>
+  </article>
+  <p onclick="alert(1)">Unsafe handler paragraph</p>
+  <div ONCLICK="alert(1)">Case handler paragraph</div>
+  <a id="space-link" href=" JavaScript:alert(1)">JavaScript space link</a>
+  <a id="tab-link" href="java&#x09;script:alert(1)">JavaScript tab link</a>
+  <a id="upper-link" HREF="JAVASCRIPT:alert(1)">JavaScript upper link</a>
+  <a id="form-link" href="/safe">Safe link</a>
+  <form action="javascript:alert(1)"><button formaction="javascript:alert(1)">Form button</button></form>
+  <img id="js-src" src="javascript:alert(1)" alt="bad source">
+  <img id="pixel" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" alt="tracking pixel">
+  <IFRAME src="https://evil.example/"></IFRAME>
+  <object data="https://evil.example/x.swf"></object>
+  <embed src="https://evil.example/x.swf">
+  <noscript><p>Enable scripts</p></noscript>
+  <template><p>Template text</p></template>
+  <div srcdoc="&lt;script&gt;alert(1)&lt;/script&gt;">holder text</div>
+  <svg onload="alert(1)"><style>.x { fill: red; }</style><script>alert('svg')</script><a xlink:href="javascript:alert(1)"><text>svg link</text></a></svg>
+  <SCRIPT>alert('inline')</SCRIPT>
+</body>
+</html>

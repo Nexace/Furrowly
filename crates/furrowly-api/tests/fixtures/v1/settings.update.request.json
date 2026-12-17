@@ -1,0 +1,9 @@
+{
+  "jsonrpc": "2.0",
+  "id": 13,
+  "method": "settings.update",
+  "params": {
+    "storage_budget_bytes": 1000000000,
+    "record_history": true
+  }
+}

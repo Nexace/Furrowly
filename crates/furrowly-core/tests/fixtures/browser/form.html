@@ -1,0 +1,16 @@
+<!doctype html>
+<html><head><title>Sign in</title></head>
+<body>
+<a href="/docs">Docs</a>
+<form action="/done" method="get">
+  <label for="email">Email</label> <input id="email" name="email" type="email">
+  <label for="pw">Password</label> <input id="pw" name="password" type="password">
+  <label for="country">Country</label>
+  <select id="country" name="country"><option>US</option><option>DE</option><option>FR</option></select>
+  <label><input type="checkbox" name="remember"> Remember me</label>
+  <button type="submit">Submit</button>
+</form>
+<iframe title="Payment" src="about:blank" width="300" height="80"></iframe>
+<div style="display:none"><button>Hidden button</button></div>
+<button aria-hidden="true">Aria hidden</button>
+</body></html>

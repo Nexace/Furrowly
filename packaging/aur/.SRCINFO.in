@@ -1,0 +1,19 @@
+pkgbase = furrowly-bin
+	pkgdesc = Private, self-growing local web search
+	pkgver = @VERSION@
+	pkgrel = 1
+	url = https://github.com/<owner>/furrowly
+	arch = x86_64
+	license = MIT
+	license = Apache-2.0
+	depends = webkit2gtk-4.1
+	depends = gtk3
+	depends = libayatana-appindicator
+	optdepends = plasma-workspace: KRunner integration
+	provides = furrowly
+	conflicts = furrowly
+	options = !strip
+	source = furrowly-@VERSION@-linux-x86_64.tar.gz::https://github.com/<owner>/furrowly/releases/download/v@VERSION@/furrowly-@VERSION@-linux-x86_64.tar.gz
+	sha256sums = @SHA256@
+
+pkgname = furrowly-bin

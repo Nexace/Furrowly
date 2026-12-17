@@ -1,0 +1,16 @@
+{
+  "jsonrpc": "2.0",
+  "id": 17,
+  "result": [
+    {
+      "url": "https://docs.rs/serde/latest/serde/",
+      "title": "serde - Rust",
+      "fetched_at": 1764950000
+    },
+    {
+      "url": "https://doc.rust-lang.org/book/",
+      "title": "The Rust Programming Language",
+      "fetched_at": 1764900000
+    }
+  ]
+}

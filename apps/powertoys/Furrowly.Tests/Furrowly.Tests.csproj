@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net9.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- ImplicitUsings did not bring these in on CI (the PowerToys dependency package interferes), so list them. -->
+    <Using Include="System" />
+    <Using Include="System.IO" />
+    <Using Include="System.Linq" />
+    <Using Include="System.Collections.Generic" />
+    <Using Include="System.Threading" />
+    <Using Include="System.Threading.Tasks" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.12.0" />
+    <!-- Wox.Plugin.Result.IcoPath loads this at run time; the plugin reference does not copy it. -->
+    <PackageReference Include="TestableIO.System.IO.Abstractions" Version="21.*" />
+    <PackageReference Include="xunit" Version="2.9.2" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />
+  </ItemGroup>
+  <ItemGroup>
+    <Using Include="Xunit" />
+    <ProjectReference Include="..\Community.PowerToys.Run.Plugin.Furrowly\Community.PowerToys.Run.Plugin.Furrowly.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- The IPC v1 fixtures shared with every other client. -->
+    <Content Include="..\..\..\crates\furrowly-api\tests\fixtures\v1\*.json" Link="fixtures\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

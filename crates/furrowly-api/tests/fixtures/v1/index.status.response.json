@@ -1,0 +1,10 @@
+{
+  "jsonrpc": "2.0",
+  "id": 5,
+  "result": {
+    "documents": 1284,
+    "passages": 9671,
+    "db_bytes": 182345728,
+    "budget_bytes": 500000000
+  }
+}

@@ -1,0 +1,18 @@
+[advisories]
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained (warning-class, no patched release); only this advisory ignored, other unmaintained crates still error" },
+]
+
+[licenses]
+allow = [
+    "MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC",
+    "Unicode-3.0", "Zlib", "MPL-2.0", "CDLA-Permissive-2.0", "MIT-0",
+]
+
+[bans]
+multiple-versions = "warn"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

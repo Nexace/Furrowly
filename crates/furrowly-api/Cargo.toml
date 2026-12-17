@@ -1,0 +1,36 @@
+[package]
+name = "furrowly-api"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+# The dispatcher and its furrowly-core dependency. The CLI enables it; the Tauri app and
+# launchers need only the protocol, codec, session, transport and client, so it stays off.
+server = ["dep:furrowly-core"]
+
+[dependencies]
+furrowly-core = { path = "../furrowly-core", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "io-util", "sync", "time", "macros", "net", "process"] }
+tokio-util = "0.7"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Pipes", "Win32_System_Threading"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "macros", "test-util"] }
+furrowly-testkit = { path = "../furrowly-testkit" }
+wiremock = "0.6"
+
+# Run with `cargo test -p furrowly-api --features server`; `cargo test --workspace` enables the
+# feature through furrowly-cli.
+[[test]]
+name = "dispatch"
+required-features = ["server"]

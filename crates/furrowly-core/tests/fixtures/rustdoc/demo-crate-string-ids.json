@@ -1,0 +1,725 @@
+{
+  "root": "0",
+  "crate_version": "0.1.0",
+  "includes_private": false,
+  "index": {
+    "0": {
+      "id": "0",
+      "crate_id": 0,
+      "name": "demo_crate",
+      "span": {
+        "filename": "src/lib.rs",
+        "begin": [
+          1,
+          1
+        ],
+        "end": [
+          30,
+          2
+        ]
+      },
+      "visibility": "public",
+      "docs": "Demo crate for rustdoc tests.",
+      "links": {},
+      "attrs": [],
+      "deprecation": null,
+      "stability": null,
+      "const_stability": null,
+      "inner": {
+        "module": {
+          "is_crate": true,
+          "items": [
+            "1",
+            "7",
+            "9",
+            "10",
+            "12",
+            "13"
+          ],
+          "is_stripped": false
+        }
+      }
+    },
+    "1": {
+      "id": "1",
+      "crate_id": 0,
+      "name": "sync",
+      "span": {
+        "filename": "src/lib.rs",
+        "begin": [
+          3,
+          1
+        ],
+        "end": [
+          9,
+          2
+        ]
+      },
+      "visibility": "public",
+      "docs": "Synchronization primitives.",
+      "links": {},
+      "attrs": [],
+      "deprecation": null,
+      "stability": null,
+      "const_stability": null,
+      "inner": {
+        "module": {
+          "is_crate": false,
+          "items": [
+            "2",
+            "14"
+          ],
+          "is_stripped": false
+        }
+      }
+    },
+    "2": {
+      "id": "2",
+      "crate_id": 0,
+      "name": "Mutex",
+      "span": {
+        "filename": "src/lib.rs",
+        "begin": [
+          5,
+          1
+        ],
+        "end": [
+          7,
+          2
+        ]
+      },
+      "visibility": "public",
+      "docs": "A mutual exclusion primitive.",
+      "links": {},
+      "attrs": [],
+      "deprecation": null,
+      "stability": null,
+      "const_stability": null,
+      "inner": {
+        "struct": {
+          "kind": {
+            "plain": {
+              "fields": [],
+              "has_stripped_fields": true
+            }
+          },
+          "generics": {
+            "params": [],
+            "where_predicates": []
+          },
+          "impls": [
+            "3",
+            "4"
+          ]
+        }
+      }
+    },
+    "3": {
+      "id": "3",
+      "crate_id": 0,
+      "name": null,
+      "span": {
+        "filename": "src/lib.rs",
+        "begin": [
+          9,
+          1
+        ],
+        "end": [
+          13,
+          2
+        ]
+      },
+      "visibility": "default",
+      "docs": null,
+      "links": {},
+      "attrs": [],
+      "deprecation": null,
+      "stability": null,
+      "const_stability": null,
+      "inner": {
+        "impl": {
+          "is_unsafe": false,
+          "generics": {
+            "params": [],
+            "where_predicates": []
+          },
+          "provided_trait_methods": [],
+          "trait": null,
+          "for": {
+            "resolved_path": {
+              "path": "Mutex",
+              "id": "2",
+              "args": null
+            }
+          },
+          "items": [
+            "5"
+          ],
+          "is_negative": false,
+          "is_synthetic": false,
+          "blanket_impl": null
+        }
+      }
+    },
+    "4": {
+      "id": "4",
+      "crate_id": 0,
+      "name": null,
+      "span": {
+        "filename": "src/lib.rs",
+        "begin": [
+          15,
+          1
+        ],
+        "end": [
+          19,
+          2
+        ]
+      },
+      "visibility": "default",
+      "docs": null,
+      "links": {},
+      "attrs": [],
+      "deprecation": null,
+      "stability": null,
+      "const_stability": null,
+      "inner": {
+        "impl": {
+          "is_unsafe": false,
+          "generics": {
+            "params": [],
+            "where_predicates": []
+          },
+          "provided_trait_methods": [],
+          "trait": {
+            "path": "Debug",
+            "id": "100",
+            "args": null
+          },
+          "for": {
+            "resolved_path": {
+              "path": "Mutex",
+              "id": "2",
+              "args": null
+            }
+          },
+          "items": [
+            "6"
+          ],
+          "is_negative": false,
+          "is_synthetic": false,
+          "blanket_impl": null
+        }
+      }
+    },
+    "5": {
+      "id": "5",
+      "crate_id": 0,
+      "name": "lock",
+      "span": {
+        "filename": "src/lib.rs",
+        "begin": [
+          10,
+          5
+        ],
+        "end": [
+          12,
+          6
+        ]
+      },
+      "visibility": "default",
+      "docs": "Blocks until the mutex is available.",
+      "links": {},
+      "attrs": [],
+      "deprecation": null,
+      "stability": null,
+      "const_stability": null,
+      "inner": {
+        "function": {
+          "sig": {
+            "inputs": [
+              [
+                "self",
+                {
+                  "borrowed_ref": {
+                    "lifetime": null,
+                    "is_mutable": false,
+                    "type": {
+                      "generic": "Self"
+                    }
+                  }
+                }
+              ]
+            ],
+            "output": null
+          },
+          "generics": {
+            "params": [],
+            "where_predicates": []
+          },
+          "header": {
+            "is_const": false,
+            "is_unsafe": false,
+            "is_async": false,
+            "abi": "Rust"
+          },
+          "has_body": true
+        }
+      }
+    },
+    "6": {
+      "id": "6",
+      "crate_id": 0,
+      "name": "fmt",
+      "span": {
+        "filename": "src/lib.rs",
+        "begin": [
+          16,
+          5
+        ],
+        "end": [
+          18,
+          6
+        ]
+      },
+      "visibility": "default",
+      "docs": "Formats the mutex.",
+      "links": {},
+      "attrs": [],
+      "deprecation": null,
+      "stability": null,
+      "const_stability": null,
+      "inner": {
+        "function": {
+          "sig": {
+            "inputs": [
+              [
+                "self",
+                {
+                  "borrowed_ref": {
+                    "lifetime": null,
+                    "is_mutable": false,
+                    "type": {
+                      "generic": "Self"
+                    }
+                  }
+                }
+              ]
+            ],
+            "output": {
+              "resolved_path": {
+                "path": "Result",
+                "id": "101",
+                "args": null
+              }
+            }
+          },
+          "generics": {
+            "params": [],
+            "where_predicates": []
+          },
+          "header": {
+            "is_const": false,
+            "is_unsafe": false,
+            "is_async": false,
+            "abi": "Rust"
+          },
+          "has_body": true
+        }
+      }
+    },
+    "7": {
+      "id": "7",
+      "crate_id": 0,
+      "name": "Spawn",
+      "span": {
+        "filename": "src/lib.rs",
+        "begin": [
+          21,
+          1
+        ],
+        "end": [
+          23,
+          2
+        ]
+      },
+      "visibility": "public",
+      "docs": "Spawns tasks on the runtime.",
+      "links": {},
+      "attrs": [],
+      "deprecation": null,
+      "stability": null,
+      "const_stability": null,
+      "inner": {
+        "trait": {
+          "is_auto": false,
+          "is_unsafe": false,
+          "is_dyn_compatible": true,
+          "items": [
+            "8"
+          ],
+          "generics": {
+            "params": [],
+            "where_predicates": []
+          },
+          "bounds": [],
+          "implementations": []
+        }
+      }
+    },
+    "8": {
+      "id": "8",
+      "crate_id": 0,
+      "name": "spawn_task",
+      "span": {
+        "filename": "src/lib.rs",
+        "begin": [
+          22,
+          5
+        ],
+        "end": [
+          22,
+          30
+        ]
+      },
+      "visibility": "default",
+      "docs": "Spawns a task.",
+      "links": {},
+      "attrs": [],
+      "deprecation": null,
+      "stability": null,
+      "const_stability": null,
+      "inner": {
+        "function": {
+          "sig": {
+            "inputs": [
+              [
+                "self",
+                {
+                  "borrowed_ref": {
+                    "lifetime": null,
+                    "is_mutable": false,
+                    "type": {
+                      "generic": "Self"
+                    }
+                  }
+                }
+              ]
+            ],
+            "output": null
+          },
+          "generics": {
+            "params": [],
+            "where_predicates": []
+          },
+          "header": {
+            "is_const": false,
+            "is_unsafe": false,
+            "is_async": false,
+            "abi": "Rust"
+          },
+          "has_body": false
+        }
+      }
+    },
+    "9": {
+      "id": "9",
+      "crate_id": 0,
+      "name": "spawn",
+      "span": {
+        "filename": "src/lib.rs",
+        "begin": [
+          25,
+          1
+        ],
+        "end": [
+          27,
+          2
+        ]
+      },
+      "visibility": "public",
+      "docs": "Spawns a task on the runtime.",
+      "links": {},
+      "attrs": [],
+      "deprecation": null,
+      "stability": null,
+      "const_stability": null,
+      "inner": {
+        "function": {
+          "sig": {
+            "inputs": [],
+            "output": null
+          },
+          "generics": {
+            "params": [],
+            "where_predicates": []
+          },
+          "header": {
+            "is_const": false,
+            "is_unsafe": false,
+            "is_async": false,
+            "abi": "Rust"
+          },
+          "has_body": true
+        }
+      }
+    },
+    "10": {
+      "id": "10",
+      "crate_id": 0,
+      "name": "Alias",
+      "span": {
+        "filename": "src/lib.rs",
+        "begin": [
+          29,
+          1
+        ],
+        "end": [
+          29,
+          25
+        ]
+      },
+      "visibility": "public",
+      "docs": "A type alias for the task id.",
+      "links": {},
+      "attrs": [],
+      "deprecation": null,
+      "stability": null,
+      "const_stability": null,
+      "inner": {
+        "type_alias": {
+          "type": {
+            "primitive": "usize"
+          },
+          "generics": {
+            "params": [],
+            "where_predicates": []
+          }
+        }
+      }
+    },
+    "12": {
+      "id": "12",
+      "crate_id": 0,
+      "name": "Mode",
+      "span": {
+        "filename": "src/lib.rs",
+        "begin": [
+          31,
+          1
+        ],
+        "end": [
+          34,
+          2
+        ]
+      },
+      "visibility": "public",
+      "docs": "Execution modes.",
+      "links": {},
+      "attrs": [],
+      "deprecation": null,
+      "stability": null,
+      "const_stability": null,
+      "inner": {
+        "enum": {
+          "generics": {
+            "params": [],
+            "where_predicates": []
+          },
+          "has_stripped_variants": false,
+          "impls": [],
+          "items": []
+        }
+      }
+    },
+    "13": {
+      "id": "13",
+      "crate_id": 0,
+      "name": "make_mode",
+      "span": {
+        "filename": "src/lib.rs",
+        "begin": [
+          36,
+          1
+        ],
+        "end": [
+          38,
+          2
+        ]
+      },
+      "visibility": "public",
+      "docs": "Builds a mode value.",
+      "links": {},
+      "attrs": [],
+      "deprecation": null,
+      "stability": null,
+      "const_stability": null,
+      "inner": {
+        "macro": "macro_rules! make_mode { () => {}; }"
+      }
+    },
+    "14": {
+      "id": "14",
+      "crate_id": 0,
+      "name": "detail",
+      "span": {
+        "filename": "src/lib.rs",
+        "begin": [
+          40,
+          1
+        ],
+        "end": [
+          42,
+          2
+        ]
+      },
+      "visibility": "public",
+      "docs": "Implementation details.",
+      "links": {},
+      "attrs": [],
+      "deprecation": null,
+      "stability": null,
+      "const_stability": null,
+      "inner": {
+        "module": {
+          "is_crate": false,
+          "items": [],
+          "is_stripped": false
+        }
+      }
+    },
+    "11": {
+      "id": "11",
+      "crate_id": 1,
+      "name": "Send",
+      "span": {
+        "filename": "/rustc/library/core/src/marker.rs",
+        "begin": [
+          1,
+          1
+        ],
+        "end": [
+          1,
+          20
+        ]
+      },
+      "visibility": "public",
+      "docs": "External marker trait.",
+      "links": {},
+      "attrs": [],
+      "deprecation": null,
+      "stability": null,
+      "const_stability": null,
+      "inner": {
+        "trait": {
+          "is_auto": true,
+          "is_unsafe": true,
+          "is_dyn_compatible": false,
+          "items": [],
+          "generics": {
+            "params": [],
+            "where_predicates": []
+          },
+          "bounds": [],
+          "implementations": []
+        }
+      }
+    }
+  },
+  "paths": {
+    "0": {
+      "crate_id": 0,
+      "path": [
+        "demo_crate"
+      ],
+      "kind": "module"
+    },
+    "1": {
+      "crate_id": 0,
+      "path": [
+        "demo_crate",
+        "sync"
+      ],
+      "kind": "module"
+    },
+    "2": {
+      "crate_id": 0,
+      "path": [
+        "demo_crate",
+        "sync",
+        "Mutex"
+      ],
+      "kind": "struct"
+    },
+    "7": {
+      "crate_id": 0,
+      "path": [
+        "demo_crate",
+        "Spawn"
+      ],
+      "kind": "trait"
+    },
+    "9": {
+      "crate_id": 0,
+      "path": [
+        "demo_crate",
+        "spawn"
+      ],
+      "kind": "function"
+    },
+    "10": {
+      "crate_id": 0,
+      "path": [
+        "demo_crate",
+        "Alias"
+      ],
+      "kind": "type_alias"
+    },
+    "12": {
+      "crate_id": 0,
+      "path": [
+        "demo_crate",
+        "Mode"
+      ],
+      "kind": "enum"
+    },
+    "13": {
+      "crate_id": 0,
+      "path": [
+        "demo_crate",
+        "make_mode"
+      ],
+      "kind": "macro"
+    },
+    "14": {
+      "crate_id": 0,
+      "path": [
+        "demo_crate",
+        "sync",
+        "detail"
+      ],
+      "kind": "module"
+    },
+    "11": {
+      "crate_id": 1,
+      "path": [
+        "core",
+        "marker",
+        "Send"
+      ],
+      "kind": "trait"
+    }
+  },
+  "external_crates": {
+    "1": {
+      "name": "core",
+      "html_root_url": "https://doc.rust-lang.org/nightly/",
+      "path": "/rustc/library/core/libcore.rmeta"
+    }
+  },
+  "target": {
+    "triple": "x86_64-unknown-linux-gnu",
+    "target_features": []
+  },
+  "format_version": 54
+}

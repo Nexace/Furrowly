@@ -1,0 +1,21 @@
+{
+  "jsonrpc": "2.0",
+  "id": 10,
+  "result": [
+    {
+      "query": "rust async runtime",
+      "mode": "hybrid",
+      "at": 1764969600
+    },
+    {
+      "query": "tokio select",
+      "mode": "live",
+      "at": 1764960000
+    },
+    {
+      "query": "ownership borrow checker",
+      "mode": "local",
+      "at": 1764900000
+    }
+  ]
+}

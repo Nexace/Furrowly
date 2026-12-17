@@ -1,0 +1,27 @@
+docs 101457
+queries 964
+warmup 5
+ingest_seconds 5.5
+pass_p99_ms 287.61
+embed_docs 101457
+embed_seconds 581.8
+pass_p99_ms 331.07
+semantic_on_p50_ms 268.44
+semantic_on_p95_ms 304.82
+semantic_on_notice_queries 0
+pass_p99_ms 286.51
+semantic_off_first_p50_ms 230.15
+semantic_off_first_p95_ms 263.56
+semantic_off_last_p50_ms 230.64
+semantic_off_last_p95_ms 263.28
+semantic_off_p50_ms 230.64
+semantic_off_p95_ms 263.56
+semantic_off_note max of the keyword-only runs before and after the semantic run (page-cache bias)
+exit=0
+
+# /usr/bin/time -l of the whole example process (ingest, three passes, embedding, in one process):
+     1246.30 real      1506.66 user       423.43 sys
+          1248657408  maximum resident set size
+# conditions: macOS arm64 Apple M5, AC power, Low Power Mode off, caffeinate -i, tree 27c0588 + p99 print
+# work dir after the run: furrowly.db 286,990,336 B (documents, FTS and vectors), 311 MB with the copied model
+# corpus: 101,457 passages of the BEIR NQ archive (all 10,000 of nq-10k plus a seeded 4.5% sample), the 964 nq-10k queries

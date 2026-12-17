@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block title %}{% if q.is_empty() %}Furrowly{% else %}{{ q }} — Furrowly{% endif %}{% endblock %}
+{% block content %}
+<form class="search" action="/search" method="get" role="search">
+<label class="visually-hidden" for="q">Search</label>
+<input id="q" type="search" name="q" value="{{ q }}" maxlength="512" autocomplete="off" autofocus>
+<input type="hidden" name="mode" value="{{ mode }}">
+<button type="submit">Search</button>
+</form>
+{% if !modes.is_empty() %}
+<nav class="modes" aria-label="Search mode">
+{% for m in modes %}<a href="{{ m.href }}" rel="noopener noreferrer nofollow"{% if m.current %} aria-current="page"{% endif %}>{{ m.label }}</a>
+{% endfor %}</nav>
+{% endif %}
+{% if let Some(message) = error %}<p class="error" role="alert">{{ message }}</p>
+{% endif %}
+{% for notice in notices %}<p class="notice">{{ notice }}</p>
+{% endfor %}
+{% if searched && results.is_empty() && error.is_none() %}<p class="empty">No results.</p>
+{% endif %}
+<ol class="results">
+{% for r in results %}<li class="result">
+<h2 class="title">{% if let Some(href) = r.href %}<a href="{{ href }}" rel="noopener noreferrer nofollow">{{ r.title }}</a>{% else %}{{ r.title }}{% endif %}</h2>
+<p class="url">{{ r.shown_url }}</p>
+{% if !r.snippet.is_empty() %}<p class="snippet">{{ r.snippet }}</p>
+{% endif %}<p class="meta"><span class="badge {{ r.badge_class }}">{{ r.badge }}</span> <span class="prov">{{ r.provenance }}</span>
+{% if let Some(read) = r.read_href %}<a class="read" href="{{ read }}" rel="noopener noreferrer nofollow">Read</a>
+{% endif %}</p>
+{% if let Some(url) = r.vote_url %}<form class="vote" action="/feedback" method="post">
+<input type="hidden" name="q" value="{{ q }}">
+<input type="hidden" name="mode" value="{{ mode }}">
+<input type="hidden" name="url" value="{{ url }}">
+<button type="submit" name="vote" value="{{ r.up_value }}" aria-pressed="{{ r.up_on }}" title="Show this result higher" aria-label="Show this result higher">👍</button>
+<button type="submit" name="vote" value="{{ r.down_value }}" aria-pressed="{{ r.down_on }}" title="Show this result lower" aria-label="Show this result lower">👎</button>
+</form>
+{% endif %}</li>
+{% endfor %}</ol>
+{% endblock %}

@@ -1,0 +1,17 @@
+{
+  "jsonrpc": "2.0",
+  "id": 16,
+  "result": {
+    "core_rss_bytes": 52428800,
+    "core_cpu_percent": 2.5,
+    "active_workers": 2,
+    "crawl_queue_len": 3,
+    "storage_bytes": 182345728,
+    "storage_budget_bytes": 500000000,
+    "documents": 1284,
+    "http": {
+      "listening": true,
+      "port": 47615
+    }
+  }
+}

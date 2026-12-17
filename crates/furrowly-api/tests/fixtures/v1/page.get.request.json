@@ -1,0 +1,11 @@
+{
+  "jsonrpc": "2.0",
+  "id": 3,
+  "method": "page.get",
+  "params": {
+    "url": "https://example.com/articles/rust-async",
+    "cache_only": false,
+    "index": true,
+    "format": "markdown"
+  }
+}
