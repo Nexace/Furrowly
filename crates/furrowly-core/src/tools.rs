@@ -4173,7 +4173,10 @@ mod tests {
         let structured = out.structured.to_string();
         for bad in ['\u{1b}', '\u{202e}', '\u{e0041}'] {
             assert!(!joined.contains(bad), "content leaked {bad:?}: {joined:?}");
-            assert!(!structured.contains(bad), "metadata leaked {bad:?}: {structured}");
+            assert!(
+                !structured.contains(bad),
+                "metadata leaked {bad:?}: {structured}"
+            );
         }
         assert!(out.structured["text"].as_str().unwrap().contains("safe"));
     }

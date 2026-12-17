@@ -35,8 +35,7 @@ use super::{BatchSpec, ExtractJobSpec, ItemStatus, JobItem, JobKind, JobRow, Job
 use crate::dataset::listpage::{MAX_LIST_LINKS, page_rows};
 use crate::dataset::{
     DEFAULT_MAX_FETCHES, DEFAULT_MAX_ROWS, DEFAULT_MAX_SECONDS, DatasetSpec, PageRows,
-    RowCandidate, STOP_MAX_FETCHES, STOP_MAX_ROWS, STOP_MAX_SECONDS, normalize_key,
-    row_candidate,
+    RowCandidate, STOP_MAX_FETCHES, STOP_MAX_ROWS, STOP_MAX_SECONDS, normalize_key, row_candidate,
 };
 use crate::engine::{Engine, EngineError, Mode};
 use crate::map::SitemapMode;
@@ -1239,10 +1238,7 @@ fn page_keys<'a>(rows: &'a [RowCandidate], key: &'a str) -> impl Iterator<Item =
 async fn preload(ctx: &Ctx, id: &str, emitter: &mut Emitter) -> Result<(), JobsError> {
     let mut skip = 0u64;
     loop {
-        let page = ctx
-            .engine
-            .job_done_results(id, skip, 100, 10 << 20)
-            .await?;
+        let page = ctx.engine.job_done_results(id, skip, 100, 10 << 20).await?;
         skip += page.items.len() as u64;
         for item in page.items {
             emitter.resolve(item.seq, item.result);

@@ -1384,7 +1384,12 @@ base_url = "http://localhost:9"
             },
         ] {
             let shown = format!("{cfg:?}");
-            assert!(shown.contains("<redacted>") || shown.contains("searx.example/") || shown.contains("marginalia.example/"), "{shown}");
+            assert!(
+                shown.contains("<redacted>")
+                    || shown.contains("searx.example/")
+                    || shown.contains("marginalia.example/"),
+                "{shown}"
+            );
             assert!(!shown.contains("sekret"), "{shown}");
         }
     }

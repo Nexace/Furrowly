@@ -908,9 +908,7 @@ async fn fetch_bytes_respects_cap_without_content_length() {
                 {
                     return;
                 }
-                if sock.write_all(&chunk).await.is_err()
-                    || sock.write_all(b"\r\n").await.is_err()
-                {
+                if sock.write_all(&chunk).await.is_err() || sock.write_all(b"\r\n").await.is_err() {
                     return;
                 }
             }

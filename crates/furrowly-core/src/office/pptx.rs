@@ -68,8 +68,7 @@ pub fn pptx_to_markdown(pkg: &mut Package) -> Result<OfficeText, OfficeError> {
             continue;
         };
         let slide = read_slide(&xml, &mut cells)?;
-        let (notes, notes_truncated, notes_out_of_cells) =
-            notes_of(pkg, &rel.target, &mut cells)?;
+        let (notes, notes_truncated, notes_out_of_cells) = notes_of(pkg, &rel.target, &mut cells)?;
         capped |= slide.truncated || notes_truncated;
 
         let mut parts = vec![if slide.title.is_empty() {

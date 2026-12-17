@@ -88,7 +88,9 @@ pub fn fleiss_kappa(items: &[Vec<u8>]) -> Option<f64> {
     let n = items.len() as f64;
     let m = items.first()?.len() as f64;
     if m < 2.0
-        || items.iter().any(|item| item.len() != m as usize || item.iter().any(|&g| g > 2))
+        || items
+            .iter()
+            .any(|item| item.len() != m as usize || item.iter().any(|&g| g > 2))
     {
         return None;
     }

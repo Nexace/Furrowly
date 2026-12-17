@@ -1436,7 +1436,10 @@ mod tests {
         };
         assert!(in_scope(&path_only, &u("https://docs.example/v1/page")));
         assert!(!in_scope(&path_only, &u("https://evil.other/v1/page")));
-        assert!(!in_scope(&path_only, &u("https://docs.example/v1/private/x")));
+        assert!(!in_scope(
+            &path_only,
+            &u("https://docs.example/v1/private/x")
+        ));
     }
 
     #[test]

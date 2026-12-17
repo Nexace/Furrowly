@@ -335,11 +335,7 @@ fn nests_beyond(html: &str, limit: usize) -> bool {
             k += 1;
         }
         let ends_with_gt = k < b.len() && b[k] == b'>';
-        let self_closing = ends_with_gt
-            && !closing
-            && foreign > 0
-            && k > after
-            && b[k - 1] == b'/';
+        let self_closing = ends_with_gt && !closing && foreign > 0 && k > after && b[k - 1] == b'/';
         i = k + usize::from(ends_with_gt);
         if !closing && (name.eq_ignore_ascii_case(b"script") || name.eq_ignore_ascii_case(b"style"))
         {
@@ -824,12 +820,18 @@ mod tests {
     #[test]
     fn nesting_scan_ignores_comments_attributes_and_non_foreign_slash() {
         // A comment or attribute mentioning a script opener must not hide nesting.
-        let hidden = format!("<!--<script>--><div data-x=\"<script>\">{}", "<div>".repeat(300));
+        let hidden = format!(
+            "<!--<script>--><div data-x=\"<script>\">{}",
+            "<div>".repeat(300)
+        );
         assert!(nests_beyond(&hidden, 100));
         // `<div/>` is not self-closing in HTML.
         assert!(nests_beyond(&"<div/>".repeat(300), 100));
         // It is inside foreign content.
-        assert!(!nests_beyond(&format!("<svg>{}</svg>", "<path/>".repeat(300)), 100));
+        assert!(!nests_beyond(
+            &format!("<svg>{}</svg>", "<path/>".repeat(300)),
+            100
+        ));
     }
 
     #[test]

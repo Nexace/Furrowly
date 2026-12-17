@@ -1067,13 +1067,7 @@ async fn import_skips_private_ip_literals() {
     ];
     let items: Vec<_> = urls
         .iter()
-        .chain(
-            [
-                "http://93.184.216.34/a",
-                "http://[2606:4700:4700::1111]/a",
-            ]
-            .iter(),
-        )
+        .chain(["http://93.184.216.34/a", "http://[2606:4700:4700::1111]/a"].iter())
         .map(|u| bookmark(u))
         .collect();
     let env = Env::custom(|_| {}, true, false).await;

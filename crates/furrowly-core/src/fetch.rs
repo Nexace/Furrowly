@@ -468,7 +468,10 @@ impl Fetcher {
         let mut url = url.clone();
         let mut opts = opts.clone();
         loop {
-            match self.fetch_attempt(&url, &opts, allow_pdf, allow_office).await? {
+            match self
+                .fetch_attempt(&url, &opts, allow_pdf, allow_office)
+                .await?
+            {
                 FetchAttempt::Done(outcome) => return Ok(outcome),
                 FetchAttempt::RetryUnconditional(target) => {
                     url = target;

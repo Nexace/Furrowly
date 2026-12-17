@@ -1342,5 +1342,4 @@ mod tests {
         ));
         let _ = chain;
     }
-
 }

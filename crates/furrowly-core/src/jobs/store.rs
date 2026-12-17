@@ -475,8 +475,7 @@ impl Store {
         let mut more = false;
         for row in rows {
             let size = u64::try_from(row.bytes).unwrap_or(u64::MAX);
-            if !items.is_empty()
-                && (items.len() >= max_items || used.saturating_add(size) > budget)
+            if !items.is_empty() && (items.len() >= max_items || used.saturating_add(size) > budget)
             {
                 more = true;
                 break;

@@ -326,11 +326,7 @@ pub fn judge<R: BufRead, W: Write>(
             }
             writeln!(display, "\n{qid}: {text}")?;
             let title = title_of(titles.as_ref(), &url).map(|t| sanitize(&t));
-            writeln!(
-                display,
-                "  title: {}",
-                title.as_deref().unwrap_or("-")
-            )?;
+            writeln!(display, "  title: {}", title.as_deref().unwrap_or("-"))?;
             writeln!(display, "  url: {url}")?;
             loop {
                 write!(display, "grade [0/1/2/s/q]: ")?;

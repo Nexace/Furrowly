@@ -990,7 +990,10 @@ impl Engine {
         // A wait or an action may have navigated (JS redirect, link click): validate the URL
         // the captured page actually came from, not only the one navigation started on.
         let final_url = if opts.wait_for.is_some() || !opts.actions.is_empty() {
-            let current = page.current_url().await?.unwrap_or_else(|| final_url.clone());
+            let current = page
+                .current_url()
+                .await?
+                .unwrap_or_else(|| final_url.clone());
             if crate::urlpolicy::has_credentials(&current) {
                 return Err(EngineError::Refused("the URL carries credentials".into()));
             }

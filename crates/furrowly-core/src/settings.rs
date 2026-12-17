@@ -134,10 +134,13 @@ impl Config {
             for provider in providers {
                 stored.push(match provider {
                     ProviderPatch::Searxng { base_url } => {
-                        let url = Url::parse(base_url)
-                            .map_err(|_| SettingsError::InvalidUrl(crate::urlpolicy::redact_input(base_url)))?;
+                        let url = Url::parse(base_url).map_err(|_| {
+                            SettingsError::InvalidUrl(crate::urlpolicy::redact_input(base_url))
+                        })?;
                         if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-                            return Err(SettingsError::InvalidUrl(crate::urlpolicy::redact_input(base_url)));
+                            return Err(SettingsError::InvalidUrl(crate::urlpolicy::redact_input(
+                                base_url,
+                            )));
                         }
                         // The client may echo the redacted URL; keep the stored one then.
                         let kept = self.providers.iter().find_map(|p| match p {
@@ -505,7 +508,11 @@ mod tests {
         let credentials = dir.path().join("credentials.toml");
         let stored = crate::secrets::load_secrets_with(&credentials, &|_| None).unwrap();
         assert_eq!(stored.brave_api_key.as_deref(), Some("inline-old"));
-        assert!(!std::fs::read_to_string(&path).unwrap().contains("inline-old"));
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("inline-old")
+        );
     }
 
     #[test]

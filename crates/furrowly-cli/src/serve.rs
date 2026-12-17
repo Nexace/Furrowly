@@ -288,10 +288,7 @@ async fn http_supervisor(s: HttpSupervisor) {
             .monitors
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = None;
-        *s.work
-            .jobs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = None;
+        *s.work.jobs.lock().unwrap_or_else(PoisonError::into_inner) = None;
         {
             let mut status = s
                 .ctx
