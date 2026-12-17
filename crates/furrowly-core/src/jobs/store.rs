@@ -1165,7 +1165,7 @@ mod tests {
             .unwrap()
             .items
             .iter()
-            .map(|i| i.seq as i64)
+            .map(|i| i.seq)
             .collect();
         assert_eq!(first, [0, 1, 2]);
         done(&mut store, claimed[3].seq);
@@ -1174,7 +1174,7 @@ mod tests {
             .unwrap()
             .items
             .iter()
-            .map(|i| i.seq as i64)
+            .map(|i| i.seq)
             .collect();
         assert_eq!(rest, [3]);
     }
