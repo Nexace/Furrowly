@@ -1243,6 +1243,29 @@ async fn crawl_delay_longer_than_item_timeout_still_fetches_every_item() {
     running.shutdown().await;
 }
 
+/// A job item cut by the item timeout is a deadline drop: its scrape counts as
+/// `budget_exhausted`, not a plain `cancelled` drop.
+#[tokio::test]
+async fn a_timed_out_job_item_scrape_is_counted_as_budget_exhausted() {
+    let (_site, urls) = slow_site(1).await;
+    let (a, _dir) = engine(0).await;
+    let id = a
+        .start_batch(batch(urls), None, &Caller::local())
+        .await
+        .unwrap();
+    let running = Running::start_with(
+        &a,
+        RunnerOptions::default().item_timeout(Duration::from_millis(20)),
+    );
+    running.notify.notify_one();
+    let row = wait_for(&a, &id, finished).await;
+    running.shutdown().await;
+    assert_eq!(row.status, JobStatus::Failed);
+    let counters = a.counters_snapshot();
+    assert_eq!(counters.budget_exhausted, 1, "{counters:?}");
+    assert_eq!(counters.scrape_outcomes["cancelled"], 0, "{counters:?}");
+}
+
 #[tokio::test]
 async fn same_host_starts_stay_spaced_under_slot_contention() {
     let site = MockServer::start().await;

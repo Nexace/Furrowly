@@ -84,6 +84,9 @@ const GATE_WAIT_MAX: Duration = Duration::from_secs(15 * 60);
 /// Retries of a job that hit a store error, with a doubling pause.
 const STORE_RETRIES: u32 = 3;
 const RETRY_PAUSE: Duration = Duration::from_millis(500);
+/// Retries of a job pause at shutdown when the store errors, and the pause between attempts.
+const INTERRUPT_RETRIES: u32 = 3;
+const INTERRUPT_PAUSE: Duration = Duration::from_millis(50);
 /// Links taken from one page; the rest are dropped.
 const MAX_LINKS_PER_PAGE: usize = 2_000;
 /// Jobs looked at per pass (at most 20 are active).
@@ -503,16 +506,35 @@ async fn supervise(ctx: Arc<Ctx>, row: JobRow) {
         .contains(&id);
     if ctx.shutdown.is_cancelled() && !crashed {
         let paused = id.clone();
-        let _ = ctx
-            .engine
-            .with_store(move |s| s.interrupt_job(&paused))
-            .await;
+        let engine = Arc::clone(&ctx.engine);
+        let _ = with_interrupt_retries(|| {
+            let paused = paused.clone();
+            let engine = Arc::clone(&engine);
+            async move { engine.with_store(move |s| s.interrupt_job(&paused)).await }
+        })
+        .await;
     }
     ctx.active
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .remove(&id);
     ctx.wake.notify_one();
+}
+
+async fn with_interrupt_retries<F, Fut>(mut call: F) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<bool, EngineError>>,
+{
+    for attempt in 0..=INTERRUPT_RETRIES {
+        if let Ok(done) = call().await {
+            return done;
+        }
+        if attempt < INTERRUPT_RETRIES {
+            tokio::time::sleep(INTERRUPT_PAUSE).await;
+        }
+    }
+    false
 }
 
 async fn supervise_inner(ctx: &Arc<Ctx>, row: JobRow) {
@@ -1537,9 +1559,11 @@ async fn run_item(ctx: &Ctx, plan: &Plan, item: &JobItem) -> Res {
             Plan::Dataset(d) => dataset_item(engine, &item.url, d).await,
         }
     };
-    tokio::time::timeout(ctx.item_timeout, work)
-        .await
-        .unwrap_or_else(|_| Res::Failed("timed out".into()))
+    let deadline = Instant::now() + ctx.item_timeout;
+    match crate::status::within(Some(deadline), work).await {
+        Some(res) => res,
+        None => Res::Failed("timed out".into()),
+    }
 }
 
 /// One try, no sleeping: a transient failure is handed back as [`Res::Retry`] and the runner
@@ -1721,5 +1745,33 @@ mod tests {
         let doc = document(&out, &Formats::default(), &[]);
         assert!(doc.get("screenshot").is_none());
         assert_eq!(doc["actions"]["screenshots"].as_array().unwrap().len(), 2);
+    }
+
+    /// A failed pause at shutdown is retried a few times, then stops.
+    #[tokio::test]
+    async fn a_failed_interrupt_is_retried_a_few_times() {
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        let ok = with_interrupt_retries(|| {
+            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            async move {
+                if n < 2 {
+                    Err(EngineError::Poisoned)
+                } else {
+                    Ok(true)
+                }
+            }
+        })
+        .await;
+        assert!(ok);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        let ok = with_interrupt_retries(|| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { Err(EngineError::Poisoned) }
+        })
+        .await;
+        assert!(!ok);
+        assert_eq!(calls.load(Ordering::SeqCst), INTERRUPT_RETRIES + 1);
     }
 }
