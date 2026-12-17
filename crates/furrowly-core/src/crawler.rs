@@ -610,10 +610,10 @@ fn blocked(prefs: &Prefs, url: &Url) -> bool {
 }
 
 /// Same origin (scheme, host, port) and a path under the pattern's path, on a segment
-/// boundary; a pattern starting with `/` is a path only.
-fn matches_scope(url: &Url, pattern: &str) -> bool {
+/// boundary; a pattern starting with `/` matches on the seed's origin, path only.
+fn matches_scope(url: &Url, pattern: &str, seed: &Url) -> bool {
     if pattern.starts_with('/') {
-        return path_under(url.path(), pattern);
+        return url.origin() == seed.origin() && path_under(url.path(), pattern);
     }
     Url::parse(pattern)
         .is_ok_and(|p| p.origin() == url.origin() && path_under(url.path(), p.path()))
@@ -626,7 +626,11 @@ fn path_under(path: &str, prefix: &str) -> bool {
 }
 
 fn in_scope(scope: &CrawlScope, url: &Url) -> bool {
-    matches_scope(url, &scope.prefix) && !scope.exclude.iter().any(|e| matches_scope(url, e))
+    matches_scope(url, &scope.prefix, &scope.seed)
+        && !scope
+            .exclude
+            .iter()
+            .any(|e| matches_scope(url, e, &scope.seed))
 }
 
 /// Breadth-first crawl under a URL prefix, without touching the frontier.
@@ -954,7 +958,8 @@ async fn fetch_and_index(
                 }
                 FetchError::UnsupportedType(_)
                 | FetchError::Blocked(_)
-                | FetchError::TooLarge { .. } => {
+                | FetchError::TooLarge { .. }
+                | FetchError::TooManyRedirects => {
                     out.skip();
                     out
                 }
@@ -1010,6 +1015,11 @@ async fn check_destination(
     ctx.charge(&mut out.report, robots.bytes_read, cap).await?;
     Ok(match robots.policy {
         Some(policy) if policy.allowed => Destination::Allowed,
+        // A transient failure on the redirect target is a blip, not a permanent skip.
+        Some(policy) if policy.unreachable => {
+            out.defer(now.saturating_add(ROBOTS_RETRY_SECS), false);
+            Destination::Deferred
+        }
         Some(_) => Destination::Skipped,
         None => {
             out.defer(next_day(now), true);
@@ -1416,6 +1426,17 @@ mod tests {
         assert!(!in_scope(&scope, &u("https://d.example/a/1.0/src/y")));
         assert!(!in_scope(&scope, &u("https://d.example/b/")));
         assert!(!in_scope(&scope, &u("https://other.example/a/1.0/x")));
+        // Path-only prefixes and excludes apply to the seed's origin only.
+        let path_only = CrawlScope {
+            seed: Url::parse("https://docs.example/v1/").unwrap(),
+            prefix: "/v1/".into(),
+            exclude: vec!["/v1/private/".into()],
+            max_pages: 1,
+            max_depth: 1,
+        };
+        assert!(in_scope(&path_only, &u("https://docs.example/v1/page")));
+        assert!(!in_scope(&path_only, &u("https://evil.other/v1/page")));
+        assert!(!in_scope(&path_only, &u("https://docs.example/v1/private/x")));
     }
 
     #[test]

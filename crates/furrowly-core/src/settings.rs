@@ -11,7 +11,7 @@ use crate::config::{
     de_opt_provider_list,
 };
 use crate::models::{ModelState, model_state, models_dir};
-use crate::secrets::{SecretKey, load_secrets, save_secret, secrets_path};
+use crate::secrets::{SecretKey, load_secrets, load_secrets_with, save_secret, secrets_path};
 
 /// Storage budget presets offered by the settings UI.
 pub const BUDGET_OPTIONS: [u64; 4] = [500_000_000, 1_000_000_000, 5_000_000_000, 10_000_000_000];
@@ -135,9 +135,9 @@ impl Config {
                 stored.push(match provider {
                     ProviderPatch::Searxng { base_url } => {
                         let url = Url::parse(base_url)
-                            .map_err(|_| SettingsError::InvalidUrl(base_url.clone()))?;
+                            .map_err(|_| SettingsError::InvalidUrl(crate::urlpolicy::redact_input(base_url)))?;
                         if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-                            return Err(SettingsError::InvalidUrl(base_url.clone()));
+                            return Err(SettingsError::InvalidUrl(crate::urlpolicy::redact_input(base_url)));
                         }
                         // The client may echo the redacted URL; keep the stored one then.
                         let kept = self.providers.iter().find_map(|p| match p {
@@ -245,8 +245,10 @@ impl Config {
             }
         };
         let credentials = secrets_path(path.parent().unwrap_or(Path::new(".")));
-        // A key already stored wins over an inline one (it is the newer, deliberate choice).
-        let stored = load_secrets(&credentials)?;
+        // A key already stored on disk wins over an inline one (it is the newer, deliberate
+        // choice). Environment variables do not count: an inline key must still be migrated
+        // while an env var is temporarily set.
+        let stored = load_secrets_with(&credentials, &|_| None)?;
         if let Some(providers) = table.get("providers").and_then(toml::Value::as_array) {
             for provider in providers {
                 let (key, has_stored) = match provider.get("type").and_then(toml::Value::as_str) {
@@ -481,6 +483,29 @@ mod tests {
                 .unwrap();
         assert!(secrets.brave_api_key.is_none());
         assert!(!std::fs::read_to_string(&path).unwrap().contains(sentinel));
+    }
+
+    #[test]
+    fn save_migrates_inline_key_while_same_env_var_is_set() {
+        let _env = crate::secrets::TEST_ENV
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("furrowly.toml");
+        write_config(
+            &path,
+            "[[providers]]\ntype = \"brave\"\napi_key = \"inline-old\"\n",
+        );
+        // SAFETY: Scoped to load and save under the test env lock.
+        unsafe { std::env::set_var("FURROWLY_BRAVE_API_KEY", "env-overlay") };
+        let result = Config::load(Some(&path)).and_then(|config| config.save(&path));
+        // SAFETY: Restore the environment immediately after saving.
+        unsafe { std::env::remove_var("FURROWLY_BRAVE_API_KEY") };
+        result.unwrap();
+        let credentials = dir.path().join("credentials.toml");
+        let stored = crate::secrets::load_secrets_with(&credentials, &|_| None).unwrap();
+        assert_eq!(stored.brave_api_key.as_deref(), Some("inline-old"));
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("inline-old"));
     }
 
     #[test]

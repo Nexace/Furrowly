@@ -1067,20 +1067,26 @@ async fn import_skips_private_ip_literals() {
     ];
     let items: Vec<_> = urls
         .iter()
-        .chain(["http://93.184.216.34/a"].iter())
+        .chain(
+            [
+                "http://93.184.216.34/a",
+                "http://[2606:4700:4700::1111]/a",
+            ]
+            .iter(),
+        )
         .map(|u| bookmark(u))
         .collect();
     let env = Env::custom(|_| {}, true, false).await;
     let report = env.engine.import(items.clone()).await.unwrap();
     assert_eq!(
         (report.enqueued, report.skipped_other),
-        (1, 8),
+        (2, 8),
         "{report:?}"
     );
-    // Tests that talk to loopback servers allow v4 literals explicitly (v6 literals are never
-    // crawlable: a host without a dot counts as intranet).
+    // Tests that talk to loopback servers allow private IP literals explicitly, IPv4 and IPv6
+    // alike; the fetcher still refuses private addresses at connect time.
     let env = Env::new().await;
-    assert_eq!(env.engine.import(items).await.unwrap().enqueued, 6);
+    assert_eq!(env.engine.import(items).await.unwrap().enqueued, 10);
 }
 
 #[tokio::test]

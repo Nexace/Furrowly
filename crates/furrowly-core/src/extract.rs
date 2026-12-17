@@ -291,20 +291,56 @@ const FLAT: [&str; 29] = [
 /// malformed markup; the limit leaves slack and the parsed tree is checked exactly.
 fn nests_beyond(html: &str, limit: usize) -> bool {
     let b = html.as_bytes();
-    let (mut depth, mut i) = (0usize, 0usize);
+    let (mut depth, mut i, mut foreign) = (0usize, 0usize, 0usize);
     while let Some(at) = b[i..].iter().position(|&c| c == b'<') {
-        i += at + 1;
-        let closing = b.get(i) == Some(&b'/');
-        let start = i + usize::from(closing);
+        i += at;
+        if b[i..].starts_with(b"<!--") {
+            // Comments are not elements; an unclosed comment swallows the rest.
+            match find_bytes(&b[i + 4..], b"-->") {
+                Some(end) => {
+                    i += 4 + end + 3;
+                    continue;
+                }
+                None => return false,
+            }
+        }
+        let mut start = i + 1;
+        let closing = b.get(start) == Some(&b'/');
+        start += usize::from(closing);
         let len = b[start..]
             .iter()
-            .take_while(|c| c.is_ascii_alphanumeric())
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b':'))
             .count();
         let name = &b[start..start + len];
         let after = start + len;
-        if name.is_empty() || FLAT.iter().any(|t| name.eq_ignore_ascii_case(t.as_bytes())) {
+        if name.is_empty() {
+            i = (i + 1).max(after);
             continue;
         }
+        // Find the tag's closing `>`, skipping quoted attribute values and stopping at a
+        // new `<` (a malformed tag is not a container).
+        let mut k = after;
+        let mut quote = None;
+        while k < b.len() {
+            let c = b[k];
+            if let Some(q) = quote {
+                if c == q {
+                    quote = None;
+                }
+            } else if c == b'"' || c == b'\'' {
+                quote = Some(c);
+            } else if c == b'>' || c == b'<' {
+                break;
+            }
+            k += 1;
+        }
+        let ends_with_gt = k < b.len() && b[k] == b'>';
+        let self_closing = ends_with_gt
+            && !closing
+            && foreign > 0
+            && k > after
+            && b[k - 1] == b'/';
+        i = k + usize::from(ends_with_gt);
         if !closing && (name.eq_ignore_ascii_case(b"script") || name.eq_ignore_ascii_case(b"style"))
         {
             // Only the matching closer: searching for both rescans to the end of the
@@ -314,29 +350,45 @@ fn nests_beyond(html: &str, limit: usize) -> bool {
             } else {
                 b"</style"
             };
-            match b[after..]
-                .windows(closer.len())
-                .position(|w| w.eq_ignore_ascii_case(closer))
-            {
-                Some(end) => i = after + end,
+            match find_bytes(&b[i..], closer) {
+                Some(end) => {
+                    i += end + closer.len();
+                    while i < b.len() && b[i] != b'>' && b[i] != b'<' {
+                        i += 1;
+                    }
+                    i += usize::from(i < b.len() && b[i] == b'>');
+                    continue;
+                }
                 None => return false,
             }
+        }
+        if FLAT.iter().any(|t| name.eq_ignore_ascii_case(t.as_bytes())) {
             continue;
         }
-        // Self-closing only if `/>` ends the tag before the next `<`.
-        let tag_end = b[after..].iter().position(|&c| c == b'<' || c == b'>');
-        let self_closing =
-            tag_end.is_some_and(|q| b[after + q] == b'>' && q > 0 && b[after + q - 1] == b'/');
         if closing {
             depth = depth.saturating_sub(1);
-        } else if !self_closing {
-            depth += 1;
-            if depth > limit {
-                return true;
+            if name.eq_ignore_ascii_case(b"svg") || name.eq_ignore_ascii_case(b"math") {
+                foreign = foreign.saturating_sub(1);
+            }
+        } else {
+            if name.eq_ignore_ascii_case(b"svg") || name.eq_ignore_ascii_case(b"math") {
+                foreign += 1;
+            }
+            if !self_closing {
+                depth += 1;
+                if depth > limit {
+                    return true;
+                }
             }
         }
     }
     false
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|w| w.eq_ignore_ascii_case(needle))
 }
 
 /// Whether the tree nests deeper than [`MAX_SHAPE_DEPTH`]; iterative, so hostile
@@ -767,6 +819,17 @@ mod tests {
         // "</style" inside a script is text; the nesting after the script still counts.
         let html = format!("<script>x</style></script>{}", "<div>".repeat(300));
         assert!(nests_beyond(&html, 100));
+    }
+
+    #[test]
+    fn nesting_scan_ignores_comments_attributes_and_non_foreign_slash() {
+        // A comment or attribute mentioning a script opener must not hide nesting.
+        let hidden = format!("<!--<script>--><div data-x=\"<script>\">{}", "<div>".repeat(300));
+        assert!(nests_beyond(&hidden, 100));
+        // `<div/>` is not self-closing in HTML.
+        assert!(nests_beyond(&"<div/>".repeat(300), 100));
+        // It is inside foreign content.
+        assert!(!nests_beyond(&format!("<svg>{}</svg>", "<path/>".repeat(300)), 100));
     }
 
     #[test]

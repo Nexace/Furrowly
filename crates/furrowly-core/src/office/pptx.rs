@@ -68,8 +68,9 @@ pub fn pptx_to_markdown(pkg: &mut Package) -> Result<OfficeText, OfficeError> {
             continue;
         };
         let slide = read_slide(&xml, &mut cells)?;
-        let notes = notes_of(pkg, &rel.target, &mut cells)?;
-        capped |= slide.truncated;
+        let (notes, notes_truncated, notes_out_of_cells) =
+            notes_of(pkg, &rel.target, &mut cells)?;
+        capped |= slide.truncated || notes_truncated;
 
         let mut parts = vec![if slide.title.is_empty() {
             format!("## Slide {}", i + 1)
@@ -86,7 +87,7 @@ pub fn pptx_to_markdown(pkg: &mut Package) -> Result<OfficeText, OfficeError> {
             parts.push(format!("Notes:\n{}", notes.join("\n")));
         }
         sink.block(&parts.join("\n\n"));
-        if sink.truncated || slide.out_of_cells {
+        if sink.truncated || slide.out_of_cells || notes_out_of_cells {
             break;
         }
     }
@@ -120,16 +121,16 @@ fn notes_of(
     pkg: &mut Package,
     slide_part: &str,
     cells: &mut usize,
-) -> Result<Vec<String>, OfficeError> {
+) -> Result<(Vec<String>, bool, bool), OfficeError> {
     let rels = relationships(pkg, slide_part)?;
     let Some(rel) = rels.iter().find(|r| r.kind.ends_with("/notesSlide")) else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false, false));
     };
     let Some(xml) = pkg.read_opt(&rel.target)? else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false, false));
     };
     let notes = read_slide(&xml, cells)?;
-    Ok(notes
+    let lines = notes
         .items
         .into_iter()
         .filter_map(|item| match item {
@@ -138,7 +139,8 @@ fn notes_of(
         })
         .flatten()
         .map(|p| p.text)
-        .collect())
+        .collect();
+    Ok((lines, notes.truncated, notes.out_of_cells))
 }
 
 /// Bullets for body-like placeholders and explicit bullet characters; titles, footers,
@@ -156,6 +158,24 @@ fn render_shape(ph: Option<&str>, paras: &[Para]) -> String {
         })
         .collect();
     lines.join("\n")
+}
+
+/// Appends an in-progress text shape, whether its closing tag was seen or the byte cap cut it.
+fn flush_shape(slide: &mut Slide, shape: &mut Option<(Option<String>, Vec<Para>)>) {
+    if let Some((ph, paras)) = shape.take() {
+        let skip = matches!(
+            ph.as_deref(),
+            Some("dt" | "ftr" | "sldNum" | "hdr" | "sldImg")
+        );
+        if matches!(ph.as_deref(), Some("title" | "ctrTitle")) {
+            if slide.title.is_empty() {
+                let words: Vec<&str> = paras.iter().map(|p| p.text.as_str()).collect();
+                slide.title = words.join(" ");
+            }
+        } else if !paras.is_empty() && !skip {
+            slide.items.push(Item::Shape { ph, paras });
+        }
+    }
 }
 
 /// Shapes and tables of one slide or notes page, in document order. Table rows and cells
@@ -240,23 +260,7 @@ fn read_slide(xml: &[u8], cells: &mut usize) -> Result<Slide, OfficeError> {
                         paras.push(p);
                     }
                 }
-                "sp" => {
-                    if let Some((ph, paras)) = shape.take() {
-                        let skip = matches!(
-                            ph.as_deref(),
-                            Some("dt" | "ftr" | "sldNum" | "hdr" | "sldImg")
-                        );
-                        if matches!(ph.as_deref(), Some("title" | "ctrTitle")) {
-                            if slide.title.is_empty() {
-                                let words: Vec<&str> =
-                                    paras.iter().map(|p| p.text.as_str()).collect();
-                                slide.title = words.join(" ");
-                            }
-                        } else if !paras.is_empty() && !skip {
-                            slide.items.push(Item::Shape { ph, paras });
-                        }
-                    }
-                }
+                "sp" => flush_shape(&mut slide, &mut shape),
                 "tbl" => {
                     in_tbl = false;
                     push_table(&mut slide, &std::mem::take(&mut rows));
@@ -286,6 +290,7 @@ fn read_slide(xml: &[u8], cells: &mut usize) -> Result<Slide, OfficeError> {
     if in_tbl {
         push_table(&mut slide, &rows);
     }
+    flush_shape(&mut slide, &mut shape);
     Ok(slide)
 }
 
@@ -457,6 +462,11 @@ mod tests {
         let t = convert(&deck(&[(s, None)])).expect("converts");
         assert!(t.truncated);
         assert!(t.markdown.len() <= crate::pdf::MAX_PDF_TEXT_BYTES);
+        assert!(
+            t.markdown.len() > 1000,
+            "an in-progress capped shape must be kept, got {} bytes",
+            t.markdown.len()
+        );
     }
 
     #[test]

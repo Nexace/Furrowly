@@ -373,24 +373,43 @@ impl Engine {
         }
         let now = self.clock.now();
         self.with_store(move |store| {
-            // A key's own cap first, so it learns which limit it hit.
-            if let Some(key) = job.owner.as_deref()
-                && store.active_job_count(Some(key))? >= KEY_MAX_ACTIVE_JOBS
-            {
-                return Ok(Err(JobsError::TooManyForKey));
-            }
-            if job.owner.is_some() && store.active_remote_job_count(now)? >= REMOTE_MAX_ACTIVE_JOBS
-            {
-                return Ok(Err(JobsError::TooManyRemote));
-            }
-            if store.active_job_count(None)? >= MAX_ACTIVE_JOBS {
-                return Ok(Err(JobsError::TooManyActive));
-            }
-            let id = store.create_job(&job, now)?;
-            if !items.is_empty() {
-                store.add_job_items(&id, &items)?;
-            }
-            Ok(Ok(id))
+            store.create_job_with_items(&job, &items, now, |conn| {
+                // A key's own cap first, so it learns which limit it hit.
+                if let Some(key) = job.owner.as_deref() {
+                    let count: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM jobs WHERE status IN ('queued', 'running', 'interrupted')
+                           AND owner = ?1",
+                        [key],
+                        |row| row.get(0),
+                    )?;
+                    if u32::try_from(count).unwrap_or(u32::MAX) >= KEY_MAX_ACTIVE_JOBS {
+                        return Ok(Err(JobsError::TooManyForKey));
+                    }
+                }
+                if job.owner.is_some() {
+                    let count: i64 = conn.query_row(
+                        &format!(
+                            "SELECT COUNT(*) FROM jobs WHERE status IN ('queued', 'running', 'interrupted')
+                             AND owner IS NOT NULL AND owner NOT IN ({})",
+                            crate::team::keys::inactive_key_ids_sql("?1")
+                        ),
+                        [now],
+                        |row| row.get(0),
+                    )?;
+                    if u32::try_from(count).unwrap_or(u32::MAX) >= REMOTE_MAX_ACTIVE_JOBS {
+                        return Ok(Err(JobsError::TooManyRemote));
+                    }
+                }
+                let count: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM jobs WHERE status IN ('queued', 'running', 'interrupted')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if u32::try_from(count).unwrap_or(u32::MAX) >= MAX_ACTIVE_JOBS {
+                    return Ok(Err(JobsError::TooManyActive));
+                }
+                Ok(Ok(()))
+            })
         })
         .await?
     }
@@ -624,6 +643,22 @@ impl Engine {
             page
         })
         .ok_or(JobsError::NotFound)
+    }
+
+    /// Done items from `skip` in `seq` order, including those above a still-unfinished item.
+    /// Internal to the runner, which must resume and replay events in item order.
+    pub async fn job_done_results(
+        &self,
+        id: &str,
+        skip: u64,
+        max_items: usize,
+        max_bytes: usize,
+    ) -> Result<JobPage, JobsError> {
+        let id = id.to_owned();
+        let page = self
+            .with_store(move |s| s.job_done_items(&id, skip, max_items, max_bytes))
+            .await?;
+        Ok(page)
     }
 
     /// Failed and skipped items.

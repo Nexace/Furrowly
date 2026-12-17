@@ -808,10 +808,17 @@ pub(crate) fn now() -> i64 {
 
 /// Used pages: allocated pages minus the freelist.
 pub(crate) fn db_bytes(conn: &Connection) -> Result<u64, StoreError> {
-    let page_count: i64 = conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
-    let freelist: i64 = conn.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
-    let page_size: i64 = conn.query_row("PRAGMA page_size", [], |row| row.get(0))?;
-    Ok(page_count.saturating_sub(freelist) as u64 * page_size as u64)
+    // One statement reads all three PRAGMAs from the same snapshot, so a concurrent writer
+    // cannot make the freelist larger than the page count between reads.
+    let (page_count, freelist, page_size): (i64, i64, i64) = conn.query_row(
+        "SELECT (SELECT page_count FROM pragma_page_count),
+                (SELECT freelist_count FROM pragma_freelist_count),
+                (SELECT page_size FROM pragma_page_size)",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let used = u64::try_from(page_count.saturating_sub(freelist)).unwrap_or(0);
+    Ok(used.saturating_mul(u64::try_from(page_size).unwrap_or(0)))
 }
 
 /// Bytes of stored job results (the `jobs.result_bytes` ledger).

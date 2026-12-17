@@ -465,6 +465,26 @@ impl Fetcher {
         allow_pdf: bool,
         allow_office: bool,
     ) -> Result<FetchOutcome, FetchError> {
+        let mut url = url.clone();
+        let mut opts = opts.clone();
+        loop {
+            match self.fetch_attempt(&url, &opts, allow_pdf, allow_office).await? {
+                FetchAttempt::Done(outcome) => return Ok(outcome),
+                FetchAttempt::RetryUnconditional(target) => {
+                    url = target;
+                    opts.validators = Validators::default();
+                }
+            }
+        }
+    }
+
+    async fn fetch_attempt(
+        &self,
+        url: &Url,
+        opts: &FetchOptions,
+        allow_pdf: bool,
+        allow_office: bool,
+    ) -> Result<FetchAttempt, FetchError> {
         let url = self.guarded_url(url)?;
         if opts
             .crawl_prefs
@@ -476,6 +496,7 @@ impl Fetcher {
 
         let request_origin = url.origin();
         let request_path = url.path().to_owned();
+        let request_query = url.query().map(str::to_owned);
         let accept = match opts.accept {
             Accept::Page => {
                 let mut accept =
@@ -524,12 +545,16 @@ impl Fetcher {
             etag: header_string(&resp, ETAG),
             last_modified: header_string(&resp, LAST_MODIFIED),
         };
-        // A 304 across origins (a redirect to another host) says nothing about this URL.
-        if status == reqwest::StatusCode::NOT_MODIFIED
-            && conditional
-            && final_url.origin() == request_origin
-        {
-            return Ok(FetchOutcome::NotModified {
+        // A 304 says nothing about this URL unless the response came from the same origin,
+        // path and query (a same-origin redirect can land on a different page).
+        if status == reqwest::StatusCode::NOT_MODIFIED && conditional {
+            let same_page = final_url.origin() == request_origin
+                && final_url.path() == request_path
+                && final_url.query() == request_query.as_deref();
+            if !same_page {
+                return Ok(FetchAttempt::RetryUnconditional(final_url));
+            }
+            return Ok(FetchAttempt::Done(FetchOutcome::NotModified {
                 final_url,
                 validators: Validators {
                     etag: validators.etag.or_else(|| opts.validators.etag.clone()),
@@ -538,7 +563,7 @@ impl Fetcher {
                         .or_else(|| opts.validators.last_modified.clone()),
                 },
                 fetched_at: now_secs(),
-            });
+            }));
         }
         if matches!(status.as_u16(), 429 | 503) {
             let retry_after = header_string(&resp, RETRY_AFTER).and_then(|v| parse_retry_after(&v));
@@ -626,7 +651,7 @@ impl Fetcher {
             Kind::Office(kind) => Body::Office { kind, bytes },
             Kind::Feed => Body::Xml(bytes),
         };
-        Ok(FetchOutcome::Fetched(RawPage {
+        Ok(FetchAttempt::Done(FetchOutcome::Fetched(RawPage {
             final_url,
             status: status.as_u16(),
             content_type,
@@ -634,8 +659,13 @@ impl Fetcher {
             validators,
             fetched_at: now_secs(),
             bytes_read,
-        }))
+        })))
     }
+}
+
+enum FetchAttempt {
+    Done(FetchOutcome),
+    RetryUnconditional(Url),
 }
 
 /// Client settings every fetch path shares: user agent, redirect policy, no cookies or proxy

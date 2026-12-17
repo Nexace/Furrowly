@@ -673,6 +673,9 @@ impl Engine {
             || opts.formats.screenshot.is_some()
             || !opts.actions.is_empty()
             || opts.profile.is_some();
+        if cancel.is_cancelled() {
+            return Err(EngineError::Cancelled);
+        }
         if forced && opts.render == RenderMode::Never {
             return Err(EngineError::Unsupported(
                 "render: never cannot take screenshots, run actions or use a profile".into(),
@@ -690,7 +693,11 @@ impl Engine {
         let mut final_ok = true;
         let mut page = if forced {
             // Nothing is fetched here: `render` runs the URL gate (and robots, when indexing) first.
-            let r = self.render(&url, opts, index).await?;
+            let r = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(EngineError::Cancelled),
+                r = self.render(&url, opts, index) => r?,
+            };
             self.page_from_render(r, keep_html).await?
         } else {
             allowed = index && self.robots.allowed(&self.fetcher, &url).await;
@@ -738,7 +745,12 @@ impl Engine {
                 if self.prefs().await?.is_excluded_url(&page.final_url) {
                     return Err(EngineError::Refused(crate::engine::EXCLUDED_TEXT.into()));
                 }
-                match self.render(&page.final_url, opts, index).await {
+                let rendered = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Err(EngineError::Cancelled),
+                    r = self.render(&page.final_url, opts, index) => r,
+                };
+                match rendered {
                     Ok(r) => page = self.page_from_render(r, keep_html).await?,
                     Err(EngineError::Browser(BrowserError::NotFound)) => {
                         notices.push(NOT_FOUND_MESSAGE.to_owned());
@@ -934,7 +946,13 @@ impl Engine {
         index: bool,
     ) -> Result<Rendered, EngineError> {
         let nav = page.navigate(url, timeout).await?;
+        if crate::urlpolicy::has_credentials(&nav.final_url) {
+            return Err(EngineError::Refused("the URL carries credentials".into()));
+        }
         let final_url = canonicalize(nav.final_url.as_str())?;
+        if self.prefs().await?.is_excluded_url(&final_url) {
+            return Err(EngineError::Refused(crate::engine::EXCLUDED_TEXT.into()));
+        }
         if final_url != *url
             && !(final_url_indexable(&final_url)
                 && (!index || self.robots.allowed(&self.fetcher, &final_url).await))
@@ -969,6 +987,28 @@ impl Engine {
                 }
             }
         }
+        // A wait or an action may have navigated (JS redirect, link click): validate the URL
+        // the captured page actually came from, not only the one navigation started on.
+        let final_url = if opts.wait_for.is_some() || !opts.actions.is_empty() {
+            let current = page.current_url().await?.unwrap_or_else(|| final_url.clone());
+            if crate::urlpolicy::has_credentials(&current) {
+                return Err(EngineError::Refused("the URL carries credentials".into()));
+            }
+            let current = canonicalize(current.as_str())?;
+            if self.prefs().await?.is_excluded_url(&current) {
+                return Err(EngineError::Refused(crate::engine::EXCLUDED_TEXT.into()));
+            }
+            if !final_url_indexable(&current)
+                || (index && !self.robots.allowed(&self.fetcher, &current).await)
+            {
+                return Err(EngineError::Refused(
+                    "the page navigated to a URL that cannot be rendered".into(),
+                ));
+            }
+            current
+        } else {
+            final_url
+        };
         let html = page.html().await?;
         if let Some(shot) = opts.formats.screenshot {
             screenshots.push(page.screenshot(shot.full_page).await?);
