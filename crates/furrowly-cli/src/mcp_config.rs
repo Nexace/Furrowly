@@ -307,8 +307,13 @@ fn configure_json(path: &Path, key: &str, proposed: &Value, apply: bool) -> anyh
     }
     let text = old.clone().unwrap_or_else(|| "{}\n".to_owned());
     let root_open = skip_ws(text.as_bytes(), 0);
-    let updated = match members(&text, root_open).0.iter().find(|m| m.0 == key) {
-        Some(m) if current.is_none() => insert_member(&text, m.1, "furrowly", proposed)?,
+    let updated = match members(&text, root_open).0.iter().rfind(|m| m.0 == key) {
+        Some(m) if current.is_none() => {
+            if text.as_bytes().get(m.1) != Some(&b'{') {
+                return Err(misuse(format!("{key} must be an object")));
+            }
+            insert_member(&text, m.1, "furrowly", proposed)?
+        }
         Some(_) => text.clone(),
         None => insert_member(&text, root_open, key, &json!({ "furrowly": proposed }))?,
     };
@@ -316,6 +321,8 @@ fn configure_json(path: &Path, key: &str, proposed: &Value, apply: bool) -> anyh
     if old.is_none() {
         updated = serde_json::to_string_pretty(&json!({ key: { "furrowly": proposed } }))? + "\n";
     }
+    serde_json::from_str::<Value>(&updated)
+        .map_err(|_| misuse("updated client config is not valid JSON"))?;
     let preview = format!(
         "{}\nThe file keeps its existing content, key order and formatting.\n{}",
         serde_json::to_string_pretty(proposed)?,
@@ -747,6 +754,18 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn duplicate_top_level_key_is_edited_in_its_last_occurrence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client.json");
+        std::fs::write(&path, r#"{"mcpServers":1,"mcpServers":{}}"#).unwrap();
+        let entry = json!({"command":"/bin/furrowly","args":["mcp"]});
+        configure_json(&path, "mcpServers", &entry, true).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["mcpServers"]["furrowly"], entry);
     }
 
     #[test]
