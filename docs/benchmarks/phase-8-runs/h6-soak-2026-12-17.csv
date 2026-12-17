@@ -6,7 +6,7 @@
 # cpu=Apple M5
 # mem_bytes=17179869184
 # arch=arm64
-# uname=uname_result(system='Darwin', node='Amoghs-MacBook-Air.local', release='27.2.0', version='Darwin Kernel Version 27.2.0: Wed Oct 14 23:48:06 PDT 2026; root:xnu-13432.41.4~25/RELEASE_ARM64_T8142', machine='arm64')
+# uname=uname_result(system='Darwin', node='redacted', release='27.2.0', version='Darwin Kernel Version 27.2.0: Wed Oct 14 23:48:06 PDT 2026; root:xnu-13432.41.4~25/RELEASE_ARM64_T8142', machine='arm64')
 # binary_bytes=25022016
 # binary_sha256=b5911a38324c694c14d4819dc94a46f5eb4171055bd9ebae0ff24245c26693eb
 # seed_docs=2000

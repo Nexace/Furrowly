@@ -12,7 +12,7 @@
 
 **Tech Stack:** Phase 1 stack, plus `ort` 2.x (feature `download-binaries`, statically linked into `furrowly-rerank` only), `tokenizers` (`default-features = false`, feature `fancy-regex`, pure Rust), `sha2`, `memory-stats`, `pulldown-cmark`. Dev/eval only: `tantivy`, `zip`, `rand_chacha`, `escargot`, `sysinfo`.
 
-**Spec:** Notion page "Self-Growing Local Web Search Engine — Project Specification" (Phase 5 checklist in section 10; validation in section 11; resource budgets in section 9). Builds on `docs/plans/phase-1.md`.
+**Spec:** the project specification (Phase 5 checklist in section 10; validation in section 11; resource budgets in section 9).
 
 ## Global Constraints
 

@@ -34,7 +34,7 @@ Not a benchmark; recorded as evidence for the checklist. Run on macOS 27.2.1 arm
 
 ## Final tree, cloud container (2026-12-15)
 
-Commit 2c15617 (`phase-8`, after the final whole-branch review fixes). Linux x86_64, 4 cores, cloud container, running as root, proxy environment unset (`scripts/noproxy.sh`), `furrowly-rerank` excluded (its ONNX Runtime download is blocked here, R17). Build env: `CARGO_TARGET_DIR=/home/user/cargo-target CARGO_INCREMENTAL=0`. No live network fetch, model download or Mac-only run was made. Per R27 the size cap is a macOS arm64 gate, so every Linux size below is informational only.
+Commit 2c15617 (`phase-8`, after the final whole-branch review fixes). Linux x86_64, 4 cores, cloud container, running as root, proxy environment unset (`scripts/noproxy.sh`), `furrowly-rerank` excluded (its ONNX Runtime download is blocked here, R17). Build env: `CARGO_TARGET_DIR=$CARGO_TARGET_DIR CARGO_INCREMENTAL=0`. No live network fetch, model download or Mac-only run was made. Per R27 the size cap is a macOS arm64 gate, so every Linux size below is informational only.
 
 | suite | commit | OS | hardware | corpus | runs | metric | value | status |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -44,7 +44,7 @@ Commit 2c15617 (`phase-8`, after the final whole-branch review fixes). Linux x86
 | release size (informational, R27) | 2c15617 | Linux x86_64 | 4 cores, cloud container | n/a | 1 | `cargo build --release -p furrowly-cli`, copy, `strip`, `stat -c %s` | 22,456,560 B stripped (29,291,496 B unstripped) | informational; not the 18,000,000 B gate |
 | release size (gate, 18,000,000 B) | afe4144 | macOS 27.2.1 arm64 | the user's Mac | n/a | 1 | `cargo build --release -p furrowly-cli`, copy, `strip`, `stat -f %z` | 17,245,776 B stripped (25,022,016 B unstripped) | measured; PASS, 754,224 B under the cap |
 
-Linux x86_64 stripped size history on this branch (same method and machine; from docs/plans/phase-8-ledger.md Step 3 and docs/plans/phase-8-reports/; all informational, R27):
+Linux x86_64 stripped size history on this branch (same method and machine; all informational, R27):
 
 | point | commit | stripped size | delta |
 | --- | --- | --- | --- |
