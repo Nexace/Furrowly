@@ -174,7 +174,7 @@ The mode and HTTP status checks below are acceptance criteria; the listed source
 | Request the HTTP pages without a cookie. | HTTP `401` without a cookie. | Not run | |
 | While a headless scrape runs, run the command below. | No listening DevTools port. Inspect any matches. | Not run | |
 | Run gitleaks. | Review findings; no gitleaks command or expected output is specified in the listed sources. | Not run | |
-| Check `THIRD_PARTY_LICENSES.md` and `NOTICE`. | Recheck generated third-party licences and terms; see [known issues K21](known-issues.md#park). | Not run | |
+| Check `THIRD_PARTY_LICENSES.md` and `NOTICE`. | Recheck generated third-party licences and terms; see [known issues K21](known-issues.md#parked-items). | Not run | |
 
 ```sh
 lsof -iTCP -sTCP:LISTEN -n -P | grep -i -E 'chrome|brave|edge'

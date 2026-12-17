@@ -1,10 +1,10 @@
-# Contract: Firecrawl v1/v2 compatibility — furrowly-firecrawl v1 (frozen 2026-12-11, Phase 8 H5)
+# Contract: Firecrawl v1/v2 compatibility — furrowly-firecrawl v1 (frozen 2026-12-11)
 
 Routes (`crates/furrowly-http/src/firecrawl/{v1,v2,jobs}.rs`, DTOs in `dto.rs`).
 Auth: bearer token guard (401 `{"success":false,"error":"missing or invalid API token"}`).
 Request body ceiling: 1 MiB (413). In-flight cap 16 (503 "too many requests in flight").
 `/v1/scrape` and `/v2/scrape` answer 408 `{"success":false,"error":"Scrape timed out
-(budget_exhausted)"}` when the page is not done within `timeout` (behaviour change D2, below).
+(budget_exhausted)"}` when the page is not done within `timeout` (behaviour change, below).
 
 | route | purpose |
 |---|---|
@@ -28,7 +28,7 @@ There is no /v1/batch/scrape or /v1/extract; unknown paths → 404
   `maxAge`, `storeInCache`, `removeBase64Images`, `actions`, `profile`,
   `skipTlsVerification`, `includeTags`, `excludeTags`). Defaults match Firecrawl's
   (`formats:["markdown"]`, `timeout:60000`, `maxAge:172800000`).
-- Behaviour change in v1 (D2, ruling R25; not additive): `timeout` is now end-to-end,
+- Behaviour change in v1 (not additive): `timeout` is now end-to-end,
   matching upstream Firecrawl, which treats it as the whole-request timeout and answers 408.
   Because `timeout` defaults to 60000, this applies to every client, including those that
   never send it: a scrape that used to return 200 after more than `timeout` (render retries,
@@ -65,11 +65,11 @@ There is no /v1/batch/scrape or /v1/extract; unknown paths → 404
     or excluded host are left out, and a glob whose own host is blocked or excluded fails the
     whole request with 400 (the owner reads the refusal, a team key the generic policy text).
 
-## Unusable pages (H1, ruling R28; v1 behaviour change, not additive)
+## Unusable pages (v1 behaviour change, not additive)
 
-Since Phase 8 a scrape judges the page it got. A page that arrived but cannot be used is a
+A scrape judges the page it got. A page that arrived but cannot be used is a
 failure, not a 200 with its text, and it is never stored (nor does it replace a stored copy).
-Phase 7 returned such pages as 200 with whatever text they had. This applies to every client,
+Earlier versions returned such pages as 200 with whatever text they had. This applies to every client,
 including those that never changed a request.
 
 | verdict | when (HTML only, after any browser render) | `scrape_status` | message (fixed text) |
@@ -100,7 +100,7 @@ A short page in heavy markup with scripts (`Sparse`) is only rendered when allow
 Known false positives: honest short pages can be judged unusable, for example a short page
 that holds a sign-in form, a short page titled "not found" or "404", a page of under 80
 characters built by scripts that the browser could not fill in, or a short page quoting a
-bot-check phrase. Such a page that returned 200 in Phase 7 now gets 502. A client that needs
+bot-check phrase. Such a page that returned 200 in earlier versions now gets 502. A client that needs
 the raw page can ask for a `screenshot` format or `actions` (not judged); there is no opt-out
 flag in v1.
 
@@ -109,14 +109,14 @@ flag in v1.
 - Scrape: `{"success":true,"data":{markdown?,html?,rawHtml?,links?,screenshot?,json?,
   actions?,warning?,metadata:{title?,description?,language?,sourceURL?,url?,statusCode?,
   contentType?,error?,scrape_status?,retryable?,stale?}}}` — absent optionals are omitted.
-  `scrape_status`/`retryable`/`stale` are Furrowly extensions (H1) and additive.
+  `scrape_status`/`retryable`/`stale` are Furrowly extensions  and additive.
 - Map: `{"success":true,"links":[{url,title?,description?}]}`.
 - Job start: `{"success":true,"id",url?,invalidURLs?}`.
 - Job status: `{"success":true,"status","total","completed","creditsUsed",expiresAt?,
   createdAt?,completedAt?,duration?,next,data?}`. Pagination: `data` is one page;
   `next` is `"<status-url>?skip=<n>"` or `null`; follow it with GET. Unknown id → 404
   `{"success":false,"error":…}`. Cancel of a finished job returns its status, not an error.
-  Additive Furrowly extension (H4): crawl and batch status (v1 and v2) may carry
+  Additive Furrowly extension : crawl and batch status (v1 and v2) may carry
   `furrowly:{state,recoveries,maxRecoveries,error}` (`state` is the Furrowly job state, e.g.
   `interrupted`; `error` a short generic reason or `null`). It is present only when the job
   has been recovered at least once, has an error (including a finished dataset's stop
