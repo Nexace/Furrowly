@@ -1370,12 +1370,12 @@ mod tests {
         for _ in 0..3 {
             let result =
                 tokio::time::timeout(Duration::from_millis(150), mgr.open_page(None)).await;
-            match result {
-                // Cancelled while the fake browser is starting, or (under heavy load) the
-                // launch itself failed before the timeout: either way the slot must be free.
-                Err(_) | Ok(Err(BrowserError::Launch(_))) => {}
-                other => panic!("fake browser must still be launching: {other:?}"),
-            }
+            // Cancelled while the fake browser is starting, or (under heavy load) the launch
+            // itself failed before the timeout: either way the slot must be free.
+            assert!(
+                matches!(result, Err(_) | Ok(Err(BrowserError::Launch(_)))),
+                "fake browser must still be launching"
+            );
             assert_eq!(mgr.status().sessions, 0, "cancelled open leaked its slot");
         }
     }
