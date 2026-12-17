@@ -674,6 +674,34 @@ async fn session_limit_and_html_cap() {
     again.close().await;
 }
 
+#[tokio::test]
+async fn an_aborted_open_does_not_leak_its_session_slot() {
+    let Some(_gate) = require_browser().await else {
+        return;
+    };
+    let a = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = BrowserConfig {
+        max_sessions: 1,
+        ..BrowserConfig::default()
+    };
+    let policy = EgressPolicy {
+        allow: vec![*a.address()],
+        ..EgressPolicy::default()
+    };
+    let mgr = BrowserManager::new(cfg, dir.path().to_path_buf(), policy);
+    // A timeout or a dropped request cancels the launch half way.
+    for ms in [1, 50, 200] {
+        let _ = tokio::time::timeout(Duration::from_millis(ms), mgr.open_page(None)).await;
+    }
+    settle().await;
+    let page = mgr
+        .open_page(None)
+        .await
+        .expect("the single session slot must be free after aborted opens");
+    page.close().await;
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn relaunches_after_a_crash() {

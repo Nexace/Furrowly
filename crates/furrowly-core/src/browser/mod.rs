@@ -238,31 +238,28 @@ impl BrowserManager {
             inner.sessions.fetch_sub(1, Ordering::SeqCst);
             return Err(BrowserError::LimitReached("browser sessions"));
         }
-        let proc = match inner.proc_for(profile).await {
-            Ok(p) => p,
-            Err(e) => {
-                inner.sessions.fetch_sub(1, Ordering::SeqCst);
-                return Err(e);
-            }
+        // Undoes the session count (and the page count on the process) on every exit but
+        // success, including this future being dropped by a timeout or a client disconnect.
+        let mut slot = OpenSlot {
+            mgr: inner.clone(),
+            proc: None,
+            armed: true,
         };
-        match new_page(&proc, profile.is_none()).await {
-            Ok((ctx, state, session, target)) => Ok(PageHandle {
-                inner: Some(PageInner {
-                    mgr: inner.clone(),
-                    proc,
-                    session,
-                    target,
-                    ctx,
-                    throwaway: profile.is_none(),
-                    state,
-                }),
+        let proc = inner.proc_for(profile).await?;
+        slot.proc = Some(proc.clone());
+        let (ctx, state, session, target) = new_page(&proc, profile.is_none()).await?;
+        slot.armed = false;
+        Ok(PageHandle {
+            inner: Some(PageInner {
+                mgr: inner.clone(),
+                proc,
+                session,
+                target,
+                ctx,
+                throwaway: profile.is_none(),
+                state,
             }),
-            Err(e) => {
-                inner.sessions.fetch_sub(1, Ordering::SeqCst);
-                Inner::release(inner, &proc);
-                Err(e)
-            }
-        }
+        })
     }
 
     /// A headed window on the named profile, behind the same proxy and flags (minus
@@ -354,6 +351,40 @@ impl BrowserManager {
 }
 
 struct LoginGuard(Arc<Inner>, String);
+
+/// A session slot taken by `open_page` and not yet handed to a page.
+struct OpenSlot {
+    mgr: Arc<Inner>,
+    proc: Option<Arc<Proc>>,
+    armed: bool,
+}
+
+impl Drop for OpenSlot {
+    fn drop(&mut self) {
+        if self.armed {
+            self.mgr.sessions.fetch_sub(1, Ordering::SeqCst);
+            if let Some(proc) = &self.proc {
+                Inner::release(&self.mgr, proc);
+            }
+        }
+    }
+}
+
+/// Frees a page's session, interceptor entry and profile hold when dropped, so a `close`
+/// that is itself dropped half way through its CDP calls cannot leak them.
+struct Settle {
+    mgr: Arc<Inner>,
+    proc: Arc<Proc>,
+    ctx: String,
+}
+
+impl Drop for Settle {
+    fn drop(&mut self) {
+        self.proc.intercept.unregister(&self.ctx);
+        self.mgr.sessions.fetch_sub(1, Ordering::SeqCst);
+        Inner::release(&self.mgr, &self.proc);
+    }
+}
 
 impl Drop for LoginGuard {
     fn drop(&mut self) {
@@ -881,6 +912,11 @@ impl PageInner {
     }
 
     async fn close(self) {
+        let _settle = Settle {
+            mgr: self.mgr.clone(),
+            proc: self.proc.clone(),
+            ctx: self.ctx.clone(),
+        };
         let conn = &self.proc.conn;
         let _ = conn
             .call(None, "Target.closeTarget", json!({"targetId": self.target}))
@@ -894,9 +930,6 @@ impl PageInner {
                 )
                 .await;
         }
-        self.proc.intercept.unregister(&self.ctx);
-        self.mgr.sessions.fetch_sub(1, Ordering::SeqCst);
-        Inner::release(&self.mgr, &self.proc);
     }
 }
 
