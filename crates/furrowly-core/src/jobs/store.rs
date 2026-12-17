@@ -368,8 +368,17 @@ impl Store {
         max_items: usize,
         max_bytes: usize,
     ) -> Result<JobPage, StoreError> {
+        // While the job runs, only the finished prefix: items run concurrently and retries finish late, so a done
+        // item above an unfinished one is held back until the one below settles. Otherwise a
+        // late low `seq` shifts every later OFFSET and a client paging a running job sees one
+        // item twice and misses another.
         let sql = "SELECT seq, url, status, result, error, bytes FROM job_items
-                   WHERE job_id = ?1 AND status = 'done' ORDER BY seq LIMIT ?2 OFFSET ?3";
+                   WHERE job_id = ?1 AND status = 'done'
+                     AND (seq < COALESCE((SELECT MIN(seq) FROM job_items
+                                          WHERE job_id = ?1 AND status IN ('pending', 'running')),
+                                         9223372036854775807)
+                          OR (SELECT status FROM jobs WHERE id = ?1) <> 'running')
+                   ORDER BY seq LIMIT ?2 OFFSET ?3";
         let mut stmt = self.conn().prepare(sql)?;
         let rows = stmt
             .query_map(
@@ -1122,6 +1131,52 @@ mod tests {
             assert_eq!(error.as_deref(), Some("corrupt job"));
         }
         assert_eq!(store.active_job_count(None).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_late_low_item_does_not_shift_pages_of_a_running_job() {
+        let (_dir, mut store) = open();
+        let id = create(&mut store, 10);
+        let items: Vec<(Url, u8)> = (0..4)
+            .map(|i| (Url::parse(&format!("https://a.test/{i}")).unwrap(), 0))
+            .collect();
+        store.add_job_items(&id, &items).unwrap();
+        store
+            .set_job_status(&id, JobStatus::Running, None, NOW, 60)
+            .unwrap();
+        let claimed = store.next_job_items(&id, 4).unwrap();
+        let done = |store: &mut Store, seq: i64| {
+            store
+                .finish_item(&id, seq, ItemStatus::Done, Some(&json!({ "n": seq })), None)
+                .unwrap();
+        };
+        // Items 1 and 2 finish first; item 0 is still running.
+        done(&mut store, claimed[1].seq);
+        done(&mut store, claimed[2].seq);
+        let page = store.job_results(&id, 0, 10, 1 << 20).unwrap();
+        assert!(
+            page.items.is_empty(),
+            "nothing above an unfinished item is served yet"
+        );
+        // Item 0 lands late: the served prefix grows without ever reordering.
+        done(&mut store, claimed[0].seq);
+        let first: Vec<i64> = store
+            .job_results(&id, 0, 10, 1 << 20)
+            .unwrap()
+            .items
+            .iter()
+            .map(|i| i.seq as i64)
+            .collect();
+        assert_eq!(first, [0, 1, 2]);
+        done(&mut store, claimed[3].seq);
+        let rest: Vec<i64> = store
+            .job_results(&id, 3, 10, 1 << 20)
+            .unwrap()
+            .items
+            .iter()
+            .map(|i| i.seq as i64)
+            .collect();
+        assert_eq!(rest, [3]);
     }
 
     #[test]
