@@ -42,3 +42,7 @@ opt-level = "z"
 opt-level = "z"
 [profile.release.package.furrowly-cli]
 opt-level = "z"
+
+# rmcp 2.2.0 never reaps finished response-send tasks (about 2.8 KiB per reply); see vendor/rmcp/src/service.rs.
+[patch.crates-io]
+rmcp = { path = "vendor/rmcp" }

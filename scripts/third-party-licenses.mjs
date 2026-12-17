@@ -29,7 +29,7 @@ for (const line of tree.split("\n")) {
   const left = line.slice(0, bar).trim();
   const license = line.slice(bar + 1).replace(/\s*\(\*\)\s*$/, "").trim();
   const m = /^(\S+) v(\S+)(.*)$/.exec(left);
-  if (!m || m[3].includes("(/")) continue; // skip workspace crates (local paths)
+  if (!m || (m[3].includes("(/") && !m[3].includes("/vendor/"))) continue; // skip workspace crates (local paths); vendored third-party crates stay in
   crates.set(`${m[1]} ${m[2]}`, { name: m[1], version: m[2], license: license || "(none declared)" });
 }
 
@@ -76,7 +76,7 @@ const roots = readdirSync(registries).map((d) => join(registries, d));
 const textOf = new Map(); // hash -> { text, crates: [] }
 const withoutText = [];
 for (const c of [...crates.values()].sort((a, b) => cmp(a.name + " " + a.version, b.name + " " + b.version))) {
-  const dir = roots.map((r) => join(r, `${c.name}-${c.version}`)).find(existsSync);
+  const dir = roots.map((r) => join(r, `${c.name}-${c.version}`)).find(existsSync) ?? [join(root, "vendor", c.name)].find(existsSync);
   const files = dir
     ? readdirSync(dir)
         .filter((f) => /^(licen[cs]e|copying|unlicense|notice)/i.test(f) && statSync(join(dir, f)).isFile())
@@ -138,7 +138,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.`;
 const reconstructed = [];
 const noText = [];
 for (const c of withoutText) {
-  const dir = roots.map((r) => join(r, `${c.name}-${c.version}`)).find(existsSync);
+  const dir = roots.map((r) => join(r, `${c.name}-${c.version}`)).find(existsSync) ?? [join(root, "vendor", c.name)].find(existsSync);
   let who = `the ${c.name} authors`;
   if (dir && existsSync(join(dir, "Cargo.toml"))) {
     const m = /^authors\s*=\s*\[([^\]]*)\]/m.exec(readFileSync(join(dir, "Cargo.toml"), "utf8"));
