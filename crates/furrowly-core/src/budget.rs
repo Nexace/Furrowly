@@ -41,7 +41,12 @@ impl Pacer {
     pub async fn pace(&mut self, bytes: u64, clock: &dyn Clock) {
         let now = clock.now_ms();
         let cost = i64::try_from(paced(bytes, self.bytes_per_sec).as_millis()).unwrap_or(i64::MAX);
-        let next_free = self.next_free_ms.max(now).saturating_add(cost);
+        // A wall clock that stepped back leaves `next_free_ms` in the future; the previous
+        // caller has finished waiting, so it can be at most one cost ahead.
+        let next_free = self
+            .next_free_ms
+            .clamp(now, now.saturating_add(cost))
+            .saturating_add(cost);
         self.next_free_ms = next_free;
         let delay = u64::try_from(next_free.saturating_sub(now)).unwrap_or(0);
         if delay > 0 {
@@ -110,6 +115,18 @@ mod tests {
     use tempfile::TempDir;
 
     use crate::schedule::{Clock, ManualClock};
+
+    #[tokio::test]
+    async fn a_clock_that_steps_back_does_not_stall_the_pacer() {
+        let clock = ManualClock::new(1_000_000);
+        let mut pacer = Pacer::new(1_000);
+        pacer.pace(500, &clock).await;
+        clock.set(1_000_000 - 3_600); // an hour back
+        let before = clock.now_ms();
+        pacer.pace(500, &clock).await;
+        let waited = clock.now_ms() - before;
+        assert!(waited <= 1_000, "waited {waited} ms after a clock step back");
+    }
 
     #[test]
     fn pacing_matches_rate() {

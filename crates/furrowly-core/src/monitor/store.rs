@@ -408,7 +408,7 @@ fn insert_event(
     let (over, n_over) = delete_events(
         conn,
         "DELETE FROM monitor_events WHERE monitor_id = ?1 AND id NOT IN
-           (SELECT id FROM monitor_events WHERE monitor_id = ?1 ORDER BY at DESC, id DESC LIMIT ?2)",
+           (SELECT id FROM monitor_events WHERE monitor_id = ?1 ORDER BY id DESC LIMIT ?2)",
         params![e.monitor_id, EVENTS_PER_MONITOR],
     )?;
     let (old, n_old) = delete_events(
@@ -1110,6 +1110,27 @@ mod tests {
                 .len(),
             5
         );
+    }
+
+    #[test]
+    fn an_event_stamped_before_the_newest_ones_is_not_pruned_on_insert() {
+        // The wall clock stepped back: the newest 500 are the last inserted, not the latest `at`.
+        let (_d, mut s) = open();
+        let m = s
+            .add_monitor(&page("https://a.test/"), None, true, 10, NOW)
+            .unwrap();
+        for i in 0..500 {
+            s.add_event(event(&m.id, NOW + 1_000 + i, EventKind::Change, None))
+                .unwrap();
+        }
+        let id = s
+            .add_event(event(&m.id, NOW, EventKind::Change, None))
+            .unwrap();
+        let kept: i64 = s
+            .conn()
+            .query_row("SELECT count(*) FROM monitor_events WHERE id = ?1", [id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept, 1, "the event just recorded must survive its own pruning");
     }
 
     #[test]

@@ -340,15 +340,19 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
             source,
         })?;
     }
+    // A temp name of its own per call: two savers (app and CLI) must not share one file.
+    static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
+    tmp.push(format!(
+        ".{}.{}.tmp",
+        std::process::id(),
+        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let tmp = PathBuf::from(tmp);
+    // rename replaces an existing file on every platform, Windows included, so there is
+    // no window in which the settings file is missing.
     let outcome = (|| {
         write_tmp(&tmp, bytes)?;
-        #[cfg(windows)]
-        if path.exists() {
-            std::fs::remove_file(path)?;
-        }
         std::fs::rename(&tmp, path)
     })();
     if outcome.is_err() {
@@ -386,6 +390,33 @@ mod tests {
 
     fn write_config(path: &std::path::Path, contents: &str) {
         std::fs::write(path, contents).unwrap();
+    }
+
+    #[test]
+    fn concurrent_saves_never_share_a_temp_file_or_fail() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("furrowly.toml");
+        let handles: Vec<_> = (0..8)
+            .map(|n| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for i in 0..50 {
+                        let text = format!("# writer {n} round {i}\n");
+                        write_atomic(&path, text.as_bytes()).expect("save");
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(std::fs::read_to_string(&path).unwrap().starts_with("# writer"));
+        let stray: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(stray.is_empty(), "{stray:?}");
     }
 
     #[test]
