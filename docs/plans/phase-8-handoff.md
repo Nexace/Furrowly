@@ -55,3 +55,7 @@ Measured on the user's Mac (Apple M5, 16 GB, macOS 27.2.1 arm64), recorded row b
 
 Still open: soak RSS growth (cause not investigated, no fix attempted); 24 h soak; Docker comparison; clean macOS install/upgrade/uninstall; OpenCode config-shape check; beta cohort; the 300-URL result needs an independent blind review before it can be called a pass; PR/merge to `main` and any tag or release are the user's call.
 
+### Update, later on 2026-12-17
+
+Added after the table above: 4 h soak found an idle-RSS leak in rmcp 2.2.0, fixed by `vendor/rmcp` (1 h soak flat, PASS for that run); 300-URL fetch judged by Gemini 4 Neon: 88.3%, FAIL against 95%; OpenCode 2.5.1 resolves both config shapes (PARTIAL); macOS install, upgrade, rollback and uninstall in a throwaway HOME (PARTIAL); a bug scan fixed 20 bugs (commits 60a39cb to 870c509); release workspace tests 2,356 passed, `furrowly-cli` debug tests 266 passed, clippy and fmt clean. Details, limits and open items: [overnight-progress.md](overnight-progress.md).
+
