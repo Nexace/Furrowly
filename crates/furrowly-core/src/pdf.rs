@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use lopdf::Document;
+use lopdf::{Dictionary, Document, LoadOptions, Object};
 use pdf_extract::{ColorSpace, MediaBox, OutputDev, OutputError, Path, PlainTextOutput, Transform};
 use url::Url;
 
@@ -26,6 +26,8 @@ const MAX_PAGE_CALLBACKS: usize = 2_000_000;
 const MAX_PARENT_HOPS: usize = 256;
 /// Longest title taken from the first text line.
 const MAX_TITLE_CHARS: usize = 200;
+/// Most decompressed bytes accepted from one stream.
+const MAX_STREAM_DECOMPRESSED_BYTES: usize = MAX_PDF_INPUT_BYTES;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PdfError {
@@ -196,14 +198,220 @@ fn check_parent_chains(doc: &Document) -> Result<(), PdfError> {
     Ok(())
 }
 
+/// Decodes one zlib/deflate stream with a hard output cap, matching lopdf's zlib fallback.
+fn decompress_flate_bounded(input: &[u8]) -> Result<Vec<u8>, PdfError> {
+    use std::io::Read;
+    let too_large = || PdfError::Malformed("compressed stream expands beyond the size limit".into());
+    let read = |decoder: &mut dyn Read| -> Result<Vec<u8>, PdfError> {
+        let mut out = Vec::new();
+        let mut limited = decoder.take(MAX_STREAM_DECOMPRESSED_BYTES as u64 + 1);
+        let err = limited.read_to_end(&mut out).err();
+        if out.len() > MAX_STREAM_DECOMPRESSED_BYTES {
+            return Err(too_large());
+        }
+        if let Some(e) = err {
+            if out.is_empty() && input.len() > 2 {
+                let mut raw = flate2::read::DeflateDecoder::new(&input[2..]).take(
+                    MAX_STREAM_DECOMPRESSED_BYTES as u64 + 1,
+                );
+                let mut out = Vec::new();
+                let _ = raw.read_to_end(&mut out);
+                if out.len() > MAX_STREAM_DECOMPRESSED_BYTES {
+                    return Err(too_large());
+                }
+                return Ok(out);
+            }
+            return Err(PdfError::Malformed(format!("invalid compressed stream: {e}")));
+        }
+        Ok(out)
+    };
+    let mut decoder = flate2::read::ZlibDecoder::new(input);
+    read(&mut decoder)
+}
+
+/// Rejects stream filter chains that could amplify decompression past the limits.
+fn check_stream_filters(stream: &lopdf::Stream) -> Result<(), PdfError> {
+    let Ok(filters) = stream.filters() else {
+        return Ok(());
+    };
+    if filters.is_empty() {
+        return Ok(());
+    }
+    if filters.len() > 1 {
+        return Err(PdfError::Malformed(
+            "chained stream filters are not supported".into(),
+        ));
+    }
+    match filters[0] {
+        b"FlateDecode" => {
+            let _ = decompress_flate_bounded(&stream.content)?;
+            Ok(())
+        }
+        b"LZWDecode" => Err(PdfError::Malformed(
+            "LZWDecode streams are not supported".into(),
+        )),
+        // ASCII85 output is at most 1.25x its input; unsupported filters fail closed later.
+        _ => Ok(()),
+    }
+}
+
+/// Most Form XObject `Do` calls one PDF may expand across all pages.
+const MAX_FORM_EXPANSION: usize = 100_000;
+/// Longest Form XObject nesting accepted.
+const MAX_FORM_DEPTH: usize = 64;
+
+fn inherited_resources<'a>(doc: &'a Document, dict: &'a Dictionary) -> Option<&'a Dictionary> {
+    let mut current = dict;
+    for _ in 0..=MAX_PARENT_HOPS {
+        if let Ok(object) = current.get(b"Resources")
+            && let Ok((_, resolved)) = doc.dereference(object)
+            && let Ok(found) = resolved.as_dict()
+        {
+            return Some(found);
+        }
+        let parent = current.get(b"Parent").and_then(Object::as_reference).ok()?;
+        current = doc.get_dictionary(parent).ok()?;
+    }
+    None
+}
+
+fn walk_form_content(
+    doc: &Document,
+    content: &[u8],
+    resources: &Dictionary,
+    stack: &mut Vec<lopdf::ObjectId>,
+    depth: usize,
+    budget: &mut usize,
+) -> Result<(), PdfError> {
+    if depth > MAX_FORM_DEPTH {
+        return Err(PdfError::Malformed(
+            "Form XObject nesting is too deep".into(),
+        ));
+    }
+    let Ok(parsed) = lopdf::content::Content::decode(content) else {
+        return Ok(());
+    };
+    for op in parsed.operations {
+        if op.operator != "Do" {
+            continue;
+        }
+        let Some(name) = op.operands.first().and_then(|o| o.as_name().ok()) else {
+            continue;
+        };
+        let Some(expanded) = budget.checked_sub(1) else {
+            return Err(PdfError::Malformed(
+                "Form XObject expansion limit exceeded".into(),
+            ));
+        };
+        *budget = expanded;
+        let Some(xobjects) = resources
+            .get(b"XObject")
+            .ok()
+            .and_then(|o| doc.dereference(o).ok())
+            .and_then(|(_, o)| o.as_dict().ok())
+        else {
+            continue;
+        };
+        let Some(target) = xobjects.get(name).ok() else {
+            continue;
+        };
+        let Ok((id, resolved)) = doc.dereference(target) else {
+            continue;
+        };
+        let Ok(stream) = resolved.as_stream() else {
+            continue;
+        };
+        if let Some(id) = id
+            && stack.contains(&id)
+        {
+            return Err(PdfError::Malformed("cyclic Form XObject".into()));
+        }
+        if let Some(id) = id {
+            stack.push(id);
+        }
+        let own = stream
+            .dict
+            .get(b"Resources")
+            .ok()
+            .and_then(|o| doc.dereference(o).ok())
+            .and_then(|(_, o)| o.as_dict().ok())
+            .unwrap_or(resources);
+        let contents = match stream.filters() {
+            Ok(filters) if !filters.is_empty() => stream
+                .decompressed_content()
+                .unwrap_or_else(|_| stream.content.clone()),
+            _ => stream.content.clone(),
+        };
+        let res = walk_form_content(doc, &contents, own, stack, depth + 1, budget);
+        if id.is_some() {
+            stack.pop();
+        }
+        res?;
+    }
+    Ok(())
+}
+
+/// Rejects Form XObject graphs that would expand exponentially (or cycle) when rendered.
+fn check_form_fanout(doc: &Document) -> Result<(), PdfError> {
+    let mut budget = MAX_FORM_EXPANSION;
+    for page_id in doc.get_pages().values().copied() {
+        let Ok(page) = doc.get_dictionary(page_id) else {
+            continue;
+        };
+        let Some(resources) = inherited_resources(doc, page) else {
+            continue;
+        };
+        let Ok(content) = doc.get_page_content(page_id) else {
+            continue;
+        };
+        let mut stack = Vec::new();
+        walk_form_content(doc, &content, resources, &mut stack, 0, &mut budget)?;
+    }
+    Ok(())
+}
+
+/// Load-time object filter: bounds `/ObjStm` decompression before lopdf expands it.
+fn preflight_load_object(
+    id: (u32, u16),
+    object: &mut Object,
+) -> Option<((u32, u16), Object)> {
+    if let Ok(stream) = object.as_stream_mut()
+        && stream.dict.has_type(b"ObjStm")
+        && let Ok(filters) = stream.filters()
+        && !filters.is_empty()
+    {
+        if filters.len() != 1
+            || filters[0] != b"FlateDecode"
+            || stream.dict.get(b"DecodeParms").is_ok()
+        {
+            return None;
+        }
+        match decompress_flate_bounded(&stream.content) {
+            Ok(decoded) => stream.set_plain_content(decoded),
+            Err(_) => return None,
+        }
+    }
+    Some((id, Object::Null))
+}
+
 fn extract_inner(bytes: &[u8], url: &Url) -> Result<Extracted, PdfError> {
-    let doc = Document::load_mem(bytes).map_err(|e| match e {
+    let options = LoadOptions {
+        filter: Some(preflight_load_object),
+        ..LoadOptions::default()
+    };
+    let doc = Document::load_mem_with_options(bytes, options).map_err(|e| match e {
         lopdf::Error::Decryption(_) => PdfError::Encrypted,
         e => PdfError::Malformed(e.to_string()),
     })?;
     if doc.is_encrypted() || doc.was_encrypted() || doc.trailer.get(b"Encrypt").is_ok() {
         return Err(PdfError::Encrypted);
     }
+    for object in doc.objects.values() {
+        if let Ok(stream) = object.as_stream() {
+            check_stream_filters(stream)?;
+        }
+    }
+    check_form_fanout(&doc)?;
     // Reject on the declared count first: it costs nothing, the page walk does.
     if let Some(n) = declared_page_count(&doc).filter(|n| *n > i64::from(MAX_PDF_PAGES)) {
         return Err(PdfError::TooManyPages(u32::try_from(n).unwrap_or(u32::MAX)));
@@ -558,6 +766,54 @@ mod tests {
         assert!(matches!(
             extract_pdf(&bytes, &u()),
             Err(PdfError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn chained_and_lzw_streams_are_rejected() {
+        let bytes = build(&[text_page("safe")], None, true, |doc, _| {
+            doc.add_object(Stream::new(
+                dictionary! {
+                    "Filter" => vec!["FlateDecode".into(), "FlateDecode".into()],
+                },
+                vec![1, 2, 3],
+            ));
+        });
+        assert!(matches!(extract_pdf(&bytes, &u()), Err(PdfError::Malformed(_))));
+        let bytes = build(&[text_page("safe")], None, true, |doc, _| {
+            doc.add_object(Stream::new(
+                dictionary! { "Filter" => "LZWDecode" },
+                vec![1, 2, 3],
+            ));
+        });
+        assert!(matches!(extract_pdf(&bytes, &u()), Err(PdfError::Malformed(_))));
+    }
+
+    #[test]
+    fn exponential_form_xobject_graph_is_rejected() {
+        let bytes = build(&[text_page("safe")], None, true, |doc, _| {
+            let mut prev = doc.add_object(Stream::new(dictionary! {}, b"".to_vec()));
+            for _ in 0..12 {
+                let body = "/C Do ".repeat(10);
+                let child_dict = dictionary! { "XObject" => dictionary! { "C" => prev } };
+                prev = doc.add_object(Stream::new(
+                    dictionary! {
+                        "Type" => "XObject",
+                        "Subtype" => "Form",
+                        "Resources" => child_dict,
+                    },
+                    body.into_bytes(),
+                ));
+            }
+            let page_content = doc.add_object(Stream::new(dictionary! {}, b"/C Do".to_vec()));
+            let first = page_ids(doc)[0];
+            page_dict(doc, first)
+                .set("Resources", dictionary! { "XObject" => dictionary! { "C" => prev } });
+            page_dict(doc, first).set("Contents", page_content);
+        });
+        assert!(matches!(
+            extract_pdf(&bytes, &u()),
+            Err(PdfError::Malformed(m)) if m.contains("Form XObject")
         ));
     }
 
