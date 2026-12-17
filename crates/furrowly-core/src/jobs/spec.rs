@@ -656,7 +656,7 @@ impl Engine {
     ) -> Result<JobPage, JobsError> {
         let id = id.to_owned();
         let page = self
-            .with_store(move |s| Ok(s.job_done_items(&id, skip, max_items, max_bytes)?))
+            .with_store(move |s| s.job_done_items(&id, skip, max_items, max_bytes))
             .await?;
         Ok(page)
     }
