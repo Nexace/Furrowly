@@ -15,6 +15,7 @@ struct ReaderView: View {
     @Environment(\.openURL) private var openURL
     @Environment(\.dismiss) private var dismiss
     @State private var isExporting = false
+    @State private var exportError: String?
 
     init(model: ReaderViewModel, onBack: (() -> Void)? = nil, offline: Bool = false) {
         self.model = model
@@ -60,7 +61,22 @@ struct ReaderView: View {
             document: MarkdownDocument(text: model.exportText()),
             contentType: .plainText,
             defaultFilename: model.suggestedFilename
-        ) { _ in }
+        ) { result in
+            if case .failure(let error) = result {
+                exportError = error.localizedDescription
+            }
+        }
+        .alert(
+            "Couldn\u{2019}t save the file",
+            isPresented: Binding(
+                get: { exportError != nil },
+                set: { if !$0 { exportError = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(verbatim: exportError ?? "")
+        }
     }
 
     private var fetchConfirmation: some View {

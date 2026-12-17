@@ -105,10 +105,10 @@ struct ResultCard: View {
     /// The snippet is untrusted: plain text with the query terms emphasised, never parsed.
     private var snippet: AttributedString {
         var text = AttributedString(result.snippet)
-        let lower = result.snippet.lowercased()
         for term in highlight where term.count >= 2 {
-            var from = lower.startIndex
-            while let range = lower.range(of: term.lowercased(), range: from..<lower.endIndex) {
+            var from = result.snippet.startIndex
+            while let range = result.snippet.range(
+                of: term, options: .caseInsensitive, range: from..<result.snippet.endIndex) {
                 if let lo = AttributedString.Index(range.lowerBound, within: text),
                    let hi = AttributedString.Index(range.upperBound, within: text) {
                     text[lo..<hi].font = Nebula.body(14, .bold)

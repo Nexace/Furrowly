@@ -61,6 +61,7 @@ public final class DatasetsViewModel {
     @ObservationIgnored private let interval: Duration
     @ObservationIgnored private var pollTask: Task<Void, Never>?
     @ObservationIgnored private var generation = 0
+    @ObservationIgnored private var keyColumn: String?
 
     public init(core: any CoreAPI, capabilities: [String], interval: Duration = .seconds(2)) {
         self.core = core
@@ -69,11 +70,12 @@ public final class DatasetsViewModel {
     }
     public func updateCapabilities(_ capabilities: [String]) { self.capabilities = capabilities }
 
-    public func load(id: String) async {
+    public func load(id: String, key: String? = nil) async {
         guard hasTools else { return }
         generation += 1
         let token = generation
-        if jobID != id { jobID = id; job = nil; table = nil }
+        if jobID != id { jobID = id; job = nil; table = nil; keyColumn = key }
+        else if let key { keyColumn = key }
         errorMessage = nil
         isLoading = true
         defer { if token == generation { isLoading = false; hasLoaded = true } }
@@ -95,7 +97,7 @@ public final class DatasetsViewModel {
                 let values = row["values"] as? [String: Any] ?? [:]
                 return columns.map { DatasetCell(text: Self.display(values[$0])) }
             }
-            table = DatasetTable(columns: columns, keyColumn: columns.first, rows: parsedRows)
+            table = DatasetTable(columns: columns, keyColumn: keyColumn ?? columns.first, rows: parsedRows)
             let sources = rows.first?["sources"] as? [String: [String: Any]] ?? [:]
             let source = columns.compactMap { sources[$0]?["url"] as? String }.first
             let meta = result.structured
@@ -133,7 +135,7 @@ public final class DatasetsViewModel {
                 ToolCallParams(name: "dataset_start", args: .object(args)))
             guard token == generation else { return false }
             stop()
-            await load(id: result.structured.id)
+            await load(id: result.structured.id, key: key)
             if job?.isRunning == true { startPolling() }
             return true
         } catch {

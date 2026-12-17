@@ -99,6 +99,24 @@ struct MainWindow: View {
         .toolbar { toolbarItems }
         .toolbarBackground(.hidden, for: .windowToolbar)
         .background(WindowStyler())
+        .onAppear { consumePendingRoute() }
+        .onChange(of: appModel?.pendingRoute) { _, _ in consumePendingRoute() }
+    }
+
+    /// Takes a route set by `onOpenURL` or an App Intent from any tab, not only Search.
+    private func consumePendingRoute() {
+        guard let appModel, let destination = appModel.pendingRoute else { return }
+        let source = appModel.pendingSource
+        appModel.pendingRoute = nil
+        appModel.pendingSource = .url
+        switch destination {
+        case .search(let query):
+            route = .search
+            NotificationCenter.default.post(name: .furrowlyFocusSearch, object: nil)
+            Task { await search.apply(query: query, from: source) }
+        case .read(let url):
+            openWindow(id: "reader", value: ReaderTarget(url: url, untrusted: source == .url))
+        }
     }
 
     /// The search start and the set-up flow are the hero; once a search runs, its results and every

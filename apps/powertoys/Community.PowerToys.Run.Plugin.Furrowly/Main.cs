@@ -11,6 +11,7 @@ public class Main : IPlugin, IDelayedExecutionPlugin, IDisposable
     private const string Icon = "Images\\furrowly.png";
     private const int Limit = 8;
 
+    private readonly object _clientLock = new();
     private PipeClient? _client;
 
     public string Name => "Furrowly";
@@ -34,8 +35,11 @@ public class Main : IPlugin, IDelayedExecutionPlugin, IDisposable
         try
         {
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-            _client ??= PipeClient.ForCurrentUser();
-            var client = _client;
+            PipeClient client;
+            lock (_clientLock)
+            {
+                client = _client ??= PipeClient.ForCurrentUser();
+            }
             var response = Task.Run(() => client.CallAsync<SearchResponse>("search", args, cts.Token)).GetAwaiter().GetResult();
             var results = Map(response);
             results.Add(WebResult(text));
@@ -90,8 +94,11 @@ public class Main : IPlugin, IDelayedExecutionPlugin, IDisposable
 
     public void Dispose()
     {
-        _client?.Dispose();
-        _client = null;
+        lock (_clientLock)
+        {
+            _client?.Dispose();
+            _client = null;
+        }
         GC.SuppressFinalize(this);
     }
 

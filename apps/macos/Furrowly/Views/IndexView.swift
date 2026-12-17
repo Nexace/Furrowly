@@ -222,6 +222,7 @@ struct IndexView: View {
                     Button("Load more") { Task { await model.loadMoreDomains() } }
                         .buttonStyle(NebulaQuietButtonStyle())
                         .nebulaFocusRing()
+                        .disabled(model.isLoading)
                 }
             }
             .padding(16)

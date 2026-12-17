@@ -51,7 +51,7 @@ public final class IndexViewModel {
     }
 
     public func loadMoreDomains() async {
-        guard hasMoreDomains else { return }
+        guard hasMoreDomains, !isLoading else { return }
         isLoading = true
         defer { isLoading = false; hasLoaded = true }
         do {
