@@ -8,6 +8,12 @@ const MAX_TABLES: usize = 50;
 const MAX_ROWS: usize = 1_000;
 const MAX_CELL_CHARS: usize = 4_096;
 const MAX_COLSPAN: usize = 64;
+/// Columns a table is read with, and the characters of a column name: every row repeats the
+/// names as keys, so unbounded headers multiply by the row count.
+const MAX_COLUMNS: usize = 128;
+const MAX_HEADER_CHARS: usize = 256;
+/// Bytes of keys and values kept per table.
+const MAX_TABLE_BYTES: usize = 8 * 1024 * 1024;
 
 pub fn read_tables(html: &str) -> Vec<StructuredItem> {
     let doc = Html::parse_document(html);
@@ -57,11 +63,19 @@ pub fn read_tables(html: &str) -> Vec<StructuredItem> {
                 None => (first, rows[1..].iter().collect()),
             };
             let headers = expand(&header_cells);
-            let records = data_rows
-                .into_iter()
-                .take(MAX_ROWS)
-                .map(|row| Value::Object(record(&cells(row), &headers)))
-                .collect();
+            let mut total = 0usize;
+            let mut records = Vec::new();
+            for row in data_rows.into_iter().take(MAX_ROWS) {
+                let record = record(&cells(row), &headers);
+                total += record
+                    .iter()
+                    .map(|(k, v)| k.len() + v.as_str().map_or(0, str::len))
+                    .sum::<usize>();
+                if total > MAX_TABLE_BYTES {
+                    break;
+                }
+                records.push(Value::Object(record));
+            }
             props.insert("rows".into(), Value::Array(records));
         }
         items.push(StructuredItem {
@@ -102,7 +116,11 @@ fn span(value: &str) -> Option<usize> {
 fn expand(cells: &[Cell]) -> Vec<String> {
     cells
         .iter()
-        .flat_map(|cell| std::iter::repeat_n(cell.text.clone(), cell.span))
+        .flat_map(|cell| {
+            let name: String = cell.text.chars().take(MAX_HEADER_CHARS).collect();
+            std::iter::repeat_n(name, cell.span)
+        })
+        .take(MAX_COLUMNS)
         .collect()
 }
 
@@ -312,5 +330,19 @@ mod tests {
         let html = "<table><tr><th>A<th>B<tr><td>1<td>2<table><tr><td>x";
         assert!(read_tables(html).len() <= 1);
         assert!(read_tables("<table><tr><td>unclosed").is_empty());
+    }
+
+    #[test]
+    fn a_hostile_table_cannot_multiply_its_headers_by_its_rows() {
+        let head: String = (0..256)
+            .map(|i| format!("<th>{i}{}</th>", "h".repeat(4_000)))
+            .collect();
+        let row = format!("<tr>{}</tr>", "<td colspan=64>x</td>".repeat(4));
+        let html = format!("<table><tr>{head}</tr>{}</table>", row.repeat(MAX_ROWS));
+        let items = read_tables(&html);
+        let size = serde_json::to_string(&items.iter().map(|i| &i.props).collect::<Vec<_>>())
+            .unwrap()
+            .len();
+        assert!(size < 2 * MAX_TABLE_BYTES, "{size} bytes from a ~1 MB page");
     }
 }
