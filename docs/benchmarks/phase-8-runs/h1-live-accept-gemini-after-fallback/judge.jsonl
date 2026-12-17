@@ -1,0 +1,333 @@
+{"id": "u001", "verdict": "usable", "why": "Full readable Python json documentation with examples and links extracted cleanly."}
+{"id": "u002", "verdict": "usable", "why": "Complete readable Python os module documentation extracted without navigation boilerplate."}
+{"id": "u003", "verdict": "usable", "why": "Full readable Python re module documentation extracted cleanly in Markdown."}
+{"id": "u004", "verdict": "usable", "why": "Full readable Python sys module documentation extracted cleanly with definitions."}
+{"id": "u005", "verdict": "usable", "why": "Readable Python itertools documentation with formatted summary tables extracted cleanly."}
+{"id": "u006", "verdict": "usable", "why": "Full readable Python functools documentation with code examples extracted cleanly."}
+{"id": "u007", "verdict": "usable", "why": "Complete readable Python collections documentation with class summaries extracted cleanly."}
+{"id": "u008", "verdict": "usable", "why": "Complete readable Python pathlib documentation with examples and diagram description."}
+{"id": "u009", "verdict": "usable", "why": "Captures readable asyncio overview, API lists, and REPL section."}
+{"id": "u010", "verdict": "usable", "why": "Clean markdown with 10905 words covering sqlite3 overview and tutorial."}
+{"id": "u011", "verdict": "usable", "why": "Clean markdown with 11201 words covering argparse docs and examples."}
+{"id": "u012", "verdict": "usable", "why": "Clean markdown with 9518 words covering logging docs and examples."}
+{"id": "u013", "verdict": "usable", "why": "Clean markdown with 14938 words covering datetime documentation cleanly."}
+{"id": "u014", "verdict": "usable", "why": "Clean markdown with 18329 words covering typing docs and examples."}
+{"id": "u015", "verdict": "usable", "why": "Clean markdown with 8393 words covering subprocess API documentation."}
+{"id": "u016", "verdict": "usable", "why": "Clean markdown with 8223 words covering threading docs and example."}
+{"id": "u017", "verdict": "usable", "why": "Clean markdown of full unittest documentation matching main content."}
+{"id": "u018", "verdict": "usable", "why": "Clean markdown of full csv documentation matching main content."}
+{"id": "u019", "verdict": "usable", "why": "Clean markdown of full http.client documentation with examples."}
+{"id": "u020", "verdict": "usable", "why": "Clean markdown of full urllib.request documentation matching main content."}
+{"id": "u021", "verdict": "usable", "why": "Clean markdown of full hashlib documentation matching main content."}
+{"id": "u022", "verdict": "usable", "why": "Clean markdown of full random documentation matching main content."}
+{"id": "u023", "verdict": "usable", "why": "Clean markdown of full math documentation matching main content."}
+{"id": "u024", "verdict": "usable", "why": "Clean markdown of full string documentation matching main content."}
+{"id": "u025", "verdict": "usable", "why": "Clean full Python shutil documentation extracted with 5153 words."}
+{"id": "u026", "verdict": "usable", "why": "Clean full Python tempfile documentation extracted with 2875 words."}
+{"id": "u027", "verdict": "usable", "why": "Clean full Python socket documentation extracted with 12139 words."}
+{"id": "u028", "verdict": "usable", "why": "Clean full Python ssl documentation extracted with 14738 words."}
+{"id": "u029", "verdict": "usable", "why": "Clean full Python heapq documentation extracted with 2454 words."}
+{"id": "u030", "verdict": "usable", "why": "Clean full Python bisect documentation extracted with 1353 words."}
+{"id": "u031", "verdict": "usable", "why": "Clean MDN HTML documentation main content extracted with 1050 words."}
+{"id": "u032", "verdict": "usable", "why": "Clean MDN CSS documentation main content extracted with 741 words."}
+{"id": "u033", "verdict": "usable", "why": "Clean main content of MDN JavaScript documentation page."}
+{"id": "u034", "verdict": "usable", "why": "Readable main content covering MDN HTTP guides and descriptions."}
+{"id": "u035", "verdict": "usable", "why": "Complete readable listing of MDN HTTP headers and descriptions."}
+{"id": "u036", "verdict": "usable", "why": "Clean readable MDN overview and list of HTTP request methods."}
+{"id": "u037", "verdict": "usable", "why": "Readable main content of MDN Fetch API documentation."}
+{"id": "u038", "verdict": "usable", "why": "Readable, thorough MDN Document interface documentation and properties."}
+{"id": "u039", "verdict": "usable", "why": "Readable, extensive MDN Window API properties and documentation."}
+{"id": "u040", "verdict": "page_inaccessible", "why": "Page returned HTTP 404 to plain GET request."}
+{"id": "u041", "verdict": "usable", "why": "Cleanly extracts MDN IndexedDB overview and main documentation sections."}
+{"id": "u042", "verdict": "usable", "why": "Cleanly extracts MDN Learn web development landing page content."}
+{"id": "u043", "verdict": "usable", "why": "Extracts Rust Vec documentation, definition, descriptions, and code examples."}
+{"id": "u044", "verdict": "usable", "why": "Extracts Rust HashMap struct definition and detailed documentation prose."}
+{"id": "u045", "verdict": "usable", "why": "Extracts Option enum definition, docs, and examples, omitting method headers."}
+{"id": "u046", "verdict": "usable", "why": "Extracts Result enum definition, docs, and examples, omitting method headers."}
+{"id": "u047", "verdict": "usable", "why": "Extracts Rust String struct documentation, overview, and code examples."}
+{"id": "u048", "verdict": "usable", "why": "Extracts Rust Iterator trait documentation and method signatures readably."}
+{"id": "u049", "verdict": "usable", "why": "Clean, readable Rust Arc documentation with description, options, and code examples."}
+{"id": "u050", "verdict": "usable", "why": "Complete std::fs module overview, TOCTOU guidance, and item listings cleanly extracted."}
+{"id": "u051", "verdict": "usable", "why": "Complete std::io documentation with overview, Read/Write explanation, and code examples."}
+{"id": "u052", "verdict": "usable", "why": "Complete std::thread documentation including threading model, spawning guide, and code."}
+{"id": "u053", "verdict": "usable", "why": "Clean, readable PathBuf documentation with signature, description, and code examples."}
+{"id": "u054", "verdict": "usable", "why": "Readable SQLite SELECT documentation with overview, syntax rules, and processing details."}
+{"id": "u055", "verdict": "usable", "why": "Complete, readable SQLite FTS5 documentation with overview, examples, and query syntax."}
+{"id": "u056", "verdict": "usable", "why": "Complete, readable SQLite WAL documentation covering overview, advantages, and disadvantages."}
+{"id": "u057", "verdict": "usable", "why": "Full SQLite PRAGMA documentation cleanly extracted with matching word count."}
+{"id": "u058", "verdict": "usable", "why": "Complete SQLite datatypes documentation cleanly extracted with full structure."}
+{"id": "u059", "verdict": "usable", "why": "Full CREATE TABLE documentation extracted, omitting only inline SVG diagram text."}
+{"id": "u060", "verdict": "usable", "why": "Complete SQLite implementation limits documentation cleanly extracted."}
+{"id": "u061", "verdict": "usable", "why": "Full SQLite JSON functions documentation cleanly extracted with links."}
+{"id": "u062", "verdict": "usable", "why": "Full SQLite window functions documentation extracted, omitting only inline SVG text."}
+{"id": "u063", "verdict": "usable", "why": "Complete SQLite query optimizer overview cleanly extracted with matching length."}
+{"id": "u064", "verdict": "usable", "why": "Complete git-commit manual cleanly extracted without navigation boilerplate."}
+{"id": "u065", "verdict": "usable", "why": "Full git-rebase documentation cleanly extracted from NAME through body."}
+{"id": "u066", "verdict": "usable", "why": "Full git-log documentation cleanly extracted with synopsis, description, and options."}
+{"id": "u067", "verdict": "usable", "why": "Full git-branch documentation cleanly extracted with synopsis and description."}
+{"id": "u068", "verdict": "usable", "why": "Full git-merge documentation cleanly extracted with diagrams and options."}
+{"id": "u069", "verdict": "usable", "why": "Full git-diff documentation cleanly extracted with synopsis and description."}
+{"id": "u070", "verdict": "not_usable", "why": "Fragment only: misses NAME, SYNOPSIS, DESCRIPTION, and other major sections."}
+{"id": "u071", "verdict": "usable", "why": "Full git-push documentation cleanly extracted with synopsis and description."}
+{"id": "u072", "verdict": "usable", "why": "Full git-stash documentation cleanly extracted with synopsis and description."}
+{"id": "u073", "verdict": "usable", "why": "Cleanly extracts git-tag manual with name, synopsis, description, and options."}
+{"id": "u074", "verdict": "usable", "why": "Extracts nearly complete SELECT documentation cleanly, starting at Description."}
+{"id": "u075", "verdict": "usable", "why": "Extracts short chapter overview text with acceptable navigation boilerplate."}
+{"id": "u076", "verdict": "usable", "why": "Extracts nearly full INSERT documentation readably, starting at Description."}
+{"id": "u077", "verdict": "usable", "why": "Extracts virtually entire JSON Types documentation cleanly and readably."}
+{"id": "u078", "verdict": "usable", "why": "Extracts nearly complete WITH queries documentation including SQL examples."}
+{"id": "u079", "verdict": "usable", "why": "Extracts bulk of CREATE TABLE docs cleanly, omitting intro sections."}
+{"id": "u080", "verdict": "usable", "why": "Extracts nearly entire Table Partitioning documentation cleanly and readably."}
+{"id": "u081", "verdict": "not_usable", "why": "Only extracted footer correction boilerplate; missed all chapter documentation content."}
+{"id": "u082", "verdict": "usable", "why": "Contains chapter title and full intro paragraph with surrounding navigation."}
+{"id": "u083", "verdict": "usable", "why": "Full UPDATE reference documentation extracted cleanly with synopsis and descriptions."}
+{"id": "u084", "verdict": "usable", "why": "Complete Getting Started chapter overview and bullet points extracted readably."}
+{"id": "u085", "verdict": "usable", "why": "Complete Understanding Ownership chapter heading and intro paragraph extracted cleanly."}
+{"id": "u086", "verdict": "usable", "why": "Full Enums and Pattern Matching chapter intro paragraph extracted readably."}
+{"id": "u087", "verdict": "usable", "why": "Complete Error Handling chapter intro paragraphs extracted cleanly and readably."}
+{"id": "u088", "verdict": "usable", "why": "Full Generics chapter content and code examples extracted cleanly."}
+{"id": "u089", "verdict": "usable", "why": "Full chapter introduction cleanly extracted with readable markdown formatting."}
+{"id": "u090", "verdict": "usable", "why": "Complete chapter prose cleanly extracted without navigation boilerplate."}
+{"id": "u091", "verdict": "usable", "why": "Cleanly extracts full Effective Go guide with headings and links."}
+{"id": "u092", "verdict": "usable", "why": "Readable extraction of tutorial steps, prerequisites, and commands."}
+{"id": "u093", "verdict": "usable", "why": "Full Go language specification cleanly extracted with EBNF and headings."}
+{"id": "u094", "verdict": "usable", "why": "Complete FAQ content cleanly extracted with headings and links."}
+{"id": "u095", "verdict": "usable", "why": "Readable fmt package docs and format verbs cleanly extracted."}
+{"id": "u096", "verdict": "usable", "why": "Substantial net/http package docs and code examples cleanly extracted."}
+{"id": "u097", "verdict": "usable", "why": "Clean Go sync package docs with overview and API index."}
+{"id": "u098", "verdict": "usable", "why": "Complete Go encoding/json documentation with overview and v2 migration notes."}
+{"id": "u099", "verdict": "usable", "why": "Clean React Quick Start guide with prose and code examples."}
+{"id": "u100", "verdict": "usable", "why": "Full React useState hook reference with syntax, parameters, and caveats."}
+{"id": "u101", "verdict": "usable", "why": "Full React useEffect hook reference with examples, parameters, and caveats."}
+{"id": "u102", "verdict": "usable", "why": "Readable Vue.js introduction guide with explanations and code snippets."}
+{"id": "u103", "verdict": "usable", "why": "Angular overview content extracted readably despite minor newline HTML entities."}
+{"id": "u104", "verdict": "usable", "why": "Word count (431 vs 395) shows main content follows sidebar boilerplate."}
+{"id": "u105", "verdict": "usable", "why": "Clean markdown of Next.js docs main content"}
+{"id": "u106", "verdict": "usable", "why": "Readable Tailwind CSS Vite installation guide and code"}
+{"id": "u107", "verdict": "usable", "why": "Complete readable Redux getting started documentation"}
+{"id": "u108", "verdict": "usable", "why": "Clean readable Vite guide main documentation content"}
+{"id": "u109", "verdict": "usable", "why": "Complete structured TypeScript documentation hub and links"}
+{"id": "u110", "verdict": "usable", "why": "Readable Node.js introduction article with example code"}
+{"id": "u111", "verdict": "usable", "why": "Clean readable Kubernetes overview documentation content"}
+{"id": "u112", "verdict": "usable", "why": "Complete readable C# documentation landing page and links"}
+{"id": "u113", "verdict": "usable", "why": "Clean markdown of Chrome DevTools documentation landing page."}
+{"id": "u114", "verdict": "usable", "why": "Readable full Web Vitals article with headings and main prose."}
+{"id": "u115", "verdict": "usable", "why": "Clean GitHub documentation article with SDLC table and sections."}
+{"id": "u116", "verdict": "usable", "why": "Extracts main Grafana docs landing page overview and section links."}
+{"id": "u117", "verdict": "not_usable", "why": "Extractor failed on JS-rendered HTTP 200 Apple documentation page."}
+{"id": "u118", "verdict": "usable", "why": "Readable markdown of Stripe API reference intro and authentication sections."}
+{"id": "u119", "verdict": "usable", "why": "Captures full Docker Learn landing page cleanly without boilerplate."}
+{"id": "u120", "verdict": "usable", "why": "Readable main Learn Rust page with guides, docs, and books."}
+{"id": "u121", "verdict": "usable", "why": "Clean main documentation content with commands and advantages."}
+{"id": "u122", "verdict": "not_usable", "why": "Only hero tagline and contributor avatar images; main content missing."}
+{"id": "u123", "verdict": "not_usable", "why": "Extractor failed with HTTP 404 while plain GET succeeded."}
+{"id": "u124", "verdict": "not_usable", "why": "Only a 43-word fragment extracted, missing rest of docs home."}
+{"id": "u125", "verdict": "usable", "why": "Full readable Playwright installation and introduction guide extracted."}
+{"id": "u126", "verdict": "usable", "why": "Complete readable Jest getting-started guide with code examples."}
+{"id": "u127", "verdict": "usable", "why": "Clean, complete webpack core concepts documentation with code examples."}
+{"id": "u128", "verdict": "usable", "why": "Full Express installation and TypeScript setup documentation extracted."}
+{"id": "u129", "verdict": "usable", "why": "Word count exceeds full page; sidebar boilerplate precedes full docs content."}
+{"id": "u130", "verdict": "usable", "why": "Clean, complete Django tutorial text and commands, 1529 words."}
+{"id": "u131", "verdict": "usable", "why": "Clean Flask quickstart documentation with code examples, 4451 words."}
+{"id": "u132", "verdict": "usable", "why": "Complete, cleanly formatted Kotlin getting-started documentation matching reference."}
+{"id": "u133", "verdict": "usable", "why": "Followed redirect and extracted readable Terraform docs landing page overview."}
+{"id": "u134", "verdict": "usable", "why": "Clean, complete Wikipedia article body on NLP, 7277 words."}
+{"id": "u135", "verdict": "usable", "why": "Clean, complete Wikipedia article body on information retrieval, 5654 words."}
+{"id": "u136", "verdict": "usable", "why": "Clean, complete Wikipedia article body on search engines, 9412 words."}
+{"id": "u137", "verdict": "usable", "why": "Clean full Wikipedia article content extracted with matching word count."}
+{"id": "u138", "verdict": "usable", "why": "Matches full short disambiguation page word count after toolbar boilerplate."}
+{"id": "u139", "verdict": "usable", "why": "Clean full Wikipedia article content extracted with matching word count."}
+{"id": "u140", "verdict": "usable", "why": "Clean full Wikipedia article content extracted with matching word count."}
+{"id": "u141", "verdict": "usable", "why": "Clean full Wikipedia article content extracted with matching word count."}
+{"id": "u142", "verdict": "usable", "why": "Clean full Wikipedia article content extracted with matching word count."}
+{"id": "u143", "verdict": "usable", "why": "Clean full Wikipedia article content extracted with matching word count."}
+{"id": "u144", "verdict": "usable", "why": "Article infobox shown; 4078 words matches full Wikipedia article length."}
+{"id": "u145", "verdict": "usable", "why": "Full Wikipedia article extracted (12307 words); starts with padded infobox table."}
+{"id": "u146", "verdict": "usable", "why": "Full Wikipedia article extracted (12816 words); starts with padded infobox table."}
+{"id": "u147", "verdict": "usable", "why": "Full Wikipedia article extracted (7363 words); hatnote and infobox readable."}
+{"id": "u148", "verdict": "usable", "why": "Full Wikipedia article extracted (13224 words); Linux infobox content readable."}
+{"id": "u149", "verdict": "usable", "why": "Clean Markdown extraction of article lead and full 16037-word body."}
+{"id": "u150", "verdict": "usable", "why": "Full Wikipedia article extracted (19248 words); Alan Turing infobox readable."}
+{"id": "u151", "verdict": "usable", "why": "Full Wikipedia article extracted (11833 words); Ada Lovelace infobox readable."}
+{"id": "u152", "verdict": "usable", "why": "Full Wikipedia article extracted (10510 words); starts with padded infobox table."}
+{"id": "u153", "verdict": "usable", "why": "Readable Wikipedia article lead and captions extracted; 13,486 words total."}
+{"id": "u154", "verdict": "usable", "why": "Clean, readable Wikipedia article lead extracted; 23,374 words total."}
+{"id": "u155", "verdict": "usable", "why": "Readable Wikipedia article lead and captions extracted; 32,870 words total."}
+{"id": "u156", "verdict": "usable", "why": "Wikipedia infobox table shown before snippet cutoff; 27,472 words extracted."}
+{"id": "u157", "verdict": "usable", "why": "Wikipedia infobox table shown before snippet cutoff; 35,399 words extracted."}
+{"id": "u158", "verdict": "usable", "why": "Wide-padded infobox header fills snippet; 30,754 words extracted from article."}
+{"id": "u159", "verdict": "usable", "why": "Clean, readable Wikipedia article lead extracted; 19,310 words total."}
+{"id": "u160", "verdict": "usable", "why": "Wide-padded infobox header fills snippet; 23,662 words extracted from article."}
+{"id": "u161", "verdict": "usable", "why": "Clean, readable Wikipedia article with full main content."}
+{"id": "u162", "verdict": "usable", "why": "Clean, readable Wikipedia article with full main content."}
+{"id": "u163", "verdict": "not_usable", "why": "Only title cell and ~2500 spaces shown; broken table formatting."}
+{"id": "u164", "verdict": "usable", "why": "Clean, readable GPLv3 license text with full content."}
+{"id": "u165", "verdict": "usable", "why": "Clean, readable LGPLv3 license text with full content."}
+{"id": "u166", "verdict": "usable", "why": "Clean, readable AGPLv3 license text with full content."}
+{"id": "u167", "verdict": "usable", "why": "Clean, readable CC BY 4.0 deed with full content."}
+{"id": "u168", "verdict": "usable", "why": "Complete, clean MIT License text stripped of navigation boilerplate."}
+{"id": "u169", "verdict": "usable", "why": "Cleanly extracted full Apache 2.0 license text, 1603 words."}
+{"id": "u170", "verdict": "usable", "why": "Extracted complete Apache 2.0 license text matching reference."}
+{"id": "u171", "verdict": "not_usable", "why": "Only extracted 61 words of header links; missed 5775-word spec TOC."}
+{"id": "u172", "verdict": "usable", "why": "Extracted readable CSS Grid specification body, 28170 words."}
+{"id": "u173", "verdict": "usable", "why": "Extracted complete WCAG 2.2 specification cleanly, 26003 words."}
+{"id": "u174", "verdict": "usable", "why": "Extracted full CommonMark spec with TOC, 25457 of 25715 words."}
+{"id": "u175", "verdict": "usable", "why": "Cleanly extracted IETF introduction article content, 1216 words."}
+{"id": "u176", "verdict": "not_usable", "why": "Only extracted search filter categories; no actual missions or links."}
+{"id": "u177", "verdict": "usable", "why": "Extracts NIST CSF 2.0 overview, profiles, mappings, videos, and latest updates."}
+{"id": "u178", "verdict": "usable", "why": "Extracts USAGov intro and all topic descriptions despite minor entity artifacts."}
+{"id": "u179", "verdict": "usable", "why": "Cleanly extracts WHO malaria fact sheet key facts, overview, and symptoms."}
+{"id": "u180", "verdict": "usable", "why": "Cleanly extracts WHO diabetes fact sheet key facts, overview, and symptoms."}
+{"id": "u181", "verdict": "not_usable", "why": "Extractor failed with HTTP 403 while plain GET returned HTTP 200."}
+{"id": "u182", "verdict": "page_inaccessible", "why": "Plain GET returned HTTP 403 with zero bytes; page unavailable."}
+{"id": "u183", "verdict": "usable", "why": "Extracts Yellowstone homepage visitor sections despite video embed boilerplate at top."}
+{"id": "u184", "verdict": "not_usable", "why": "Shown excerpt contains only nested navigation menu links, no main content."}
+{"id": "u185", "verdict": "usable", "why": "Cleanly extracts full Constitution transcription without navigation boilerplate."}
+{"id": "u186", "verdict": "page_inaccessible", "why": "Plain GET and extractor both received HTTP 403."}
+{"id": "u187", "verdict": "usable", "why": "Extracts complete essay cleanly with matching word count."}
+{"id": "u188", "verdict": "usable", "why": "Extracts full essay readably with matching word count."}
+{"id": "u189", "verdict": "usable", "why": "Extracts full essay readably with matching word count."}
+{"id": "u190", "verdict": "usable", "why": "Extracts full essay readably with preserved formatting."}
+{"id": "u191", "verdict": "usable", "why": "Extracts complete blog index list with dates and links."}
+{"id": "u192", "verdict": "page_inaccessible", "why": "Plain GET and extractor both received HTTP 404."}
+{"id": "u193", "verdict": "usable", "why": "Cleanly extracts full blog post archive with dates and links."}
+{"id": "u194", "verdict": "usable", "why": "Extracts Hacker News front page stories, links, points, and metadata."}
+{"id": "u195", "verdict": "usable", "why": "Extracts Lobsters front page listings with titles, tags, links, and metadata."}
+{"id": "u196", "verdict": "usable", "why": "Contains BBC News headlines, summaries, and links despite nav boilerplate."}
+{"id": "u197", "verdict": "usable", "why": "Extracts Guardian Science article listings, headings, summaries, and links cleanly."}
+{"id": "u198", "verdict": "usable", "why": "Extracts Nature news article titles, summaries, authors, dates, and links."}
+{"id": "u199", "verdict": "not_usable", "why": "Drops top headlines, all titles, and links; only truncated blurbs remain."}
+{"id": "u200", "verdict": "usable", "why": "Extracts Phys.org science news headlines, summaries, categories, and links cleanly."}
+{"id": "u201", "verdict": "usable", "why": "Captures main LWN headlines, summaries, metadata, and links cleanly."}
+{"id": "u202", "verdict": "usable", "why": "Cleanly extracts main Microservices article body and footnotes."}
+{"id": "u203", "verdict": "usable", "why": "Cleanly captures full blog post body and numbered Joel Test list."}
+{"id": "u204", "verdict": "usable", "why": "Extracts Cloudflare blog index posts, dates, summaries, and authors."}
+{"id": "u205", "verdict": "usable", "why": "Captures featured and latest Meta engineering blog posts without navigation."}
+{"id": "u206", "verdict": "page_inaccessible", "why": "Plain HTTP GET returned 403 Forbidden with empty body."}
+{"id": "u207", "verdict": "usable", "why": "Captures main blog feed posts, network links, and summaries."}
+{"id": "u208", "verdict": "usable", "why": "Extracts GitHub blog homepage posts, summaries, authors, and dates."}
+{"id": "u209", "verdict": "usable", "why": "Readable homepage listing latest articles, authors, and summaries."}
+{"id": "u210", "verdict": "usable", "why": "Captures essay listings with titles, summaries, authors, and links."}
+{"id": "u211", "verdict": "usable", "why": "Extracted readable science article listings with summaries and dates."}
+{"id": "u212", "verdict": "usable", "why": "Cleanly extracts section intro, article headings, summaries, and links."}
+{"id": "u213", "verdict": "page_inaccessible", "why": "Plain GET and extractor both received HTTP 403."}
+{"id": "u214", "verdict": "page_inaccessible", "why": "Plain GET and extractor both received HTTP 401."}
+{"id": "u215", "verdict": "usable", "why": "Cleanly extracts full RFC 9110 specification text and structure."}
+{"id": "u216", "verdict": "usable", "why": "Cleanly extracts full RFC 9112 specification text and structure."}
+{"id": "u217", "verdict": "usable", "why": "Full readable RFC 9113 specification extracted cleanly in Markdown."}
+{"id": "u218", "verdict": "usable", "why": "Full readable RFC 3986 specification matching reference content and length."}
+{"id": "u219", "verdict": "usable", "why": "Full readable RFC 8259 specification matching reference content and length."}
+{"id": "u220", "verdict": "usable", "why": "Full readable RFC 6749 specification matching reference content and length."}
+{"id": "u221", "verdict": "usable", "why": "Full readable RFC 7519 specification matching reference content and length."}
+{"id": "u222", "verdict": "usable", "why": "Full readable RFC 8446 specification matching reference content and length."}
+{"id": "u223", "verdict": "usable", "why": "Full readable RFC 2616 specification matching reference content and length."}
+{"id": "u224", "verdict": "usable", "why": "Full readable RFC 7230 specification matching reference content and length."}
+{"id": "u225", "verdict": "usable", "why": "Full RFC 5321 text extracted cleanly with matching word count."}
+{"id": "u226", "verdict": "usable", "why": "Readable RFC 9000 text extracted cleanly with substantial word count."}
+{"id": "u227", "verdict": "usable", "why": "Readable RFC 9114 text extracted cleanly with substantial word count."}
+{"id": "u228", "verdict": "usable", "why": "Full RFC 6455 text extracted cleanly with matching word count."}
+{"id": "u229", "verdict": "usable", "why": "Full RFC 4122 text extracted cleanly with matching word count."}
+{"id": "u230", "verdict": "usable", "why": "Full RFC 3339 text extracted cleanly with matching word count."}
+{"id": "u231", "verdict": "usable", "why": "Full RFC 1035 text extracted cleanly with matching word count."}
+{"id": "u232", "verdict": "usable", "why": "Full RFC 2119 text extracted cleanly with matching word count."}
+{"id": "u233", "verdict": "usable", "why": "Full RFC 7231 text cleanly extracted, matching reference word count."}
+{"id": "u234", "verdict": "usable", "why": "Readable full-length PDF text of Attention Is All You Need."}
+{"id": "u235", "verdict": "usable", "why": "Readable full-length PDF text of the BERT paper."}
+{"id": "u236", "verdict": "usable", "why": "Readable full-length PDF text of the ResNet paper."}
+{"id": "u237", "verdict": "usable", "why": "Readable full-length PDF text of the GPT-3 paper."}
+{"id": "u238", "verdict": "usable", "why": "Readable full-length PDF text of Bahdanau et al. NMT paper."}
+{"id": "u239", "verdict": "usable", "why": "Readable full-length PDF text of the Adam optimizer paper."}
+{"id": "u240", "verdict": "usable", "why": "Readable full-length PDF text of the Word2Vec paper."}
+{"id": "u241", "verdict": "usable", "why": "Full readable PDF text of InstructGPT paper extracted cleanly"}
+{"id": "u242", "verdict": "usable", "why": "Full readable PDF text of LLaMA paper extracted cleanly"}
+{"id": "u243", "verdict": "usable", "why": "Full readable PDF text of GAN paper extracted cleanly"}
+{"id": "u244", "verdict": "usable", "why": "Full readable PDF text of VAE paper extracted cleanly"}
+{"id": "u245", "verdict": "usable", "why": "Full readable PDF text of ViT paper extracted cleanly"}
+{"id": "u246", "verdict": "usable", "why": "Readable DDPM paper text extracted despite minor embedded figure latexit tags"}
+{"id": "u247", "verdict": "usable", "why": "Full readable PDF text of Chain-of-Thought paper extracted cleanly"}
+{"id": "u248", "verdict": "usable", "why": "Full readable PDF text of knowledge distillation paper extracted cleanly"}
+{"id": "u249", "verdict": "usable", "why": "Full readable text of VGG arXiv PDF extracted (8783 words)."}
+{"id": "u250", "verdict": "usable", "why": "Full readable text of Batch Normalization PDF extracted (7550 words)."}
+{"id": "u251", "verdict": "usable", "why": "Full readable text of TensorFlow PDF paper extracted (11777 words)."}
+{"id": "u252", "verdict": "usable", "why": "Full readable text of GNN arXiv PDF extracted (10731 words)."}
+{"id": "u253", "verdict": "usable", "why": "Full readable text of RoBERTa arXiv PDF extracted (7583 words)."}
+{"id": "u254", "verdict": "usable", "why": "Readable text of IRS Form W-9 PDF extracted (6280 words)."}
+{"id": "u255", "verdict": "usable", "why": "Readable text of IRS Form 1040 PDF extracted (2378 words)."}
+{"id": "u256", "verdict": "usable", "why": "Full readable text of NIST SP 800-63-3 PDF extracted (20817 words)."}
+{"id": "u257", "verdict": "not_usable", "why": "Extractor failed to process available HTTP 200 PDF"}
+{"id": "u258", "verdict": "usable", "why": "Clean, readable extraction of NIST Cybersecurity Framework PDF"}
+{"id": "u259", "verdict": "page_inaccessible", "why": "Plain GET returned HTTP 404; resource unavailable"}
+{"id": "u260", "verdict": "page_inaccessible", "why": "Plain GET returned HTTP 404; resource unavailable"}
+{"id": "u261", "verdict": "page_inaccessible", "why": "Plain GET returned HTTP 404; resource unavailable"}
+{"id": "u262", "verdict": "page_inaccessible", "why": "Plain GET returned HTTP 404; resource unavailable"}
+{"id": "u264", "verdict": "usable", "why": "Complete, readable extraction of SQLite database file format docs"}
+{"id": "u265", "verdict": "page_inaccessible", "why": "Plain GET returned HTTP 404; resource unavailable"}
+{"id": "u266", "verdict": "not_usable", "why": "PDF available via HTTP 200, but extractor failed to process content."}
+{"id": "u267", "verdict": "page_inaccessible", "why": "Plain GET and extractor both received HTTP 404."}
+{"id": "u268", "verdict": "not_usable", "why": "PDF available via HTTP 200, but extractor failed to process content."}
+{"id": "u269", "verdict": "page_inaccessible", "why": "Plain GET and extractor both received HTTP 404."}
+{"id": "u270", "verdict": "page_inaccessible", "why": "Plain GET returned HTTP 404; extractor received HTTP 403."}
+{"id": "u271", "verdict": "page_inaccessible", "why": "Plain GET and extractor both received HTTP 404."}
+{"id": "u272", "verdict": "usable", "why": "Clean, readable full PDF text of H.R. 1 extracted (37,615 words)."}
+{"id": "u273", "verdict": "not_usable", "why": "PDF available via HTTP 200, but extractor request timed out."}
+{"id": "u274", "verdict": "usable", "why": "Full article word count; snippet cut in padded infobox Markdown table."}
+{"id": "u275", "verdict": "usable", "why": "Full article word count; starts with padded Berlin infobox Markdown table."}
+{"id": "u276", "verdict": "usable", "why": "Full article word count; starts with padded Madrid infobox Markdown table."}
+{"id": "u277", "verdict": "usable", "why": "Full article word count; starts with padded Roma infobox Markdown table."}
+{"id": "u278", "verdict": "usable", "why": "Full article word count; clean Markdown Lisboa infobox captions and links."}
+{"id": "u279", "verdict": "usable", "why": "Full article word count; starts with Amsterdam heading and infobox table."}
+{"id": "u280", "verdict": "usable", "why": "Full article word count; snippet cut in padded infobox table header."}
+{"id": "u281", "verdict": "usable", "why": "Full article word count; starts with Warszawa heading and infobox table."}
+{"id": "u282", "verdict": "usable", "why": "27624 words matching article; snippet cut inside padded markdown infobox table."}
+{"id": "u283", "verdict": "usable", "why": "Clean Japanese Wikipedia article prose with navigation stripped, 1398 words."}
+{"id": "u284", "verdict": "usable", "why": "Beijing infobox table start with 6042 words; snippet cut in padding."}
+{"id": "u285", "verdict": "usable", "why": "Seoul hatnote and infobox start with 25147 words; padded markdown table."}
+{"id": "u286", "verdict": "usable", "why": "Cairo hatnote and infobox start with 18610 words; padded markdown table."}
+{"id": "u287", "verdict": "usable", "why": "Delhi featured badge and infobox start with 9561 words; padded table."}
+{"id": "u288", "verdict": "usable", "why": "Istanbul infobox table start with 22293 words; snippet cut in padding."}
+{"id": "u289", "verdict": "usable", "why": "Athens coordinates, hatnote, and infobox start with 18542 words."}
+{"id": "u290", "verdict": "usable", "why": "Full Hebrew article extracted cleanly; word count matches reference."}
+{"id": "u291", "verdict": "usable", "why": "Full Vietnamese article extracted; snippet cut inside padded infobox table."}
+{"id": "u292", "verdict": "usable", "why": "Full Thai article extracted; snippet cut inside padded infobox table."}
+{"id": "u293", "verdict": "usable", "why": "Full Indonesian article extracted with hatnotes; snippet cut in infobox table."}
+{"id": "u294", "verdict": "usable", "why": "Full Czech article extracted; snippet cut inside padded infobox table."}
+{"id": "u295", "verdict": "usable", "why": "Full Finnish article extracted with hatnote; snippet cut in infobox table."}
+{"id": "u296", "verdict": "usable", "why": "Full Danish article extracted with hatnotes; snippet cut in infobox table."}
+{"id": "u297", "verdict": "usable", "why": "Full Norwegian article extracted cleanly; infobox shown and word count matches."}
+{"id": "u298", "verdict": "usable", "why": "Hungarian Wikipedia article extracted with infobox and matching full word count."}
+{"id": "u299", "verdict": "usable", "why": "Ukrainian Wikipedia article with wide infobox table and full word count."}
+{"id": "u300", "verdict": "usable", "why": "Readable French Wikipedia article extracted with matching full word count."}
+{"id": "u301", "verdict": "usable", "why": "Readable German Wikipedia article extracted with sections and full word count."}
+{"id": "u302", "verdict": "usable", "why": "Readable Spanish Wikipedia article extracted with matching full word count."}
+{"id": "u303", "verdict": "usable", "why": "Readable Italian Wikipedia article extracted with matching full word count."}
+{"id": "u304", "verdict": "usable", "why": "Readable Portuguese Wikipedia article extracted cleanly with full word count."}
+{"id": "u305", "verdict": "usable", "why": "Dutch Wikipedia article with series table and matching full word count."}
+{"id": "u306", "verdict": "usable", "why": "Readable Swedish Wikipedia article with infobox, caption, and substantial word count."}
+{"id": "u307", "verdict": "usable", "why": "Readable Polish Wikipedia article starting with captions and full lead paragraph."}
+{"id": "u308", "verdict": "usable", "why": "Readable Russian Wikipedia article with infobox, caption, and high word count."}
+{"id": "u309", "verdict": "usable", "why": "Japanese Wikipedia article with title, top gallery, and matching word count."}
+{"id": "u310", "verdict": "usable", "why": "Readable Chinese Wikipedia article with caption, lead paragraph, and substantial text."}
+{"id": "u311", "verdict": "usable", "why": "Readable Korean Wikipedia article with caption and multiple clean lead paragraphs."}
+{"id": "u312", "verdict": "usable", "why": "Readable Arabic Wikipedia article with clean lead paragraphs and full length."}
+{"id": "u313", "verdict": "usable", "why": "Readable Hindi Wikipedia article with lead paragraphs and subsequent section content."}
+{"id": "u314", "verdict": "usable", "why": "Clean Turkish Wikipedia article body with substantial word count."}
+{"id": "u315", "verdict": "usable", "why": "Clean Greek Wikipedia article body with full readable text."}
+{"id": "u316", "verdict": "usable", "why": "Clean Hebrew Wikipedia article text with nearly full word count."}
+{"id": "u317", "verdict": "usable", "why": "Clean Vietnamese Wikipedia article body with high word count."}
+{"id": "u318", "verdict": "usable", "why": "Clean Indonesian Wikipedia article text with strong word count."}
+{"id": "u319", "verdict": "usable", "why": "Clean Czech Wikipedia article body with proportionate word count."}
+{"id": "u320", "verdict": "usable", "why": "Readable Finnish Wikipedia article body with minor top notice."}
+{"id": "u321", "verdict": "usable", "why": "Readable Danish Wikipedia article body and captions, high word count."}
+{"id": "u322", "verdict": "usable", "why": "Full readable Norwegian Wikipedia article with 5260 words."}
+{"id": "u323", "verdict": "usable", "why": "Full readable Hungarian Wikipedia article with 4126 words."}
+{"id": "u324", "verdict": "usable", "why": "Full readable Ukrainian Wikipedia article with 3789 words."}
+{"id": "u325", "verdict": "usable", "why": "Clean Le Monde homepage with headlines, summaries, and links."}
+{"id": "u326", "verdict": "usable", "why": "Readable Der Spiegel homepage with main headlines, teasers, and links."}
+{"id": "u327", "verdict": "not_usable", "why": "Extractor failed with HTTP 403 on accessible page."}
+{"id": "u328", "verdict": "not_usable", "why": "Missing news headlines; mostly bare image links and scattered fragments."}
+{"id": "u329", "verdict": "usable", "why": "Clean BBC Chinese homepage with headlines, summaries, and links."}
+{"id": "u330", "verdict": "usable", "why": "Clean structured Arabic news headlines, summaries, and links matching page content."}
+{"id": "u331", "verdict": "usable", "why": "Clean structured Hindi news headlines, summaries, and links matching page content."}
+{"id": "u332", "verdict": "usable", "why": "Clean structured Russian news headlines, summaries, and links matching page content."}
+{"id": "u333", "verdict": "usable", "why": "Clean structured Portuguese news headlines, summaries, and links matching page content."}
+{"id": "u334", "verdict": "usable", "why": "Clean structured Turkish news headlines, summaries, and links matching page content."}
