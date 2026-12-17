@@ -795,7 +795,7 @@ async fn forbidden_frame_commit_ends_session_and_actions() {
     // The click handler adds a frame that commits to a non-web `about:` URL, later.
     let body = "<!doctype html><title>t</title><button id=go onclick=\"setTimeout(() => { \
         const f = document.createElement('iframe'); f.src = 'about:invalid'; \
-        document.body.append(f); }, 50)\">Go</button>";
+        document.body.append(f); }, 5)\">Go</button>";
     serve(&a, "/b.html", body.into()).await;
     let e = env(&a);
     let go = || PageAction::Click(Target::Selector("#go".into()));

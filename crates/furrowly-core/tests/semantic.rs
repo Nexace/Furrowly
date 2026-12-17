@@ -1405,14 +1405,16 @@ async fn an_empty_backlog_is_not_scanned_again_until_a_document_is_written() {
 #[tokio::test]
 async fn an_idle_engine_looks_again_after_the_recheck_interval() {
     let e = idle_env().await;
-    let engine = e.engine.with_backlog_recheck(Duration::from_millis(200));
+    // A recheck interval much longer than the steps below, so a slow CI machine cannot reach it
+    // early (200 ms made the "still idle" tick flaky).
+    let engine = e.engine.with_backlog_recheck(Duration::from_secs(3));
     assert_eq!(engine.embed_backlog_tick(16).await.unwrap(), 3);
     assert_eq!(engine.embed_backlog_tick(16).await.unwrap(), 0);
     open_store(e.dir.path())
         .upsert(&doc("https://other.example/o", "written elsewhere"))
         .unwrap();
     assert_eq!(engine.embed_backlog_tick(16).await.unwrap(), 0);
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::sleep(Duration::from_millis(3200)).await;
     assert_eq!(engine.embed_backlog_tick(16).await.unwrap(), 1);
 }
 
