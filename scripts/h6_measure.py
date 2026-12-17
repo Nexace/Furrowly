@@ -261,7 +261,7 @@ class Harness:
         metadata = {"dirty_tree": bool(output(["git", "status", "--porcelain"]).strip()), **stripped, "commit": output(["git", "rev-parse", "HEAD"]), "sw_vers": output(["sw_vers"]),
                     "cpu": output(["sysctl", "-n", "machdep.cpu.brand_string"]),
                     "mem_bytes": output(["sysctl", "-n", "hw.memsize"]), "arch": platform.machine(),
-                    "uname": platform.uname(), "binary_bytes": os.path.getsize(self.binary),
+                    "uname": platform.uname()._replace(node="redacted"), "binary_bytes": os.path.getsize(self.binary),
                     "binary_sha256": binary_hash, "seed_docs": self.args.seed_docs,
                     "seed_seconds": seed_seconds, "label": self.args.label}
         for k, v in metadata.items():
