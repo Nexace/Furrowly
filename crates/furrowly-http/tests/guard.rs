@@ -739,3 +739,31 @@ async fn serve_answers_ping_and_stops_on_cancel() {
     stop.cancel();
     assert!(task.await.unwrap().is_ok());
 }
+
+#[tokio::test]
+async fn a_stalled_unauthenticated_body_does_not_hold_the_connection() {
+    let port = bind(0).await.unwrap().local_addr().unwrap().port();
+    let (st, _d) = state_on(port).await;
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(serve(st, stop.clone()));
+    let mut s = None;
+    for _ in 0..100 {
+        if let Ok(c) = TcpStream::connect(("127.0.0.1", port)).await {
+            s = Some(c);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut s = s.expect("connect");
+    // Headers promise 1,000 body bytes that never come; no Authorization header.
+    let msg = format!(
+        "POST /search HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n"
+    );
+    s.write_all(msg.as_bytes()).await.unwrap();
+    let mut out = String::new();
+    let read = tokio::time::timeout(Duration::from_secs(8), s.read_to_string(&mut out)).await;
+    assert!(read.is_ok(), "the server kept waiting for the body");
+    assert!(out.starts_with("HTTP/1.1 408"), "{out}");
+    stop.cancel();
+    let _ = task.await;
+}

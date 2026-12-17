@@ -17,8 +17,8 @@ use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use axum::Router;
-use axum::body::{Body, Bytes};
-use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Request, State};
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::{Next, from_fn_with_state};
@@ -364,9 +364,25 @@ async fn guard(State(st): State<ApiState>, req: Request, next: Next) -> Response
     // Older tavily-python sends the key in the JSON body; Tavily routes only.
     if fam == Family::Tavily && req.method() == Method::POST {
         let (parts, body) = req.into_parts();
-        let bytes = match Bytes::from_request(Request::from_parts(parts.clone(), body), &()).await {
-            Ok(b) => b,
-            Err(rej) => return error_response(fam, rej.status(), &rej.body_text()),
+        // Before authentication: a client with no token must not hold one of the in-flight
+        // permits by dripping the body, so the read has its own short deadline.
+        let read = axum::body::to_bytes(body, PRE_AUTH_BODY_LIMIT);
+        let bytes = match tokio::time::timeout(PRE_AUTH_BODY_TIMEOUT, read).await {
+            Ok(Ok(b)) => b,
+            Ok(Err(_)) => {
+                return error_response(
+                    fam,
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "request body too large",
+                );
+            }
+            Err(_) => {
+                return error_response(
+                    fam,
+                    StatusCode::REQUEST_TIMEOUT,
+                    "request body not received in time",
+                );
+            }
         };
         // A `Value`, not a derived struct: serde would also accept `["<key>"]` positionally.
         let ok = serde_json::from_slice::<serde_json::Value>(&bytes)
@@ -383,6 +399,11 @@ async fn guard(State(st): State<ApiState>, req: Request, next: Next) -> Response
         "missing or invalid API token",
     )
 }
+
+/// Largest body read from a caller that has not yet shown a token (the Tavily body key).
+const PRE_AUTH_BODY_LIMIT: usize = 1024 * 1024;
+/// Longest wait for that body.
+const PRE_AUTH_BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Runs a request the guard admitted, counted by the [`RequestHook`] while it runs.
 pub(crate) async fn admitted(st: &ApiState, next: Next, req: Request) -> Response {
