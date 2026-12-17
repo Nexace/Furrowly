@@ -1,39 +1,7 @@
 # furrowly
 Furrowly Search is a small, self-hosted search engine that builds a private index of the web pages you and your AI agents read. It runs on your computer (macOS, Windows and Linux), works offline on what it has saved, and shows the source of every result. It has a command line, an MCP server for AI agents, and desktop apps.
 
-<p align="center">
-  <a href="docs/media/furrowly-launch.mp4"><img src="docs/media/furrowly-launch.gif" alt="A 40-second tour of Furrowly: the app, the command line, and adding it to an AI agent" width="860"></a>
-  <br><sub>40-second tour (silent). <a href="docs/media/furrowly-launch.mp4">Open the full-quality video</a>.</sub>
-</p>
-
-## What it does
-
-- **Remembers what you read.** `furrowly fetch <url>` reads a page, saves it, and prints it as clean Markdown. Pages your AI agents read through Furrowly are saved the same way.
-- **Searches your own index, offline.** Keyword search over what you saved (SQLite full text, BM25). Add a search provider if you also want the live web; every result says whether it came from your index or the web.
-- **Works with your AI agents.** `furrowly mcp` is an MCP server for Claude, Codex, Cursor, OpenCode and others, and a local HTTP API is compatible with the parts of the Firecrawl and Tavily APIs listed in [docs/compat-matrix.md](docs/compat-matrix.md), so tools built for those can point at your own machine.
-- **Keeps watch.** Monitors tell you when a page or a search result set changes; datasets turn a list of pages into a table.
-- **Stays private.** No telemetry and no update checks. [docs/privacy.md](docs/privacy.md) lists exactly what can leave your computer and when.
-- **Small.** One program, about 17 MB stripped on macOS arm64, no Docker, no Electron, no Python.
-
-## What it looks like
-
-The macOS app (dark and light), shown here with demo data:
-
-<p align="center">
-  <img src="docs/media/app-search.jpg" alt="Furrowly search results in the macOS app" width="49%">
-  <img src="docs/media/app-search-light.jpg" alt="The same search in light mode" width="49%">
-  <img src="docs/media/app-dashboard.jpg" alt="Dashboard: documents, passages, storage, running jobs and health checks" width="49%">
-  <img src="docs/media/app-index.jpg" alt="The Index screen" width="49%">
-  <img src="docs/media/app-monitors.jpg" alt="Monitors" width="49%">
-  <img src="docs/media/app-datasets.jpg" alt="Datasets" width="49%">
-</p>
-
-The command line and the MCP setup, real output from the real program:
-
-<p align="center">
-  <img src="docs/media/term-search.png" alt="furrowly search on a small index" width="49%">
-  <img src="docs/media/term-mcp.png" alt="furrowly mcp config --client claude --dry-run" width="49%">
-</p>
+<!-- screenshots go here after the UI lands -->
 
 ## Quickstart
 
