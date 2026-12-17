@@ -93,7 +93,7 @@ pub struct Validators {
 /// Which content types a fetch accepts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Accept {
-    /// HTML, XHTML, plain text and PDF.
+    /// HTML, XHTML, plain text, Markdown and PDF.
     #[default]
     Page,
     /// RSS, Atom, JSON Feed, XML sitemaps (plain or gzip).
@@ -348,7 +348,7 @@ impl Fetcher {
         &self.no_redirect_client
     }
 
-    /// HTML, XHTML or plain text. PDFs and feeds are rejected as `UnsupportedType`.
+    /// HTML, XHTML, plain text or Markdown. PDFs and feeds are rejected as `UnsupportedType`.
     pub async fn fetch(&self, url: &Url) -> Result<FetchedPage, FetchError> {
         let outcome = match self
             .fetch_inner(url, &FetchOptions::default(), false, false)
@@ -478,7 +478,8 @@ impl Fetcher {
         let request_path = url.path().to_owned();
         let accept = match opts.accept {
             Accept::Page => {
-                let mut accept = String::from("text/html, application/xhtml+xml, text/plain");
+                let mut accept =
+                    String::from("text/html, application/xhtml+xml, text/plain, text/markdown");
                 if allow_pdf {
                     accept.push_str(", application/pdf");
                 }
@@ -710,7 +711,7 @@ fn classify(
     }
     match (accept, content_type) {
         (Accept::Page, "text/html" | "application/xhtml+xml") => Some((Kind::Html, None)),
-        (Accept::Page, "text/plain") => Some((Kind::Text, None)),
+        (Accept::Page, "text/plain" | "text/markdown") => Some((Kind::Text, None)),
         (Accept::Page, "application/pdf") if allow_pdf => Some((Kind::Pdf, None)),
         (Accept::Page, "application/octet-stream") if allow_pdf => {
             Some((Kind::Pdf, Some(PDF_ONLY)))
@@ -973,6 +974,17 @@ mod tests {
                 "{skip}"
             );
         }
+    }
+
+    #[test]
+    fn page_markdown_type_with_parameters_is_plain_text() {
+        let (essence, charset) = parse_content_type("text/markdown; charset=utf-8");
+        assert_eq!(essence, "text/markdown");
+        assert_eq!(charset.as_deref(), Some("utf-8"));
+        assert!(matches!(
+            classify(Accept::Page, true, true, None, &essence),
+            Some((Kind::Text, None))
+        ));
     }
 
     #[test]
