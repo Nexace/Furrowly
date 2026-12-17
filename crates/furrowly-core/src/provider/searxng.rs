@@ -75,10 +75,7 @@ impl Searxng {
         if let Some(error) = api_error(resp.status().as_u16(), resp.headers()) {
             return Err(error);
         }
-        let body = resp
-            .text()
-            .await
-            .map_err(|error| ProviderError::Network(error.to_string()))?;
+        let body = super::capped_text(resp).await?;
         let parsed: SearxResponse =
             serde_json::from_str(&body).map_err(|error| ProviderError::Parse(error.to_string()))?;
         let mut results: Vec<WebResult> = parsed

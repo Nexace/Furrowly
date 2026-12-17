@@ -1586,9 +1586,11 @@ async fn run_item(ctx: &Ctx, plan: &Plan, item: &JobItem) -> Res {
             Plan::Dataset(d) => dataset_item(engine, &item.url, d).await,
         }
     };
-    tokio::time::timeout(ctx.item_timeout, work)
-        .await
-        .unwrap_or_else(|_| Res::Failed("timed out".into()))
+    let deadline = Instant::now() + ctx.item_timeout;
+    match crate::status::within(Some(deadline), work).await {
+        Some(res) => res,
+        None => Res::Failed("timed out".into()),
+    }
 }
 
 /// One try, no sleeping: a transient failure is handed back as [`Res::Retry`] and the runner

@@ -123,6 +123,8 @@ async fn measure(engine: &Engine, queries: &[String]) -> Result<(f64, f64, usize
         notices += usize::from(!found.notices.is_empty());
     }
     times.sort_by(f64::total_cmp);
+    // Called for each pass in turn (keyword, semantic, keyword again), in that order.
+    println!("pass_p99_ms {:.2}", percentile(&times, 99.0));
     Ok((percentile(&times, 50.0), percentile(&times, 95.0), notices))
 }
 

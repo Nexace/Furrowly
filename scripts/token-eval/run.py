@@ -11,8 +11,11 @@ Arms (same model, prompt shape, turn cap and tasks; order shuffled per repeat):
 Commands:
   estimate   print the expected and worst-case cost; makes no request.
   selftest   local fixture site + scripted fake model: checks the plumbing; no network, no cost.
-  run        real model calls (paid). Needs ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN and stops
-             starting new task runs once --max-usd is spent.
+  run        real model calls. --via api (default) uses the Messages API and needs
+             ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN (billed to the key). --via claude-code runs
+             `claude -p` signed in with the user's Claude plan (no key; API key variables are
+             dropped). Both stop starting new task runs once --max-usd (actual or estimated) is spent.
+  selftest --via claude-code   the same check through a fake `claude` and the MCP proxy.
 """
 import argparse
 import hashlib
@@ -137,6 +140,14 @@ class Furrowly:
                 time.sleep(0.05)
         self.stop()
         raise RuntimeError("furrowly api did not start; see " + os.path.join(root, "api.err"))
+
+    @classmethod
+    def attach(cls, base, token):
+        """A client for an already running `furrowly api` (used by mcp-proxy)."""
+        fw = cls.__new__(cls)
+        fw.base, fw.token = base, token
+        fw.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        return fw
 
     def tool(self, name, args):
         """Returns (ok, text). The text is every content text block, as an MCP client would see it."""
@@ -265,6 +276,13 @@ class ClaudeModel:
                 raise
 
 
+def fake_plan(task, arm):
+    url = task["sources"][0]
+    return {"full": [("fetch_page", {"url": url})],
+            "passages_cold": [("index_url", {"url": url}), ("search_passages", {"query": task["fixture_query"]})],
+            "passages_warm": [("search_passages", {"query": task["fixture_query"]})]}[arm]
+
+
 class FakeModel:
     """Scripted stand-in for selftest: drives each arm's tools in the intended order and answers
     from the last tool output, so a plumbing fault shows up as a wrong answer."""
@@ -282,9 +300,7 @@ class FakeModel:
         if tool_turns:
             last = "".join(b.get("content", "") for b in messages[-1]["content"])
         url = task["sources"][0]
-        plan = {"full": [("fetch_page", {"url": url})],
-                "passages_cold": [("index_url", {"url": url}), ("search_passages", {"query": task["fixture_query"]})],
-                "passages_warm": [("search_passages", {"query": task["fixture_query"]})]}[arm]
+        plan = fake_plan(task, arm)
         if tool_turns < len(plan):
             name, inp = plan[tool_turns]
             return {"stop_reason": "tool_use", "usage": self._usage(messages, 40),
@@ -293,6 +309,183 @@ class FakeModel:
         ans = m.group(0) if m else "not found"
         return {"stop_reason": "end_turn", "usage": self._usage(messages, 30),
                 "content": [{"type": "text", "text": f"ANSWER: {ans}\nSOURCES: {url}"}]}
+
+
+class ClaudeCodeModel:
+    """Runs each task through Claude Code (`claude -p`) signed in with the user's Claude plan, so
+    no API key is needed. The arm's tools come from `run.py mcp-proxy`, a stdio MCP server that
+    exposes exactly the same tool definitions and forwards to the same `furrowly api`. Claude Code
+    adds its own request scaffolding, which is the same for every arm; compare arms within one
+    run, not against API-mode numbers. Under a plan, total_cost_usd is Claude Code's estimate at
+    list prices and nothing is billed; it still drives --max-usd."""
+
+    def __init__(self, model, effort, cmd, max_usd, extra_env=None):
+        self.model, self.effort, self.cmd, self.max_usd = model, effort, cmd, max_usd
+        self.extra_env = extra_env or {}
+        self.spent = 0.0
+
+    def run_task(self, fw, task, arm, prices):
+        root = fw.root
+        cfg = os.path.join(root, "mcp.json")
+        with open(cfg, "w") as f:
+            json.dump({"mcpServers": {"fe": {
+                "type": "stdio", "command": sys.executable,
+                "args": ["-I", os.path.abspath(__file__), "mcp-proxy", "--arm", arm],
+                "env": {"FE_BASE": fw.base, "FE_TOKEN": fw.token}}}}, f)
+        work = os.path.join(root, "cwd")
+        os.makedirs(work, exist_ok=True)
+        allowed = ",".join("mcp__fe__" + t for t in ARM_TOOLS[arm])
+        q = f"{task['question']} Source: {', '.join(task['sources'])}.{ARM_HINT[arm]}"
+        cmd = self.cmd + ["-p", "--model", self.model, "--effort", self.effort, "--system-prompt", SYSTEM,
+                          "--tools", "", "--strict-mcp-config", "--mcp-config", cfg,
+                          "--allowedTools", allowed, "--permission-mode", "dontAsk",
+                          "--setting-sources", "local", "--no-session-persistence",
+                          "--max-turns", str(MAX_TURNS), "--output-format", "stream-json", "--verbose"]
+        if self.max_usd:
+            cmd += ["--max-budget-usd", f"{max(0.01, self.max_usd - self.spent):.2f}"]
+        # The plan sign-in, never an API key: drop key variables so nothing is billed to a key.
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN") and not k.startswith("FURROWLY_")}
+        env.update(ENABLE_TOOL_SEARCH="false", DISABLE_AUTOUPDATER="1", **self.extra_env)
+        env.update({"FE_FAKE_TASK": json.dumps(task), "FE_FAKE_ARM": arm} if self.extra_env.get("FE_FAKE") else {})
+        t0 = time.time()
+        try:
+            p = subprocess.run(cmd, input=q, cwd=work, env=env, capture_output=True, text=True, timeout=900)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("claude -p timed out after 900 s")
+        rec = parse_stream(p.stdout, task, arm)
+        rec["seconds"] = round(time.time() - t0, 2)
+        if rec.get("result_missing"):
+            raise RuntimeError(f"claude -p exited {p.returncode} with no result: {p.stderr.strip()[-300:]}")
+        self.spent += rec["usd"]
+        return rec
+
+
+def parse_stream(out, task, arm):
+    """Turns `claude -p --output-format stream-json --verbose` output into the same record as API mode."""
+    usage, order, tool_ids, results = {}, [], set(), {}
+    final = None
+    for line in out.splitlines():
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if ev.get("type") == "assistant":
+            msg = ev.get("message", {})
+            mid = msg.get("id")
+            if mid not in usage:
+                order.append(mid)
+            usage[mid] = msg.get("usage") or usage.get(mid) or {}
+            for b in msg.get("content", []):
+                if b.get("type") == "tool_use":
+                    tool_ids.add(b.get("id"))
+        elif ev.get("type") == "user":
+            for b in (ev.get("message", {}).get("content") or []):
+                if isinstance(b, dict) and b.get("type") == "tool_result":
+                    c = b.get("content", "")
+                    text = c if isinstance(c, str) else "".join(x.get("text", "") for x in c if isinstance(x, dict))
+                    results[b.get("tool_use_id")] = (len(text.encode()), bool(b.get("is_error")))
+        elif ev.get("type") == "result":
+            final = ev
+    rec = {"task": task["id"], "arm": arm, "requests": len(order), "input_tokens": 0, "output_tokens": 0,
+           "tool_calls": len(tool_ids), "tool_errors": sum(e for _, e in results.values()),
+           "tool_output_bytes": sum(n for n, _ in results.values()), "tool_output_tokens": 0}
+    prev = None
+    for mid in order:
+        u = usage[mid]
+        inp = u.get("input_tokens", 0) + u.get("cache_read_input_tokens", 0) + u.get("cache_creation_input_tokens", 0)
+        rec["input_tokens"] += inp
+        rec["output_tokens"] += u.get("output_tokens", 0)
+        if prev is not None:
+            rec["tool_output_tokens"] += max(0, inp - prev)
+        prev = inp + u.get("output_tokens", 0)
+    if final is None:
+        rec.update(result_missing=True, usd=0.0, stop=None)
+        return rec
+    rec["stop"] = final.get("subtype")
+    rec["usd"] = round(float(final.get("total_cost_usd") or 0.0), 6)
+    text = final.get("result") or ""
+    rec["answer"], rec["correct"], rec["cited"], rec["citation_ok"] = score(task, text)
+    if final.get("is_error") and rec["stop"] == "success":
+        rec["stop"] = "error"
+    return rec
+
+
+def mcp_proxy(arm):
+    """Stdio MCP server (newline-delimited JSON-RPC) exposing one arm's tools over `furrowly api`."""
+    fw = Furrowly.attach(os.environ["FE_BASE"], os.environ["FE_TOKEN"])
+    names = ARM_TOOLS[arm]
+
+    def send(obj):
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+    for line in sys.stdin:
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        mid, method, params = msg.get("id"), msg.get("method"), msg.get("params") or {}
+        if mid is None:
+            continue  # notifications
+        if method == "initialize":
+            res = {"protocolVersion": params.get("protocolVersion", "2025-06-18"),
+                   "capabilities": {"tools": {}}, "serverInfo": {"name": "furrowly-eval", "version": "1"}}
+        elif method == "tools/list":
+            res = {"tools": [{"name": t, "description": TOOLS[t]["description"],
+                              "inputSchema": TOOLS[t]["input_schema"]} for t in names]}
+        elif method == "tools/call":
+            name = params.get("name")
+            if name not in names:
+                ok, text = False, "unknown tool: " + str(name)
+            else:
+                ok, text = call_tool(fw, name, params.get("arguments") or {})
+            res = {"content": [{"type": "text", "text": text}], "isError": not ok}
+        elif method == "ping":
+            res = {}
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "method not found"}})
+            continue
+        send({"jsonrpc": "2.0", "id": mid, "result": res})
+
+
+def fake_claude():
+    """Stand-in for `claude -p` in selftest: starts the MCP server from --mcp-config, drives the
+    arm's tools in the intended order and prints stream-json events like Claude Code."""
+    argv = sys.argv[2:]
+    cfg = json.load(open(argv[argv.index("--mcp-config") + 1]))["mcpServers"]["fe"]
+    task, arm = json.loads(os.environ["FE_FAKE_TASK"]), os.environ["FE_FAKE_ARM"]
+    prompt = sys.stdin.read()
+    srv = subprocess.Popen([cfg["command"], *cfg["args"]], env={**os.environ, **cfg["env"]},
+                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+    def rpc(i, method, params):
+        srv.stdin.write(json.dumps({"jsonrpc": "2.0", "id": i, "method": method, "params": params}) + "\n")
+        srv.stdin.flush()
+        return json.loads(srv.stdout.readline())["result"]
+
+    def emit(obj):
+        print(json.dumps(obj), flush=True)
+
+    rpc(0, "initialize", {"protocolVersion": "2025-06-18"})
+    listed = [t["name"] for t in rpc(1, "tools/list", {})["tools"]]
+    assert listed == ARM_TOOLS[arm], listed
+    ctx, last = len(prompt) // 4 + 500, ""
+    for k, (name, inp) in enumerate(fake_plan(task, arm)):
+        emit({"type": "assistant", "message": {"id": f"m{k}", "usage": {"input_tokens": ctx, "output_tokens": 40},
+              "content": [{"type": "tool_use", "id": f"t{k}", "name": "mcp__fe__" + name, "input": inp}]}})
+        r = rpc(2 + k, "tools/call", {"name": name, "arguments": inp})
+        last = r["content"][0]["text"]
+        emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": f"t{k}",
+              "content": last, "is_error": r["isError"]}]}})
+        ctx += 40 + len(last) // 4
+    m = re.search(task["fixture_fact"], last)
+    text = f"ANSWER: {m.group(0) if m else 'not found'}\nSOURCES: {task['sources'][0]}"
+    emit({"type": "assistant", "message": {"id": "mz", "usage": {"input_tokens": ctx, "output_tokens": 30},
+          "content": [{"type": "text", "text": text}]}})
+    emit({"type": "result", "subtype": "success", "is_error": False, "result": text, "total_cost_usd": 0.0})
+    srv.stdin.close()
+    srv.wait(10)
 
 
 # ---------- one task run ----------
@@ -377,11 +570,11 @@ def harness(args, model, tasks, prices, allow_private=False):
     work = tempfile.mkdtemp(prefix="furrowly-token-eval-")
     raw = open(os.path.join(args.out, "results.jsonl"), "a")
     budget = Budget(args.max_usd, prices)
-    recs = []
+    recs, bad_in_row = [], 0
     try:
         template = os.path.join(work, "warm")
         failed = build_warm_template(args.bin, template, tasks, allow_private)
-        meta = {"started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "model": model.model,
+        meta = {"started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "model": model.model, "via": getattr(model, "via", "api"),
                 "effort": getattr(model, "effort", None), "repeats": args.repeats, "seed": args.seed,
                 "tasks": len(tasks), "warm_index_failures": failed, "max_turns": MAX_TURNS,
                 "fetch_max_tokens": FETCH_MAX_TOKENS, "binary_sha256": sha256(args.bin)}
@@ -401,7 +594,12 @@ def harness(args, model, tasks, prices, allow_private=False):
                 spent_before = budget.spent
                 stopped = None
                 try:
-                    rec = run_task(model, fw, task, arm, prices, budget)
+                    if hasattr(model, "run_task"):
+                        # Claude Code sign-in path: the model object prices its own turns.
+                        rec = model.run_task(fw, task, arm, prices)
+                        budget.spent += rec.get("usd", 0.0)
+                    else:
+                        rec = run_task(model, fw, task, arm, prices, budget)
                 except SpendCapExceeded as e:
                     stopped = str(e)
                     rec = {"task": task["id"], "arm": arm, "error": str(e)[:300], "usd": 0.0,
@@ -413,6 +611,7 @@ def harness(args, model, tasks, prices, allow_private=False):
                     fw.stop()
                     shutil.rmtree(root, ignore_errors=True)
                 rec["repeat"] = rep
+                bad_in_row = bad_in_row + 1 if "error" in rec else 0
                 rec.pop("final_text", None)
                 # Every finished response is already in budget.spent, even if the task failed.
                 rec["usd"] = round(budget.spent - spent_before, 6)
@@ -422,6 +621,9 @@ def harness(args, model, tasks, prices, allow_private=False):
                 print(json.dumps(rec), flush=True)
                 if stopped:
                     print(json.dumps({"stopped": stopped, "spent": round(budget.spent, 4)}))
+                    return recs, meta
+                if bad_in_row >= 3:
+                    print(json.dumps({"stopped": "3 runs in a row failed; see the error field"}))
                     return recs, meta
     finally:
         raw.close()
@@ -438,7 +640,7 @@ def sha256(path):
 
 
 def summarize(recs, meta, out):
-    lines = [f"# Token-savings evaluation ({meta['model']}, effort {meta['effort']})", "",
+    lines = [f"# Token-savings evaluation ({meta['model']} via {meta['via']}, effort {meta['effort']})", "",
              f"Started {meta['started']}, {meta['tasks']} tasks x {len(ARMS)} arms x {meta['repeats']} repeats, "
              f"seed {meta['seed']}, binary sha256 {meta['binary_sha256'][:16]}. Warm-index failures: "
              f"{len(meta['warm_index_failures'])}.", "",
@@ -545,7 +747,13 @@ def selftest(args):
               "answer": [re.escape(re.search(r"\d+", f).group(0))], "fixture_query": query[s],
               "fixture_fact": fact[s]} for s, t, topic, f in FACTS]
     try:
-        recs, meta = harness(args, FakeModel(), tasks, (0.0, 0.0), allow_private=True)
+        if args.via == "claude-code":
+            model = ClaudeCodeModel("fake", "medium", [sys.executable, "-I", os.path.abspath(__file__), "fake-claude"],
+                                    args.max_usd, extra_env={"FE_FAKE": "1"})
+            model.via = "claude-code (fake)"
+        else:
+            model = FakeModel()
+        recs, meta = harness(args, model, tasks, (0.0, 0.0), allow_private=True)
     finally:
         srv.shutdown()
     summarize(recs, meta, args.out)
@@ -555,6 +763,10 @@ def selftest(args):
 
 
 def main():
+    if sys.argv[1:2] == ["mcp-proxy"]:
+        return mcp_proxy(sys.argv[sys.argv.index("--arm") + 1])
+    if sys.argv[1:2] == ["fake-claude"]:
+        return fake_claude()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("command", choices=("estimate", "selftest", "run"))
     ap.add_argument("--bin", default=os.environ.get("FURROWLY_BIN", ""), help="furrowly binary")
@@ -565,6 +777,9 @@ def main():
     ap.add_argument("--seed", type=int, default=8)
     ap.add_argument("--max-usd", type=float, default=10.0, help="stop starting runs once this is spent")
     ap.add_argument("--out", default="token-eval-out")
+    ap.add_argument("--via", default="api", choices=("api", "claude-code"),
+                    help="api: Messages API with a key; claude-code: `claude -p` with your Claude sign-in")
+    ap.add_argument("--claude-bin", default="claude", help="Claude Code executable for --via claude-code")
     args = ap.parse_args()
     tasks = json.load(open(args.tasks))["tasks"]
     if args.command == "estimate":
@@ -574,7 +789,11 @@ def main():
     if args.command == "selftest":
         args.repeats = min(args.repeats, 1)
         return selftest(args)
-    model = ClaudeModel(args.model, args.effort)
+    if args.via == "claude-code":
+        model = ClaudeCodeModel(args.model, args.effort, [args.claude_bin], args.max_usd)
+        model.via = "claude-code"
+    else:
+        model = ClaudeModel(args.model, args.effort)
     recs, meta = harness(args, model, tasks, PRICES[args.model])
     summarize(recs, meta, args.out)
 

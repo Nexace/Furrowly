@@ -368,8 +368,17 @@ impl Store {
         max_items: usize,
         max_bytes: usize,
     ) -> Result<JobPage, StoreError> {
+        // While the job runs, only the finished prefix: items run concurrently and retries finish late, so a done
+        // item above an unfinished one is held back until the one below settles. Otherwise a
+        // late low `seq` shifts every later OFFSET and a client paging a running job sees one
+        // item twice and misses another.
         let sql = "SELECT seq, url, status, result, error, bytes FROM job_items
-                   WHERE job_id = ?1 AND status = 'done' ORDER BY seq LIMIT ?2 OFFSET ?3";
+                   WHERE job_id = ?1 AND status = 'done'
+                     AND (seq < COALESCE((SELECT MIN(seq) FROM job_items
+                                          WHERE job_id = ?1 AND status IN ('pending', 'running')),
+                                         9223372036854775807)
+                          OR (SELECT status FROM jobs WHERE id = ?1) <> 'running')
+                   ORDER BY seq LIMIT ?2 OFFSET ?3";
         let mut stmt = self.conn().prepare(sql)?;
         let rows = stmt
             .query_map(
@@ -505,12 +514,31 @@ impl Store {
     /// counts one recovery, and its leased items go back to `pending`; finished items stay finished, so a resumed job only
     /// does the remaining work. A job already recovered [`MAX_RECOVERIES`] times fails instead,
     /// with its unfinished items settled (`failed` for the leased ones, `skipped` for the
-    /// pending ones). Anything the job had already recorded in `error` (a dataset's stop
-    /// reason) is kept in the new message.
+    /// pending ones). A job found running for a revoked or expired key is cancelled, with its
+    /// pending items skipped, instead of recovered or failed. Anything the job had already
+    /// recorded in `error` (a dataset's stop reason) is kept in the new message.
     pub fn recover_jobs(&mut self) -> Result<u32, StoreError> {
         let tx = self
             .conn_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            &format!(
+                "UPDATE job_items SET status = 'skipped'
+                 WHERE status = 'pending' AND job_id IN
+                 (SELECT id FROM jobs WHERE status = 'running' AND owner IN ({}))",
+                inactive_key_ids_sql("unixepoch()")
+            ),
+            [],
+        )?;
+        let dead = tx.execute(
+            &format!(
+                "UPDATE jobs SET status = 'cancelled', finished_at = unixepoch(),
+                 expires_at = unixepoch() + ?1, updated_at = unixepoch()
+                 WHERE status = 'running' AND owner IN ({})",
+                inactive_key_ids_sql("unixepoch()")
+            ),
+            params![EXPIRED_RETENTION_SECS],
+        )?;
         tx.execute(
             "UPDATE job_items SET status = CASE status WHEN 'running' THEN 'failed' ELSE 'skipped' END,
              error = CASE WHEN status = 'running' THEN 'interrupted: recovery limit' ELSE error END
@@ -541,7 +569,7 @@ impl Store {
             [],
         )?;
         tx.commit()?;
-        Ok(u32::try_from(jobs + failed).unwrap_or(u32::MAX))
+        Ok(u32::try_from(jobs + failed + dead).unwrap_or(u32::MAX))
     }
 
     /// Pauses a job its own runner stopped on a requested shutdown: `running` goes to
@@ -780,6 +808,97 @@ mod tests {
 
         let row = store.job(&id).unwrap().unwrap();
         assert_eq!((row.counts.running, row.counts.pending), (3, 0));
+    }
+
+    /// A job left running by a dead (expired or revoked) key is cancelled by recovery, not
+    /// failed or resumed; a live key's job still recovers normally.
+    #[test]
+    fn recover_cancels_running_jobs_of_dead_keys() {
+        let (_dir, mut store) = open();
+        let real = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let expired = store
+            .create_api_key(
+                "expired",
+                crate::team::Scope::Index,
+                None,
+                Some(real + 100),
+                real,
+            )
+            .unwrap()
+            .id;
+        let revoked = store
+            .create_api_key("revoked", crate::team::Scope::Index, None, None, real)
+            .unwrap()
+            .id;
+        let live = store
+            .create_api_key("live", crate::team::Scope::Index, None, None, real)
+            .unwrap()
+            .id;
+        store
+            .conn()
+            .execute(
+                "UPDATE api_keys SET expires_at = ?2 WHERE id = ?1",
+                params![&expired, real - 1],
+            )
+            .unwrap();
+        store
+            .conn()
+            .execute(
+                "UPDATE api_keys SET revoked_at = ?2 WHERE id = ?1",
+                params![&revoked, real],
+            )
+            .unwrap();
+        let mut running_job = |owner: &str| {
+            let id = store
+                .create_job(
+                    &NewJob {
+                        kind: JobKind::Crawl,
+                        request: json!({ "url": "https://a.test/" }),
+                        webhook: Some(json!({ "url": "https://hook.test/" })),
+                        max_items: 2,
+                        owner: Some(owner.to_owned()),
+                    },
+                    real,
+                )
+                .unwrap();
+            add(&mut store, &id, &["https://a.test/1", "https://a.test/2"]);
+            store.next_job_items(&id, 1).unwrap();
+            store
+                .set_job_status(&id, JobStatus::Running, None, real, 60)
+                .unwrap();
+            id
+        };
+        let expired_job = running_job(&expired);
+        let revoked_job = running_job(&revoked);
+        let live_job = running_job(&live);
+        // The expired key's job already hit the recovery limit; recovery must cancel it.
+        store
+            .conn()
+            .execute(
+                "UPDATE jobs SET recoveries = ?2 WHERE id = ?1",
+                params![&expired_job, crate::jobs::MAX_RECOVERIES],
+            )
+            .unwrap();
+
+        assert_eq!(store.recover_jobs().unwrap(), 3);
+
+        for id in [&expired_job, &revoked_job] {
+            let row = store.job(id).unwrap().unwrap();
+            assert_eq!(row.status, JobStatus::Cancelled, "{row:?}");
+            assert_eq!(row.error, None);
+            assert!(row.finished_at.is_some() && row.expires_at.is_some());
+            assert_eq!(
+                (row.counts.running, row.counts.pending, row.counts.skipped),
+                (0, 0, 2),
+                "{row:?}"
+            );
+        }
+        let row = store.job(&live_job).unwrap().unwrap();
+        assert_eq!((row.status, row.recoveries), (JobStatus::Interrupted, 1));
+        assert_eq!((row.counts.running, row.counts.pending), (0, 2));
     }
 
     #[test]
@@ -1122,6 +1241,52 @@ mod tests {
             assert_eq!(error.as_deref(), Some("corrupt job"));
         }
         assert_eq!(store.active_job_count(None).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_late_low_item_does_not_shift_pages_of_a_running_job() {
+        let (_dir, mut store) = open();
+        let id = create(&mut store, 10);
+        let items: Vec<(Url, u8)> = (0..4)
+            .map(|i| (Url::parse(&format!("https://a.test/{i}")).unwrap(), 0))
+            .collect();
+        store.add_job_items(&id, &items).unwrap();
+        store
+            .set_job_status(&id, JobStatus::Running, None, NOW, 60)
+            .unwrap();
+        let claimed = store.next_job_items(&id, 4).unwrap();
+        let done = |store: &mut Store, seq: i64| {
+            store
+                .finish_item(&id, seq, ItemStatus::Done, Some(&json!({ "n": seq })), None)
+                .unwrap();
+        };
+        // Items 1 and 2 finish first; item 0 is still running.
+        done(&mut store, claimed[1].seq);
+        done(&mut store, claimed[2].seq);
+        let page = store.job_results(&id, 0, 10, 1 << 20).unwrap();
+        assert!(
+            page.items.is_empty(),
+            "nothing above an unfinished item is served yet"
+        );
+        // Item 0 lands late: the served prefix grows without ever reordering.
+        done(&mut store, claimed[0].seq);
+        let first: Vec<i64> = store
+            .job_results(&id, 0, 10, 1 << 20)
+            .unwrap()
+            .items
+            .iter()
+            .map(|i| i.seq)
+            .collect();
+        assert_eq!(first, [0, 1, 2]);
+        done(&mut store, claimed[3].seq);
+        let rest: Vec<i64> = store
+            .job_results(&id, 3, 10, 1 << 20)
+            .unwrap()
+            .items
+            .iter()
+            .map(|i| i.seq)
+            .collect();
+        assert_eq!(rest, [3]);
     }
 
     #[test]

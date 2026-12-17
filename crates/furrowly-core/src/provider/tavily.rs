@@ -8,6 +8,9 @@ use super::{
 };
 use crate::filters::{Category, FilterKind, SearchFilters, tavily_country_name};
 
+/// Tavily documents `max_results` as 0 to 20.
+const MAX_RESULTS: usize = 20;
+
 pub struct Tavily {
     client: reqwest::Client,
     base_url: String,
@@ -69,7 +72,7 @@ impl Tavily {
         let body = serde_json::to_string(&TavilyRequest {
             api_key: &self.api_key,
             query,
-            max_results: limit,
+            max_results: limit.clamp(1, MAX_RESULTS),
             topic: news.then_some("news"),
             start_date,
             end_date,
@@ -91,10 +94,7 @@ impl Tavily {
         if let Some(error) = api_error(resp.status().as_u16(), resp.headers()) {
             return Err(error);
         }
-        let body = resp
-            .text()
-            .await
-            .map_err(|error| ProviderError::Network(error.to_string()))?;
+        let body = super::capped_text(resp).await?;
         let parsed: TavilyResponse =
             serde_json::from_str(&body).map_err(|error| ProviderError::Parse(error.to_string()))?;
         let mut results: Vec<WebResult> = parsed
@@ -184,6 +184,25 @@ mod tests {
         .unwrap()
         .client()
         .clone()
+    }
+
+    #[tokio::test]
+    async fn max_results_is_clamped_to_the_api_maximum() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/search"))
+            .and(wiremock::matchers::body_partial_json(
+                serde_json::json!({"max_results": 20}),
+            ))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(r#"{"results": []}"#, "application/json"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let tavily = Tavily::new(client(), server.uri(), "tvly-key".into());
+        assert!(tavily.search("rust", 40).await.unwrap().is_empty());
+        server.verify().await;
     }
 
     #[tokio::test]

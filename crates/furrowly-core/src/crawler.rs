@@ -57,6 +57,8 @@ const POWER_EVERY_MS: i64 = 30_000;
 /// robots.txt is read up to 512 KiB (robots.rs), so that is what its fetch reserves.
 const ROBOTS_MAX_BYTES: usize = 512 * 1024;
 const MAX_FEEDS_PER_PAGE: usize = 5;
+/// Wait before a URL is tried again after its origin's robots.txt could not be read.
+const ROBOTS_RETRY_SECS: i64 = 300;
 const MAX_ERRORS: usize = 20;
 const MAX_ERROR_CHARS: usize = 200;
 /// A scoped run fetches at most this many URLs per page it may index.
@@ -864,7 +866,13 @@ async fn fetch_and_index(
         return Ok(out);
     };
     if !policy.allowed {
-        out.skip();
+        if policy.unreachable {
+            // A robots.txt that could not be read is a blip, not a rule: keep the row and
+            // look again once the cached failure has expired.
+            out.defer(clock.now() + ROBOTS_RETRY_SECS, false);
+        } else {
+            out.skip();
+        }
         return Ok(out);
     }
     let delay = host_delay(deps.config.crawl.per_host_delay_ms, policy.crawl_delay);
@@ -1122,6 +1130,12 @@ async fn index(
     let url = canonicalize(page.final_url.as_str()).unwrap_or_else(|_| page.final_url.clone());
     let own = url == t.url;
     if !is_crawlable(&url) || blocked(&ctx.prefs, &url) {
+        out.skip();
+        return Ok(out);
+    }
+    // robots.txt was checked for the URL we asked for; a redirect can land on a path or
+    // origin it forbids (scrape.rs does the same check).
+    if !own && !ctx.deps.robots.allowed(&ctx.deps.fetcher, &url).await {
         out.skip();
         return Ok(out);
     }

@@ -571,6 +571,33 @@ pub(crate) fn safe_domain(domain: &str) -> bool {
 
 /// Status handling shared by the API providers: 401/403 refused the key (never retried),
 /// 429 carries the server's back-off, anything else is a plain HTTP error.
+/// The most a search provider's answer may weigh before it is refused.
+const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Reads a response body as text, refusing more than [`MAX_RESPONSE_BYTES`] instead of
+/// buffering whatever a misbehaving or configured endpoint streams.
+pub(crate) async fn capped_text(mut resp: reqwest::Response) -> Result<String, ProviderError> {
+    let too_large = || ProviderError::Parse("response too large".to_owned());
+    if resp
+        .content_length()
+        .is_some_and(|n| n > MAX_RESPONSE_BYTES as u64)
+    {
+        return Err(too_large());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|error| ProviderError::Network(error.to_string()))?
+    {
+        if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
 pub(crate) fn api_error(status: u16, headers: &HeaderMap) -> Option<ProviderError> {
     match status {
         200..=299 => None,

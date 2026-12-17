@@ -60,7 +60,7 @@ A damaged index file gives a `FAILED` check with guidance, never a crash. Furrow
 
 ```json
 {
-  "version": "0.1.0",
+  "version": "1.0.0",
   "status": "OK",
   "exit_code": 0,
   "checks": [

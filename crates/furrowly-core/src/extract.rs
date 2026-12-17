@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime};
-use dom_query::{Document, Matcher};
+use dom_query::{Document, Matcher, NodeRef};
 use dom_smoothie::Readability;
 use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
@@ -91,6 +91,8 @@ pub const MAX_SHAPE_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_SHAPE_DEPTH: usize = 512;
 /// Most selectors in `include_tags` and `exclude_tags` together, and longest one.
 const MAX_SELECTORS: usize = 32;
+/// Feed links kept per page; the crawler follows 5 of them.
+const MAX_FEEDS: usize = 16;
 pub(crate) const MAX_SELECTOR_BYTES: usize = 256;
 
 /// Elements removed with their content: executable, embedded or non-content.
@@ -126,7 +128,10 @@ fn extract_article(html: &str, base: &Url, remove_base64_images: bool) -> (Extra
         .filter(|a| !a.text_content.trim().is_empty());
     // Fall back to the whole <body> when Readability finds no main content.
     let (title, content) = match article {
-        Some(a) => (a.title, a.content.to_string()),
+        Some(a) => {
+            let content = main_fallback(html, a.length).unwrap_or_else(|| a.content.to_string());
+            (a.title, content)
+        }
         None => (
             String::new(),
             Document::from(html).select("body").inner_html().to_string(),
@@ -142,6 +147,56 @@ fn extract_article(html: &str, base: &Url, remove_base64_images: bool) -> (Extra
         text,
     };
     (extracted, content)
+}
+
+/// Readability can keep one block and drop the rest of a marked main container
+/// (a docs `#main` with many sections, or a home page's headline list). When it
+/// kept less than half of that container's text, return the container's HTML
+/// instead; it still goes through [`sanitize`]. Pages without a marked container
+/// keep the Readability result.
+fn main_fallback(html: &str, readability_len: usize) -> Option<String> {
+    let doc = Document::from(html);
+    doc.select(DROP).remove();
+    let (container, container_len) = main_container(&doc)?;
+    if readability_len * 2 >= container_len {
+        return None;
+    }
+    let content = container.inner_html().to_string();
+    (!content.trim().is_empty()).then_some(content)
+}
+
+/// The first non-empty marked main container: `<main>`, `[role=main]`, `#main`,
+/// `#content`, else the closest common ancestor of all `<article>` elements.
+fn main_container(doc: &Document) -> Option<(NodeRef<'_>, usize)> {
+    for selector in ["main", "[role=main]", "#main", "#content"] {
+        if let Some(node) = doc.select(selector).nodes().first() {
+            let text = node.text();
+            if text.chars().any(|c| !c.is_whitespace()) {
+                return Some((*node, text.chars().count()));
+            }
+        }
+    }
+    let articles = doc.select("article");
+    let nodes = articles.nodes();
+    match nodes.len() {
+        0 => None,
+        1 => {
+            let node = nodes[0];
+            Some((node, node.text().chars().count()))
+        }
+        _ => {
+            let first = nodes[0];
+            let last = nodes[nodes.len() - 1];
+            let first_ancestors: HashSet<_> = std::iter::once(first.id)
+                .chain(first.ancestors_it(None).map(|node| node.id))
+                .collect();
+            let container = std::iter::once(last)
+                .chain(last.ancestors_it(None))
+                .find(|node| first_ancestors.contains(&node.id))?;
+            (container.is_element() && !container.has_name("body") && !container.has_name("html"))
+                .then(|| (container, container.text().chars().count()))
+        }
+    }
 }
 
 /// First non-empty of the Readability title, `<title>` and `<h1>`, else the host.
@@ -252,12 +307,17 @@ fn nests_beyond(html: &str, limit: usize) -> bool {
         }
         if !closing && (name.eq_ignore_ascii_case(b"script") || name.eq_ignore_ascii_case(b"style"))
         {
-            let end = [&b"</script"[..], b"</style"].map(|needle| {
-                b[after..]
-                    .windows(needle.len())
-                    .position(|w| w.eq_ignore_ascii_case(needle))
-            });
-            match end.into_iter().flatten().min() {
+            // Only the matching closer: searching for both rescans to the end of the
+            // input for the missing one on every opener (quadratic).
+            let closer: &[u8] = if name.eq_ignore_ascii_case(b"script") {
+                b"</script"
+            } else {
+                b"</style"
+            };
+            match b[after..]
+                .windows(closer.len())
+                .position(|w| w.eq_ignore_ascii_case(closer))
+            {
                 Some(end) => i = after + end,
                 None => return false,
             }
@@ -505,6 +565,7 @@ pub fn page_signals(html: &str, base: &Url) -> PageSignals {
                 || mime.trim().eq_ignore_ascii_case("application/atom+xml")
         });
         if is_feed
+            && signals.feeds.len() < MAX_FEEDS
             && let Some(url) = resolved(href, base)
             && !signals.feeds.contains(&url)
         {
@@ -687,4 +748,240 @@ fn strip_inline(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_nesting_scan_is_linear_on_script_openers_without_a_style_closer() {
+        let html = "<script></script>".repeat(40_000);
+        let t = std::time::Instant::now();
+        assert!(!nests_beyond(&html, 100));
+        assert!(t.elapsed().as_secs() < 2, "took {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn a_script_body_ends_at_its_own_closer() {
+        // "</style" inside a script is text; the nesting after the script still counts.
+        let html = format!("<script>x</style></script>{}", "<div>".repeat(300));
+        assert!(nests_beyond(&html, 100));
+    }
+
+    #[test]
+    fn feed_links_are_capped_per_page() {
+        let base = Url::parse("https://example.com/").unwrap();
+        let links: String = (0..200)
+            .map(|i| {
+                format!(r#"<link rel="alternate" type="application/rss+xml" href="/f{i}.xml">"#)
+            })
+            .collect();
+        let signals = page_signals(
+            &format!("<html><head>{links}</head><body></body></html>"),
+            &base,
+        );
+        assert_eq!(signals.feeds.len(), MAX_FEEDS);
+    }
+
+    #[test]
+    fn main_container_fallback_recovers_sections_after_dominant_dl() {
+        let options: String = (0..15)
+            .map(|i| {
+                format!(
+                    "<dt>--option-{i}</dt><dd><p>Option {i} controls one part of the commit \
+                     operation, adding a useful behavior, changing how files are staged, and \
+                     adjusting the resulting commit in a predictable way.</p></dd>"
+                )
+            })
+            .collect();
+        let extra: String = (1..=3)
+            .map(|section| {
+                let text = (1..=13)
+                    .map(|word| {
+                        format!(
+                            "documentation paragraph {section} word {word} explains the behavior \
+                             of this command and how its configuration affects the repository and \
+                             its history over time"
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                format!(
+                    r#"<div class="sect1"><h2>SECTION {section}</h2><div class="sectionbody"><p>{text}.</p></div></div>"#
+                )
+            })
+            .collect();
+        let html = format!(
+            r#"<!DOCTYPE html><html><head><title>git-commit documentation</title></head><body>
+            <div id="main">
+              <div class="sect1"><h2>NAME</h2><div class="sectionbody"><p>git-commit - Record changes to the repository</p></div></div>
+              <div class="sect1"><h2>SYNOPSIS</h2><div class="sectionbody"><pre>git commit [-a | --interactive] [-m &lt;msg&gt;]</pre></div></div>
+              <div class="sect1"><h2>DESCRIPTION</h2><div class="sectionbody"><p>Create a new commit containing the current contents of the index and the given log message describing the changes.</p></div></div>
+              <div class="sect1"><h2>OPTIONS</h2><div class="sectionbody"><div class="dlist"><dl>{options}</dl></div></div></div>
+              {extra}
+              <div class="sect1"><h2>FILES</h2><div class="sectionbody"><p>.git/COMMIT_EDITMSG</p></div></div>
+            </div></body></html>"#
+        );
+        let base = Url::parse("https://example.com/").unwrap();
+        let readability = Readability::new(html.as_str(), Some(base.as_str()), None)
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            !readability.text_content.contains("NAME"),
+            "test must reproduce Readability keeping only the options block"
+        );
+
+        let e = extract(&html, &base);
+        for needle in [
+            "NAME",
+            "git-commit - Record changes to the repository",
+            "SYNOPSIS",
+            "DESCRIPTION",
+            "Create a new commit containing",
+            "SECTION 3",
+            "FILES",
+        ] {
+            assert!(e.text.contains(needle), "missing {needle}: {}", e.text);
+        }
+    }
+
+    #[test]
+    fn home_page_fallback_keeps_headline_links() {
+        let lead: String = (1..=4)
+            .map(|i| {
+                format!(
+                    "<p>Lead paragraph {i} describes the main story of the day with enough ordinary \
+                     prose, commas, and detail to score as a real article paragraph on its own.</p>"
+                )
+            })
+            .collect();
+        let links: String = (1..=24)
+            .map(|i| {
+                format!(
+                    r#"<li><a href="/stories/{i}">Headline number {i} about an interesting science discovery from this week</a></li>"#
+                )
+            })
+            .collect();
+        let html = format!(
+            r#"<!DOCTYPE html><html><head><title>Daily Science News</title></head><body>
+            <header><nav><a href="/">Home</a> <a href="/science">Science</a></nav></header>
+            <main>
+              <section class="lead"><h1><a href="/lead">Astronomers find unexpected water in a distant cloud</a></h1>{lead}</section>
+              <section class="headlines"><h2>Latest headlines</h2><ul>{links}</ul>
+                <a href="javascript:alert(2)">bad link</a><script>alert(1)</script>
+              </section>
+            </main>
+            <footer><p>Copyright Daily Science News</p></footer></body></html>"#
+        );
+        let base = Url::parse("https://example.com/").unwrap();
+        let readability = Readability::new(html.as_str(), Some(base.as_str()), None)
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            !readability.text_content.contains("Headline number 24"),
+            "test must reproduce Readability dropping the headline list"
+        );
+
+        let e = extract(&html, &base);
+        assert!(e.text.contains("Astronomers find unexpected water"));
+        assert!(e.text.contains("Headline number 1 about"));
+        assert!(e.text.contains("Headline number 24 about"));
+        assert!(e.markdown.contains("https://example.com/stories/24"));
+        assert!(!e.markdown.contains("javascript:"));
+        assert!(!e.text.contains("alert(1)"));
+    }
+
+    #[test]
+    fn multiple_articles_fallback_uses_common_container() {
+        let lead: String = (1..=4)
+            .map(|i| {
+                format!(
+                    "<p>Lead paragraph {i} describes the main story of the day with enough ordinary \
+                     prose, commas, and detail to score as a real article paragraph on its own.</p>"
+                )
+            })
+            .collect();
+        let cards: String = (1..=15)
+            .map(|i| {
+                format!(
+                    r#"<a href="/posts/{i}" class="cardlink"><article><h2>Headline number {i} about a recent event</h2><p>Short teaser for post {i} with a sentence of context.</p></article></a>"#
+                )
+            })
+            .collect();
+        let html = format!(
+            r#"<!DOCTYPE html><html><head><title>Blog</title></head><body>
+            <header><nav><a href="/">Home</a> <a href="/archive">Archive</a></nav></header>
+            <div class="stream"><article class="lead"><h2><a href="/lead">A longer featured story headline</a></h2>{lead}</article>{cards}</div>
+            <footer><p>Copyright Example Blog</p></footer></body></html>"#
+        );
+        let base = Url::parse("https://example.com/").unwrap();
+        let readability = Readability::new(html.as_str(), Some(base.as_str()), None)
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            !readability.text_content.contains("Headline number 15"),
+            "test must reproduce Readability dropping the other article cards"
+        );
+
+        let e = extract(&html, &base);
+        assert!(e.text.contains("A longer featured story headline"));
+        assert!(e.text.contains("Headline number 15 about"));
+        assert!(e.markdown.contains("https://example.com/posts/15"));
+    }
+
+    #[test]
+    fn normal_article_keeps_exact_readability_output() {
+        let html = r#"<!DOCTYPE html><html><head><title>A normal article</title></head><body>
+        <main>
+          <article>
+            <h1>A normal article title</h1>
+            <p>A normal article has several paragraphs of continuous prose, with commas, clauses, and detail, so Readability keeps all of them as the main content of the page.</p>
+            <p>The second paragraph adds more context and examples, making the article long enough that the extracted text comfortably covers most of the marked main container.</p>
+            <p>The final paragraph closes the story with a short summary of what the reader should take away from the piece and why it matters.</p>
+          </article>
+          <aside><h2>Related reading</h2><a href="/other">Another story</a></aside>
+        </main></body></html>"#;
+        let base = Url::parse("https://example.com/").unwrap();
+        let readability = Readability::new(html, Some(base.as_str()), None)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let expected = to_markdown(&sanitize(&readability.content, &base, true));
+        let e = extract(html, &base);
+        assert_eq!(e.markdown, expected);
+        assert!(e.text.contains("A normal article title"));
+        assert!(!e.text.contains("Related reading"));
+    }
+
+    #[test]
+    fn page_without_marked_container_keeps_readability_result() {
+        let links: String = (1..=24)
+            .map(|i| {
+                format!(
+                    r#"<li><a href="/stories/{i}">Headline number {i} about an interesting science discovery from this week</a></li>"#
+                )
+            })
+            .collect();
+        let html = format!(
+            r#"<!DOCTYPE html><html><head><title>Plain page</title></head><body>
+            <header><nav><a href="/">Home</a> <a href="/science">Science</a></nav></header>
+            <h1>Plain page headline</h1>
+            <p>Lead paragraph describing the main story with enough ordinary prose to be kept by Readability.</p>
+            <ul>{links}</ul>
+            <footer><p>Copyright Example</p></footer></body></html>"#
+        );
+        let base = Url::parse("https://example.com/").unwrap();
+        let readability = Readability::new(html.as_str(), Some(base.as_str()), None)
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(!readability.text_content.trim().is_empty());
+        let expected = to_markdown(&sanitize(&readability.content, &base, true));
+        let e = extract(&html, &base);
+        assert_eq!(e.markdown, expected);
+    }
 }

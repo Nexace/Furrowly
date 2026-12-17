@@ -14,6 +14,8 @@ const TTL: Duration = Duration::from_secs(24 * 60 * 60);
 /// Failure-derived verdicts are retried soon, so a blip does not block a site for a day.
 const FAILURE_TTL: Duration = Duration::from_secs(5 * 60);
 const MAX_BYTES: usize = 512 * 1024;
+/// Origins kept in the cache at once.
+const MAX_ENTRIES: usize = 4096;
 /// Longest `Crawl-delay` we honour. Deliberately below "as given": a hostile or typo'd value
 /// (`1e18`) must not park a host for years. Negative, NaN and unparseable values count as none.
 pub const MAX_CRAWL_DELAY: Duration = Duration::from_secs(600);
@@ -57,6 +59,18 @@ pub struct RobotsCache {
 }
 
 impl RobotsCache {
+    /// Stores a verdict, first dropping expired entries and, past [`MAX_ENTRIES`], everything:
+    /// a long-running engine that meets many origins must not keep every parsed file forever.
+    fn remember(&self, origin: String, ttl: Duration, policy: Arc<Policy>) {
+        if let Ok(mut map) = self.entries.lock() {
+            map.retain(|_, (at, ttl, _)| at.elapsed() < *ttl);
+            if map.len() >= MAX_ENTRIES {
+                map.clear();
+            }
+            map.insert(origin, (Instant::now(), ttl, policy));
+        }
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -108,9 +122,7 @@ impl RobotsCache {
                 let (loaded, bytes_read) = load(fetcher, url, max_bytes).await;
                 let policy = loaded.map(|(policy, ttl)| {
                     let policy = Arc::new(policy);
-                    if let Ok(mut map) = self.entries.lock() {
-                        map.insert(origin, (Instant::now(), ttl, Arc::clone(&policy)));
-                    }
+                    self.remember(origin, ttl, Arc::clone(&policy));
                     policy
                 });
                 (policy, bytes_read)
@@ -222,6 +234,59 @@ mod tests {
     use crate::fetch::FetchLimits;
     use wiremock::matchers::path;
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn a_robots_txt_over_the_reservation_is_cut_not_refused() {
+        let server = MockServer::start().await;
+        let body = format!(
+            "User-agent: *\nDisallow: /private\n#{}\n",
+            "x".repeat(600 * 1024)
+        );
+        Mock::given(path("/robots.txt"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(&server)
+            .await;
+        let fetcher = Fetcher::new(FetchLimits {
+            allow_private: true,
+            ..FetchLimits::default()
+        })
+        .unwrap();
+        let cache = RobotsCache::new();
+        let url = Url::parse(&format!("{}/private", server.uri())).unwrap();
+        let got = cache.policy_metered(&fetcher, &url, Some(MAX_BYTES)).await;
+        let policy = got
+            .policy
+            .expect("a cut file still gives a verdict, not a deferral");
+        assert!(
+            !policy.allowed && !policy.unreachable,
+            "the rule in the first lines applies"
+        );
+        assert_eq!(got.bytes_read, MAX_BYTES as u64);
+    }
+
+    #[test]
+    fn the_cache_drops_expired_entries_and_stays_bounded() {
+        let cache = RobotsCache::new();
+        for n in 0..(MAX_ENTRIES + 10) {
+            cache.remember(
+                format!("https://h{n}.example"),
+                Duration::ZERO,
+                Arc::new(Policy::AllowAll),
+            );
+        }
+        assert!(
+            cache.entries.lock().unwrap().len() <= 1,
+            "expired entries are dropped on insert"
+        );
+        for n in 0..(MAX_ENTRIES + 10) {
+            cache.remember(
+                format!("https://k{n}.example"),
+                TTL,
+                Arc::new(Policy::AllowAll),
+            );
+        }
+        assert!(cache.entries.lock().unwrap().len() <= MAX_ENTRIES);
+    }
 
     /// Which of `paths` the robots.txt answering with `response` allows.
     async fn allowed_paths(response: ResponseTemplate, paths: &[&str]) -> Vec<bool> {

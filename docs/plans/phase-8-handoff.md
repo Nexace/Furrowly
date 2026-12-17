@@ -35,3 +35,28 @@ Parked (R24): H1-A minors N5, O1-O3, m6-m8 have no description in the repo; they
 4. Needs approval or money: Firecrawl Local comparison (Docker; approved 2026-12-16, needs the Mac), token-savings evaluation (approved 2026-12-16; harness ready in `scripts/token-eval/`, run it on the Mac per its README; expected $7.42 on Opus 5.5, stop for a yes before spending more than a few US dollars), beta cohort.
 5. Deferred minors: see the ledger entries "deferred minors" (h4r, h8f, D2, D5, F1).
 6. Done 2026-12-16: PR #15 merged into `phase-8` (3576c44).
+
+## State (2026-12-17, Mac runs, tip of phase-8)
+
+Measured on the user's Mac (Apple M5, 16 GB, macOS 27.2.1 arm64), recorded row by row in `docs/launch-checklist.md`; raw data in `docs/benchmarks/phase-8-runs/`.
+
+| Run | Result |
+| --- | --- |
+| Binary size (stripped, macOS arm64) | PASS, 17,245,776 B vs 18,000,000 B |
+| Models (install, checksum, worker tests) | PASS (lib 8/8, limits 1/1, worker 29/29); worker peak RSS ~371 MB PASS |
+| Idle RSS with reranker (`eval.sh idle`) | PARTIAL, 2 of 3 runs within margin, baseline noisy |
+| Token savings (Sonnet 5.5, 108 runs) | PASS (scoped): median input tokens -23% cold / -47% warm, correctness 92% in all arms |
+| 10K latency (AC power) | PASS: keyword p95 20.7-21.7 ms, semantic p95 28.3-28.5 ms |
+| 100K scale | PARTIAL (published, no budget): keyword p95 263.6 ms, semantic p95 304.8 ms, db 287 MB |
+| 300-URL live fetch (333 URLs) | PARTIAL: pre-registered proxy 78.7% (misses 95%); my own non-blind review 95.2% |
+| 4 h soak | PARTIAL: 0 errors, 0 invariant failures; idle RSS 14.2 to 30.1 MiB, still rising, 30 MB gate not met at hour 4; harness scope narrower than plan |
+| Read-only-directory tests as non-root | PASS (doctor 22/22, fault_matrix 9/9) |
+| Firecrawl Local comparison | NOT RUN: Docker not installed |
+| macOS `migration_progress` test | fixed (afe4144), macos-latest CI green |
+
+Still open: soak RSS growth (cause not investigated, no fix attempted); 24 h soak; Docker comparison; clean macOS install/upgrade/uninstall; OpenCode config-shape check; beta cohort; the 300-URL result needs an independent blind review before it can be called a pass; PR/merge to `main` and any tag or release are the user's call.
+
+### Update, later on 2026-12-17
+
+Added after the table above: 4 h soak found an idle-RSS leak in rmcp 2.2.0, fixed by `vendor/rmcp` (1 h soak flat, PASS for that run); 300-URL fetch judged by Gemini 4 Neon: 88.3%, FAIL against 95%; OpenCode 2.5.1 resolves both config shapes (PARTIAL); macOS install, upgrade, rollback and uninstall in a throwaway HOME (PARTIAL); a bug scan fixed 20 bugs (commits 60a39cb to 870c509); release workspace tests 2,356 passed, `furrowly-cli` debug tests 266 passed, clippy and fmt clean. Details, limits and open items: [overnight-progress.md](overnight-progress.md).
+

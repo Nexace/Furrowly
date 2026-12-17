@@ -394,7 +394,14 @@ fn provider_value(provider: &ProviderConfig) -> toml::Value {
     toml::Value::Table(table)
 }
 
-/// Write `bytes` to `<path>.tmp`, fsync, then rename over `path`.
+/// The temp file `write_atomic` uses for `path`: `<path>.<pid>.tmp`.
+fn tmp_path(path: &Path) -> PathBuf {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".{}.tmp", std::process::id()));
+    PathBuf::from(tmp)
+}
+
+/// Write `bytes` to a temp file next to `path`, fsync, then rename over `path`.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
     if let Some(parent) = path
         .parent()
@@ -410,15 +417,15 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
             source,
         })?;
     }
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
+    // A temp name of its own per process (an app and the CLI may save at once), and one saver
+    // at a time inside a process, so two writers never share a temp file.
+    static SAVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _saving = SAVING.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tmp_path(path);
+    // rename replaces an existing file on every platform, Windows included, so there is
+    // no window in which the settings file is missing.
     let outcome = (|| {
         write_tmp(&tmp, bytes)?;
-        #[cfg(windows)]
-        if path.exists() {
-            std::fs::remove_file(path)?;
-        }
         std::fs::rename(&tmp, path)
     })();
     if outcome.is_err() {
@@ -519,7 +526,7 @@ mod tests {
             ..SettingsPatch::default()
         };
         let next = config.apply(&patch).unwrap();
-        std::fs::create_dir(path.with_extension("toml.tmp")).unwrap();
+        std::fs::create_dir(tmp_path(&path)).unwrap();
         assert!(next.save(&path).is_err());
         let credentials =
             crate::secrets::load_secrets_with(&dir.path().join("credentials.toml"), &|_| None)
@@ -527,7 +534,7 @@ mod tests {
         assert_eq!(credentials.brave_api_key.as_deref(), Some("old"));
         assert_eq!(credentials.tavily_api_key.as_deref(), Some("new"));
         assert_eq!(credentials.stackexchange_key.as_deref(), Some("stack"));
-        std::fs::remove_dir(path.with_extension("toml.tmp")).unwrap();
+        std::fs::remove_dir(tmp_path(&path)).unwrap();
         next.save(&path).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.contains("api_key") && !text.contains("stackexchange_key"));
@@ -536,6 +543,37 @@ mod tests {
 
     fn write_config(path: &std::path::Path, contents: &str) {
         std::fs::write(path, contents).unwrap();
+    }
+
+    #[test]
+    fn concurrent_saves_never_share_a_temp_file_or_fail() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("furrowly.toml");
+        let handles: Vec<_> = (0..8)
+            .map(|n| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for i in 0..50 {
+                        let text = format!("# writer {n} round {i}\n");
+                        write_atomic(&path, text.as_bytes()).expect("save");
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .starts_with("# writer")
+        );
+        let stray: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(stray.is_empty(), "{stray:?}");
     }
 
     #[test]
@@ -859,6 +897,10 @@ mod tests {
 
     #[test]
     fn save_then_load_roundtrip() {
+        // Another test sets FURROWLY_BRAVE_API_KEY for a moment; hold the same lock.
+        let _env = crate::secrets::TEST_ENV
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("furrowly.toml");
         let config = Config {

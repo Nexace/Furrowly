@@ -11,6 +11,8 @@ use super::{
 use crate::filters::{Category, FilterKind, SearchFilters};
 
 const TOKEN_HEADER: &str = "x-subscription-token";
+/// Brave answers `count` above 20 with an error, not a clamp.
+const MAX_COUNT: usize = 20;
 
 pub struct Brave {
     client: reqwest::Client,
@@ -49,7 +51,7 @@ impl Brave {
         let (q, params, unapplied) = brave_params(query, filters, today());
         let mut url = endpoint(&self.base_url, path)?;
         {
-            let count = limit.to_string();
+            let count = limit.clamp(1, MAX_COUNT).to_string();
             let mut pairs = url.query_pairs_mut();
             pairs.append_pair("q", &q).append_pair("count", &count);
             for (key, value) in &params {
@@ -69,10 +71,7 @@ impl Brave {
         if let Some(error) = api_error(resp.status().as_u16(), resp.headers()) {
             return Err(error);
         }
-        let body = resp
-            .text()
-            .await
-            .map_err(|error| ProviderError::Network(error.to_string()))?;
+        let body = super::capped_text(resp).await?;
         let parsed: BraveResponse =
             serde_json::from_str(&body).map_err(|error| ProviderError::Parse(error.to_string()))?;
         let items = if news {
@@ -241,6 +240,38 @@ mod tests {
         assert_eq!(results[0].title, "A");
         assert_eq!(results[0].snippet, "first");
         server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn count_is_clamped_to_the_api_maximum() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/res/v1/web/search"))
+            .and(query_param("count", "20"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(BODY, "application/json"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let brave = Brave::new(client(), server.uri(), "test-key".into());
+        assert_eq!(brave.search("rust", 40).await.unwrap().len(), 2);
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn an_oversized_answer_is_refused_not_buffered() {
+        let server = MockServer::start().await;
+        let body = format!(
+            r#"{{"web":{{"results":[]}},"pad":"{}"}}"#,
+            "x".repeat(3 * 1024 * 1024)
+        );
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "application/json"))
+            .mount(&server)
+            .await;
+        let result = Brave::new(client(), server.uri(), "k".into())
+            .search("rust", 5)
+            .await;
+        assert!(matches!(result, Err(ProviderError::Parse(m)) if m.contains("too large")));
     }
 
     #[tokio::test]

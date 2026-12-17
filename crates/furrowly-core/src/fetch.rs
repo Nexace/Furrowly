@@ -48,6 +48,8 @@ const FEED_TYPES: [&str; 8] = [
 
 /// Cap on a PDF or Office body.
 pub const PDF_MAX_BYTES: usize = 20 * 1024 * 1024;
+/// A robots.txt cap at or above this cuts a longer file instead of refusing it (RFC 9309: parse 500 KiB).
+const ROBOTS_PARSE_MIN: usize = 500 * 1024;
 /// Cap on a feed or sitemap as sent on the wire.
 pub const FEED_MAX_BYTES: usize = 10 * 1024 * 1024;
 
@@ -91,7 +93,7 @@ pub struct Validators {
 /// Which content types a fetch accepts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Accept {
-    /// HTML, XHTML, plain text and PDF.
+    /// HTML, XHTML, plain text, Markdown and PDF.
     #[default]
     Page,
     /// RSS, Atom, JSON Feed, XML sitemaps (plain or gzip).
@@ -346,7 +348,7 @@ impl Fetcher {
         &self.no_redirect_client
     }
 
-    /// HTML, XHTML or plain text. PDFs and feeds are rejected as `UnsupportedType`.
+    /// HTML, XHTML, plain text or Markdown. PDFs and feeds are rejected as `UnsupportedType`.
     pub async fn fetch(&self, url: &Url) -> Result<FetchedPage, FetchError> {
         let outcome = match self
             .fetch_inner(url, &FetchOptions::default(), false, false)
@@ -476,7 +478,8 @@ impl Fetcher {
         let request_path = url.path().to_owned();
         let accept = match opts.accept {
             Accept::Page => {
-                let mut accept = String::from("text/html, application/xhtml+xml, text/plain");
+                let mut accept =
+                    String::from("text/html, application/xhtml+xml, text/plain, text/markdown");
                 if allow_pdf {
                     accept.push_str(", application/pdf");
                 }
@@ -575,7 +578,10 @@ impl Fetcher {
                 FetchError::TooLarge { bytes_read }
             }
         };
-        if let Some(n) = content_length.filter(|&n| n > cap as u64) {
+        // RFC 9309 asks a crawler to parse at least the first 500 KiB of robots.txt: a longer
+        // file is cut at the cap, not refused (and not mistaken for an exhausted allowance).
+        let truncate = matches!(opts.accept, Accept::Robots) && cap >= ROBOTS_PARSE_MIN;
+        if let Some(n) = content_length.filter(|&n| !truncate && n > cap as u64) {
             return Err(too_large(0, n > normal as u64));
         }
         let mut bytes = Vec::new();
@@ -586,6 +592,10 @@ impl Fetcher {
         {
             let total = bytes.len() + chunk.len();
             if total > cap {
+                if truncate {
+                    bytes.extend_from_slice(&chunk[..cap - bytes.len()]);
+                    break;
+                }
                 return Err(too_large(total as u64, total > normal));
             }
             bytes.extend_from_slice(&chunk);
@@ -701,7 +711,7 @@ fn classify(
     }
     match (accept, content_type) {
         (Accept::Page, "text/html" | "application/xhtml+xml") => Some((Kind::Html, None)),
-        (Accept::Page, "text/plain") => Some((Kind::Text, None)),
+        (Accept::Page, "text/plain" | "text/markdown") => Some((Kind::Text, None)),
         (Accept::Page, "application/pdf") if allow_pdf => Some((Kind::Pdf, None)),
         (Accept::Page, "application/octet-stream") if allow_pdf => {
             Some((Kind::Pdf, Some(PDF_ONLY)))
@@ -964,6 +974,17 @@ mod tests {
                 "{skip}"
             );
         }
+    }
+
+    #[test]
+    fn page_markdown_type_with_parameters_is_plain_text() {
+        let (essence, charset) = parse_content_type("text/markdown; charset=utf-8");
+        assert_eq!(essence, "text/markdown");
+        assert_eq!(charset.as_deref(), Some("utf-8"));
+        assert!(matches!(
+            classify(Accept::Page, true, true, None, &essence),
+            Some((Kind::Text, None))
+        ));
     }
 
     #[test]

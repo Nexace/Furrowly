@@ -365,6 +365,24 @@ fn codex_defines_furrowly(text: &str) -> bool {
     })
 }
 
+/// Whether the file sets `mcp_servers` as an inline table (`mcp_servers = { .. }`) at the top
+/// level: a `[mcp_servers.furrowly]` table appended after it would be invalid TOML.
+fn codex_inline_servers(text: &str) -> bool {
+    let mut in_table = false;
+    text.lines().any(|line| {
+        let l = line.trim();
+        if l.starts_with('[') {
+            in_table = true;
+            return false;
+        }
+        !in_table
+            && l.split_once('=').is_some_and(|(key, value)| {
+                key.trim().trim_matches(['"', '\'']) == "mcp_servers"
+                    && value.trim_start().starts_with('{')
+            })
+    })
+}
+
 /// Whether the inline table `value` (spaces and quotes removed) has a top-level `furrowly`
 /// key, as `furrowly = ..` or `furrowly.x = ..`.
 fn inline_has_furrowly(value: &str) -> bool {
@@ -423,7 +441,13 @@ fn configure_codex(path: &Path, exe: &str, apply: bool) -> anyhow::Result<String
         return Ok("already configured".into());
     }
     let unmanaged = current.is_none() && codex_defines_furrowly(text);
+    let inline = current.is_none() && codex_inline_servers(text);
     if !apply {
+        if inline {
+            return Ok(format!(
+                "mcp_servers is an inline table; --apply would refuse (TOML cannot extend it from outside)\nadd this by hand inside the braces or convert it to [mcp_servers.<name>] tables:\n{block}"
+            ));
+        }
         if let Some(existing) = current {
             return Ok(format!(
                 "existing furrowly block differs; --apply would refuse to overwrite it\ncurrent:\n{existing}\nproposed:\n{block}"
@@ -444,6 +468,11 @@ fn configure_codex(path: &Path, exe: &str, apply: bool) -> anyhow::Result<String
     let preview = format!("{block}\n{}", line_diff(text, &updated));
     if !apply {
         return Ok(preview);
+    }
+    if inline {
+        return Err(misuse(
+            "mcp_servers is an inline table in this file; refusing to append a [mcp_servers.furrowly] table that would make it invalid TOML",
+        ));
     }
     if current.is_some() {
         return Err(misuse(
@@ -696,6 +725,9 @@ mod tests {
             "mcp_servers={furrowly.command=\"x\"}\n",
             "[mcp_servers]\nfurrowly = { command = \"x\" }\n",
             "[mcp_servers]\nother = 1\n\"furrowly\".command = \"x\"\n",
+            // Another server in an inline table: appending a sub-table would break the file.
+            "mcp_servers = { other = { command = \"o\" } }\n",
+            "mcp_servers = { furrowly2 = { command = \"x\" } }\n",
         ] {
             std::fs::write(&path, text).unwrap();
             assert!(
@@ -706,7 +738,6 @@ mod tests {
         }
         // Not ours: another server, or `furrowly` under another table.
         for text in [
-            "mcp_servers = { furrowly2 = { command = \"x\" } }\n",
             "[mcp_servers]\nfurrowly2 = { command = \"x\" }\n",
             "[mcp_servers]\nother = 1\n[profile]\nfurrowly = 1\n",
         ] {

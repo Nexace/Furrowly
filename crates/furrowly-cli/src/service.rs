@@ -336,6 +336,12 @@ fn platform_install(
     )
     .with_context(|| format!("cannot write {}", plist_path.display()))?;
     let domain = format!("gui/{}", uid()?);
+    // A second install (new interval) finds the label loaded and bootstrap would fail:
+    // unload it first. Not loaded yet is the normal case, so the error is ignored.
+    let _ = Command::new("launchctl")
+        .arg("bootout")
+        .arg(format!("{domain}/{LABEL}"))
+        .output();
     run(Command::new("launchctl")
         .arg("bootstrap")
         .arg(&domain)
@@ -349,7 +355,11 @@ fn platform_install(
 #[cfg(target_os = "macos")]
 fn platform_uninstall() -> Result<String> {
     let service = format!("gui/{}/{}", uid()?, LABEL);
-    run(Command::new("launchctl").arg("bootout").arg(&service))?;
+    // Not loaded (never started, or already booted out) must not leave the plist behind.
+    let _ = Command::new("launchctl")
+        .arg("bootout")
+        .arg(&service)
+        .output();
     remove_if_exists(&launchd_plist_path()?)?;
     Ok(format!("uninstalled launchd job {LABEL}"))
 }

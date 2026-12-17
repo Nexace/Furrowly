@@ -34,9 +34,26 @@ cargo build -p furrowly-cli && cargo build --release -p furrowly-cli
 cd scripts/token-eval
 python3 run.py estimate                                  # free: expected and worst-case cost
 python3 run.py selftest --bin ../../target/debug/furrowly # free: fixture site + scripted model
-ant auth login            # or export ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN
-python3 run.py run --bin ../../target/release/furrowly --model claude-opus-5-5 --max-usd 10 --out out-opus
+# The run the user chose on 2026-12-16: Sonnet 5.5 through Claude Code, signed in with their
+# Claude plan (no API key; about $3.71 of usage at list prices, stops at $10 estimated):
+python3 run.py selftest --via claude-code --bin ../../target/debug/furrowly
+python3 run.py run --via claude-code --bin ../../target/release/furrowly --model claude-sonnet-5-5 --max-usd 10 --out out-sonnet
 ```
+
+### Two ways to reach the model
+
+- `--via claude-code` runs each task as `claude -p` with the user's Claude Code sign-in. No API
+  key is needed or used (the runner drops `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` from
+  Claude Code's environment). Each arm's tools come from `run.py mcp-proxy`, a small stdio MCP
+  server with the same tool definitions, forwarding to the same `furrowly api`; built-in tools are
+  off (`--tools ""`), user settings and other MCP servers are not loaded, and the system prompt is
+  the harness's own. Token counts come from the per-request `usage` in the stream-json output.
+  Claude Code adds its own request scaffolding, identical for every arm, so compare arms within
+  one run and never against `--via api` numbers. The cost column is Claude Code's estimate at
+  list prices: under a Claude plan nothing is billed, but the runs count toward the plan's usage
+  limits. If a limit stops the run, three failed runs in a row end it; rerun later.
+- `--via api` (default) calls the Messages API with `ANTHROPIC_API_KEY` or
+  `ANTHROPIC_AUTH_TOKEN` (for example from `ant auth login`), billed to that key.
 
 `selftest` needs a debug build (it serves fixture pages on 127.0.0.1, which only debug builds may
 fetch with `FURROWLY_TEST_ALLOW_PRIVATE=1`). It checks the plumbing, metrics and scoring; its token
