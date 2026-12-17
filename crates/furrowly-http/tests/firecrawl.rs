@@ -368,6 +368,8 @@ async fn map_returns_link_objects() {
     assert_eq!(t["links"].as_array().unwrap().len(), 1);
 }
 
+// Not on Windows: the walked link points at 0.0.0.0, which Windows refuses to connect to.
+#[cfg(not(windows))]
 #[tokio::test]
 async fn map_routes_hide_hosts_from_the_exclusion_list() {
     let e = env().await;

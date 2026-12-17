@@ -408,7 +408,8 @@ async fn closes_after_idle() {
     page.close().await;
     assert!(e.mgr.status().running);
     let mut stopped = false;
-    for _ in 0..30 {
+    // The idle timer is 1 s; a slow CI machine (Windows) needs more than 3 s to finish stopping.
+    for _ in 0..100 {
         tokio::time::sleep(Duration::from_millis(100)).await;
         if !e.mgr.status().running && std::fs::read_dir(&tmp).unwrap().count() == 0 {
             stopped = true;
