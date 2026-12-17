@@ -11,7 +11,6 @@ pub mod token;
 
 use std::convert::Infallible;
 use std::fmt;
-use std::future::IntoFuture;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
@@ -26,9 +25,15 @@ use axum::response::{IntoResponse, Json, Response};
 use axum::routing::get;
 use furrowly_core::engine::Engine;
 use furrowly_core::research::ResearchBudget;
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::{Service, service_fn};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::service::TowerToHyperService;
 use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 const BODY_LIMIT: usize = 1_048_576;
@@ -449,29 +454,62 @@ pub async fn serve_listener(
     serve_on(listener, router(state), shutdown, DRAIN).await
 }
 
+/// Longest wait for a whole request head on the loopback listener (and the idle time allowed
+/// between requests), as on the team listener.
+const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+
 async fn serve_on(
     listener: TcpListener,
     app: Router,
     shutdown: CancellationToken,
     drain: Duration,
 ) -> Result<(), HttpError> {
-    let mut server = std::pin::pin!(
-        axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown.clone().cancelled_owned())
-            .into_future()
-    );
-    let result = match shutdown.run_until_cancelled(&mut server).await {
-        Some(result) => result,
-        // Requests still running past the drain are dropped with the server.
-        None => tokio::time::timeout(drain, server).await.unwrap_or(Ok(())),
-    };
-    result.map_err(|e| HttpError::Io(e.kind().to_string()))
+    let mut conns = JoinSet::new();
+    loop {
+        while conns.try_join_next().is_some() {}
+        let accepted = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => break,
+            accepted = listener.accept() => accepted,
+        };
+        match accepted {
+            Ok((tcp, _peer)) => {
+                let (app, stop) = (app.clone(), shutdown.clone());
+                conns.spawn(serve_conn(tcp, app, stop));
+            }
+            Err(_) => {
+                // Out of descriptors and the like: do not spin.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+    // Free the port at once; open connections drain on their own sockets.
+    drop(listener);
+    // Requests still running past the drain are dropped with the server.
+    let _ = tokio::time::timeout(drain, async { while conns.join_next().await.is_some() {} }).await;
+    // Dropping the set aborts connections still open after the drain.
+    Ok(())
+}
+
+async fn serve_conn(tcp: tokio::net::TcpStream, app: Router, stop: CancellationToken) {
+    let app = TowerToHyperService::new(app);
+    let svc = service_fn(move |req: hyper::Request<Incoming>| app.call(req));
+    let mut builder = http1::Builder::new();
+    builder
+        .timer(TokioTimer::new())
+        .header_read_timeout(HEADER_TIMEOUT);
+    let conn = builder.serve_connection(TokioIo::new(tcp), svc);
+    tokio::pin!(conn);
+    if stop.run_until_cancelled(conn.as_mut()).await.is_none() {
+        conn.as_mut().graceful_shutdown();
+        let _ = conn.await;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn route_timeout_outlasts_the_largest_research_budget() {
@@ -506,5 +544,32 @@ mod tests {
         shutdown.cancel();
         let stopped = tokio::time::timeout(Duration::from_secs(5), server).await;
         assert!(matches!(stopped, Ok(Ok(Ok(())))), "{stopped:?}");
+    }
+
+    #[tokio::test]
+    async fn loopback_closes_a_stalled_request_head() {
+        let app = Router::new().route("/", get(|| async { "ok" }));
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = CancellationToken::new();
+        let server = tokio::spawn(serve_on(listener, app, shutdown.clone(), DRAIN));
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream.write_all(b"GET / HTT").await.unwrap();
+        let mut buf = [0u8; 64];
+        let closed = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                match stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        })
+        .await;
+        shutdown.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
+        assert!(
+            closed.is_ok(),
+            "server kept half a request head open past 15 s"
+        );
     }
 }

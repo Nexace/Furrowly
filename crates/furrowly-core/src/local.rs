@@ -878,7 +878,7 @@ fn ranked_each(
         sql.push_str(" AND ");
         sql.push_str(&conditions.join(" AND "));
     }
-    sql.push_str(" ORDER BY rank");
+    sql.push_str(" ORDER BY rank, p.id");
     let mut stmt = store.conn().prepare(&sql)?;
     let mut args = vec![
         Value::Text(fts.to_owned()),

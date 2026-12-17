@@ -368,6 +368,47 @@ async fn map_returns_link_objects() {
 }
 
 #[tokio::test]
+async fn map_routes_hide_hosts_from_the_exclusion_list() {
+    let e = env().await;
+    let hidden_site = MockServer::builder()
+        .listener(std::net::TcpListener::bind("0.0.0.0:0").unwrap())
+        .start()
+        .await;
+    let hidden_port = hidden_site.address().port();
+    let hidden = format!("http://0.0.0.0:{hidden_port}/s");
+    let body = format!(
+        "<html><head><title>Map</title></head><body><article><h1>Map</h1>\
+         <p>Ownership is the central idea of Rust. Borrowing is checked at compile time.</p>\
+         <a href=\"{hidden}\">hidden</a></article></body></html>"
+    );
+    Mock::given(method("GET"))
+        .and(path("/map"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(body.into_bytes(), "text/html; charset=utf-8"),
+        )
+        .mount(&e.site)
+        .await;
+    let seed = format!("{}/map", e.site.uri());
+    let requests = [
+        ("/v2/map", json!({"url": seed, "sitemap": "skip"})),
+        ("/v1/map", json!({"url": seed, "ignoreSitemap": true})),
+    ];
+    // Control: before the exclusion the walked link is in the map.
+    for (path, body) in &requests {
+        let v = ok(&e, path, body.clone()).await;
+        assert!(v.to_string().contains(&hidden), "{path}: {v}");
+    }
+    e.engine.add_excluded_domain("0.0.0.0").await.unwrap();
+    for (path, body) in &requests {
+        let v = ok(&e, path, body.clone()).await;
+        let raw = v.to_string();
+        assert!(!raw.contains(&hidden), "{path}: {raw}");
+        assert!(!raw.contains("0.0.0.0"), "{path}: {raw}");
+        assert!(raw.contains(&seed), "{path}: {raw}");
+    }
+}
+
+#[tokio::test]
 async fn page_text_is_sanitized() {
     let e = env().await;
     let url = format!("{}/h", e.site.uri());
