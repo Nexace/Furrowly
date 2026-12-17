@@ -1,6 +1,6 @@
 //! Offline retrieval evaluation: qrels/runs I/O and IR metrics.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -122,7 +122,7 @@ fn judged_relevant(rels: &BTreeMap<String, u8>) -> bool {
 
 /// nDCG@k with linear gain. `None` when the qrels have no judged-relevant doc.
 pub fn ndcg_at(run: &[String], rels: &BTreeMap<String, u8>, k: usize) -> Option<f64> {
-    if !judged_relevant(rels) {
+    if k == 0 || !judged_relevant(rels) {
         return None;
     }
     let mut ideal: Vec<u8> = rels.values().copied().filter(|&rel| rel > 0).collect();
@@ -133,11 +133,16 @@ pub fn ndcg_at(run: &[String], rels: &BTreeMap<String, u8>, k: usize) -> Option<
         .enumerate()
         .map(|(i, &rel)| gain(rel, i + 1))
         .sum();
+    if idcg == 0.0 {
+        return None;
+    }
+    let mut seen = BTreeSet::new();
     let dcg: f64 = run
         .iter()
+        .filter(|doc| seen.insert(doc.as_str()))
         .take(k)
         .enumerate()
-        .map(|(i, doc)| gain(rels.get(doc).copied().unwrap_or(0), i + 1))
+        .map(|(i, doc)| gain(rels.get(doc.as_str()).copied().unwrap_or(0), i + 1))
         .sum();
     Some(dcg / idcg)
 }
@@ -162,8 +167,10 @@ pub fn recall_at(run: &[String], rels: &BTreeMap<String, u8>, k: usize) -> Optio
     if total == 0 {
         return None;
     }
+    let mut seen = BTreeSet::new();
     let hits = run
         .iter()
+        .filter(|doc| seen.insert(doc.as_str()))
         .take(k)
         .filter(|doc| rels.get(*doc).is_some_and(|&rel| rel > 0))
         .count();
@@ -289,6 +296,16 @@ mod tests {
         assert_eq!(b.mean_delta, 0.0);
         assert_eq!(b.ci_low, 0.0);
         assert_eq!(b.ci_high, 0.0);
+    }
+
+    #[test]
+    fn duplicate_docs_do_not_inflate_scores_and_zero_k_is_none() {
+        let rels = BTreeMap::from([("d1".to_string(), 1u8)]);
+        let run = vec!["d1".to_string(), "d1".to_string(), "d1".to_string()];
+        let ndcg = ndcg_at(&run, &rels, 10).unwrap();
+        assert!((ndcg - 1.0).abs() < 1e-12, "{ndcg}");
+        assert_eq!(recall_at(&run, &rels, 10), Some(1.0));
+        assert_eq!(ndcg_at(&run, &rels, 0), None);
     }
 
     #[test]
