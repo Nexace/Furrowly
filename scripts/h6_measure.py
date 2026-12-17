@@ -83,9 +83,13 @@ def seed(db, count, generation=0):
                 row = con.execute("SELECT id FROM documents WHERE url=?", (url,)).fetchone()
                 if row:
                     doc_id = row[0]
-                    passages = con.execute("SELECT id FROM passages WHERE doc_id=?", (doc_id,)).fetchall()
-                    for (pid,) in passages:
-                        con.execute("DELETE FROM passages_fts WHERE rowid=?", (pid,))
+                    old_title = con.execute("SELECT title FROM documents WHERE id=?", (doc_id,)).fetchone()[0]
+                    passages = con.execute("SELECT id, text FROM passages WHERE doc_id=?", (doc_id,)).fetchall()
+                    for (pid, old_text) in passages:
+                        # passages_fts is contentless (schema v1): a row leaves it through the
+                        # 'delete' command with the values it was indexed with.
+                        con.execute("INSERT INTO passages_fts (passages_fts, rowid, title, text)"
+                                    " VALUES ('delete', ?, ?, ?)", (pid, old_title, old_text))
                     con.execute("DELETE FROM passages WHERE doc_id=?", (doc_id,))
                     con.execute("UPDATE documents SET title=?, markdown=?, content_hash=? WHERE id=?",
                                 (title, "# %s\n\n%s" % (title, text), digest, doc_id))
