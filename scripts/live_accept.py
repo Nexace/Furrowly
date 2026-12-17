@@ -159,6 +159,7 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--pause", type=float, default=1.0)
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--save-text", help="directory for per-URL furrowly output and reference text (for an outside judge)")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     rows = list(csv.DictReader(open(a.urls), delimiter="\t"))
@@ -188,6 +189,11 @@ def main():
         rec.update(rc=rc, fetch_s=round(wall, 2), cpu_s=round(cpu, 2), rss_kb=rss // 1024,
                    words=len(words(text)), usable=ok, note=note, verified=ver,
                    err=(err.strip().splitlines() or [""])[0][:160] if rc else "")
+        if a.save_text:
+            os.makedirs(a.save_text, exist_ok=True)
+            for kind, body in (("fetched", text), ("reference", ref)):
+                with open(os.path.join(a.save_text, f"{r['id']}.{kind}.txt"), "w") as f:
+                    f.write(body)
         res.append(rec)
         print(f"{i}/{len(rows)} {cls:11} {'USABLE' if ok else 'no':6} {wall:5.1f}s {r['url']}",
               file=sys.stderr)
