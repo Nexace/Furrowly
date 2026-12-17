@@ -45,8 +45,14 @@ test("one-time-link URLs are filtered", () => {
 });
 
 test("private and local hosts are not reported", () => {
-  for (const u of ["http://localhost/", "http://10.0.0.5/", "http://192.168.1.2/", "http://172.20.1.1/", "http://169.254.1.1/", "http://127.0.0.1/", "http://[::1]/", "http://printer.local/", "http://intranet/", "http://wiki.internal/"]) {
+  for (const u of ["http://localhost/", "http://localhost./", "http://10.0.0.5/", "http://192.168.1.2/", "http://172.20.1.1/", "http://169.254.1.1/", "http://127.0.0.1/", "http://[::1]/", "http://printer.local/", "http://printer.local./", "http://intranet/", "http://wiki.internal/"]) {
     assert.equal(shouldReport(u, false), false, u);
   }
   assert.equal(shouldReport("http://172.32.0.1/", false), true);
+});
+
+test("malformed percent-encoded paths are handled without throwing", () => {
+  assert.equal(shouldReport("https://example.com/%ff", false), true);
+  assert.equal(shouldReport("https://example.com/%c0%af", false), true);
+  assert.equal(shouldReport("https://example.com/%ff/login", false), false);
 });
