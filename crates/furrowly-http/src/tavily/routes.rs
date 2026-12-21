@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
@@ -17,7 +18,9 @@ use axum::routing::post;
 use chrono::{DateTime, SecondsFormat};
 use furrowly_core::browser::BrowserError;
 use furrowly_core::chunk::chunk;
-use furrowly_core::engine::{Engine, EngineError, Mode, public_notice};
+use furrowly_core::engine::{
+    Engine, EngineError, Mode, PassageSearchRequest, RERANK_MISSING, SearchRequest, public_notice,
+};
 use furrowly_core::extract::strip_markdown;
 use furrowly_core::fetch::FetchError;
 use furrowly_core::filters::FilterError;
@@ -348,12 +351,11 @@ async fn search(
         } else {
             query.clone()
         };
-        let found = st.engine.search_with_discovery(
-            &search,
-            Mode::Hybrid,
-            dto.max_results as usize,
-            &filters,
-            index,
+        let found = st.engine.search(
+            SearchRequest::new(&search, Mode::Hybrid, dto.max_results as usize)
+                .with_filters(&filters)
+                .with_discovery(index)
+                .with_tracking(index),
         );
         match within(deadline, found).await {
             Some(found) => {
@@ -372,18 +374,23 @@ async fn search(
     let found = if results.is_empty() {
         None
     } else {
-        let search = st.engine.search_passages_as(
-            &query,
-            results.len() * chunks * 300,
-            results.len() * chunks,
-            index,
+        let search = st.engine.search_passages(
+            PassageSearchRequest::new(&query, results.len() * chunks * 300, results.len() * chunks)
+                .with_tracking(index),
         );
         let found = within(deadline, search).await;
         late |= found.is_none();
         found
     };
-    if let Some(Ok(hits)) = found {
-        for hit in hits {
+    if let Some(Ok(found)) = found {
+        if let Some(notice) = found.notice {
+            // Said once per process: with the model missing every call would repeat it.
+            static MISSING_SAID: AtomicBool = AtomicBool::new(false);
+            if notice != RERANK_MISSING || !MISSING_SAID.swap(true, Ordering::Relaxed) {
+                eprintln!("furrowly: {notice}");
+            }
+        }
+        for hit in found.hits {
             passages
                 .entry(hit.url.to_string())
                 .or_default()

@@ -8,6 +8,7 @@ use furrowly_core::config::Config;
 use furrowly_core::crawler::RunMode;
 use furrowly_core::engine::{
     Changes, Engine, EngineError, EngineOptions, ForgetTarget, ImportReport, IndexOutcome, Mode,
+    SearchRequest,
 };
 use furrowly_core::fetch::FetchLimits;
 use furrowly_core::imports::netscape::parse_netscape_html;
@@ -205,7 +206,11 @@ async fn import_enqueues_and_crawl_makes_searchable() {
     let crawled = env.crawl().await;
     assert_eq!(crawled.indexed, 3, "{crawled:?}");
     for word in ["zebrafish", "quokka", "narwhal"] {
-        let found = env.engine.search(word, Mode::Local, 5).await.unwrap();
+        let found = env
+            .engine
+            .search(SearchRequest::new(word, Mode::Local, 5))
+            .await
+            .unwrap();
         assert_eq!(found.results.len(), 1, "{word}");
         assert!(found.results[0].title.contains(word));
     }
@@ -602,7 +607,7 @@ async fn forget_domain_removes_everything() {
     assert_eq!(env.engine.approved_domains().await.unwrap().len(), 1);
     assert!(
         env.engine
-            .search("pangolins", Mode::Local, 5)
+            .search(SearchRequest::new("pangolins", Mode::Local, 5))
             .await
             .unwrap()
             .results
@@ -610,7 +615,7 @@ async fn forget_domain_removes_everything() {
     );
     assert_eq!(
         env.engine
-            .search("tapirs", Mode::Local, 5)
+            .search(SearchRequest::new("tapirs", Mode::Local, 5))
             .await
             .unwrap()
             .results
@@ -641,7 +646,7 @@ async fn forget_domain_removes_everything() {
     }
     assert!(
         env.engine
-            .search("tapirs", Mode::Local, 5)
+            .search(SearchRequest::new("tapirs", Mode::Local, 5))
             .await
             .unwrap()
             .results
@@ -689,7 +694,7 @@ async fn forget_url_and_history() {
     assert!(env.engine.inspect(&url).await.unwrap().is_some());
     assert!(
         env.engine
-            .search("tarsiers", Mode::Local, 5)
+            .search(SearchRequest::new("tarsiers", Mode::Local, 5))
             .await
             .unwrap()
             .results
@@ -698,7 +703,7 @@ async fn forget_url_and_history() {
     // Compaction after the deletes leaves the index searchable.
     assert_eq!(
         env.engine
-            .search("lemurs", Mode::Local, 5)
+            .search(SearchRequest::new("lemurs", Mode::Local, 5))
             .await
             .unwrap()
             .results
@@ -790,7 +795,11 @@ async fn fetch_page_pdf_returns_text() {
     let out = env.engine.fetch_page(&url, true).await.unwrap();
     assert!(out.markdown.contains("pelican"), "{}", out.markdown);
     assert_eq!(out.indexed, IndexOutcome::Indexed);
-    let found = env.engine.search("pelican", Mode::Local, 5).await.unwrap();
+    let found = env
+        .engine
+        .search(SearchRequest::new("pelican", Mode::Local, 5))
+        .await
+        .unwrap();
     assert_eq!(found.results.len(), 1);
     let seen = env.engine.inspect(&url).await.unwrap().unwrap();
     assert_eq!(

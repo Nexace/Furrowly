@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use crate::chunk::chunk;
 use crate::cjk::is_cjk;
-use crate::engine::{Engine, EngineError, Mode};
+use crate::engine::{Engine, EngineError, Mode, SearchRequest};
 use crate::filters::SearchFilters;
 use crate::local::{self, LocalFilter, LocalHit};
 use crate::merge::{Origin, SearchResult, rrf_merge};
@@ -165,7 +165,12 @@ impl Engine {
                 .collect::<Vec<_>>()
                 .join(" ");
             match self
-                .search_with_discovery(&query, Mode::Live, limit, &req.filters, index)
+                .search(
+                    SearchRequest::new(&query, Mode::Live, limit)
+                        .with_filters(&req.filters)
+                        .with_discovery(index)
+                        .with_tracking(index),
+                )
                 .await
             {
                 Ok(response) => {

@@ -6,7 +6,7 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use furrowly_core::config::{Config, ProviderConfig};
-use furrowly_core::engine::{Engine, EngineOptions, IndexOutcome, Mode};
+use furrowly_core::engine::{Engine, EngineOptions, IndexOutcome, Mode, SearchRequest};
 use furrowly_core::research::sanitize;
 use rand::SeedableRng;
 use rand::seq::SliceRandom;
@@ -131,7 +131,7 @@ pub async fn seed(queries: &[(String, String)], data_dir: &Path) -> Result<u32, 
     let mut failed = 0;
     for (_, query) in queries {
         let response = engine
-            .search(query, Mode::Live, JUDGE_K)
+            .search(SearchRequest::new(query, Mode::Live, JUDGE_K))
             .await
             .map_err(engine_error)?;
         for result in response.results {
@@ -161,7 +161,7 @@ pub async fn run(
     let mut runs = Runs::new();
     for (qid, query) in queries {
         let response = engine
-            .search(query, system.mode(), JUDGE_K)
+            .search(SearchRequest::new(query, system.mode(), JUDGE_K))
             .await
             .map_err(engine_error)?;
         if system == LiveSystem::FurrowlyHybridRerank {
@@ -714,7 +714,11 @@ mod tests {
             .await
             .unwrap();
         let response = engine
-            .search("rust hashmap documentation", Mode::Live, JUDGE_K)
+            .search(SearchRequest::new(
+                "rust hashmap documentation",
+                Mode::Live,
+                JUDGE_K,
+            ))
             .await
             .unwrap();
         assert!(!response.results.is_empty());

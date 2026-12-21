@@ -7,7 +7,9 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use furrowly_core::config::Config;
-use furrowly_core::engine::{Engine, EngineOptions, Mode, SearchResponse};
+use furrowly_core::engine::{
+    Engine, EngineOptions, Mode, PassageSearchRequest, SearchRequest, SearchResponse,
+};
 use furrowly_core::local::est_tokens;
 use furrowly_core::prefs::RuleAction;
 use furrowly_core::rerank::RerankerStatus;
@@ -117,7 +119,10 @@ fn is_winner(url: &str) -> bool {
 }
 
 async fn search(env: &Env) -> SearchResponse {
-    env.engine.search(QUERY, Mode::Local, 10).await.unwrap()
+    env.engine
+        .search(SearchRequest::new(QUERY, Mode::Local, 10))
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
@@ -126,7 +131,10 @@ async fn disabled_by_default_no_worker_spawned() {
     let response = search(&e).await;
     assert_eq!(response.results.len(), 3);
     assert!(response.notices.is_empty(), "{:?}", response.notices);
-    e.engine.search_passages(QUERY, 1000, 5).await.unwrap();
+    e.engine
+        .search_passages(PassageSearchRequest::new(QUERY, 1000, 5))
+        .await
+        .unwrap();
     let status = e.engine.status().await.unwrap();
     assert_eq!(
         status.reranker,
@@ -161,22 +169,22 @@ async fn enabled_without_model_gives_notice() {
 #[tokio::test]
 async fn passages_hand_the_notice_back_when_the_model_is_missing() {
     let e = env(Some("keyword"), false, 60).await;
-    let (hits, notice) = e
+    let found = e
         .engine
-        .search_passages_notice(QUERY, 1000, 5, true)
+        .search_passages(PassageSearchRequest::new(QUERY, 1000, 5))
         .await
         .unwrap();
-    assert_eq!(notice.as_deref(), Some(MISSING));
-    assert!(!hits.is_empty());
+    assert_eq!(found.notice.as_deref(), Some(MISSING));
+    assert!(!found.hits.is_empty());
 
     // Reranking off: nothing to say.
     let off = env(None, false, 60).await;
-    let (_, notice) = off
+    let found = off
         .engine
-        .search_passages_notice(QUERY, 1000, 5, true)
+        .search_passages(PassageSearchRequest::new(QUERY, 1000, 5))
         .await
         .unwrap();
-    assert_eq!(notice, None);
+    assert_eq!(found.notice, None);
 }
 
 #[tokio::test]
@@ -213,7 +221,12 @@ async fn passages_budget_applied_after_rerank() {
     let e = env(Some("keyword"), true, 60).await;
     let winner_tokens = est_tokens(DOCS[2].2);
     let budget = winner_tokens * 2;
-    let passages = e.engine.search_passages(QUERY, budget, 5).await.unwrap();
+    let passages = e
+        .engine
+        .search_passages(PassageSearchRequest::new(QUERY, budget, 5))
+        .await
+        .unwrap()
+        .hits;
     assert!(is_winner(passages[0].url.as_str()), "{passages:?}");
     assert!(passages.iter().map(|p| p.est_tokens).sum::<usize>() <= budget);
     assert!(
@@ -245,7 +258,12 @@ async fn blocked_domain_not_reintroduced() {
     let after = urls(&search(&e).await);
     assert_eq!(after.len(), 2, "{after:?}");
     assert!(!after.iter().any(|u| is_winner(u)));
-    let passages = e.engine.search_passages(QUERY, 1000, 5).await.unwrap();
+    let passages = e
+        .engine
+        .search_passages(PassageSearchRequest::new(QUERY, 1000, 5))
+        .await
+        .unwrap()
+        .hits;
     assert!(!passages.iter().any(|p| is_winner(p.url.as_str())));
 }
 
@@ -319,14 +337,23 @@ async fn many(rerank: bool) -> Env {
 #[tokio::test]
 async fn pool_over_64_reranks_the_head_and_keeps_the_tail_order() {
     let off = many(false).await;
-    let baseline = urls(&off.engine.search(QUERY, Mode::Local, 100).await.unwrap());
+    let baseline = urls(
+        &off.engine
+            .search(SearchRequest::new(QUERY, Mode::Local, 100))
+            .await
+            .unwrap(),
+    );
     let pos = |list: &[String], name: &str| list.iter().position(|u| u.contains(name)).unwrap();
     assert_eq!(baseline.len(), 80);
     let (head, tail) = (pos(&baseline, "w-head"), pos(&baseline, "w-tail"));
     assert!((1..64).contains(&head) && tail >= 64, "{head} {tail}");
 
     let on = many(true).await;
-    let response = on.engine.search(QUERY, Mode::Local, 100).await.unwrap();
+    let response = on
+        .engine
+        .search(SearchRequest::new(QUERY, Mode::Local, 100))
+        .await
+        .unwrap();
     assert!(response.notices.is_empty(), "{:?}", response.notices);
     let got = urls(&response);
     let mut want = baseline.clone();
@@ -336,9 +363,10 @@ async fn pool_over_64_reranks_the_head_and_keeps_the_tail_order() {
 
     let passages = on
         .engine
-        .search_passages(QUERY, usize::MAX, 100)
+        .search_passages(PassageSearchRequest::new(QUERY, usize::MAX, 100))
         .await
-        .unwrap();
+        .unwrap()
+        .hits;
     assert!(passages[0].url.as_str().contains("w-head"));
     assert!(
         passages[64..]

@@ -6,7 +6,7 @@ use std::time::Duration;
 use chrono::NaiveDate;
 use furrowly_core::config::{Config, ProviderConfig};
 use furrowly_core::crawler::RunMode;
-use furrowly_core::engine::{Engine, EngineError, Mode, SearchResponse};
+use furrowly_core::engine::{Engine, EngineError, Mode, SearchRequest, SearchResponse};
 use furrowly_core::fetch::FetchLimits;
 use furrowly_core::filters::{Category, FilterError, SearchFilters};
 use furrowly_testkit::{RUST_RESULTS, mount_searxng};
@@ -122,16 +122,14 @@ async fn default_filters_match_phase1_search() {
 
     let plain = env
         .engine
-        .search("rust ownership", Mode::Hybrid, 10)
+        .search(SearchRequest::new("rust ownership", Mode::Hybrid, 10))
         .await
         .unwrap();
     let filtered = env
         .engine
-        .search_filtered(
-            "rust ownership",
-            Mode::Hybrid,
-            10,
-            &SearchFilters::default(),
+        .search(
+            SearchRequest::new("rust ownership", Mode::Hybrid, 10)
+                .with_filters(&SearchFilters::default()),
         )
         .await
         .unwrap();
@@ -160,7 +158,7 @@ async fn include_domain_filters_live_and_local() {
     };
     let found = env
         .engine
-        .search_filtered("rust ownership", Mode::Hybrid, 10, &wiki)
+        .search(SearchRequest::new("rust ownership", Mode::Hybrid, 10).with_filters(&wiki))
         .await
         .unwrap();
     assert!(!found.results.is_empty());
@@ -181,7 +179,7 @@ async fn include_domain_filters_live_and_local() {
         };
         let found = env
             .engine
-            .search_filtered("rust ownership", Mode::Local, 10, &filters)
+            .search(SearchRequest::new("rust ownership", Mode::Local, 10).with_filters(&filters))
             .await
             .unwrap();
         assert_eq!(found.results.len(), count, "{domain}");
@@ -193,7 +191,7 @@ async fn include_domain_filters_live_and_local() {
     };
     let found = env
         .engine
-        .search_filtered("rust ownership", Mode::Hybrid, 10, &exclude)
+        .search(SearchRequest::new("rust ownership", Mode::Hybrid, 10).with_filters(&exclude))
         .await
         .unwrap();
     assert!(!found.results.is_empty());
@@ -211,7 +209,7 @@ async fn unapplied_filter_produces_notice() {
     };
     let found = env
         .engine
-        .search_filtered("rust", Mode::Live, 5, &filters)
+        .search(SearchRequest::new("rust", Mode::Live, 5).with_filters(&filters))
         .await
         .unwrap();
     assert!(!found.results.is_empty());
@@ -240,7 +238,7 @@ async fn local_mode_date_filter_needs_published() {
 
     let unfiltered = env
         .engine
-        .search("ownership", Mode::Local, 10)
+        .search(SearchRequest::new("ownership", Mode::Local, 10))
         .await
         .unwrap();
     assert_eq!(unfiltered.results.len(), 2);
@@ -252,7 +250,7 @@ async fn local_mode_date_filter_needs_published() {
     };
     let found = env
         .engine
-        .search_filtered("ownership", Mode::Local, 10, &filters)
+        .search(SearchRequest::new("ownership", Mode::Local, 10).with_filters(&filters))
         .await
         .unwrap();
     assert_eq!(found.results.len(), 1);
@@ -277,7 +275,11 @@ async fn papers_category_boosts_arxiv() {
     })
     .await;
 
-    let plain = env.engine.search("ownership", Mode::Live, 5).await.unwrap();
+    let plain = env
+        .engine
+        .search(SearchRequest::new("ownership", Mode::Live, 5))
+        .await
+        .unwrap();
     assert_eq!(hosts(&plain)[0], "blog.example.org");
 
     let filters = SearchFilters {
@@ -286,7 +288,7 @@ async fn papers_category_boosts_arxiv() {
     };
     let found = env
         .engine
-        .search_filtered("ownership", Mode::Live, 5, &filters)
+        .search(SearchRequest::new("ownership", Mode::Live, 5).with_filters(&filters))
         .await
         .unwrap();
     assert_eq!(hosts(&found)[0], "arxiv.org");
@@ -312,7 +314,7 @@ async fn invalid_filter_is_error() {
     };
     let result = env
         .engine
-        .search_filtered("rust", Mode::Hybrid, 5, &filters)
+        .search(SearchRequest::new("rust", Mode::Hybrid, 5).with_filters(&filters))
         .await;
     assert!(matches!(
         result,

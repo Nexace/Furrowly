@@ -6,7 +6,9 @@ use std::io::Write;
 use std::time::Duration;
 
 use furrowly_core::config::Config;
-use furrowly_core::engine::{Engine, EngineError, EngineOptions, IndexOutcome, Mode};
+use furrowly_core::engine::{
+    Engine, EngineError, EngineOptions, IndexOutcome, Mode, SearchRequest,
+};
 use furrowly_core::fetch::{
     FetchError, FetchLimits, FetchOptions, FetchOutcome, Fetcher, PDF_MAX_BYTES,
 };
@@ -164,7 +166,10 @@ async fn fetch_page_reads_docx_xlsx_pptx() {
         };
         assert!(out.markdown.contains(word), "{}", out.markdown);
         assert_eq!(out.indexed, IndexOutcome::Indexed);
-        let found = engine.search(word, Mode::Local, 5).await.unwrap();
+        let found = engine
+            .search(SearchRequest::new(word, Mode::Local, 5))
+            .await
+            .unwrap();
         assert_eq!(found.results.len(), 1, "{word}");
         let seen = engine.inspect(&url).await.unwrap().unwrap();
         assert_eq!(seen.doc.content_kind, kind);

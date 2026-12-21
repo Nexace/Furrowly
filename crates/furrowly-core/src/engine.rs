@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -291,6 +291,103 @@ pub enum Mode {
     Offline,
 }
 
+/// Request parameters for [`Engine::search`].
+///
+/// Defaults search with no filters, queue live results for crawl discovery, and record access
+/// signals on local results (`last_accessed`, `access_count`).
+#[derive(Debug, Clone, Copy)]
+pub struct SearchRequest<'a> {
+    pub query: &'a str,
+    pub mode: Mode,
+    pub limit: usize,
+    pub filters: Option<&'a SearchFilters>,
+    /// Queue top live results for the crawler when `crawl.discover_from_search` is enabled.
+    pub discover: bool,
+    /// Record access signals (`last_accessed`, `access_count`) on local results.
+    pub touch: bool,
+}
+
+impl<'a> SearchRequest<'a> {
+    pub fn new(query: &'a str, mode: Mode, limit: usize) -> Self {
+        Self {
+            query,
+            mode,
+            limit,
+            filters: None,
+            discover: true,
+            touch: true,
+        }
+    }
+
+    pub fn with_filters(mut self, filters: &'a SearchFilters) -> Self {
+        self.filters = Some(filters);
+        self
+    }
+
+    /// Enables or disables crawl discovery for live results.
+    pub fn with_discovery(mut self, discover: bool) -> Self {
+        self.discover = discover;
+        self
+    }
+
+    /// Enables or disables access-signal updates on local results.
+    pub fn with_tracking(mut self, touch: bool) -> Self {
+        self.touch = touch;
+        self
+    }
+
+    /// Marks the search as non-user traffic: neither queues live results for crawl discovery
+    /// nor updates access signals on local results.
+    pub fn untracked(mut self) -> Self {
+        self.discover = false;
+        self.touch = false;
+        self
+    }
+}
+
+/// Request parameters for [`Engine::search_passages`].
+///
+/// Defaults record access signals (`last_accessed`, `access_count`) on returned passages.
+#[derive(Debug, Clone, Copy)]
+pub struct PassageSearchRequest<'a> {
+    pub query: &'a str,
+    pub token_budget: usize,
+    pub max_passages: usize,
+    /// Record access signals (`last_accessed`, `access_count`) on returned passages.
+    pub touch: bool,
+}
+
+impl<'a> PassageSearchRequest<'a> {
+    pub fn new(query: &'a str, token_budget: usize, max_passages: usize) -> Self {
+        Self {
+            query,
+            token_budget,
+            max_passages,
+            touch: true,
+        }
+    }
+
+    /// Enables or disables access-signal updates on returned passages.
+    pub fn with_tracking(mut self, touch: bool) -> Self {
+        self.touch = touch;
+        self
+    }
+
+    /// Leaves `last_accessed` and `access_count` untouched.
+    pub fn untracked(mut self) -> Self {
+        self.touch = false;
+        self
+    }
+}
+
+/// Result of [`Engine::search_passages`].
+#[derive(Debug)]
+pub struct PassageSearchResponse {
+    pub hits: Vec<PassageHit>,
+    /// Set when reranking is enabled but could not run.
+    pub notice: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct SearchResponse {
     pub results: Vec<SearchResult>,
@@ -527,7 +624,7 @@ const BACKLOG_COUNT_TTL: Duration = Duration::from_secs(30);
 const BACKLOG_RECHECK: Duration = Duration::from_secs(10 * 60);
 
 /// Notice when reranking is on but the model is not installed.
-const RERANK_MISSING: &str =
+pub const RERANK_MISSING: &str =
     "Reranker enabled but model not installed; run: furrowly models install minilm-l6-int8";
 
 /// Documents the BM25 side of a hybrid search contributes: the evaluated system's depth
@@ -1172,64 +1269,11 @@ impl Engine {
     /// Searches the local index and/or the live providers, drops blocked hosts, and ranks the
     /// merged list with the user's preferences. Candidates are fetched at `limit * 2` so
     /// blocking and diversity do not shrink the page below `limit`.
-    pub async fn search(
-        &self,
-        query: &str,
-        mode: Mode,
-        limit: usize,
-    ) -> Result<SearchResponse, EngineError> {
-        self.search_filtered(query, mode, limit, &SearchFilters::default())
-            .await
-    }
-
-    /// [`Engine::search`] under search filters. Providers apply what they can natively, domain
-    /// and date filters also post-filter live results, the local index filters in SQL, and
-    /// each filter a provider cannot apply becomes one notice.
-    pub async fn search_filtered(
-        &self,
-        query: &str,
-        mode: Mode,
-        limit: usize,
-        f: &SearchFilters,
-    ) -> Result<SearchResponse, EngineError> {
-        self.search_with_discovery(query, mode, limit, f, true)
-            .await
-    }
-
-    /// [`Engine::search_filtered`]; `discover: false` (callers that may not grow the index,
-    /// such as a `search`-scope team key) keeps the results out of the crawl frontier even
-    /// with `crawl.discover_from_search`, and leaves the shared ranking and eviction signals
-    /// (`last_accessed`, `access_count`) untouched.
-    pub async fn search_with_discovery(
-        &self,
-        query: &str,
-        mode: Mode,
-        limit: usize,
-        f: &SearchFilters,
-        discover: bool,
-    ) -> Result<SearchResponse, EngineError> {
-        // A caller that may not grow the index does not move its access signals either.
+    ///
+    /// Use [`SearchRequest`] to apply filters or toggle crawl discovery and access tracking.
+    pub async fn search(&self, req: SearchRequest<'_>) -> Result<SearchResponse, EngineError> {
         let started = Instant::now();
-        let result = self
-            .search_inner(query, mode, limit, f, discover, discover)
-            .await;
-        self.record_search_latency(started.elapsed()).await;
-        result
-    }
-
-    /// [`Engine::search_filtered`] for callers that are not the user: it neither refreshes
-    /// `last_accessed` or counts an access on the local results, nor queues live results for
-    /// the crawler. A monitor or a dataset seed searching on a schedule must not look like the
-    /// user reading, or it would shape ranking and what eviction keeps.
-    pub async fn search_untracked(
-        &self,
-        query: &str,
-        mode: Mode,
-        limit: usize,
-        f: &SearchFilters,
-    ) -> Result<SearchResponse, EngineError> {
-        let started = Instant::now();
-        let result = self.search_inner(query, mode, limit, f, false, false).await;
+        let result = self.search_inner(req).await;
         self.record_search_latency(started.elapsed()).await;
         result
     }
@@ -1245,18 +1289,16 @@ impl Engine {
         .await;
     }
 
-    /// `discover`: queue live results for the crawler. `touch`: count the local results as
-    /// accessed.
-    async fn search_inner(
-        &self,
-        query: &str,
-        mode: Mode,
-        limit: usize,
-        f: &SearchFilters,
-        discover: bool,
-        touch: bool,
-    ) -> Result<SearchResponse, EngineError> {
-        let f = f.clone().normalized()?;
+    async fn search_inner(&self, req: SearchRequest<'_>) -> Result<SearchResponse, EngineError> {
+        let SearchRequest {
+            query,
+            mode,
+            limit,
+            filters,
+            discover,
+            touch,
+        } = req;
+        let f = filters.cloned().unwrap_or_default().normalized()?;
         let now = self.clock.now();
         let local_filter = LocalFilter::from_filters(&f, now);
         let wide = limit.saturating_mul(2);
@@ -1735,14 +1777,19 @@ impl Engine {
         Ok((outcome, Some(final_url)))
     }
 
+    /// Searches indexed passages within `token_budget` and `max_passages`, returning hits and
+    /// any reranker notice (when reranking is enabled but could not run).
+    ///
+    /// Use [`PassageSearchRequest::untracked`] or [`PassageSearchRequest::with_tracking`] when
+    /// the caller must leave `last_accessed` and `access_count` untouched.
     pub async fn search_passages(
         &self,
-        query: &str,
-        token_budget: usize,
-        max_passages: usize,
-    ) -> Result<Vec<PassageHit>, EngineError> {
-        self.search_passages_as(query, token_budget, max_passages, true)
-            .await
+        req: PassageSearchRequest<'_>,
+    ) -> Result<PassageSearchResponse, EngineError> {
+        let started = Instant::now();
+        let result = self.search_passages_inner(req).await;
+        self.record_search_latency(started.elapsed()).await;
+        result
     }
 
     /// One stored passage by stable ref parts (`doc:{doc_id}#p{ordinal}`); `None` when the
@@ -1760,52 +1807,16 @@ impl Engine {
         Ok(hit.filter(|hit| !prefs.is_blocked(hit.url.host_str().unwrap_or_default())))
     }
 
-    /// [`Engine::search_passages`]; `touch: false` leaves `last_accessed` and `access_count`
-    /// alone (a caller that may not write to the shared index).
-    pub async fn search_passages_as(
-        &self,
-        query: &str,
-        token_budget: usize,
-        max_passages: usize,
-        touch: bool,
-    ) -> Result<Vec<PassageHit>, EngineError> {
-        let (hits, notice) = self
-            .search_passages_notice(query, token_budget, max_passages, touch)
-            .await?;
-        if let Some(notice) = notice {
-            // Said once per process: with the model missing every call would repeat it.
-            static MISSING_SAID: AtomicBool = AtomicBool::new(false);
-            if notice != RERANK_MISSING || !MISSING_SAID.swap(true, Ordering::Relaxed) {
-                eprintln!("furrowly: {notice}");
-            }
-        }
-        Ok(hits)
-    }
-
-    /// [`Engine::search_passages_as`] that hands the reranker notice back (reranking is on but
-    /// could not run) instead of printing it, for callers that can show it to their user.
-    pub async fn search_passages_notice(
-        &self,
-        query: &str,
-        token_budget: usize,
-        max_passages: usize,
-        touch: bool,
-    ) -> Result<(Vec<PassageHit>, Option<String>), EngineError> {
-        let started = Instant::now();
-        let result = self
-            .search_passages_inner(query, token_budget, max_passages, touch)
-            .await;
-        self.record_search_latency(started.elapsed()).await;
-        result
-    }
-
     async fn search_passages_inner(
         &self,
-        query: &str,
-        token_budget: usize,
-        max_passages: usize,
-        touch: bool,
-    ) -> Result<(Vec<PassageHit>, Option<String>), EngineError> {
+        req: PassageSearchRequest<'_>,
+    ) -> Result<PassageSearchResponse, EngineError> {
+        let PassageSearchRequest {
+            query,
+            token_budget,
+            max_passages,
+            touch,
+        } = req;
         let query = query.to_owned();
         let prefs = self.prefs().await?;
         let personalize = touch.then_some(self.config.ranking.personalize);
@@ -1822,7 +1833,7 @@ impl Engine {
                     )
                 })
                 .await?;
-            return Ok((hits, None));
+            return Ok(PassageSearchResponse { hits, notice: None });
         }
         // Rerank a BM25 pool, then apply the budget to the reranked order.
         let depth = max_passages.max(self.config.rerank.candidates);
@@ -1840,10 +1851,10 @@ impl Engine {
             })
             .await?;
         let (hits, notice) = self.rerank_head(&query, hits, |h| h.text.clone()).await;
-        Ok((
-            local::take_within_budget(hits, token_budget, max_passages),
+        Ok(PassageSearchResponse {
+            hits: local::take_within_budget(hits, token_budget, max_passages),
             notice,
-        ))
+        })
     }
 
     /// Reorders the first `min(items.len(), candidates, 64)` items by reranker score; the rest
@@ -3387,7 +3398,9 @@ mod tests {
                 .await
                 .is_err()
         );
-        let _ = engine.search("test", Mode::Local, 1).await;
+        let _ = engine
+            .search(SearchRequest::new("test", Mode::Local, 1))
+            .await;
         let counters = engine.counters_snapshot();
         assert_eq!(counters.scrape_latency_ms.count, 1);
         assert_eq!(counters.cache_misses, 1);

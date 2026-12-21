@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use furrowly_core::config::{Config, ProviderConfig};
-use furrowly_core::engine::{Engine, EngineOptions, Mode};
+use furrowly_core::engine::{Engine, EngineOptions, Mode, PassageSearchRequest, SearchRequest};
 use furrowly_core::fetch::FetchLimits;
 use furrowly_core::merge::Origin;
 use furrowly_core::prefs::RuleAction;
@@ -133,16 +133,17 @@ async fn blocked_domain_hidden_from_live_and_local() {
     // Baseline: both the live Wikipedia result and the local page are visible.
     let before = env
         .engine
-        .search("rust ownership", Mode::Hybrid, 10)
+        .search(SearchRequest::new("rust ownership", Mode::Hybrid, 10))
         .await
         .unwrap();
     assert!(urls(&before).iter().any(|u| u.contains("en.wikipedia.org")));
     assert!(urls(&before).contains(&local_url));
     assert!(
         !env.engine
-            .search_passages("borrow checker", 1000, 5)
+            .search_passages(PassageSearchRequest::new("borrow checker", 1000, 5))
             .await
             .unwrap()
+            .hits
             .is_empty()
     );
     let touched = access_count(&env, &local_url);
@@ -158,7 +159,7 @@ async fn blocked_domain_hidden_from_live_and_local() {
 
     let after = env
         .engine
-        .search("rust ownership", Mode::Hybrid, 3)
+        .search(SearchRequest::new("rust ownership", Mode::Hybrid, 3))
         .await
         .unwrap();
     assert!(
@@ -173,7 +174,7 @@ async fn blocked_domain_hidden_from_live_and_local() {
     // Every path hides the blocked host, and blocked docs are not touched.
     assert!(
         env.engine
-            .search("rust ownership", Mode::Local, 10)
+            .search(SearchRequest::new("rust ownership", Mode::Local, 10))
             .await
             .unwrap()
             .results
@@ -181,9 +182,10 @@ async fn blocked_domain_hidden_from_live_and_local() {
     );
     assert!(
         env.engine
-            .search_passages("borrow checker", 1000, 5)
+            .search_passages(PassageSearchRequest::new("borrow checker", 1000, 5))
             .await
             .unwrap()
+            .hits
             .is_empty()
     );
     assert_eq!(access_count(&env, &local_url), touched);
@@ -193,7 +195,11 @@ async fn blocked_domain_hidden_from_live_and_local() {
 async fn boost_moves_result_up() {
     let live = live().await;
     let env = Env::new(&live.uri(), |_| {}).await;
-    let baseline = env.engine.search("rust", Mode::Live, 10).await.unwrap();
+    let baseline = env
+        .engine
+        .search(SearchRequest::new("rust", Mode::Live, 10))
+        .await
+        .unwrap();
     let base = urls(&baseline);
     assert!(base[0].contains("rust-lang.org"), "{base:?}");
     let wiki = base
@@ -206,7 +212,12 @@ async fn boost_moves_result_up() {
         .set_rule("en.wikipedia.org", RuleAction::Boost)
         .await
         .unwrap();
-    let boosted = urls(&env.engine.search("rust", Mode::Live, 10).await.unwrap());
+    let boosted = urls(
+        &env.engine
+            .search(SearchRequest::new("rust", Mode::Live, 10))
+            .await
+            .unwrap(),
+    );
     let moved = boosted
         .iter()
         .position(|u| u.contains("en.wikipedia.org"))
@@ -226,7 +237,11 @@ async fn offline_sets_flag_notice_and_coverage() {
     let env = Env::new(&format!("http://127.0.0.1:{closed}"), |_| {}).await;
     env.index(&url).await;
 
-    let found = env.engine.search("okapi", Mode::Hybrid, 10).await.unwrap();
+    let found = env
+        .engine
+        .search(SearchRequest::new("okapi", Mode::Hybrid, 10))
+        .await
+        .unwrap();
     assert!(found.offline);
     assert!(found.notices.iter().any(|n| n == OFFLINE_NOTICE));
     assert_eq!(found.results.len(), 1);
@@ -234,7 +249,11 @@ async fn offline_sets_flag_notice_and_coverage() {
     assert!(found.coverage.local_matches > 0);
 
     // Local-only searches never touch the network, so they are not "offline".
-    let local = env.engine.search("okapi", Mode::Local, 10).await.unwrap();
+    let local = env
+        .engine
+        .search(SearchRequest::new("okapi", Mode::Local, 10))
+        .await
+        .unwrap();
     assert!(!local.offline);
     assert!(!local.notices.iter().any(|n| n == OFFLINE_NOTICE));
 }
@@ -248,7 +267,11 @@ async fn a_non_network_failure_is_not_offline() {
         .mount(&server)
         .await;
     let env = Env::new(&server.uri(), |_| {}).await;
-    let found = env.engine.search("okapi", Mode::Hybrid, 10).await.unwrap();
+    let found = env
+        .engine
+        .search(SearchRequest::new("okapi", Mode::Hybrid, 10))
+        .await
+        .unwrap();
     assert!(!found.offline);
     assert!(!found.notices.iter().any(|n| n == OFFLINE_NOTICE));
 }
@@ -272,7 +295,11 @@ async fn a_refused_searxng_redirect_is_named_and_not_offline() {
         .mount(&server)
         .await;
     let env = Env::new(&server.uri(), |_| {}).await;
-    let found = env.engine.search("okapi", Mode::Hybrid, 10).await.unwrap();
+    let found = env
+        .engine
+        .search(SearchRequest::new("okapi", Mode::Hybrid, 10))
+        .await
+        .unwrap();
 
     assert!(!found.offline, "{:?}", found.notices);
     assert!(!found.notices.iter().any(|n| n == OFFLINE_NOTICE));
@@ -308,7 +335,11 @@ async fn all_providers_down_returns_local_results_with_a_degraded_notice() {
     let env = Env::new(&server.uri(), |_| {}).await;
     env.index(&url).await;
 
-    let found = env.engine.search("okapi", Mode::Hybrid, 10).await.unwrap();
+    let found = env
+        .engine
+        .search(SearchRequest::new("okapi", Mode::Hybrid, 10))
+        .await
+        .unwrap();
 
     assert!(found.degraded, "{:?}", found.notices);
     assert_eq!(
@@ -344,7 +375,11 @@ async fn an_auth_failed_provider_latches_and_is_named_in_the_degraded_notice() {
     let env = Env::new(&server.uri(), |_| {}).await;
 
     for _ in 0..2 {
-        let found = env.engine.search("okapi", Mode::Hybrid, 10).await.unwrap();
+        let found = env
+            .engine
+            .search(SearchRequest::new("okapi", Mode::Hybrid, 10))
+            .await
+            .unwrap();
         let notice = found
             .notices
             .iter()
@@ -370,7 +405,11 @@ async fn coverage_counts_and_ages() {
     // Page A was fetched 8 days ago (weekly refresh: stale); page B 5 days ago.
     env.clock.advance(5 * DAY);
 
-    let found = env.engine.search("okapi", Mode::Local, 10).await.unwrap();
+    let found = env
+        .engine
+        .search(SearchRequest::new("okapi", Mode::Local, 10))
+        .await
+        .unwrap();
     assert_eq!(found.results.len(), 2);
     let c = &found.coverage;
     assert_eq!(c.local_matches, 2);
@@ -380,7 +419,11 @@ async fn coverage_counts_and_ages() {
     assert_eq!(c.stale_results, 1);
 
     // No local hit: no ages, nothing stale, but the index size is still reported.
-    let none = env.engine.search("zzzzqq", Mode::Local, 10).await.unwrap();
+    let none = env
+        .engine
+        .search(SearchRequest::new("zzzzqq", Mode::Local, 10))
+        .await
+        .unwrap();
     assert_eq!(none.coverage.local_matches, 0);
     assert_eq!(none.coverage.index_documents, 3);
     assert_eq!(none.coverage.newest_fetched_at, None);
@@ -396,7 +439,11 @@ async fn queued(env: &Env) -> Vec<furrowly_core::frontier::QueuedUrl> {
 async fn discover_from_search_enqueues_top3_when_enabled() {
     let live = live().await;
     let env = Env::new(&live.uri(), |c| c.crawl.discover_from_search = true).await;
-    let found = env.engine.search("rust", Mode::Hybrid, 10).await.unwrap();
+    let found = env
+        .engine
+        .search(SearchRequest::new("rust", Mode::Hybrid, 10))
+        .await
+        .unwrap();
     let live = urls(&found);
     assert!(live.len() >= 3);
 
@@ -416,7 +463,10 @@ async fn discover_from_search_enqueues_top3_when_enabled() {
 
     // Local-only searches discover nothing new.
     let before = queued(&env).await.len();
-    env.engine.search("rust", Mode::Local, 10).await.unwrap();
+    env.engine
+        .search(SearchRequest::new("rust", Mode::Local, 10))
+        .await
+        .unwrap();
     assert_eq!(queued(&env).await.len(), before);
 }
 
@@ -439,7 +489,7 @@ async fn remote_search_key_does_not_discover() {
     let research = serde_json::json!({"query": "rust", "max_seconds": 5});
     let _ = call_tool_as(&env.engine, "research", research, &remote).await;
     env.engine
-        .search_with_discovery("rust", Mode::Live, 10, &Default::default(), false)
+        .search(SearchRequest::new("rust", Mode::Live, 10).untracked())
         .await
         .unwrap();
     assert!(queued(&env).await.is_empty());
@@ -458,7 +508,10 @@ async fn remote_search_key_does_not_discover() {
 async fn discover_off_by_default() {
     let live = live().await;
     let env = Env::new(&live.uri(), |_| {}).await;
-    env.engine.search("rust", Mode::Hybrid, 10).await.unwrap();
+    env.engine
+        .search(SearchRequest::new("rust", Mode::Hybrid, 10))
+        .await
+        .unwrap();
     assert!(queued(&env).await.is_empty());
 }
 
@@ -470,7 +523,10 @@ async fn discovery_respects_block_rules() {
         .set_rule("rust-lang.org", RuleAction::Block)
         .await
         .unwrap();
-    env.engine.search("rust", Mode::Live, 10).await.unwrap();
+    env.engine
+        .search(SearchRequest::new("rust", Mode::Live, 10))
+        .await
+        .unwrap();
     let queue = queued(&env).await;
     assert!(!queue.is_empty());
     assert!(
@@ -493,9 +549,16 @@ async fn personalize_off_keeps_recency_but_not_access_counts() {
             .execute("UPDATE documents SET last_accessed = 0", [])
             .unwrap();
 
-        let found = env.engine.search("okapi", Mode::Local, 10).await.unwrap();
+        let found = env
+            .engine
+            .search(SearchRequest::new("okapi", Mode::Local, 10))
+            .await
+            .unwrap();
         assert_eq!(found.results.len(), 1);
-        env.engine.search_passages("okapi", 1000, 5).await.unwrap();
+        env.engine
+            .search_passages(PassageSearchRequest::new("okapi", 1000, 5))
+            .await
+            .unwrap();
         let (count, accessed): (i64, i64) = env
             .db()
             .query_row(
@@ -537,7 +600,7 @@ async fn untracked_search_neither_touches_nor_discovers() {
     for mode in [Mode::Hybrid, Mode::Local, Mode::Live] {
         let found = env
             .engine
-            .search_untracked("okapi", mode, 10, &Default::default())
+            .search(SearchRequest::new("okapi", mode, 10).untracked())
             .await
             .unwrap();
         assert!(!found.results.is_empty(), "{mode:?}");
@@ -547,7 +610,10 @@ async fn untracked_search_neither_touches_nor_discovers() {
     assert_eq!(queued(&env).await.len(), before, "nothing is discovered");
 
     // The tracked search does both, so the check above proves something.
-    env.engine.search("okapi", Mode::Hybrid, 10).await.unwrap();
+    env.engine
+        .search(SearchRequest::new("okapi", Mode::Hybrid, 10))
+        .await
+        .unwrap();
     let (count, accessed) = stamps(&env);
     assert_eq!(count, 1);
     assert!(accessed > 0);
@@ -563,12 +629,10 @@ async fn degraded_follows_provider_health() {
         .respond_with(ResponseTemplate::new(503))
         .mount(&broken)
         .await;
-    let no_filters = Default::default();
-
     let healthy = Env::new(&good.uri(), |_| {}).await;
     let found = healthy
         .engine
-        .search_untracked("rust", Mode::Hybrid, 10, &no_filters)
+        .search(SearchRequest::new("rust", Mode::Hybrid, 10).untracked())
         .await
         .unwrap();
     assert!(!found.degraded && !found.results.is_empty());
@@ -576,7 +640,7 @@ async fn degraded_follows_provider_health() {
     let down = Env::new(&broken.uri(), |_| {}).await;
     let found = down
         .engine
-        .search_untracked("rust", Mode::Hybrid, 10, &no_filters)
+        .search(SearchRequest::new("rust", Mode::Hybrid, 10).untracked())
         .await
         .unwrap();
     assert!(found.degraded, "every provider failed");
@@ -590,7 +654,7 @@ async fn degraded_follows_provider_health() {
     .await;
     let found = fallback
         .engine
-        .search_untracked("rust", Mode::Hybrid, 10, &no_filters)
+        .search(SearchRequest::new("rust", Mode::Hybrid, 10).untracked())
         .await
         .unwrap();
     assert!(found.degraded && !found.results.is_empty());
@@ -610,7 +674,7 @@ async fn degraded_follows_provider_health() {
     .await;
     let found = rare
         .engine
-        .search_untracked("rust", Mode::Hybrid, 10, &no_filters)
+        .search(SearchRequest::new("rust", Mode::Hybrid, 10).untracked())
         .await
         .unwrap();
     assert!(!found.degraded && !found.results.is_empty());
@@ -619,8 +683,65 @@ async fn degraded_follows_provider_health() {
     let none = Env::new(&good.uri(), |c| c.providers.clear()).await;
     let found = none
         .engine
-        .search_untracked("rust", Mode::Hybrid, 10, &no_filters)
+        .search(SearchRequest::new("rust", Mode::Hybrid, 10).untracked())
         .await
         .unwrap();
     assert!(!found.degraded);
+}
+
+#[tokio::test]
+async fn search_request_toggles_discovery_and_tracking_independently() {
+    let live = live().await;
+    let env = Env::new(&live.uri(), |c| c.crawl.discover_from_search = true).await;
+    let (_site, url) = site(&article("Okapi guide", "The okapi lives in forests.")).await;
+    env.index(&url).await;
+    let url = Url::parse(&url).unwrap().as_str().to_owned();
+    let stamps = |env: &Env| -> (i64, i64) {
+        env.db()
+            .query_row(
+                "SELECT access_count, last_accessed FROM documents WHERE url = ?1",
+                [&url],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    };
+    env.db()
+        .execute(
+            "UPDATE documents SET last_accessed = 0, access_count = 0",
+            [],
+        )
+        .unwrap();
+
+    // Discovery off, tracking on: local access is recorded, live results are not queued.
+    env.engine
+        .search(
+            SearchRequest::new("okapi", Mode::Hybrid, 10)
+                .with_discovery(false)
+                .with_tracking(true),
+        )
+        .await
+        .unwrap();
+    assert!(queued(&env).await.is_empty());
+    let (count, accessed) = stamps(&env);
+    assert_eq!(count, 1);
+    assert!(accessed > 0);
+
+    // Untracked passage search leaves access signals alone.
+    env.engine
+        .search_passages(PassageSearchRequest::new("okapi", 1000, 5).untracked())
+        .await
+        .unwrap();
+    assert_eq!(stamps(&env), (1, accessed));
+
+    // Discovery on, tracking off: live results are queued, local access is not bumped.
+    env.engine
+        .search(
+            SearchRequest::new("okapi", Mode::Hybrid, 10)
+                .with_discovery(true)
+                .with_tracking(false),
+        )
+        .await
+        .unwrap();
+    assert!(!queued(&env).await.is_empty());
+    assert_eq!(stamps(&env), (1, accessed));
 }

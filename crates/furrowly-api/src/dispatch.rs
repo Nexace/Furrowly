@@ -13,7 +13,9 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use furrowly_core::config::{Config, ProviderConfig};
-use furrowly_core::engine::{DomainStats, Engine, EngineError, IndexOutcome as CoreOutcome, Mode};
+use furrowly_core::engine::{
+    DomainStats, Engine, EngineError, IndexOutcome as CoreOutcome, Mode, SearchRequest,
+};
 use furrowly_core::feedback::Vote as CoreVote;
 use furrowly_core::fetch::{FetchLimits, Fetcher};
 use furrowly_core::frontier::QueuedUrl;
@@ -655,7 +657,7 @@ async fn search(engine: &Engine, p: SearchParams) -> Result<SearchResponseDto, R
     }
     let (mode, cap) = (Mode::from(p.mode), limit(p.limit, SEARCH_LIMIT_MAX));
     let found = engine
-        .search(query, mode, cap)
+        .search(SearchRequest::new(query, mode, cap))
         .await
         .map_err(engine_error)?;
     if p.record_history {

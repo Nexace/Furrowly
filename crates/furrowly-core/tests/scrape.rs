@@ -9,7 +9,9 @@ use furrowly_core::browser::discover::{NOT_FOUND_MESSAGE, discover};
 use furrowly_core::browser::proxy::EgressPolicy;
 use furrowly_core::browser::{BrowserError, PageAction, WaitFor};
 use furrowly_core::config::Config;
-use furrowly_core::engine::{Engine, EngineError, EngineOptions, IndexOutcome, Mode};
+use furrowly_core::engine::{
+    Engine, EngineError, EngineOptions, IndexOutcome, Mode, SearchRequest,
+};
 use furrowly_core::fetch::FetchLimits;
 use furrowly_core::scrape::{Formats, RenderMode, ScrapeOptions, ScreenshotOpts};
 use tempfile::TempDir;
@@ -148,7 +150,7 @@ async fn auto_render_recovers_spa_content() {
     assert_eq!(out.indexed, IndexOutcome::Indexed);
     // The rendered text is what the index holds.
     let found = engine
-        .search("Rendered paragraph", Mode::Local, 5)
+        .search(SearchRequest::new("Rendered paragraph", Mode::Local, 5))
         .await
         .unwrap();
     assert_eq!(found.results.len(), 1);
@@ -349,7 +351,7 @@ async fn named_profile_writes_nothing() {
     assert_eq!(engine.status().await.unwrap().documents, before);
     assert_eq!(engine.crawl_status().await.unwrap().snapshots, 0);
     let found = engine
-        .search("Rendered paragraph", Mode::Local, 5)
+        .search(SearchRequest::new("Rendered paragraph", Mode::Local, 5))
         .await
         .unwrap();
     assert!(found.results.is_empty());
@@ -380,16 +382,15 @@ async fn metadata_stored_on_index() {
     assert_eq!(out.description.as_deref(), Some("About ownership"));
     assert_eq!(out.indexed, IndexOutcome::Indexed);
     let found = engine
-        .search_filtered(
-            "borrow checker",
-            Mode::Local,
-            5,
-            &furrowly_core::filters::SearchFilters {
-                language: Some("de".into()),
-                date_from: chrono::NaiveDate::from_ymd_opt(2021, 3, 4),
-                date_to: chrono::NaiveDate::from_ymd_opt(2021, 3, 4),
-                ..Default::default()
-            },
+        .search(
+            SearchRequest::new("borrow checker", Mode::Local, 5).with_filters(
+                &furrowly_core::filters::SearchFilters {
+                    language: Some("de".into()),
+                    date_from: chrono::NaiveDate::from_ymd_opt(2021, 3, 4),
+                    date_to: chrono::NaiveDate::from_ymd_opt(2021, 3, 4),
+                    ..Default::default()
+                },
+            ),
         )
         .await
         .unwrap();

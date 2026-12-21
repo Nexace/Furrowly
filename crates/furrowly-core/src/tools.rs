@@ -26,8 +26,8 @@ use crate::dataset::DatasetSpec;
 use crate::dataset::rows::Dataset;
 use crate::docs::{Ecosystem, PackageSpec, validate_package_name};
 use crate::engine::{
-    Changes, Engine, EngineError, IndexOutcome, Mode, SearchResponse, public_text_for,
-    split_host_key,
+    Changes, Engine, EngineError, IndexOutcome, Mode, PassageSearchRequest, SearchRequest,
+    SearchResponse, public_text_for, split_host_key,
 };
 use crate::fetch::{Body, Validators};
 use crate::filters::{Category, SearchFilters};
@@ -1036,7 +1036,12 @@ async fn web_search(
         sources,
     };
     let deadline = deadline_at(args.deadline_ms);
-    let search = engine.search_with_discovery(&args.query, mode, limit, &filters, index);
+    let search = engine.search(
+        SearchRequest::new(&args.query, mode, limit)
+            .with_filters(&filters)
+            .with_discovery(index)
+            .with_tracking(index),
+    );
     let response = match within(deadline, search).await {
         Some(response) => response.map_err(failed)?,
         // Cut short: no results, and the caller is told why.
@@ -1727,9 +1732,14 @@ async fn search_passages(
     };
     // Fetch the widest pool the tool allows, then apply this call's budgets, dedupe and
     // cursor here so every front end agrees and truncation is reported, never silent.
-    let search = engine.search_passages_notice(&args.query, 8000, 20, touch && offset == 0);
+    let search = engine.search_passages(
+        PassageSearchRequest::new(&args.query, 8000, 20).with_tracking(touch && offset == 0),
+    );
     let (pool, notice) = match within(deadline_at(args.deadline_ms), search).await {
-        Some(found) => found.map_err(failed)?,
+        Some(found) => {
+            let found = found.map_err(failed)?;
+            (found.hits, found.notice)
+        }
         // Cut short: nothing to return, and the caller is told why.
         None => {
             return Ok(output(
@@ -1919,12 +1929,10 @@ async fn search_local_index(
 ) -> Result<ToolOutput, ToolError> {
     let limit = clamp(args.limit, 10, 50);
     let response = engine
-        .search_with_discovery(
-            &args.query,
-            Mode::Local,
-            limit,
-            &SearchFilters::default(),
-            touch,
+        .search(
+            SearchRequest::new(&args.query, Mode::Local, limit)
+                .with_discovery(touch)
+                .with_tracking(touch),
         )
         .await
         .map_err(failed)?;

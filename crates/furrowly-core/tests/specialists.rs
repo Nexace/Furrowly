@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use furrowly_core::config::{Config, ProviderConfig};
-use furrowly_core::engine::{Engine, EngineOptions, Mode, NO_PROVIDER_NOTICE};
+use furrowly_core::engine::{Engine, EngineOptions, Mode, NO_PROVIDER_NOTICE, SearchRequest};
 use furrowly_core::fetch::FetchLimits;
 use furrowly_core::filters::{Category, SearchFilters};
 use furrowly_core::provider::specialist::SourceName;
@@ -101,11 +101,9 @@ async fn papers_category_queries_arxiv_and_openalex() {
     let (engine, _dir) = engine(|c| bases(c, &[("arxiv", &a), ("openalex", &o)])).await;
 
     let found = engine
-        .search_filtered(
-            "rust ownership",
-            Mode::Hybrid,
-            10,
-            &category(Category::Papers),
+        .search(
+            SearchRequest::new("rust ownership", Mode::Hybrid, 10)
+                .with_filters(&category(Category::Papers)),
         )
         .await
         .unwrap();
@@ -124,7 +122,7 @@ async fn live_mode_with_no_provider_answers_from_specialists_only() {
     let (engine, _dir) = engine(|c| bases(c, &[("hackernews", &h)])).await;
 
     let found = engine
-        .search_filtered("rust", Mode::Live, 10, &category(Category::News))
+        .search(SearchRequest::new("rust", Mode::Live, 10).with_filters(&category(Category::News)))
         .await
         .unwrap();
 
@@ -137,7 +135,7 @@ async fn nothing_selected_keeps_the_no_provider_notice() {
     let (engine, _dir) = engine(|_| {}).await;
     for f in [SearchFilters::default(), category(Category::General)] {
         let found = engine
-            .search_filtered("rust", Mode::Live, 10, &f)
+            .search(SearchRequest::new("rust", Mode::Live, 10).with_filters(&f))
             .await
             .unwrap();
         assert_eq!(found.notices, vec![NO_PROVIDER_NOTICE.to_owned()]);
@@ -156,7 +154,7 @@ async fn explicit_sources_override_category() {
     };
 
     let found = engine
-        .search_filtered("rust", Mode::Live, 10, &f)
+        .search(SearchRequest::new("rust", Mode::Live, 10).with_filters(&f))
         .await
         .unwrap();
 
@@ -176,7 +174,9 @@ async fn specialist_failure_is_a_notice() {
     let (engine, _dir) = engine(|c| bases(c, &[("arxiv", &a), ("openalex", &o)])).await;
 
     let found = engine
-        .search_filtered("rust", Mode::Live, 10, &category(Category::Papers))
+        .search(
+            SearchRequest::new("rust", Mode::Live, 10).with_filters(&category(Category::Papers)),
+        )
         .await
         .unwrap();
 
@@ -193,7 +193,7 @@ async fn local_and_offline_modes_never_call_specialists() {
     let (engine, _dir) = engine(|c| bases(c, &[("arxiv", &a), ("openalex", &o)])).await;
     for mode in [Mode::Local, Mode::Offline] {
         let found = engine
-            .search_filtered("rust", mode, 10, &category(Category::Papers))
+            .search(SearchRequest::new("rust", mode, 10).with_filters(&category(Category::Papers)))
             .await
             .unwrap();
         assert!(found.results.is_empty(), "{mode:?}");
@@ -211,7 +211,9 @@ async fn disabled_source_skipped_with_notice() {
     .await;
 
     let found = engine
-        .search_filtered("rust", Mode::Live, 10, &category(Category::Papers))
+        .search(
+            SearchRequest::new("rust", Mode::Live, 10).with_filters(&category(Category::Papers)),
+        )
         .await
         .unwrap();
 
@@ -232,7 +234,9 @@ async fn specialists_disabled_as_a_whole() {
     .await;
 
     let found = engine
-        .search_filtered("rust", Mode::Live, 10, &category(Category::Papers))
+        .search(
+            SearchRequest::new("rust", Mode::Live, 10).with_filters(&category(Category::Papers)),
+        )
         .await
         .unwrap();
 
@@ -264,7 +268,7 @@ async fn specialist_redirect_is_not_followed() {
     };
 
     let found = engine
-        .search_filtered("rust", Mode::Live, 10, &f)
+        .search(SearchRequest::new("rust", Mode::Live, 10).with_filters(&f))
         .await
         .unwrap();
 
@@ -287,7 +291,7 @@ async fn provider_and_specialists_run_together() {
     .await;
 
     let found = engine
-        .search_filtered("rust", Mode::Live, 20, &category(Category::News))
+        .search(SearchRequest::new("rust", Mode::Live, 20).with_filters(&category(Category::News)))
         .await
         .unwrap();
 
@@ -378,7 +382,7 @@ async fn wikipedia_without_contact_surfaces_its_note_and_sends_nothing() {
     };
 
     let found = engine
-        .search_filtered("rust", Mode::Live, 10, &f)
+        .search(SearchRequest::new("rust", Mode::Live, 10).with_filters(&f))
         .await
         .unwrap();
 
@@ -408,7 +412,7 @@ async fn failing_specialist_and_failing_chain_is_offline() {
     .await;
 
     let found = engine
-        .search_filtered("rust", Mode::Live, 10, &category(Category::News))
+        .search(SearchRequest::new("rust", Mode::Live, 10).with_filters(&category(Category::News)))
         .await
         .unwrap();
 
@@ -427,7 +431,7 @@ async fn a_specialist_that_answers_keeps_a_failing_chain_online() {
     .await;
 
     let found = engine
-        .search_filtered("rust", Mode::Live, 10, &category(Category::News))
+        .search(SearchRequest::new("rust", Mode::Live, 10).with_filters(&category(Category::News)))
         .await
         .unwrap();
 
@@ -448,13 +452,13 @@ async fn parked_specialist_does_not_hold_the_search() {
     };
     // The first call hits the limit and parks the gate for 60 s.
     engine
-        .search_filtered("rust", Mode::Live, 10, &f)
+        .search(SearchRequest::new("rust", Mode::Live, 10).with_filters(&f))
         .await
         .unwrap();
 
     let started = std::time::Instant::now();
     let found = engine
-        .search_filtered("rust", Mode::Live, 10, &f)
+        .search(SearchRequest::new("rust", Mode::Live, 10).with_filters(&f))
         .await
         .unwrap();
 
@@ -500,11 +504,9 @@ async fn hybrid_dedupes_a_specialist_hit_against_the_local_page() {
     engine.index_url(&page).await.unwrap();
 
     let found = engine
-        .search_filtered(
-            "borrow checker",
-            Mode::Hybrid,
-            10,
-            &category(Category::News),
+        .search(
+            SearchRequest::new("borrow checker", Mode::Hybrid, 10)
+                .with_filters(&category(Category::News)),
         )
         .await
         .unwrap();
@@ -522,7 +524,9 @@ async fn unreadable_credentials_give_one_notice_and_run_keyless() {
     let engine = engine.with_secrets_file(bad);
 
     let found = engine
-        .search_filtered("rust", Mode::Live, 10, &category(Category::Papers))
+        .search(
+            SearchRequest::new("rust", Mode::Live, 10).with_filters(&category(Category::Papers)),
+        )
         .await
         .unwrap();
 
