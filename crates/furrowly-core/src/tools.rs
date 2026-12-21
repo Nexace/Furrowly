@@ -26,8 +26,8 @@ use crate::dataset::DatasetSpec;
 use crate::dataset::rows::Dataset;
 use crate::docs::{Ecosystem, PackageSpec, validate_package_name};
 use crate::engine::{
-    Changes, Engine, EngineError, IndexOutcome, Mode, SearchResponse, public_text_for,
-    split_host_key,
+    Changes, Engine, EngineError, IndexOutcome, Mode, SearchResponse, public_notice_for,
+    public_text_for, split_host_key,
 };
 use crate::fetch::{Body, Validators};
 use crate::filters::{Category, SearchFilters};
@@ -42,7 +42,7 @@ use crate::semantic::similar::SimilarRequest;
 use crate::status::{DEADLINE_NOTICE, deadline_from_ms, within};
 use crate::store::IndexStatus;
 use crate::structured::extract::{ExtractRequest, ExtractTargets, MAX_EXTRACT_URLS};
-use crate::team::{Caller, REMOTE_BROWSER_REFUSED, restrict_render, tool_scope};
+use crate::team::{Caller, restrict_render, restrict_scrape, tool_scope};
 use crate::urlnorm::Url;
 use crate::urlpolicy::has_credentials;
 
@@ -859,13 +859,6 @@ pub fn tool_specs() -> Vec<ToolSpec> {
     ]
 }
 
-/// R24: a remote caller's fetches never drive the shared browser, whatever it asked.
-fn no_browser(caller: &Caller, render: &mut Option<RenderArg>) {
-    if caller.remote {
-        *render = Some(RenderArg::Never);
-    }
-}
-
 fn parse<T: DeserializeOwned>(args: Value) -> Result<T, ToolError> {
     let args = if args.is_null() { json!({}) } else { args };
     serde_json::from_value(args)
@@ -928,18 +921,7 @@ async fn call_tool_inner(
     match name {
         // An Advanced answer indexes the pages it fetches only for a caller that may index.
         "web_search" => web_search(engine, parse(args)?, index, caller.remote).await,
-        "fetch_page" => {
-            let mut args: FetchPageArgs = parse(args)?;
-            if caller.remote && args.screenshot == Some(true) {
-                return Err(ToolError::InvalidArgs(REMOTE_BROWSER_REFUSED.to_owned()));
-            }
-            no_browser(caller, &mut args.render);
-            if caller.remote {
-                // The wait only means something with a browser, which a remote caller never gets.
-                args.wait_for = None;
-            }
-            fetch_page(engine, args, index).await
-        }
+        "fetch_page" => fetch_page(engine, parse(args)?, caller).await,
         "find_similar" => find_similar(engine, parse(args)?, index).await,
         "map_site" => map_site(engine, parse(args)?).await,
         "excluded_domains" => {
@@ -967,7 +949,13 @@ async fn call_tool_inner(
         "dataset_cancel" => dataset_cancel(engine, parse(args)?, caller).await,
         "extract" => {
             let mut args: ExtractArgs = parse(args)?;
-            no_browser(caller, &mut args.render);
+            args.render = Some(
+                match restrict_render(caller, args.render.unwrap_or(RenderArg::Auto).into()) {
+                    RenderMode::Auto => RenderArg::Auto,
+                    RenderMode::Never => RenderArg::Never,
+                    RenderMode::Always => RenderArg::Always,
+                },
+            );
             extract(engine, args, index, caller.remote).await
         }
         "browser_open" => browser_open(engine, parse(args)?).await,
@@ -1157,7 +1145,7 @@ async fn find_similar(
 async fn fetch_page(
     engine: &Engine,
     args: FetchPageArgs,
-    may_index: bool,
+    caller: &Caller,
 ) -> Result<ToolOutput, ToolError> {
     let max_tokens = clamp(args.max_tokens, 4000, 16000);
     // shortcut: both formats return the extracted markdown; the engine
@@ -1165,11 +1153,23 @@ async fn fetch_page(
     let _format = args.format.unwrap_or(Format::Markdown);
     let screenshot = args.screenshot.unwrap_or(false);
     let wait_for: Option<WaitFor> = args.wait_for.map(Into::into);
+    let render: RenderMode = args.render.unwrap_or(RenderArg::Auto).into();
+    let mut opts = ScrapeOptions {
+        formats: Formats {
+            screenshot: screenshot.then_some(ScreenshotOpts { full_page: false }),
+            ..Formats::default()
+        },
+        render,
+        wait_for,
+        index: args.index.unwrap_or(true),
+        allow_stale: true,
+        ..ScrapeOptions::default()
+    };
+    restrict_scrape(caller, &mut opts).map_err(|msg| ToolError::InvalidArgs(msg.to_owned()))?;
     // A wait only means anything once the browser is driving the page.
-    let mut render: RenderMode = args.render.unwrap_or(RenderArg::Auto).into();
-    if wait_for.is_some() {
-        match render {
-            RenderMode::Auto => render = RenderMode::Always,
+    if opts.wait_for.is_some() {
+        match opts.render {
+            RenderMode::Auto => opts.render = RenderMode::Always,
             RenderMode::Never => {
                 return Err(ToolError::InvalidArgs(
                     "wait_for needs render auto or always".to_owned(),
@@ -1178,17 +1178,6 @@ async fn fetch_page(
             RenderMode::Always => {}
         }
     }
-    let opts = ScrapeOptions {
-        formats: Formats {
-            screenshot: screenshot.then_some(ScreenshotOpts { full_page: false }),
-            ..Formats::default()
-        },
-        render,
-        wait_for,
-        index: may_index && args.index.unwrap_or(true),
-        allow_stale: true,
-        ..ScrapeOptions::default()
-    };
     let page = engine.scrape(&args.url, &opts).await.map_err(failed)?;
     let (content, truncated) = truncate_tokens(&page.markdown, max_tokens);
     let (notices, blocks) = split_notices(
@@ -1394,12 +1383,9 @@ fn hide_source_exclusions(remote: bool, sources: &mut [crate::research::Source])
     }
 }
 
-/// Each of `texts` as `remote` may read it ([`public_text_for`]).
+/// Each of `texts` as `remote` may read it ([`public_notice_for`]).
 fn public_texts(remote: bool, texts: &[String]) -> Vec<String> {
-    texts
-        .iter()
-        .map(|t| public_text_for(remote, t.clone()))
-        .collect()
+    texts.iter().map(|t| public_notice_for(remote, t)).collect()
 }
 
 async fn browser_open(engine: &Engine, args: BrowserOpenArgs) -> Result<ToolOutput, ToolError> {

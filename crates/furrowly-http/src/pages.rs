@@ -224,12 +224,7 @@ fn clip(text: &str, max: usize) -> String {
 }
 
 fn status_of(error: &EngineError) -> StatusCode {
-    match error {
-        EngineError::Url(_) | EngineError::Refused(_) | EngineError::InvalidFilter(_) => {
-            StatusCode::BAD_REQUEST
-        }
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
-    }
+    crate::policy::engine_error(error, false).0
 }
 
 /// Query or form parameters; the first value of a repeated name wins.

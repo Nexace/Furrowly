@@ -8,13 +8,12 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::extract::rejection::BytesRejection;
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::post;
 use furrowly_core::browser::discover::NOT_FOUND_MESSAGE;
-use furrowly_core::browser::{BrowserError, PageAction, Target, WaitFor};
+use furrowly_core::browser::{PageAction, Target, WaitFor};
 use furrowly_core::engine::{Engine, EngineError, public_text_for};
-use furrowly_core::fetch::FetchError;
 use furrowly_core::map::{MAP_MAX_LIMIT, MapOptions, SitemapMode};
 use furrowly_core::research::sanitize;
 use furrowly_core::scrape::{Formats, RenderMode, ScrapeOptions, ScrapeOutput, ScreenshotOpts};
@@ -31,6 +30,7 @@ use super::dto::{
     ScrapeOptionsDto, ScrapeRequestDto, ScrapeResponseDto, ignored_and_rejected,
     map_ignored_and_rejected,
 };
+use crate::policy::{engine_error, sanitize_json, untrusted};
 use crate::team::Who;
 use crate::{ApiState, Family, error_response};
 
@@ -60,39 +60,9 @@ pub(crate) fn bad(msg: impl Into<String>) -> Fail {
     Fail(StatusCode::BAD_REQUEST, msg.into())
 }
 
-/// 400 for caller mistakes, 502 for fetch failures, 500 otherwise; text is always public,
-/// and for a `remote` (team key) caller never names the exclusion list.
-pub(crate) fn engine_fail(e: &EngineError, remote: bool) -> Fail {
-    // Callers only see the public text; the operator log (stderr) keeps the real cause.
-    if matches!(e, EngineError::Browser(_)) {
-        eprintln!("furrowly: browser request failed: {e}");
-    }
-    let status = match e {
-        EngineError::Url(_)
-        | EngineError::Refused(_)
-        | EngineError::Unsupported(_)
-        | EngineError::InvalidFilter(_)
-        | EngineError::Shape(_)
-        | EngineError::Extract(_)
-        | EngineError::Fetch(FetchError::Blocked(_))
-        | EngineError::Browser(
-            BrowserError::BadProfileName
-            | BrowserError::NamedProfileDevToolsRefused
-            | BrowserError::UnknownProfile
-            | BrowserError::Blocked(_)
-            | BrowserError::Refused(_)
-            | BrowserError::ProfileInUse(_),
-        ) => StatusCode::BAD_REQUEST,
-        // Every browser session is taken: the caller may retry. Other limits (actions, page
-        // loads, screenshot size) are not transient.
-        EngineError::Browser(BrowserError::LimitReached("browser sessions" | "sessions")) => {
-            StatusCode::SERVICE_UNAVAILABLE
-        }
-        // A page that arrived but cannot be used (shell, wall, empty) is the upstream's.
-        EngineError::Fetch(_) | EngineError::Unusable(_) => StatusCode::BAD_GATEWAY,
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
-    };
-    Fail(status, e.public_message_for(remote))
+fn engine_fail(e: &EngineError, remote: bool) -> Fail {
+    let (status, msg) = engine_error(e, remote);
+    Fail(status, msg)
 }
 
 pub(crate) fn json_object(body: Result<Bytes, BytesRejection>) -> Result<Value, Fail> {
@@ -118,24 +88,6 @@ pub(crate) fn check_url(url: &str) -> Result<(), Fail> {
         Err(bad("url is too long"))
     } else {
         Ok(())
-    }
-}
-
-pub(crate) fn untrusted(r: impl IntoResponse) -> Response {
-    let mut r = r.into_response();
-    r.headers_mut()
-        .insert("x-furrowly-content", HeaderValue::from_static("untrusted"));
-    r
-}
-
-/// [`sanitize`] on every string in `v` (stored job documents, LLM extraction output): page
-/// text must not carry control, bidi or invisible characters to an agent.
-pub(crate) fn sanitize_json(v: &mut Value) {
-    match v {
-        Value::String(s) => *s = sanitize(s),
-        Value::Array(a) => a.iter_mut().for_each(sanitize_json),
-        Value::Object(o) => o.values_mut().for_each(sanitize_json),
-        _ => {}
     }
 }
 
@@ -449,27 +401,4 @@ pub(crate) async fn map_links(
             description: l.description.as_deref().map(sanitize),
         })
         .collect())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_a_full_browser_pool_is_503() {
-        let status = |what| {
-            engine_fail(
-                &EngineError::Browser(BrowserError::LimitReached(what)),
-                true,
-            )
-            .0
-        };
-        assert_eq!(status("browser sessions"), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(status("sessions"), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(status("actions"), StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(
-            status("screenshot larger than 5 MiB"),
-            StatusCode::INTERNAL_SERVER_ERROR
-        );
-    }
 }

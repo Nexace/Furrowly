@@ -282,6 +282,12 @@ pub fn public_notice(notice: &str) -> String {
     }
 }
 
+/// A notice made safe for a caller that is `remote`: redacts URLs and blocked-request targets
+/// ([`public_notice`]) and hides exclusion-list text from team keys ([`public_text_for`]).
+pub fn public_notice_for(remote: bool, notice: &str) -> String {
+    public_text_for(remote, public_notice(notice))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Hybrid,

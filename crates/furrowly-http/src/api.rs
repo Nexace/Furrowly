@@ -22,7 +22,7 @@ use serde_json::json;
 use tokio::sync::Semaphore;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
-use crate::firecrawl::v2::{Fail, engine_fail};
+use crate::policy::engine_error;
 use crate::{ApiState, Busy, Family, SMALL_BODY_LIMIT, error_response};
 
 /// Longest skip reason passed back.
@@ -111,7 +111,7 @@ async fn index(State(st): State<ApiState>, body: Result<Bytes, BytesRejection>) 
     match st.engine.index_url(&url).await {
         Ok(outcome) => Json(dto(&outcome)).into_response(),
         Err(e) => {
-            let Fail(status, msg) = engine_fail(&e, false);
+            let (status, msg) = engine_error(&e, false);
             fail(status, &msg)
         }
     }
@@ -150,7 +150,7 @@ async fn visit(
             return fail(StatusCode::FORBIDDEN, furrowly_core::engine::EXCLUDED_TEXT);
         }
         Err(e) => {
-            let Fail(status, msg) = engine_fail(&e, false);
+            let (status, msg) = engine_error(&e, false);
             return fail(status, &msg);
         }
         _ => {}
