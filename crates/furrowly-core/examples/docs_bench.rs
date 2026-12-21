@@ -13,15 +13,15 @@ use std::error::Error;
 use std::path::Path;
 use std::time::Instant;
 
-use furrowly_core::chunk::chunk;
 use furrowly_core::config::Config;
-use furrowly_core::docs::{Ecosystem, PackageRef, PackageSpec};
 use furrowly_core::engine::{Engine, EngineOptions};
-use furrowly_core::pack::engine::PackSelection;
-use furrowly_core::pack::read::read_manifest;
-use furrowly_core::pack::write::PackMeta;
-use furrowly_core::store::{DocSource, NewDocument, Store};
-use furrowly_core::urlnorm::Url;
+use furrowly_core::eval::PackMeta;
+use furrowly_core::eval::PackSelection;
+use furrowly_core::eval::Url;
+use furrowly_core::eval::chunk;
+use furrowly_core::eval::read_pack_manifest as read_manifest;
+use furrowly_core::eval::{DocSource, NewDocument, Store};
+use furrowly_core::eval::{Ecosystem, PackageRef, PackageSpec};
 
 const SEED: u64 = 0x00C0_FFEE_1234_5678;
 const VOCABULARY: usize = 5_000;

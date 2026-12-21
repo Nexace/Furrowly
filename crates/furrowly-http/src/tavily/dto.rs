@@ -10,8 +10,8 @@
 //! response has no field for this, so SDK users read the header.
 
 use chrono::{Days, NaiveDate};
-use furrowly_core::answer::AnswerDepth;
-use furrowly_core::filters::{Category, FilterError, SearchFilters};
+use furrowly_core::types::AnswerDepth;
+use furrowly_core::types::{Category, FilterError, SearchFilters};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 

@@ -3,7 +3,7 @@
 
 use chrono::DateTime;
 use furrowly_core::engine::Mode;
-use furrowly_core::merge::Origin;
+use furrowly_core::types::Origin;
 
 const MINUTE: i64 = 60;
 const HOUR: i64 = 60 * MINUTE;

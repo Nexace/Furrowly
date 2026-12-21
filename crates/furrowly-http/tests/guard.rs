@@ -8,7 +8,7 @@ use axum::http::{Request, Response, StatusCode};
 use axum::routing::{get, post};
 use furrowly_core::config::Config;
 use furrowly_core::engine::Engine;
-use furrowly_core::fetch::FetchLimits;
+use furrowly_core::eval::FetchLimits;
 use furrowly_http::{ApiState, Family, HttpError, bind, family, router, router_with, serve};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -629,7 +629,7 @@ async fn token_rotation_takes_effect_immediately() {
 fn token_file_is_0600_and_43_chars() {
     use std::os::unix::fs::PermissionsExt;
     let dir = TempDir::new().unwrap();
-    let path = furrowly_core::secrets::secrets_path(dir.path());
+    let path = furrowly_core::eval::secrets_path(dir.path());
     let tok = furrowly_http::token::load_or_create_token(&path).unwrap();
     let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
@@ -640,7 +640,7 @@ fn token_file_is_0600_and_43_chars() {
             tok.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         );
-        let stored = furrowly_core::secrets::load_secrets(&path).unwrap();
+        let stored = furrowly_core::eval::load_secrets(&path).unwrap();
         assert_eq!(stored.api_token.as_deref(), Some(tok.as_str()));
         assert_eq!(
             furrowly_http::token::load_or_create_token(&path).unwrap(),

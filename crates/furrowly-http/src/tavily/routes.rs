@@ -15,17 +15,17 @@ use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::post;
 use chrono::{DateTime, SecondsFormat};
-use furrowly_core::browser::BrowserError;
-use furrowly_core::chunk::chunk;
 use furrowly_core::engine::{Engine, EngineError, Mode, public_notice};
-use furrowly_core::extract::strip_markdown;
-use furrowly_core::fetch::FetchError;
-use furrowly_core::filters::FilterError;
-use furrowly_core::research::sanitize;
-use furrowly_core::scrape::{RenderMode, ScrapeOptions, ScrapeOutput};
-use furrowly_core::status::{DEADLINE_NOTICE, ScrapeStatus, within};
-use furrowly_core::team::restrict_scrape;
-use furrowly_core::urlnorm::Url;
+use furrowly_core::types::BrowserError;
+use furrowly_core::types::FetchError;
+use furrowly_core::types::FilterError;
+use furrowly_core::types::Url;
+use furrowly_core::types::chunk;
+use furrowly_core::types::restrict_scrape;
+use furrowly_core::types::sanitize;
+use furrowly_core::types::strip_markdown;
+use furrowly_core::types::{DEADLINE_NOTICE, ScrapeStatus, within};
+use furrowly_core::types::{RenderMode, ScrapeOptions, ScrapeOutput};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::task::{JoinError, JoinSet};
@@ -611,7 +611,7 @@ async fn extract(
                 });
             }
             Some(Err(e)) => {
-                let info = furrowly_core::status::status_of_error(&e);
+                let info = furrowly_core::types::status_of_error(&e);
                 failed.push(TavilyFailed {
                     url: urls[index].clone(),
                     error: e.public_message_for(caller.remote),

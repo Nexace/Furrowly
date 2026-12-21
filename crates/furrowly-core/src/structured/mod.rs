@@ -12,8 +12,6 @@ pub mod mapping;
 pub mod microdata;
 pub mod tables;
 
-pub use jsonld::{read_jsonld, read_opengraph};
-
 pub const MAX_STRUCTURED_ITEMS: usize = 200;
 pub const MAX_JSONLD_BYTES: usize = 1024 * 1024;
 

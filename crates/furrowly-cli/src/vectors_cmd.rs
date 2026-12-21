@@ -6,9 +6,7 @@ use anyhow::Result;
 use clap::Subcommand;
 use furrowly_core::config::Config;
 use furrowly_core::engine::Engine;
-use furrowly_core::models::{ModelState, model_state, models_dir};
-use furrowly_core::semantic::try_vectors_lock;
-use furrowly_core::store::VectorStatus;
+use furrowly_core::types::{ModelState, VectorStatus, model_state, models_dir};
 
 use crate::UsageError;
 use crate::manage::{clean, plural};
@@ -44,8 +42,10 @@ pub async fn run(
         VectorsAction::Status => status(engine, config, config_path).await,
         VectorsAction::Build { max_docs } => build(engine, config, config_path, max_docs).await,
         VectorsAction::Clear => {
-            let _lock = try_vectors_lock(&config.data_dir)?.ok_or(UsageError(HELD.to_owned()))?;
-            let n = engine.clear_vectors().await?;
+            let n = engine
+                .clear_vectors_locked()
+                .await?
+                .ok_or(UsageError(HELD.to_owned()))?;
             println!(
                 "Deleted vectors for {n} documents (model {})",
                 clean(&config.semantic.model)
@@ -120,33 +120,20 @@ async fn build(
         ))
         .into());
     }
-    let _lock = try_vectors_lock(&config.data_dir)?.ok_or(UsageError(HELD.to_owned()))?;
-    let limit = max_docs.unwrap_or(usize::MAX);
-    let backlog = engine
-        .status()
+    let outcome = engine
+        .build_vectors_manual(max_docs, &mut |done, total| {
+            eprintln!("embedded {done} of {total} documents");
+        })
         .await?
-        .vectors
-        .map_or(0, |v| usize::try_from(v.backlog).unwrap_or(usize::MAX));
-    let total = backlog.min(limit);
-    let per_tick = config.semantic.backlog_docs_per_tick.max(1);
-    let mut done = 0;
-    while done < limit {
-        match engine
-            .embed_backlog_manual(per_tick.min(limit - done))
-            .await
-        {
-            // The backlog is empty (or only documents skipped after failures remain).
-            Ok(0) => break,
-            Ok(n) => {
-                done += n;
-                eprintln!("embedded {done} of {} documents", total.max(done));
-            }
-            Err(error) => anyhow::bail!(
-                "embedding stopped after {done} documents: {}",
-                clean(&error.public_message())
-            ),
-        }
+        .ok_or(UsageError(HELD.to_owned()))?;
+    if let Some(error) = outcome.stopped_by {
+        anyhow::bail!(
+            "embedding stopped after {} documents: {}",
+            outcome.embedded,
+            clean(&error.public_message())
+        );
     }
+    let done = outcome.embedded;
     println!("Embedded {}", plural(done as u64, "document"));
     if let Some(v) = engine.status().await?.vectors {
         println!("{}", counts_line(&v));

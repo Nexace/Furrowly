@@ -5,14 +5,14 @@
 use std::path::Path;
 use std::time::Duration;
 
-use furrowly_core::browser::discover::discover;
-use furrowly_core::browser::proxy::EgressPolicy;
-use furrowly_core::browser::safety::SessionLimits;
-use furrowly_core::browser::session::Action;
-use furrowly_core::browser::{
+use furrowly_core::config::BrowserConfig;
+use furrowly_core::eval::BrowserAction as Action;
+use furrowly_core::eval::EgressPolicy;
+use furrowly_core::eval::SessionLimits;
+use furrowly_core::eval::discover_browser as discover;
+use furrowly_core::eval::{
     ActionResult, BrowserError, BrowserManager, PageAction, Target, WaitFor,
 };
-use furrowly_core::config::BrowserConfig;
 use tempfile::TempDir;
 use url::Url;
 use wiremock::matchers::{method, path};

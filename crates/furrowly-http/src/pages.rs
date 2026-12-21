@@ -23,11 +23,11 @@ use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use furrowly_core::engine::{EngineError, IndexOutcome, Mode};
-use furrowly_core::feedback::Vote;
-use furrowly_core::merge::SearchResult;
-use furrowly_core::render::markdown_to_safe_html_with;
-use furrowly_core::schedule::{Clock, SystemClock};
-use furrowly_core::urlnorm::Url;
+use furrowly_core::types::SearchResult;
+use furrowly_core::types::Url;
+use furrowly_core::types::Vote;
+use furrowly_core::types::markdown_to_safe_html_with;
+use furrowly_core::types::{Clock, SystemClock};
 use serde_json::json;
 
 use crate::{
@@ -666,7 +666,7 @@ fn vote_redirect(q: &str, mode: Mode, cached: bool) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use furrowly_core::merge::Origin;
+    use furrowly_core::types::Origin;
 
     const PORT: u16 = 47615;
 

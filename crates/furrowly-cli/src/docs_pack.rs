@@ -5,11 +5,11 @@ use std::time::Duration;
 
 use anyhow::Result;
 use clap::Subcommand;
-use furrowly_core::docs::{DocsError, DocsIndexReport, PackageSpec, parse_spec};
 use furrowly_core::engine::{Engine, EngineError};
-use furrowly_core::pack::PackError;
-use furrowly_core::pack::engine::PackSelection;
-use furrowly_core::pack::write::PackMeta;
+use furrowly_core::types::PackError;
+use furrowly_core::types::PackMeta;
+use furrowly_core::types::PackSelection;
+use furrowly_core::types::{DocsError, DocsIndexReport, PackageSpec, parse_spec};
 
 use crate::manage::clean;
 use crate::{UsageError, unix_now};

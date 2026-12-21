@@ -6,7 +6,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use furrowly_core::MigrationProgress;
-use furrowly_core::store::{Store, StoreError};
+use furrowly_core::eval::{Store, StoreError};
 
 fn fixture(n: i64) -> (tempfile::TempDir, PathBuf) {
     let src = Path::new(env!("CARGO_MANIFEST_DIR"))

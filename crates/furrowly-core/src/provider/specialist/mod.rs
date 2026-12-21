@@ -18,7 +18,7 @@ use reqwest::StatusCode;
 use reqwest::header::{HeaderMap, RETRY_AFTER};
 use serde::{Deserialize, Serialize};
 
-pub use gate::{GatePermit, RateGate};
+pub use gate::RateGate;
 
 use super::{ProviderError, ProviderSearch, WebResult, web_result};
 use crate::config::SpecialistsConfig;

@@ -4,10 +4,10 @@
 use std::path::Path;
 
 use assert_cmd::Command;
-use furrowly_core::chunk::chunk;
-use furrowly_core::docs::{Ecosystem, PackageRef};
-use furrowly_core::pack::read::read_manifest;
-use furrowly_core::store::{DocSource, NewDocument, Store};
+use furrowly_core::eval::chunk;
+use furrowly_core::eval::read_pack_manifest as read_manifest;
+use furrowly_core::eval::{DocSource, NewDocument, Store};
+use furrowly_core::eval::{Ecosystem, PackageRef};
 use tempfile::TempDir;
 use url::Url;
 

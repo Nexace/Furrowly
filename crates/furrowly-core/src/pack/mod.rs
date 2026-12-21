@@ -15,6 +15,7 @@ pub mod engine;
 pub mod read;
 pub mod write;
 
+#[allow(dead_code)]
 pub const PACK_EXTENSION: &str = "fpack";
 pub const PACK_FORMAT: &str = "furrowly-pack";
 pub const FORMAT_VERSION: u32 = 1;

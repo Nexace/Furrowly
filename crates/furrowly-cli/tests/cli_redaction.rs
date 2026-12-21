@@ -5,8 +5,8 @@ use std::net::TcpListener;
 use std::process::Command;
 
 use assert_cmd::Command as Cli;
-use furrowly_core::store::{DocSource, NewDocument, Store};
-use furrowly_core::urlnorm::Url;
+use furrowly_core::eval::Url;
+use furrowly_core::eval::{DocSource, NewDocument, Store};
 use tempfile::TempDir;
 
 const KEY: &str = "FIXTURE-PROVIDER-KEY-7f3a91";

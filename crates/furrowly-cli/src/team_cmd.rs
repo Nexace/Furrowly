@@ -7,8 +7,8 @@ use chrono::DateTime;
 use clap::{Subcommand, ValueEnum};
 use furrowly_core::config::Config;
 use furrowly_core::engine::{Engine, EngineError};
-use furrowly_core::store::StoreError;
-use furrowly_core::team::{AUDIT_LIMIT, ApiKeyInfo, AuditEntry, Scope};
+use furrowly_core::types::StoreError;
+use furrowly_core::types::{AUDIT_LIMIT, ApiKeyInfo, AuditEntry, Scope};
 
 use crate::manage::{clean, parse_since};
 use crate::{UsageError, unix_now};

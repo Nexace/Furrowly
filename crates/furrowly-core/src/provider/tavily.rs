@@ -26,6 +26,7 @@ impl Tavily {
         }
     }
 
+    #[allow(dead_code)] // Used by provider unit tests.
     pub async fn search(&self, query: &str, limit: usize) -> Result<Vec<WebResult>, ProviderError> {
         let filters = SearchFilters::default();
         self.search_with(query, limit, &filters)

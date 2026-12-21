@@ -1125,8 +1125,8 @@ async fn hybrid_search_with_fake_embed_worker() {
         let engine = furrowly_core::engine::Engine::open_with_options(
             config,
             furrowly_core::engine::EngineOptions {
-                power: Arc::new(furrowly_core::governor::FixedPower(
-                    furrowly_core::governor::PowerState::default(),
+                power: Arc::new(furrowly_core::eval::FixedPower(
+                    furrowly_core::eval::PowerState::default(),
                 )),
                 ..furrowly_core::engine::EngineOptions::default()
             },

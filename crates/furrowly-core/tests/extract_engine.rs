@@ -3,13 +3,13 @@ use std::time::Duration;
 
 use furrowly_core::config::Config;
 use furrowly_core::engine::{Engine, EngineError};
-use furrowly_core::fetch::FetchLimits;
-use furrowly_core::scrape::{RenderMode, ScrapeOptions};
-use furrowly_core::structured::Layer;
-use furrowly_core::structured::extract::{
+use furrowly_core::eval::ExtractSchema;
+use furrowly_core::eval::FetchLimits;
+use furrowly_core::eval::Layer;
+use furrowly_core::eval::{
     ExtractRequest, ExtractTargets, MAX_EXTRACT_URLS, PageExtraction, merge_pages,
 };
-use furrowly_core::structured::jschema::ExtractSchema;
+use furrowly_core::eval::{RenderMode, ScrapeOptions};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use wiremock::matchers::{method, path};

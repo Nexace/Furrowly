@@ -471,7 +471,7 @@ fn real_main() -> ExitCode {
     let cli = Cli::parse();
     // Before any config, database or runtime: the worker only parses stdin.
     if matches!(cli.command, Command::Worker) {
-        return match furrowly_core::worker::serve_stdio() {
+        return match furrowly_core::proto::serve_stdio() {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("furrowly worker: {error}");
@@ -776,10 +776,8 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
                     .as_ref()
                     .and_then(|v| v.get("counters").cloned())
                     .unwrap_or_else(|| {
-                        serde_json::to_value(furrowly_core::observability::aggregate_log(
-                            &config.data_dir,
-                        ))
-                        .unwrap_or(serde_json::Value::Null)
+                        serde_json::to_value(furrowly_core::types::aggregate_log(&config.data_dir))
+                            .unwrap_or(serde_json::Value::Null)
                     });
                 value["provider_breakers"] = diag
                     .as_ref()
@@ -859,16 +857,16 @@ async fn open_engine(config: Config) -> anyhow::Result<Engine> {
     {
         if std::env::var_os("FURROWLY_TEST_ALLOW_PRIVATE").is_some() {
             let mut options = furrowly_core::engine::EngineOptions {
-                limits: furrowly_core::fetch::FetchLimits {
+                limits: furrowly_core::types::FetchLimits {
                     allow_private: true,
-                    ..furrowly_core::fetch::FetchLimits::default()
+                    ..furrowly_core::types::FetchLimits::default()
                 },
                 ..furrowly_core::engine::EngineOptions::default()
             };
             // Opt-in: PDF and Office files parse only in the isolated `__worker` child.
             if std::env::var_os("FURROWLY_TEST_ISOLATE").is_some() {
                 options.isolation =
-                    furrowly_core::crawler::worker_isolation(&config, std::env::current_exe()?);
+                    furrowly_core::types::worker_isolation(&config, std::env::current_exe()?);
             }
             return Ok(Engine::open_with_options(config, options).await?);
         }
@@ -888,7 +886,7 @@ fn show_upgrade_progress(config: &Config) {
     }
     let mut started = std::time::Instant::now();
     let mut shown = false;
-    let _ = furrowly_core::store::Store::open_with_progress(&path, &mut |p| {
+    let _ = Engine::migrate_store(&path, &mut |p| {
         if p.percent == 0 {
             started = std::time::Instant::now();
         }

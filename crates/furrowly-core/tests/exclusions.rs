@@ -1,4 +1,4 @@
-use furrowly_core::store::Store;
+use furrowly_core::eval::Store;
 
 mod common;
 
@@ -6,7 +6,7 @@ mod common;
 async fn monitor_creation_refuses_excluded_domains_until_removed() {
     use furrowly_core::config::Config;
     use furrowly_core::engine::{Engine, EngineError};
-    use furrowly_core::monitor::store::{MonitorSpec, Owner};
+    use furrowly_core::eval::{MonitorSpec, Owner};
     let dir = tempfile::tempdir().unwrap();
     let engine = Engine::open(Config {
         data_dir: dir.path().to_path_buf(),
@@ -110,8 +110,8 @@ fn wildcard_and_cookie_style_exclusions_cover_apex_and_subdomains() {
 
 #[test]
 fn excluded_crawl_items_are_skipped() {
-    use furrowly_core::frontier::{Candidate, EnqueueResult, FrontierCaps, SkipReason};
-    use furrowly_core::store::DocSource;
+    use furrowly_core::eval::DocSource;
+    use furrowly_core::eval::{Candidate, EnqueueResult, FrontierCaps, SkipReason};
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(&dir.path().join("index.db")).unwrap();
     store.add_excluded_domain("example.com", 1).unwrap();
@@ -212,7 +212,7 @@ async fn excluded_domain_is_never_fetched_or_indexed() {
 
 #[tokio::test]
 async fn redirect_to_excluded_is_refused_before_request() {
-    use furrowly_core::fetch::{FetchError, FetchLimits, FetchOptions, Fetcher};
+    use furrowly_core::eval::{FetchError, FetchLimits, FetchOptions, Fetcher};
     use std::sync::Arc;
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
     let server = MockServer::start().await;
@@ -286,7 +286,7 @@ async fn assert_final_was_never_requested(server: &wiremock::MockServer) {
 async fn engine_excluding(domain: &str) -> (furrowly_core::engine::Engine, tempfile::TempDir) {
     use furrowly_core::config::Config;
     use furrowly_core::engine::Engine;
-    use furrowly_core::fetch::FetchLimits;
+    use furrowly_core::eval::FetchLimits;
     let dir = tempfile::tempdir().unwrap();
     let mut config = Config {
         data_dir: dir.path().to_path_buf(),
@@ -304,7 +304,7 @@ async fn engine_excluding(domain: &str) -> (furrowly_core::engine::Engine, tempf
 
 #[tokio::test]
 async fn shared_exclusions_guard_every_fetcher_client_and_removal_reallows() {
-    use furrowly_core::fetch::{FetchError, FetchLimits, FetchOptions, Fetcher};
+    use furrowly_core::eval::{FetchError, FetchLimits, FetchOptions, Fetcher};
     let server = redirecting_site().await;
     let fetcher = Fetcher::new(FetchLimits {
         allow_private: true,
@@ -312,7 +312,7 @@ async fn shared_exclusions_guard_every_fetcher_client_and_removal_reallows() {
     })
     .unwrap();
     fetcher.set_exclusions(vec!["localhost".into()]);
-    let start: furrowly_core::urlnorm::Url =
+    let start: furrowly_core::eval::Url =
         format!("http://127.0.0.1:{}/start", server.address().port())
             .parse()
             .unwrap();
@@ -354,7 +354,7 @@ async fn index_url_never_requests_an_excluded_redirect_target() {
 
 #[tokio::test]
 async fn scrape_never_requests_an_excluded_redirect_target() {
-    use furrowly_core::scrape::{RenderMode, ScrapeOptions};
+    use furrowly_core::eval::{RenderMode, ScrapeOptions};
     let server = redirecting_site().await;
     let (engine, _dir) = engine_excluding("localhost").await;
     let url = format!("http://127.0.0.1:{}/start", server.address().port());
@@ -368,7 +368,7 @@ async fn scrape_never_requests_an_excluded_redirect_target() {
 
 #[tokio::test]
 async fn map_site_refuses_an_excluded_seed_without_any_request() {
-    use furrowly_core::map::MapOptions;
+    use furrowly_core::eval::MapOptions;
     let server = redirecting_site().await;
     let (engine, _dir) = engine_excluding("127.0.0.1").await;
     let seed = format!("http://127.0.0.1:{}/start", server.address().port());
@@ -385,8 +385,8 @@ async fn map_site_refuses_an_excluded_seed_without_any_request() {
 async fn a_refused_excluded_scrape_writes_no_host_or_path_to_the_log() {
     use furrowly_core::config::Config;
     use furrowly_core::engine::{Engine, EngineError};
-    use furrowly_core::observability::log_path;
-    use furrowly_core::scrape::ScrapeOptions;
+    use furrowly_core::eval::ScrapeOptions;
+    use furrowly_core::eval::log_path;
     let dir = tempfile::tempdir().unwrap();
     let engine = Engine::open(Config {
         data_dir: dir.path().to_path_buf(),
@@ -422,8 +422,8 @@ async fn a_refused_excluded_scrape_writes_no_host_or_path_to_the_log() {
 async fn an_excluded_host_refused_for_another_reason_writes_no_host_to_the_log() {
     use furrowly_core::config::Config;
     use furrowly_core::engine::Engine;
-    use furrowly_core::observability::log_path;
-    use furrowly_core::scrape::ScrapeOptions;
+    use furrowly_core::eval::ScrapeOptions;
+    use furrowly_core::eval::log_path;
     let dir = tempfile::tempdir().unwrap();
     let engine = Engine::open(Config {
         data_dir: dir.path().to_path_buf(),

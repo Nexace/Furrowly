@@ -5,13 +5,15 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::time::Duration;
 
-use furrowly_core::browser::discover::{NOT_FOUND_MESSAGE, discover};
-use furrowly_core::browser::proxy::EgressPolicy;
-use furrowly_core::browser::{BrowserError, PageAction, WaitFor};
 use furrowly_core::config::Config;
 use furrowly_core::engine::{Engine, EngineError, EngineOptions, IndexOutcome, Mode};
-use furrowly_core::fetch::FetchLimits;
-use furrowly_core::scrape::{Formats, RenderMode, ScrapeOptions, ScreenshotOpts};
+use furrowly_core::eval::EgressPolicy;
+use furrowly_core::eval::FetchLimits;
+use furrowly_core::eval::{
+    BROWSER_NOT_FOUND_MESSAGE as NOT_FOUND_MESSAGE, discover_browser as discover,
+};
+use furrowly_core::eval::{BrowserError, PageAction, WaitFor};
+use furrowly_core::eval::{Formats, RenderMode, ScrapeOptions, ScreenshotOpts};
 use tempfile::TempDir;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -157,7 +159,7 @@ async fn auto_render_recovers_spa_content() {
 fn is_js_shell(err: &EngineError) -> bool {
     matches!(
         err,
-        EngineError::Unusable(furrowly_core::quality::Unusable::JsRequired)
+        EngineError::Unusable(furrowly_core::types::Unusable::JsRequired)
     )
 }
 
@@ -384,7 +386,7 @@ async fn metadata_stored_on_index() {
             "borrow checker",
             Mode::Local,
             5,
-            &furrowly_core::filters::SearchFilters {
+            &furrowly_core::eval::SearchFilters {
                 language: Some("de".into()),
                 date_from: chrono::NaiveDate::from_ymd_opt(2021, 3, 4),
                 date_to: chrono::NaiveDate::from_ymd_opt(2021, 3, 4),
@@ -575,7 +577,7 @@ async fn oversized_shape_input_degrades_instead_of_failing() {
             &format!("{}/deep", site.uri()),
             &ScrapeOptions {
                 render: RenderMode::Never,
-                shape: furrowly_core::extract::Shape {
+                shape: furrowly_core::eval::Shape {
                     exclude_tags: vec!["nav".into()],
                     ..Default::default()
                 },
@@ -710,7 +712,7 @@ async fn a_render_that_still_shows_a_shell_does_not_replace_the_good_copy() {
     assert!(
         matches!(
             err,
-            EngineError::Unusable(furrowly_core::quality::Unusable::JsRequired)
+            EngineError::Unusable(furrowly_core::types::Unusable::JsRequired)
         ),
         "{err}"
     );

@@ -8,13 +8,10 @@ use anyhow::{Result, bail};
 use clap::{Args, Subcommand};
 use furrowly_core::config::Config;
 use furrowly_core::engine::{Engine, EngineError};
-use furrowly_core::jobs::webhook::WebhookTarget;
-use furrowly_core::monitor::MonitorError;
-use furrowly_core::monitor::runner::{CheckReport, check_due_once};
-use furrowly_core::monitor::store::{Monitor, MonitorEvent, MonitorSpec, Owner};
-use furrowly_core::research::sanitize;
-use furrowly_core::scrape::RenderMode;
-use furrowly_core::urlnorm::Url;
+use furrowly_core::types::{
+    CheckReport, Monitor, MonitorError, MonitorEvent, MonitorSpec, Owner, RenderMode, Url,
+    WebhookTarget, sanitize,
+};
 use serde_json::{Value, json};
 
 use crate::manage::{clean, parse_since};
@@ -259,7 +256,7 @@ fn event_json(e: &MonitorEvent) -> Value {
 }
 
 async fn check_due(engine: &Engine) -> Result<()> {
-    let reports = match check_due_once(engine).await {
+    let reports = match engine.check_due_monitors().await {
         Ok(reports) => reports,
         Err(MonitorError::AlreadyRunning) => {
             return Err(UsageError(

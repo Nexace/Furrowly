@@ -13,6 +13,7 @@ pub const MIN_ALLOWANCE: u64 = 65_536;
 /// Spreads transfers at a fixed rate; idle time is not banked.
 pub struct Pacer {
     bytes_per_sec: u64,
+    #[allow(dead_code)] // Used by budget unit tests.
     next_free: Option<Instant>,
     next_free_ms: i64,
 }
@@ -27,6 +28,7 @@ impl Pacer {
     }
 
     /// Records `bytes` and returns how long the caller must wait before the next transfer.
+    #[allow(dead_code)] // Used by budget unit tests.
     pub fn delay_after(&mut self, bytes: u64, now: Instant) -> Duration {
         let base = self.next_free.map_or(now, |next_free| next_free.max(now));
         let next_free = base

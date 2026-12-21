@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-use furrowly_core::rerank::{RerankError, Reranker, RerankerSpec, RerankerState};
+use furrowly_core::eval::{RerankError, Reranker, RerankerSpec, RerankerState};
 use sysinfo::{Pid, ProcessesToUpdate, System};
 
 static FAKE: LazyLock<PathBuf> = LazyLock::new(|| {

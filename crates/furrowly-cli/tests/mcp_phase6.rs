@@ -4,11 +4,11 @@
 
 use std::time::Duration;
 
-use furrowly_core::browser::discover::NOT_FOUND_MESSAGE;
-use furrowly_core::browser::proxy::EgressPolicy;
 use furrowly_core::config::Config;
 use furrowly_core::engine::{Engine, EngineOptions};
-use furrowly_core::fetch::FetchLimits;
+use furrowly_core::eval::BROWSER_NOT_FOUND_MESSAGE as NOT_FOUND_MESSAGE;
+use furrowly_core::eval::EgressPolicy;
+use furrowly_core::eval::FetchLimits;
 use furrowly_core::tools::{ToolContent, ToolError, ToolOutput, call_tool};
 use rmcp::model::{CallToolRequestParams, CallToolResult};
 use rmcp::service::RunningService;
@@ -98,7 +98,7 @@ async fn engine(dir: &TempDir, site: Option<&MockServer>) -> Engine {
 }
 
 fn require_browser() -> bool {
-    if furrowly_core::browser::discover::discover(None).is_none() {
+    if furrowly_core::eval::discover_browser(None).is_none() {
         assert!(
             std::env::var("FURROWLY_REQUIRE_BROWSER").as_deref() != Ok("1"),
             "no browser found and FURROWLY_REQUIRE_BROWSER=1"

@@ -5,17 +5,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use furrowly_core::config::Config;
-use furrowly_core::crawler::RunMode;
 use furrowly_core::engine::{
     Changes, Engine, EngineError, EngineOptions, ForgetTarget, ImportReport, IndexOutcome, Mode,
 };
-use furrowly_core::fetch::FetchLimits;
-use furrowly_core::imports::netscape::parse_netscape_html;
-use furrowly_core::imports::{ImportItem, ImportKind};
-use furrowly_core::prefs::{RuleAction, Topic};
-use furrowly_core::schedule::{ManualClock, priority};
-use furrowly_core::store::DocSource;
-use furrowly_core::worker::Isolation;
+use furrowly_core::eval::DocSource;
+use furrowly_core::eval::FetchLimits;
+use furrowly_core::eval::Isolation;
+use furrowly_core::eval::RunMode;
+use furrowly_core::eval::parse_netscape_html;
+use furrowly_core::eval::{ImportItem, ImportKind};
+use furrowly_core::eval::{ManualClock, priority};
+use furrowly_core::eval::{RuleAction, Topic};
 use tempfile::TempDir;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -74,7 +74,7 @@ impl Env {
         self.db().query_row(sql, [], |r| r.get(0)).unwrap()
     }
 
-    async fn crawl(&self) -> furrowly_core::crawler::CrawlReport {
+    async fn crawl(&self) -> furrowly_core::eval::CrawlReport {
         self.engine
             .crawl(RunMode::Foreground {
                 wait_for_due: false,
@@ -756,9 +756,9 @@ async fn export_jsonl_roundtrip() {
     assert!(lines[1]["markdown"].as_str().unwrap().contains("dingos"));
 
     // A document stored with a secret in its URL (an older version, say) is never exported.
-    let mut store = furrowly_core::store::Store::open(&env.dir.path().join("furrowly.db")).unwrap();
+    let mut store = furrowly_core::eval::Store::open(&env.dir.path().join("furrowly.db")).unwrap();
     store
-        .upsert(&furrowly_core::store::NewDocument {
+        .upsert(&furrowly_core::eval::NewDocument {
             url: url::Url::parse("https://example.org/cb?access_token=hunter2").unwrap(),
             title: "Leaky".into(),
             markdown: "leaky page".into(),
@@ -793,10 +793,7 @@ async fn fetch_page_pdf_returns_text() {
     let found = env.engine.search("pelican", Mode::Local, 5).await.unwrap();
     assert_eq!(found.results.len(), 1);
     let seen = env.engine.inspect(&url).await.unwrap().unwrap();
-    assert_eq!(
-        seen.doc.content_kind,
-        furrowly_core::store::ContentKind::Pdf
-    );
+    assert_eq!(seen.doc.content_kind, furrowly_core::eval::ContentKind::Pdf);
     assert_eq!(seen.doc.source, DocSource::AgentFetch);
 
     // A pool that is not isolated refuses PDFs whatever the config says.
@@ -1002,9 +999,9 @@ async fn pin_survives_a_tight_budget() {
 
 #[tokio::test]
 async fn forget_domain_takes_subdomain_approvals_hosts_and_null_host_docs() {
-    use furrowly_core::frontier::ApprovedDomain;
+    use furrowly_core::eval::ApprovedDomain;
     let env = Env::new().await;
-    let mut store = furrowly_core::store::Store::open(&env.dir.path().join("furrowly.db")).unwrap();
+    let mut store = furrowly_core::eval::Store::open(&env.dir.path().join("furrowly.db")).unwrap();
     for domain in ["example.org", "docs.example.org", "other.net"] {
         let d = ApprovedDomain {
             domain: domain.into(),

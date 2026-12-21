@@ -9,11 +9,11 @@ use std::time::Duration;
 
 use furrowly_core::config::Config;
 use furrowly_core::engine::{Engine, EngineError, EngineOptions, IndexOutcome};
-use furrowly_core::fetch::{FetchError, FetchLimits};
-use furrowly_core::schedule::{Clock, ManualClock};
-use furrowly_core::scrape::{Formats, RenderMode, ScrapeOptions};
-use furrowly_core::status::{ScrapeStatus, status_of_error};
-use furrowly_core::worker::Isolation;
+use furrowly_core::eval::Isolation;
+use furrowly_core::eval::{Clock, ManualClock};
+use furrowly_core::eval::{FetchError, FetchLimits};
+use furrowly_core::eval::{Formats, RenderMode, ScrapeOptions};
+use furrowly_core::eval::{ScrapeStatus, status_of_error};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 use wiremock::matchers::{header, method, path};

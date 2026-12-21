@@ -10,9 +10,9 @@ use std::time::Duration;
 
 use furrowly_core::config::Config;
 use furrowly_core::engine::{Engine, EngineError, EngineOptions};
-use furrowly_core::fetch::FetchLimits;
-use furrowly_core::store::ContentKind;
-use furrowly_core::worker::{Isolation, Job, JobOutput, WorkerError, WorkerPool};
+use furrowly_core::eval::ContentKind;
+use furrowly_core::eval::FetchLimits;
+use furrowly_core::eval::{Isolation, Job, JobOutput, WorkerError, WorkerPool};
 use tempfile::TempDir;
 use url::Url;
 use wiremock::matchers::{method, path};
@@ -246,7 +246,7 @@ async fn hostile_office_files_end_cleanly_and_the_worker_lives() {
     else {
         panic!("not an Office result");
     };
-    assert_eq!(kind, furrowly_core::office::OfficeKind::Docx);
+    assert_eq!(kind, furrowly_core::types::OfficeKind::Docx);
     assert!(extracted.markdown.contains("Heron census"));
     let pid = pool.child_pid().expect("child running");
 

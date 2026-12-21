@@ -5,14 +5,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use furrowly_core::config::{Config, ProviderConfig};
-use furrowly_core::dataset::{DatasetSpec, DatasetView};
 use furrowly_core::engine::{Engine, EngineOptions};
-use furrowly_core::fetch::FetchLimits;
-use furrowly_core::jobs::runner::JobRunner;
-use furrowly_core::jobs::{JobRow, JobStatus, JobsError};
-use furrowly_core::schedule::ManualClock;
-use furrowly_core::structured::Layer;
-use furrowly_core::team::{Caller, Scope};
+use furrowly_core::eval::FetchLimits;
+use furrowly_core::eval::JobRunner;
+use furrowly_core::eval::Layer;
+use furrowly_core::eval::ManualClock;
+use furrowly_core::eval::{Caller, Scope};
+use furrowly_core::eval::{DatasetSpec, DatasetView};
+use furrowly_core::eval::{JobRow, JobStatus, JobsError};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::sync::Notify;
@@ -550,7 +550,7 @@ async fn a_saved_stop_reason_survives_recovery_and_the_final_state() {
         .unwrap()
         .execute("UPDATE jobs SET status = 'running' WHERE id = ?1", [&id])
         .unwrap();
-    let mut store = furrowly_core::store::Store::open(&db).unwrap();
+    let mut store = furrowly_core::eval::Store::open(&db).unwrap();
     assert_eq!(store.recover_jobs().unwrap(), 1);
     let recovered = store.job(&id).unwrap().unwrap();
     assert_eq!(recovered.status, JobStatus::Interrupted);

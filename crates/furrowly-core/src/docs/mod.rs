@@ -9,7 +9,7 @@ pub mod rustdoc;
 use std::fmt;
 use std::str::FromStr;
 
-pub use ingest::{DocsIndexReport, DocsSearchResponse};
+pub use ingest::DocsIndexReport;
 
 use crate::archive::ArchiveError;
 use crate::fetch::FetchError;

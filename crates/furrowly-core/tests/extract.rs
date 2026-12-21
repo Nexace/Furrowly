@@ -1,4 +1,4 @@
-use furrowly_core::extract::{
+use furrowly_core::eval::{
     MAX_LINKS_PER_PAGE, PageSignals, Shape, ShapeError, extract, page_signals, shape_html,
     shaped_extract,
 };

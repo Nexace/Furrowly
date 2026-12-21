@@ -8,8 +8,8 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use assert_cmd::Command as Cli;
-use furrowly_core::store::Store;
-use furrowly_core::team::AuditEntry;
+use furrowly_core::eval::AuditEntry;
+use furrowly_core::eval::Store;
 use serde_json::Value;
 use tempfile::TempDir;
 

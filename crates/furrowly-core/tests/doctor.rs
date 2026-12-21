@@ -6,7 +6,9 @@ mod common;
 use std::path::{Path, PathBuf};
 
 use common::index_with;
-use furrowly_core::doctor::{self, Options, Report, Status};
+use furrowly_core::eval::{
+    DoctorOptions as Options, DoctorReport as Report, DoctorStatus as Status, doctor,
+};
 use rusqlite::Connection;
 
 fn run(path: &Path, deep: bool) -> Report {
@@ -69,7 +71,7 @@ fn with_uncheckpointed_wal() -> (tempfile::TempDir, PathBuf) {
     let scratch = dir.path().join("scratch");
     std::fs::create_dir(&scratch).unwrap();
     let source = index_with(&scratch, "furrowly.db", 3);
-    let mut store = furrowly_core::store::Store::open(&source).unwrap();
+    let mut store = furrowly_core::eval::Store::open(&source).unwrap();
     store
         .upsert(&common::doc(
             "https://docs.synth.test/wal",
@@ -507,7 +509,7 @@ fn budget_probe_and_breaker_are_degraded() {
                 ok: false,
                 reason: "unavailable".into(),
             }]),
-            breaker_states: Some(vec![furrowly_core::provider::BreakerState {
+            breaker_states: Some(vec![furrowly_core::eval::BreakerState {
                 name: "brave".into(),
                 state: "open",
                 cooldown_remaining_secs: 10,
@@ -524,7 +526,7 @@ fn budget_probe_and_breaker_are_degraded() {
 #[test]
 fn supplied_counters_are_reported() {
     let (_dir, path) = healthy();
-    let counters = furrowly_core::observability::CountersSnapshot {
+    let counters = furrowly_core::eval::CountersSnapshot {
         source: "core".into(),
         cache_hits: 3,
         cache_misses: 1,
@@ -591,7 +593,7 @@ fn vectors_of_another_model_revision_are_pending_not_corruption() {
             "INSERT INTO doc_vectors (doc_id, model, content_hash, dims, count, vecs,
                                       model_version, chunker_version)
              VALUES (?1, 'minilm-l6-embed-int8', ?2, 384, 1, x'00', 'oldrevision', ?3)",
-            rusqlite::params![id, hash, furrowly_core::chunk::CHUNKER_VERSION],
+            rusqlite::params![id, hash, furrowly_core::eval::CHUNKER_VERSION],
         )
         .unwrap();
     }
@@ -612,7 +614,7 @@ fn vectors_of_another_model_revision_are_pending_not_corruption() {
 #[tokio::test]
 async fn the_probe_never_sends_a_key_to_a_redirect_target_or_prints_a_url() {
     use furrowly_core::config::ProviderConfig;
-    use furrowly_core::fetch::{FetchLimits, Fetcher};
+    use furrowly_core::eval::{FetchLimits, Fetcher};
     use wiremock::matchers::any;
     use wiremock::{Mock, MockServer, ResponseTemplate};
 

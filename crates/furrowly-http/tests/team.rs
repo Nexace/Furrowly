@@ -9,12 +9,12 @@ use std::time::{Duration, Instant};
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
-use furrowly_core::browser::proxy::EgressPolicy;
 use furrowly_core::config::{Config, ProviderConfig, TeamConfig};
 use furrowly_core::engine::{Engine, EngineOptions};
-use furrowly_core::fetch::FetchLimits;
-use furrowly_core::team::{AuditEntry, Scope};
-use furrowly_core::urlnorm::Url;
+use furrowly_core::eval::EgressPolicy;
+use furrowly_core::eval::FetchLimits;
+use furrowly_core::eval::Url;
+use furrowly_core::eval::{AuditEntry, Scope};
 use furrowly_http::team::serve_team_on;
 use furrowly_http::{ApiState, HttpError, RequestHook, router};
 use furrowly_testkit::searxng_response;
@@ -1289,7 +1289,7 @@ fn bad_pem_is_refused_without_echoing_it() {
 // --- ownership ---
 mod ownership {
     use super::*;
-    use furrowly_core::team::Caller;
+    use furrowly_core::eval::Caller;
     use furrowly_core::tools::{call_tool, call_tool_as};
     use reqwest::Method;
 

@@ -282,6 +282,7 @@ pub fn freshness(fetched_at: Option<i64>, now: i64) -> f64 {
 }
 
 /// Drops blocked hosts, scores by input rank and preferences, then diversifies.
+#[allow(dead_code)] // Used by prefs unit tests.
 pub fn apply_ranking(
     results: Vec<SearchResult>,
     prefs: &Prefs,

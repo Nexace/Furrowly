@@ -1,7 +1,7 @@
 use std::time::Duration;
 
-use furrowly_core::fetch::{FetchLimits, Fetcher};
-use furrowly_core::models::{
+use furrowly_core::eval::{FetchLimits, Fetcher};
+use furrowly_core::eval::{
     ModelError, ModelFile, ModelManifest, ModelState, install_model, model_state, remove_model,
 };
 use sha2::{Digest, Sha256};

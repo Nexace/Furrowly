@@ -7,10 +7,10 @@ use std::time::{Duration, Instant};
 
 use furrowly_core::config::{Config, ProviderConfig};
 use furrowly_core::engine::{Engine, EngineOptions};
-use furrowly_core::fetch::FetchLimits;
-use furrowly_core::schedule::ManualClock;
+use furrowly_core::eval::FetchLimits;
+use furrowly_core::eval::Isolation;
+use furrowly_core::eval::ManualClock;
 use furrowly_core::tools::call_tool;
-use furrowly_core::worker::Isolation;
 use furrowly_testkit::{mount_searxng, numbered_hits};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -225,8 +225,8 @@ async fn logged_scrape(dir: &TempDir, status: &str) -> bool {
 /// dropped with no deadline (a caller that went away) is counted as `cancelled`.
 #[tokio::test]
 async fn a_scrape_dropped_by_its_deadline_is_counted_as_budget_exhausted() {
-    use furrowly_core::scrape::ScrapeOptions;
-    use furrowly_core::status::within;
+    use furrowly_core::eval::ScrapeOptions;
+    use furrowly_core::eval::within;
     let site = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/slow"))

@@ -14,19 +14,13 @@ use std::time::Duration;
 
 use furrowly_core::config::{Config, ProviderConfig};
 use furrowly_core::engine::{DomainStats, Engine, EngineError, IndexOutcome as CoreOutcome, Mode};
-use furrowly_core::feedback::Vote as CoreVote;
-use furrowly_core::fetch::{FetchLimits, Fetcher};
-use furrowly_core::frontier::QueuedUrl;
-use furrowly_core::governor::ProcessSampler;
-use furrowly_core::merge::{Origin, SearchResult};
-use furrowly_core::models::{ModelManifest, ModelState, install_model, manifest, manifests};
-use furrowly_core::models::{model_state, models_dir};
-use furrowly_core::provider::ProviderError;
-use furrowly_core::render::markdown_to_safe_html;
-use furrowly_core::rerank::{RerankerStatus, WORKER_MISSING, worker_present};
-use furrowly_core::settings::{BUDGET_OPTIONS, SettingsError, SettingsPatch};
-use furrowly_core::store::{ClearScope, DocRecord};
 use furrowly_core::tools::{ToolContent, ToolError, call_tool};
+use furrowly_core::types::{
+    BUDGET_OPTIONS, ClearScope, DocRecord, ModelManifest, ModelState, Origin, ProcessSampler,
+    ProviderError, QueuedUrl, RerankerStatus, SearchResult, SettingsError, SettingsPatch,
+    Vote as CoreVote, WORKER_MISSING, manifest, manifests, markdown_to_safe_html, model_state,
+    models_dir, worker_present,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -253,7 +247,7 @@ fn engine_error(error: EngineError) -> RpcError {
 
 /// [`engine_error`] for a fetch: also carries the scrape status and retry advice (additive).
 fn fetch_error(error: EngineError) -> RpcError {
-    let data = furrowly_core::status::status_of_error(&error).json();
+    let data = furrowly_core::types::status_of_error(&error).json();
     let mut e = engine_error(error);
     e.data = Some(data);
     e
@@ -388,7 +382,7 @@ impl SettingsDto {
             .iter()
             .map(|p| match p {
                 ProviderConfig::Searxng { base_url } => ProviderDto::Searxng {
-                    base_url: furrowly_core::settings::redact_url(base_url),
+                    base_url: furrowly_core::types::redact_url(base_url),
                 },
                 ProviderConfig::Brave { api_key } => ProviderDto::Brave {
                     key_set: !api_key.is_empty(),
@@ -872,7 +866,7 @@ async fn provider_test(
     };
     let missing_key = match &provider {
         ProviderConfig::Searxng { base_url } => {
-            let fine = furrowly_core::urlnorm::Url::parse(base_url).is_ok_and(|url| {
+            let fine = furrowly_core::types::Url::parse(base_url).is_ok_and(|url| {
                 matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
             });
             if !fine {
@@ -996,13 +990,6 @@ fn models_install(inner: &Inner, name: &str) -> Result<(), RpcError> {
     if !worker_present() {
         return Err(rpc(code::UNAVAILABLE, WORKER_MISSING));
     }
-    let client = Fetcher::new(FetchLimits {
-        timeout: MODEL_DOWNLOAD_TIMEOUT,
-        ..FetchLimits::default()
-    })
-    .map_err(|_| internal())?
-    .client()
-    .clone();
     inner.installs.claim(&m.name, m.download_size(arch))?;
     let guard = InstallGuard {
         installs: inner.installs.clone(),
@@ -1013,12 +1000,13 @@ fn models_install(inner: &Inner, name: &str) -> Result<(), RpcError> {
     tokio::spawn(async move {
         let _guard = guard;
         let progress = installs.clone();
-        let done = install_model(&dir, m, arch, &client, &mut |done, total| {
-            // A download in progress keeps the core from stopping as idle.
-            activity.touch();
-            progress.set(&m.name, Some(Install::Running { done, total }));
-        })
-        .await;
+        let done =
+            Engine::install_model_for(&dir, m, arch, MODEL_DOWNLOAD_TIMEOUT, &mut |done, total| {
+                // A download in progress keeps the core from stopping as idle.
+                activity.touch();
+                progress.set(&m.name, Some(Install::Running { done, total }));
+            })
+            .await;
         let state = done
             .err()
             .map(|error| Install::Failed(clean(&error.to_string())));
@@ -1064,7 +1052,7 @@ async fn resources(inner: &Inner) -> Result<ResourcesDto, RpcError> {
 
 /// `db_bytes` carries the documents' storage (what the budget governs), not the whole file:
 /// clients show it as "of budget", and job and aux bytes are outside the budget.
-fn index_status_dto(s: &furrowly_core::store::IndexStatus) -> IndexStatusDto {
+fn index_status_dto(s: &furrowly_core::types::IndexStatus) -> IndexStatusDto {
     IndexStatusDto {
         documents: s.documents,
         passages: s.passages,
@@ -1085,15 +1073,15 @@ fn index_status_dto(s: &furrowly_core::store::IndexStatus) -> IndexStatusDto {
 
 #[cfg(test)]
 mod tests {
-    use furrowly_core::fetch::FetchError;
-    use furrowly_core::store::DocSource;
-    use furrowly_core::urlnorm::{Url, UrlError};
+    use furrowly_core::types::DocSource;
+    use furrowly_core::types::FetchError;
+    use furrowly_core::types::{Url, UrlError};
 
     use super::*;
 
     #[test]
     fn index_status_db_bytes_excludes_job_and_aux_bytes() {
-        let status = furrowly_core::store::IndexStatus {
+        let status = furrowly_core::types::IndexStatus {
             documents: 2,
             passages: 3,
             db_bytes: 1_000,
@@ -1220,16 +1208,14 @@ mod tests {
     #[test]
     fn provider_urls_lose_credentials_query_and_fragment() {
         assert_eq!(
-            furrowly_core::settings::redact_url(
-                "https://u:p@searx.example:8443/base/?token=x#frag"
-            ),
+            furrowly_core::types::redact_url("https://u:p@searx.example:8443/base/?token=x#frag"),
             "https://searx.example:8443/base/"
         );
         assert_eq!(
-            furrowly_core::settings::redact_url("http://user@host"),
+            furrowly_core::types::redact_url("http://user@host"),
             "http://host/"
         );
-        assert_eq!(furrowly_core::settings::redact_url("not a url"), "");
+        assert_eq!(furrowly_core::types::redact_url("not a url"), "");
         let config = Config {
             providers: vec![ProviderConfig::Searxng {
                 base_url: "https://u:p@host/?token=x".into(),
@@ -1393,8 +1379,8 @@ mod tests {
         );
         // A refused SearXNG redirect is the configured URL, not the network.
         for text in [
-            furrowly_core::provider::searxng::REDIRECT_REFUSED,
-            furrowly_core::provider::searxng::REDIRECT_LIMIT,
+            furrowly_core::types::SEARXNG_REDIRECT_REFUSED,
+            furrowly_core::types::SEARXNG_REDIRECT_LIMIT,
         ] {
             assert_eq!(
                 class(ProviderError::Network(text.into())),

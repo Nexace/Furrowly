@@ -9,12 +9,12 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 use clap::{Subcommand, ValueEnum};
 use furrowly_core::config::{Config, config_dir};
-use furrowly_core::crawler::{CrawlReport, RunMode};
 use furrowly_core::engine::{Changes, CrawlSummary, Engine, ForgetTarget};
-use furrowly_core::prefs::{Prefs, RuleAction, Topic};
-use furrowly_core::secrets::{SecretKey, SecretsError, save_secret, secrets_path};
-use furrowly_core::store::VectorStatus;
 use furrowly_core::tools::{ToolContent, ToolError, ToolOutput, call_tool, untrusted_header};
+use furrowly_core::types::VectorStatus;
+use furrowly_core::types::{CrawlReport, RunMode};
+use furrowly_core::types::{Prefs, RuleAction, Topic};
+use furrowly_core::types::{SecretKey, SecretsError, save_secret, secrets_path};
 
 use crate::docs_pack::clean_block;
 
@@ -102,7 +102,7 @@ pub enum ServiceAction {
 /// Page-derived or otherwise foreign text on one line: bidi and zero-width characters are
 /// dropped and control characters become spaces.
 pub fn clean(text: &str) -> String {
-    furrowly_core::research::sanitize(text)
+    furrowly_core::types::sanitize(text)
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()

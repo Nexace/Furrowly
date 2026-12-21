@@ -6,14 +6,14 @@ use std::time::Duration;
 
 use furrowly_core::config::{Config, ProviderConfig};
 use furrowly_core::engine::{Engine, EngineOptions, Mode};
-use furrowly_core::fetch::FetchLimits;
-use furrowly_core::merge::Origin;
-use furrowly_core::prefs::RuleAction;
-use furrowly_core::provider::searxng::REDIRECT_REFUSED;
-use furrowly_core::schedule::{ManualClock, priority};
-use furrowly_core::store::DocSource;
-use furrowly_core::urlnorm::Url;
-use furrowly_core::worker::Isolation;
+use furrowly_core::eval::DocSource;
+use furrowly_core::eval::FetchLimits;
+use furrowly_core::eval::Isolation;
+use furrowly_core::eval::Origin;
+use furrowly_core::eval::RuleAction;
+use furrowly_core::eval::SEARXNG_REDIRECT_REFUSED as REDIRECT_REFUSED;
+use furrowly_core::eval::Url;
+use furrowly_core::eval::{ManualClock, priority};
 use furrowly_testkit::{RUST_RESULTS, mount_searxng};
 use tempfile::TempDir;
 use wiremock::matchers::{method, path};
@@ -388,7 +388,7 @@ async fn coverage_counts_and_ages() {
     assert_eq!(none.coverage.stale_results, 0);
 }
 
-async fn queued(env: &Env) -> Vec<furrowly_core::frontier::QueuedUrl> {
+async fn queued(env: &Env) -> Vec<furrowly_core::eval::QueuedUrl> {
     env.engine.crawl_queue(50).await.unwrap()
 }
 
@@ -423,7 +423,7 @@ async fn discover_from_search_enqueues_top3_when_enabled() {
 /// A `search`-scope team key may not steer the crawler: its searches enqueue nothing.
 #[tokio::test]
 async fn remote_search_key_does_not_discover() {
-    use furrowly_core::team::{Caller, Scope};
+    use furrowly_core::eval::{Caller, Scope};
     use furrowly_core::tools::{call_tool, call_tool_as};
     let live = live().await;
     let env = Env::new(&live.uri(), |c| c.crawl.discover_from_search = true).await;

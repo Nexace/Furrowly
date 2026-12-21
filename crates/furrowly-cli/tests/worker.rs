@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use furrowly_core::worker::{Isolation, Job, JobOutput, WorkerError, WorkerPool};
+use furrowly_core::eval::{Isolation, Job, JobOutput, WorkerError, WorkerPool};
 use url::Url;
 
 fn base() -> Url {

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use furrowly_core::config::{Config, ProviderConfig};
 use furrowly_core::engine::{Engine, EngineOptions, IndexOutcome, Mode};
-use furrowly_core::research::sanitize;
+use furrowly_core::eval::sanitize;
 use rand::SeedableRng;
 use rand::seq::SliceRandom;
 use rand_chacha::ChaCha8Rng;
@@ -418,9 +418,9 @@ pub fn export_feedback(db: &Path, out_dir: &Path) -> Result<(usize, usize), Eval
 #[cfg(test)]
 mod tests {
     use super::*;
-    use furrowly_core::feedback::Vote;
-    use furrowly_core::store::Store;
-    use furrowly_core::urlnorm::Url;
+    use furrowly_core::eval::Store;
+    use furrowly_core::eval::Url;
+    use furrowly_core::eval::Vote;
     use std::io::Cursor;
 
     fn queries_file() -> std::path::PathBuf {

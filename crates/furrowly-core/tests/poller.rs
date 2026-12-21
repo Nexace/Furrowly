@@ -4,17 +4,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use furrowly_core::budget::{MIN_ALLOWANCE, utc_day};
 use furrowly_core::engine::EngineError;
-use furrowly_core::fetch::{FEED_MAX_BYTES, FetchLimits, Fetcher};
-use furrowly_core::frontier::{ApprovedDomain, FrontierCaps};
-use furrowly_core::poller::{Allowance, FeedKind, PollCtx, PollReport, poll_due_feeds};
-use furrowly_core::prefs::{Prefs, RuleAction};
-use furrowly_core::robots::RobotsCache;
-use furrowly_core::schedule::{
+use furrowly_core::eval::RobotsCache;
+use furrowly_core::eval::{Allowance, FeedKind, PollCtx, PollReport, poll_due_feeds};
+use furrowly_core::eval::{ApprovedDomain, FrontierCaps};
+use furrowly_core::eval::{
     Clock, DAY, INITIAL_FEED_INTERVAL, ManualClock, SITEMAP_INTERVAL, url_failure_backoff,
 };
-use furrowly_core::store::{DocSource, NewDocument, Store};
+use furrowly_core::eval::{DocSource, NewDocument, Store};
+use furrowly_core::eval::{FEED_MAX_BYTES, FetchLimits, Fetcher};
+use furrowly_core::eval::{MIN_ALLOWANCE, utc_day};
+use furrowly_core::eval::{Prefs, RuleAction};
 use tempfile::TempDir;
 use url::Url;
 use wiremock::matchers::{method, path};
@@ -499,7 +499,7 @@ async fn rate_limited_feed_backs_off_the_host_too() {
     let (until, fails): (i64, i64) = db
         .query_row(
             "SELECT backoff_until, consecutive_failures FROM hosts WHERE host = ?1",
-            [furrowly_core::urlnorm::host_key(&feed)],
+            [furrowly_core::eval::host_key(&feed)],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
@@ -752,7 +752,7 @@ async fn robots_crawl_delay_and_sitemaps_are_applied() {
     let delay: i64 = db
         .query_row(
             "SELECT delay_ms FROM hosts WHERE host = ?1",
-            [furrowly_core::urlnorm::host_key(&feed)],
+            [furrowly_core::eval::host_key(&feed)],
             |r| r.get(0),
         )
         .unwrap();
@@ -809,7 +809,7 @@ fn host_row(h: &Harness, feed: &Url) -> (i64, i64, i64) {
     db(h)
         .query_row(
             "SELECT delay_ms, backoff_until, next_allowed_ms FROM hosts WHERE host = ?1",
-            [furrowly_core::urlnorm::host_key(feed)],
+            [furrowly_core::eval::host_key(feed)],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .unwrap()
@@ -970,7 +970,7 @@ async fn delay_after(body: &'static str, prior_ms: Option<u64>) -> i64 {
     let feed = u(&server, "/feed");
     h.add_feed(&feed, FeedKind::Rss);
     if let Some(ms) = prior_ms {
-        let host = furrowly_core::urlnorm::host_key(&feed);
+        let host = furrowly_core::eval::host_key(&feed);
         h.store(|s| s.set_host_delay(&host, ms).unwrap());
     }
     h.poll(Allowance::Unlimited).await;
@@ -1042,7 +1042,7 @@ async fn host_backoff_defers_the_feed_without_a_request() {
     let h = Harness::new();
     let feed = u(&server, "/feed");
     h.add_feed(&feed, FeedKind::Rss);
-    let host = furrowly_core::urlnorm::host_key(&feed);
+    let host = furrowly_core::eval::host_key(&feed);
     h.store(|s| {
         s.host_done(&host, NOW * 1000, false, Some(NOW + 3_600))
             .unwrap()
@@ -1060,7 +1060,7 @@ async fn far_politeness_wait_defers_and_a_short_one_sleeps() {
     let h = Harness::new();
     let feed = u(&server, "/feed");
     h.add_feed(&feed, FeedKind::Rss);
-    let host = furrowly_core::urlnorm::host_key(&feed);
+    let host = furrowly_core::eval::host_key(&feed);
     h.store(|s| s.set_host_delay(&host, 0).unwrap());
     db(&h)
         .execute(
@@ -1100,7 +1100,7 @@ async fn a_poll_does_not_clear_a_host_backoff_it_did_not_set() {
     let h = Harness::new();
     let feed = u(&server, "/feed");
     h.add_feed(&feed, FeedKind::Rss);
-    let host = furrowly_core::urlnorm::host_key(&feed);
+    let host = furrowly_core::eval::host_key(&feed);
     h.store(|s| s.host_done(&host, 0, false, Some(NOW - 5)).unwrap());
     h.poll(Allowance::Unlimited).await;
     assert_eq!(host_row(&h, &feed).1, NOW - 5);

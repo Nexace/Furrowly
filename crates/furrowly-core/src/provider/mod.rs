@@ -299,6 +299,7 @@ impl ProviderChain {
             .collect()
     }
 
+    #[allow(dead_code)] // Used by provider unit tests.
     pub fn new(providers: Vec<Provider>) -> Self {
         Self::with_clock(providers, Arc::new(SystemClock))
     }
@@ -323,11 +324,13 @@ impl ProviderChain {
     }
 
     /// The first configured provider, the one a healthy search is answered by.
+    #[allow(dead_code)]
     pub fn primary(&self) -> Option<&'static str> {
         self.providers.first().map(Provider::name)
     }
 
     /// Tries providers in configured order and stops at the first non-empty success.
+    #[allow(dead_code)] // Used by provider unit tests.
     pub async fn search(&self, query: &str, limit: usize) -> ChainResult {
         self.search_with(query, limit, &SearchFilters::default())
             .await

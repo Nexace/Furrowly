@@ -7,14 +7,14 @@ use std::time::{Duration, Instant};
 
 use furrowly_core::config::{Config, ProviderConfig};
 use furrowly_core::engine::{Engine, EngineError, EngineOptions};
-use furrowly_core::fetch::FetchLimits;
-use furrowly_core::local::est_tokens;
-use furrowly_core::research::{
+use furrowly_core::eval::FetchLimits;
+use furrowly_core::eval::Isolation;
+use furrowly_core::eval::ManualClock;
+use furrowly_core::eval::est_tokens;
+use furrowly_core::eval::{
     Limit, ResearchBudget, ResearchBundle, ResearchRequest, SourceFrom, SourceStatus,
-    untrusted_header,
+    research_untrusted_header as untrusted_header,
 };
-use furrowly_core::schedule::ManualClock;
-use furrowly_core::worker::Isolation;
 use furrowly_testkit::{mount_searxng, numbered_hits, searxng_response};
 use tempfile::TempDir;
 use wiremock::matchers::{method, path, query_param};

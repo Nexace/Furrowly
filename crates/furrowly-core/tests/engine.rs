@@ -2,11 +2,11 @@ use std::time::Duration;
 
 use furrowly_core::config::{Config, ProviderConfig};
 use furrowly_core::engine::{Engine, IndexOutcome, Mode, NO_PROVIDER_NOTICE};
-use furrowly_core::feedback::Vote;
-use furrowly_core::fetch::FetchLimits;
-use furrowly_core::merge::Origin;
-use furrowly_core::settings::{ProviderPatch, SettingsPatch};
-use furrowly_core::store::ClearScope;
+use furrowly_core::eval::ClearScope;
+use furrowly_core::eval::FetchLimits;
+use furrowly_core::eval::Origin;
+use furrowly_core::eval::Vote;
+use furrowly_core::eval::{ProviderPatch, SettingsPatch};
 use furrowly_testkit::{RUST_RESULTS, searxng_response};
 use tempfile::TempDir;
 use wiremock::matchers::{method, path};
@@ -129,7 +129,7 @@ async fn empty_extraction_is_skipped() {
     let err = engine.fetch_page(&url, true).await.unwrap_err();
     assert!(matches!(
         err,
-        furrowly_core::engine::EngineError::Unusable(furrowly_core::quality::Unusable::Empty)
+        furrowly_core::engine::EngineError::Unusable(furrowly_core::types::Unusable::Empty)
     ));
     assert_eq!(engine.status().await.unwrap().documents, 0);
 }

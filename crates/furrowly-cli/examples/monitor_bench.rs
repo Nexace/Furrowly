@@ -14,10 +14,10 @@ use std::time::{Duration, Instant};
 
 use furrowly_core::config::Config;
 use furrowly_core::engine::{Engine, EngineOptions};
-use furrowly_core::fetch::FetchLimits;
-use furrowly_core::governor::{FixedPower, PowerState};
-use furrowly_core::monitor::store::MonitorSpec;
-use furrowly_core::scrape::RenderMode;
+use furrowly_core::eval::FetchLimits;
+use furrowly_core::eval::MonitorSpec;
+use furrowly_core::eval::RenderMode;
+use furrowly_core::eval::{FixedPower, PowerState};
 
 /// A page of about 20 KB with a rotating ad and an "Updated" stamp, like a real noisy page.
 fn page(n: usize) -> String {

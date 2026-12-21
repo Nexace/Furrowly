@@ -2,8 +2,8 @@
 //! test uses an isolated data dir and local-only paths, so nothing here
 //! touches the network or the real user data.
 
-use furrowly_core::docs::{Ecosystem, PackageRef};
-use furrowly_core::store::{DocSource, NewDocument, Store};
+use furrowly_core::eval::{DocSource, NewDocument, Store};
+use furrowly_core::eval::{Ecosystem, PackageRef};
 use rmcp::model::{CallToolRequestParams, CallToolResult};
 use rmcp::service::RunningService;
 use rmcp::transport::{ConfigureCommandExt, TokioChildProcess};

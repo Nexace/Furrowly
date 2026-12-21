@@ -24,13 +24,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use furrowly_core::chunk::chunk;
 use furrowly_core::config::Config;
 use furrowly_core::engine::{Engine, EngineOptions, Mode};
-use furrowly_core::filters::SearchFilters;
-use furrowly_core::governor::{FixedPower, PowerState};
-use furrowly_core::store::{DocSource, NewDocument, Store};
-use furrowly_core::urlnorm::Url;
+use furrowly_core::eval::SearchFilters;
+use furrowly_core::eval::Url;
+use furrowly_core::eval::chunk;
+use furrowly_core::eval::{DocSource, NewDocument, Store};
+use furrowly_core::eval::{FixedPower, PowerState};
 use serde_json::Value;
 
 const MARKER: &str = ".engine_semantic_latency";

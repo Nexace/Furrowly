@@ -7,18 +7,18 @@ use std::time::{Duration, Instant};
 
 use furrowly_core::config::Config;
 use furrowly_core::engine::{Engine, EngineOptions};
-use furrowly_core::fetch::FetchLimits;
-use furrowly_core::jobs::runner::{JobRunner, RunnerOptions, StepHook};
-use furrowly_core::jobs::webhook::WebhookTarget;
-use furrowly_core::jobs::{
+use furrowly_core::eval::FetchLimits;
+use furrowly_core::eval::SitemapMode;
+use furrowly_core::eval::Url;
+use furrowly_core::eval::WebhookTarget;
+use furrowly_core::eval::{
     BatchSpec, CrawlSpec, ExtractJobSpec, ItemStatus, JobRow, JobStatus, JobsError,
 };
-use furrowly_core::map::SitemapMode;
-use furrowly_core::schedule::{Clock, ManualClock};
-use furrowly_core::scrape::{RenderMode, ScrapeOptions};
-use furrowly_core::structured::extract::{ExtractRequest, ExtractTargets};
-use furrowly_core::team::{Caller, Scope};
-use furrowly_core::urlnorm::Url;
+use furrowly_core::eval::{Caller, Scope};
+use furrowly_core::eval::{Clock, ManualClock};
+use furrowly_core::eval::{ExtractRequest, ExtractTargets};
+use furrowly_core::eval::{JobRunner, RunnerOptions, StepHook};
+use furrowly_core::eval::{RenderMode, ScrapeOptions};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::sync::Notify;
@@ -416,7 +416,7 @@ async fn job_resumes_after_restart_without_duplicates() {
     drop(a);
 
     let db_path = config(&dir, 200).db_path();
-    let mut store = furrowly_core::store::Store::open(&db_path).unwrap();
+    let mut store = furrowly_core::eval::Store::open(&db_path).unwrap();
     assert_eq!(store.recover_jobs().unwrap(), 0, "nothing was left running");
     let recovered = store.job(&id).unwrap().unwrap();
     assert_eq!(recovered.status, JobStatus::Interrupted);
@@ -1879,7 +1879,7 @@ async fn a_crawl_killed_midway_resumes_the_remaining_pages_and_commits_none_twic
     assert_eq!(done_before.len() as u32, mid.counts.done);
 
     // The restart marks the job interrupted and requeues the leases; nothing finished moves.
-    let mut store = furrowly_core::store::Store::open(&db).unwrap();
+    let mut store = furrowly_core::eval::Store::open(&db).unwrap();
     assert_eq!(store.recover_jobs().unwrap(), 1);
     let recovered = store.job(&id).unwrap().unwrap();
     assert_eq!(recovered.status, JobStatus::Interrupted);
@@ -2036,7 +2036,7 @@ async fn a_job_that_keeps_getting_interrupted_fails_with_a_clear_visible_state()
         conn.execute("UPDATE jobs SET status = 'running' WHERE id = ?1", [&id])
             .unwrap();
         drop(conn);
-        let mut store = furrowly_core::store::Store::open(&db).unwrap();
+        let mut store = furrowly_core::eval::Store::open(&db).unwrap();
         assert_eq!(store.recover_jobs().unwrap(), 1);
         let row = store.job(&id).unwrap().unwrap();
         assert_eq!(
@@ -2054,7 +2054,7 @@ async fn a_job_that_keeps_getting_interrupted_fails_with_a_clear_visible_state()
     let row = wait_for(&b, &id, finished).await;
     runner.shutdown().await;
     assert_eq!(row.status, JobStatus::Failed);
-    assert_eq!(row.recoveries, furrowly_core::jobs::MAX_RECOVERIES);
+    assert_eq!(row.recoveries, furrowly_core::eval::MAX_RECOVERIES);
     assert_eq!(
         row.error.as_deref(),
         Some("interrupted: exceeded 3 recoveries")

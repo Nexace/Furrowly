@@ -8,11 +8,11 @@ use std::time::Duration;
 
 use furrowly_core::config::Config;
 use furrowly_core::engine::{Engine, EngineOptions, Mode, SearchResponse};
-use furrowly_core::local::est_tokens;
-use furrowly_core::prefs::RuleAction;
-use furrowly_core::rerank::RerankerStatus;
-use furrowly_core::store::{DocSource, NewDocument, Store};
-use furrowly_core::urlnorm::Url;
+use furrowly_core::eval::RerankerStatus;
+use furrowly_core::eval::RuleAction;
+use furrowly_core::eval::Url;
+use furrowly_core::eval::est_tokens;
+use furrowly_core::eval::{DocSource, NewDocument, Store};
 use tempfile::TempDir;
 
 const QUERY: &str = "async";

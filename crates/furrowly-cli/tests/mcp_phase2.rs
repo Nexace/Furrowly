@@ -5,9 +5,9 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use furrowly_core::config::SnapshotConfig;
-use furrowly_core::snapshots::record_snapshot;
-use furrowly_core::store::{Change, ContentKind, DocSource, FetchMeta, NewDocument, Store};
-use furrowly_core::urlnorm::Url;
+use furrowly_core::eval::Url;
+use furrowly_core::eval::record_snapshot;
+use furrowly_core::eval::{Change, ContentKind, DocSource, FetchMeta, NewDocument, Store};
 use rmcp::model::{CallToolRequestParams, CallToolResult};
 use rmcp::service::RunningService;
 use rmcp::transport::{ConfigureCommandExt, TokioChildProcess};

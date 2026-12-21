@@ -5,7 +5,7 @@
 use std::process::Stdio;
 use std::time::Duration;
 
-use furrowly_core::store::{DocSource, NewDocument, Store};
+use furrowly_core::eval::{DocSource, NewDocument, Store};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

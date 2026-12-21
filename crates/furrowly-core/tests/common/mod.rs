@@ -3,8 +3,8 @@
 
 use std::path::{Path, PathBuf};
 
-use furrowly_core::store::{DocSource, NewDocument, Store};
-use furrowly_core::urlnorm::{Url, content_hash};
+use furrowly_core::eval::{DocSource, NewDocument, Store};
+use furrowly_core::eval::{Url, content_hash};
 use rusqlite::Connection;
 
 pub fn doc(url: &str, text: &str) -> NewDocument {

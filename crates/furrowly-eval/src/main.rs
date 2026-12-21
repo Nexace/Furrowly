@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use furrowly_core::config::Config;
-use furrowly_core::rerank::RerankerSpec;
+use furrowly_core::eval::RerankerSpec;
 use furrowly_eval::dataset::{
     NQ_ZIP_SHA256, NQ_ZIP_URL, build_nq_subset, check_manifest, load_dataset, sha256_file,
     write_dataset,

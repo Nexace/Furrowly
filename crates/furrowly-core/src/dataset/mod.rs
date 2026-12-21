@@ -21,7 +21,7 @@ pub mod export;
 pub mod listpage;
 pub mod rows;
 
-pub use rows::{CellSource, Dataset, PageRows, Row, RowCandidate, assemble, normalize_key};
+pub use rows::{CellSource, Dataset, PageRows, RowCandidate, assemble, normalize_key};
 
 pub const MAX_DESCRIPTION_CHARS: usize = 500;
 pub const MAX_QUERIES: usize = 5;

@@ -24,7 +24,7 @@ use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::get;
 use furrowly_core::engine::Engine;
-use furrowly_core::research::ResearchBudget;
+use furrowly_core::types::ResearchBudget;
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::{Service, service_fn};

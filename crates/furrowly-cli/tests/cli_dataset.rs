@@ -495,7 +495,7 @@ fn export_force_refuses_a_symlink_and_files_are_private() {
 /// failed and why.
 #[test]
 fn jobs_status_shows_recovery_states() {
-    use furrowly_core::jobs::JobStatus;
+    use furrowly_core::eval::JobStatus;
     let dir = tempfile::tempdir().unwrap();
     let id = stdout(
         &cmd(&dir)
@@ -511,7 +511,7 @@ fn jobs_status_shows_recovery_states() {
         .unwrap()
         .trim_start_matches("Started dataset ")
         .to_owned();
-    let mut store = furrowly_core::store::Store::open(&dir.path().join("furrowly.db")).unwrap();
+    let mut store = furrowly_core::eval::Store::open(&dir.path().join("furrowly.db")).unwrap();
     let mut crash = || {
         store
             .set_job_status(&id, JobStatus::Running, None, 1, 60)

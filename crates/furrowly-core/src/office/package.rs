@@ -86,6 +86,7 @@ impl<'a> Package<'a> {
         self.kind.ok_or(OfficeError::NotOffice)
     }
 
+    #[allow(dead_code)] // Used by office package unit tests.
     pub fn names(&self) -> Vec<String> {
         self.names.clone()
     }

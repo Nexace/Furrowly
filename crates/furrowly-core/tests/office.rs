@@ -7,11 +7,11 @@ use std::time::Duration;
 
 use furrowly_core::config::Config;
 use furrowly_core::engine::{Engine, EngineError, EngineOptions, IndexOutcome, Mode};
-use furrowly_core::fetch::{
+use furrowly_core::eval::ContentKind;
+use furrowly_core::eval::Isolation;
+use furrowly_core::eval::{
     FetchError, FetchLimits, FetchOptions, FetchOutcome, Fetcher, PDF_MAX_BYTES,
 };
-use furrowly_core::store::ContentKind;
-use furrowly_core::worker::Isolation;
 use tempfile::TempDir;
 use url::Url;
 use wiremock::matchers::{method, path};

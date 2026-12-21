@@ -8,11 +8,11 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Request, StatusCode};
-use furrowly_core::browser::proxy::EgressPolicy;
 use furrowly_core::config::Config;
 use furrowly_core::engine::{Engine, EngineOptions};
-use furrowly_core::fetch::FetchLimits;
-use furrowly_core::jobs::runner::JobRunner;
+use furrowly_core::eval::EgressPolicy;
+use furrowly_core::eval::FetchLimits;
+use furrowly_core::eval::JobRunner;
 use furrowly_http::{ApiState, router};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -193,7 +193,7 @@ async fn wait_status(e: &Env, uri: &str, want: &str) -> (HeaderMap, Value) {
 
 /// Screenshots need a Chromium-family browser; skip locally, fail in CI.
 fn browser() -> bool {
-    if furrowly_core::browser::discover::discover(None).is_some() {
+    if furrowly_core::eval::discover_browser(None).is_some() {
         return true;
     }
     assert!(

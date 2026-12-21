@@ -6,9 +6,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use furrowly_core::local::search_docs;
-use furrowly_core::store::{DocSource, NewDocument, Store};
-use furrowly_core::urlnorm::Url;
+use furrowly_core::eval::Url;
+use furrowly_core::eval::search_docs;
+use furrowly_core::eval::{DocSource, NewDocument, Store};
 use rusqlite::Connection;
 
 const CURRENT_VERSION: i64 = 10;
@@ -257,9 +257,9 @@ fn check_upgrade(n: i64) {
     }
 
     // The doctor agrees, in its deepest mode.
-    let report = furrowly_core::doctor::run(
+    let report = furrowly_core::eval::run_doctor(
         &path,
-        furrowly_core::doctor::Options {
+        furrowly_core::eval::DoctorOptions {
             deep: true,
             core_running: false,
             ..Default::default()
@@ -492,7 +492,7 @@ fn migrating_a_large_v1_database_finishes_in_time() {
 /// stale (back in the backlog, never ranked) and a rerun of the step changes nothing.
 #[test]
 fn v8_vectors_survive_as_stale() {
-    use furrowly_core::semantic::codec::{BYTES_PER_VECTOR, DIMS};
+    use furrowly_core::eval::{BYTES_PER_VECTOR, DIMS};
     let (_dir, path) = fixture(8);
     let hashes: Vec<(i64, String)> = {
         let conn = raw(&path);
@@ -556,9 +556,9 @@ fn v8_vectors_survive_as_stale() {
 #[test]
 fn doctor_on_a_v8_index_with_semantic_search_is_not_failed() {
     let (_dir, path) = fixture(8);
-    let report = furrowly_core::doctor::run(
+    let report = furrowly_core::eval::run_doctor(
         &path,
-        furrowly_core::doctor::Options {
+        furrowly_core::eval::DoctorOptions {
             semantic_model: Some("minilm-l6-embed-int8".into()),
             ..Default::default()
         },
@@ -570,7 +570,7 @@ fn doctor_on_a_v8_index_with_semantic_search_is_not_failed() {
         .unwrap();
     assert_ne!(
         check.status,
-        furrowly_core::doctor::Status::Failed,
+        furrowly_core::eval::DoctorStatus::Failed,
         "{}",
         report.render()
     );

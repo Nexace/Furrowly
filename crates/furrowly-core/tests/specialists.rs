@@ -5,11 +5,11 @@ use std::time::Duration;
 
 use furrowly_core::config::{Config, ProviderConfig};
 use furrowly_core::engine::{Engine, EngineOptions, Mode, NO_PROVIDER_NOTICE};
-use furrowly_core::fetch::FetchLimits;
-use furrowly_core::filters::{Category, SearchFilters};
-use furrowly_core::provider::specialist::SourceName;
+use furrowly_core::eval::FetchLimits;
+use furrowly_core::eval::Isolation;
+use furrowly_core::eval::SourceName;
+use furrowly_core::eval::{Category, SearchFilters};
 use furrowly_core::tools::{ToolError, call_tool};
-use furrowly_core::worker::Isolation;
 use furrowly_testkit::{RUST_RESULTS, mount_searxng};
 use serde_json::json;
 use tempfile::TempDir;
