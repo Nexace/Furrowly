@@ -138,7 +138,11 @@ jobs:
           set -euo pipefail
           mkdir -p dist stage/furrowly
           # Cargo workspace target dir; falls back to the crate's own target dir.
-          b=$(ls -d target/release/bundle apps/desktop/src-tauri/target/release/bundle 2>/dev/null | head -1)
+          b=
+          for d in target/release/bundle apps/desktop/src-tauri/target/release/bundle; do
+            if [[ -d $d ]]; then b=$d; break; fi
+          done
+          [[ -n $b ]] || { echo "no Tauri bundle directory found" >&2; exit 1; }
           cp "$b"/msi/*.msi "dist/Furrowly-$V-windows-x64.msi"
           cp "$b"/nsis/*-setup.exe "dist/Furrowly-$V-windows-x64-setup.exe"
           cp sign-sidecar/furrowly.exe sign-sidecar/furrowly-rerank.exe stage/furrowly/
@@ -256,7 +260,11 @@ jobs:
         run: |
           set -euo pipefail
           out=dist; mkdir -p "$out"
-          b=$(ls -d target/release/bundle apps/desktop/src-tauri/target/release/bundle 2>/dev/null | head -1)
+          b=
+          for d in target/release/bundle apps/desktop/src-tauri/target/release/bundle; do
+            if [[ -d $d ]]; then b=$d; break; fi
+          done
+          [[ -n $b ]] || { echo "no Tauri bundle directory found" >&2; exit 1; }
           cp "$b"/appimage/*.AppImage "$out/Furrowly-$V-linux-x86_64.AppImage"
           cp "$b"/deb/*.deb "$out/furrowly_${V}_amd64.deb"
           dpkg-deb -c "$out/furrowly_${V}_amd64.deb" > deb.lst

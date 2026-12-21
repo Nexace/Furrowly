@@ -1,0 +1,14 @@
+title = "Furrowly gitleaks config"
+
+[extend]
+useDefault = true
+
+# Test fixtures only: fake tokens and a throwaway TLS key used by the test suites.
+[allowlist]
+description = "Fake credentials committed for tests"
+paths = [
+  '''^crates/furrowly-api/tests/fixtures/v1/http\.token\.response\.json$''',
+  '''^crates/furrowly-api/tests/fixtures/v1/http\.rotate_token\.response\.json$''',
+  '''^crates/furrowly-http/tests/fixtures/team-key\.pem$''',
+  '''^crates/furrowly-cli/tests/cli_phase2\.rs$''',
+]

@@ -205,8 +205,12 @@ pub fn pool(runs: &[Runs], k: usize, seed: u64) -> BTreeMap<String, Vec<String>>
 }
 
 fn read_judged(path: &Path) -> Result<BTreeSet<(String, String)>, EvalError> {
-    let Ok(text) = fs::read_to_string(path) else {
-        return Ok(BTreeSet::new());
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(BTreeSet::new());
+        }
+        Err(error) => return Err(error.into()),
     };
     let mut judged = BTreeSet::new();
     for line in text.lines() {
@@ -301,17 +305,14 @@ pub fn write_pool(
 pub fn judge<R: BufRead, W: Write>(
     queries: &[(String, String)],
     runs: &[Runs],
+    db: &Path,
     out_path: &Path,
     mut input: R,
     mut display: W,
 ) -> Result<usize, EvalError> {
     let mut judged = read_judged(out_path)?;
     let pooled = pool(runs, JUDGE_K, JUDGE_SEED);
-    let titles = Connection::open_with_flags(
-        Config::default().db_path(),
-        OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .ok();
+    let titles = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).ok();
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
@@ -324,11 +325,8 @@ pub fn judge<R: BufRead, W: Write>(
                 continue;
             }
             writeln!(display, "\n{qid}: {text}")?;
-            writeln!(
-                display,
-                "  title: {}",
-                title_of(titles.as_ref(), &url).as_deref().unwrap_or("-")
-            )?;
+            let title = title_of(titles.as_ref(), &url).map(|t| sanitize(&t));
+            writeln!(display, "  title: {}", title.as_deref().unwrap_or("-"))?;
             writeln!(display, "  url: {url}")?;
             loop {
                 write!(display, "grade [0/1/2/s/q]: ")?;
@@ -502,6 +500,7 @@ mod tests {
         let written = judge(
             &queries,
             &[run],
+            &dir.path().join("furrowly.db"),
             &out_path,
             Cursor::new(b"1\nq\n".to_vec()),
             &mut display,
@@ -530,6 +529,7 @@ mod tests {
         let written = judge(
             &queries,
             &[one_run()],
+            &dir.path().join("furrowly.db"),
             &out_path,
             Cursor::new(b"9\n1\nq\n".to_vec()),
             &mut display,

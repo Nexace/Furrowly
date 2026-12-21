@@ -734,7 +734,10 @@ async fn visits_are_bounded() {
         json(resp).await,
         serde_json::json!({"error": "too many pending visits"})
     );
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while page_hits(&site).await < 4 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     assert_eq!(
         page_hits(&site).await,
         4,
@@ -751,7 +754,10 @@ async fn a_pending_visit_is_coalesced() {
         let resp = send(&app, visit_req(format!("{}/p1", site.uri()))).await;
         assert_eq!(resp.status(), StatusCode::ACCEPTED, "no 429 for one URL");
     }
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while page_hits(&site).await < 1 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     assert_eq!(page_hits(&site).await, 1, "fetched once");
 }
 

@@ -11,6 +11,7 @@ use clap::ValueEnum;
 use furrowly_core::answer::{ANSWER_HEADER, Answer, AnswerDepth};
 use furrowly_core::browser::WaitFor;
 use furrowly_core::engine::{Engine, Mode, SearchResponse};
+use furrowly_core::extract::strip_markdown;
 use furrowly_core::filters::{Category, SearchFilters};
 use furrowly_core::map::MapOptions;
 use furrowly_core::merge::{Origin, SearchResult};
@@ -180,13 +181,15 @@ pub async fn fetch(
     wait_for: Option<WaitFor>,
     screenshot: Option<&Path>,
 ) -> Result<()> {
-    // The plain path keeps the Phase 1 behavior; the new flags take the render pipeline.
-    let rendered = render != RenderMode::Auto || wait_for.is_some() || screenshot.is_some();
+    // The plain path keeps the Phase 1 behavior; the render pipeline handles Auto/Always and
+    // explicit wait/screenshot flags.
+    let rendered = render != RenderMode::Never || wait_for.is_some() || screenshot.is_some();
     if !rendered {
         let output = engine.fetch_page(url, !no_index).await?;
         match format {
             Format::Json => println!("{}", serde_json::to_string_pretty(&output)?),
-            Format::Md | Format::Text => println!("{}", clean_block(&output.markdown)),
+            Format::Md => println!("{}", clean_block(&output.markdown)),
+            Format::Text => println!("{}", clean_block(&strip_markdown(&output.markdown))),
         }
         if format != Format::Json {
             print_index_outcome(&output.indexed);
@@ -216,7 +219,8 @@ pub async fn fetch(
     }
     match format {
         Format::Json => println!("{}", serde_json::to_string_pretty(&output)?),
-        Format::Md | Format::Text => println!("{}", clean_block(&output.markdown)),
+        Format::Md => println!("{}", clean_block(&output.markdown)),
+        Format::Text => println!("{}", clean_block(&strip_markdown(&output.markdown))),
     }
     if format != Format::Json {
         print_index_outcome(&output.indexed);

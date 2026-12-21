@@ -1,5 +1,4 @@
 target/
-graphify-out/cache/
 .superpowers/
 apps/macos/Furrowly.xcodeproj/
 apps/macos/build/
@@ -7,3 +6,6 @@ graphify-out/
 crates/furrowly-core/tests/fixtures/db/*.sqlite-shm
 crates/furrowly-core/tests/fixtures/db/*.sqlite-wal
 __pycache__/
+.DS_Store
+.env
+.env.*

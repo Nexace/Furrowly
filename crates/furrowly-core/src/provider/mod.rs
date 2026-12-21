@@ -407,39 +407,47 @@ impl ProviderChain {
         Admission::Probe(lease)
     }
 
-    fn record(&self, index: usize, outcome: ProviderOutcome, probe: bool) {
+    fn record(&self, index: usize, outcome: ProviderOutcome, lease: Option<i64>, probe: bool) {
         let mut breaker = lock(&self.breakers[index]);
-        breaker.probe_until = None;
+        if lease.is_some() && breaker.probe_until == lease {
+            breaker.probe_until = None;
+        }
+        let now = self.clock.now();
         match outcome {
             ProviderOutcome::Success | ProviderOutcome::Empty => {
                 breaker.consecutive_outages = 0;
                 breaker.openings = 0;
                 breaker.open_until = None;
+                breaker.probe_until = None;
             }
             ProviderOutcome::AuthFailed => {
                 breaker.auth_failed = true;
                 breaker.open_outcome = outcome;
+                breaker.probe_until = None;
             }
             ProviderOutcome::RateLimited { retry_after } => {
                 // The server named the wait: cool down for it, clamped. Not a counted outage.
                 let cooldown = retry_after.min(BREAKER_MAX_COOLDOWN);
                 breaker.consecutive_outages = 0;
-                breaker.open_until = Some(self.clock.now() + cooldown.as_secs() as i64);
+                breaker.open_until = Some(now + cooldown.as_secs() as i64);
                 breaker.open_outcome = outcome;
+                breaker.probe_until = None;
             }
             ProviderOutcome::Outage => {
-                breaker.open_outcome = outcome;
                 if probe {
                     breaker.openings = breaker.openings.saturating_add(1);
-                    breaker.open_until =
-                        Some(self.clock.now() + cooldown(breaker.openings).as_secs() as i64);
+                    breaker.open_until = Some(now + cooldown(breaker.openings).as_secs() as i64);
+                    breaker.open_outcome = outcome;
+                    breaker.probe_until = None;
                 } else {
                     breaker.consecutive_outages = breaker.consecutive_outages.saturating_add(1);
                     if breaker.consecutive_outages >= BREAKER_FAILURES {
                         breaker.consecutive_outages = 0;
                         breaker.openings = breaker.openings.saturating_add(1);
                         breaker.open_until =
-                            Some(self.clock.now() + cooldown(breaker.openings).as_secs() as i64);
+                            Some(now + cooldown(breaker.openings).as_secs() as i64);
+                        breaker.open_outcome = outcome;
+                        breaker.probe_until = None;
                     }
                 }
             }
@@ -479,10 +487,11 @@ impl<'a> ProbeLease<'a> {
         }
     }
 
-    /// Records the call's outcome (which clears the lease).
+    /// Records the call's outcome (which clears its lease, if any).
     fn settle(mut self, outcome: ProviderOutcome) {
-        let probe = self.lease.take().is_some();
-        self.chain.record(self.index, outcome, probe);
+        let lease = self.lease.take();
+        self.chain
+            .record(self.index, outcome, lease, lease.is_some());
     }
 }
 
@@ -519,10 +528,24 @@ fn skipped_error(outcome: ProviderOutcome) -> ProviderError {
     }
 }
 
-/// Joins a configured base (trailing slash tolerated) with a fixed endpoint path.
+/// Joins a configured base (trailing slash tolerated) with a fixed endpoint path, preserving
+/// query parameters and dropping any fragment.
 pub(crate) fn endpoint(base: &str, path: &str) -> Result<Url, ProviderError> {
-    Url::parse(&format!("{}/{path}", base.trim_end_matches('/')))
-        .map_err(|_| ProviderError::NotConfigured)
+    let mut url = Url::parse(base).map_err(|_| ProviderError::NotConfigured)?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err(ProviderError::NotConfigured);
+    }
+    url.set_fragment(None);
+    {
+        let mut segments = url
+            .path_segments_mut()
+            .map_err(|_| ProviderError::NotConfigured)?;
+        segments.pop_if_empty();
+        for part in path.split('/').filter(|p| !p.is_empty()) {
+            segments.push(part);
+        }
+    }
+    Ok(url)
 }
 
 /// Maps one JSON result, dropping URLs that are not http(s).
@@ -1052,7 +1075,11 @@ mod tests {
         };
         assert_eq!(lease, clock.now() + 60);
         // An older call that was admitted before the breaker opened finishes now.
-        chain.record(0, ProviderOutcome::Unavailable, false);
+        chain.record(0, ProviderOutcome::Unavailable, None, false);
+        assert!(
+            matches!(chain.admit(0), Admission::Skip(_)),
+            "an older call must not clear the active probe lease"
+        );
         ProbeLease::held(&chain, 0, lease).settle(ProviderOutcome::Outage);
         assert!(
             matches!(chain.admit(0), Admission::Skip(ProviderOutcome::Outage)),
@@ -1278,5 +1305,41 @@ mod tests {
             "failed to parse results"
         );
         assert_eq!(ProviderError::Http(503).public_message(), "HTTP status 503");
+    }
+    #[test]
+    fn endpoint_keeps_query_and_drops_fragment() {
+        let url = endpoint(
+            "https://searx.example.com/searx/?token=secret#frag",
+            "search",
+        )
+        .unwrap();
+        assert_eq!(
+            url.as_str(),
+            "https://searx.example.com/searx/search?token=secret"
+        );
+        assert!(matches!(
+            endpoint("ftp://searx.example.com", "search"),
+            Err(ProviderError::NotConfigured)
+        ));
+    }
+
+    #[tokio::test]
+    async fn subthreshold_outage_does_not_replace_rate_limit_outcome() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(429))
+            .mount(&server)
+            .await;
+        let clock = Arc::new(ManualClock::new(1_700_000_000));
+        let chain = manual_chain(vec![searxng(&server)], &clock);
+        assert!(chain.search("rust", 5).await.results.is_empty());
+        // A non-probe outage finishing later must not rewrite the skip class while the
+        // rate-limit cooldown is active.
+        chain.record(0, ProviderOutcome::Outage, None, false);
+        assert!(matches!(
+            chain.admit(0),
+            Admission::Skip(ProviderOutcome::RateLimited { .. })
+        ));
+        let _ = chain;
     }
 }

@@ -157,11 +157,11 @@ Pre-flight scan 2026-12-10 against phase-7 at 0bce6a1. Task numbers below are th
 10. **P2-26 sweep input** is `docs/plans/phase-7-ledger.md` (R26 accepted limits, event-text drift, `feeds.rs` attribute cap, release-size next steps), `docs/benchmarks/phase-7.md` caveats and the Phase 5 ledger.
 11. **P2-27** history: the history rewrite was cancelled by the user, so gitleaks findings in history are reported, not rewritten, unless the user approves. `docs/plans/*` process files are removed only after the user confirms which plans stay.
 12. **Gate C inputs added by Phase 7:** Wikipedia and Stack Exchange content is CC BY-SA (attribution), arXiv/OpenAlex/GitHub/Hacker News API terms, the MiniLM model (Apache-2.0), aws-lc-rs, jsonschema and the OOXML parsing crates, on top of Marginalia CC-BY-NC-SA.
-13. **Disk:** Swift packages build into per-worktree `.build`; agents use `--scratch-path ~/projects/.swift-build` (shared), `node_modules` and Playwright browsers live in ignored dirs. Playwright browser download is a binary download: ask the user first. All of it is deleted at the end with `~/projects/.cargo-target`.
+13. **Disk:** Swift packages build into per-worktree `.build`; agents use `--scratch-path $SWIFT_BUILD_DIR` (shared), `node_modules` and Playwright browsers live in ignored dirs. Playwright browser download is a binary download: ask the user first. All of it is deleted at the end with `$CARGO_TARGET_DIR`.
 
 #### Part 2 rulings
 
-- R28: Part 2 runs on `phase-7-ui` (worktree `~/projects/furrowly-wt/ui`), cut from phase-7 0bce6a1, so PR #12 stays stable. Phase-7 changes are merged into `phase-7-ui` when they appear. Task branches are `p8/<name>`.
+- R28: Part 2 runs on `phase-7-ui` (in a UI worktree), cut from phase-7 0bce6a1, so PR #12 stays stable. Phase-7 changes are merged into `phase-7-ui` when they appear. Task branches are `p8/<name>`.
 - R29: Decision gates A (palette, type, glass, icon direction), B (distribution, rerank in artifacts, macOS target, size target), C (licence) are the user's. The coordinator asks with short options; work that does not depend on the answer continues.
 - R30: P2-5a adds RPC capabilities by reusing the existing tool functions with the local `Caller`, behind capability names in `hello`; no new network surface, no new key handling in the UI beyond the existing settings patch. Designed and reviewed on Opus.
 - R31: Reviews: every task gets a separate reviewer; the plan's worker table stands except simple tasks (docs, token JSON, CSS, boilerplate, renames, small tests) go to OpenCode Muse Ember with the coordinator reviewing the diff and running tests.

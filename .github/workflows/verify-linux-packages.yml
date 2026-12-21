@@ -43,7 +43,7 @@ jobs:
       - name: namcap, build, install
         run: |
           # namcap prints warnings; only its exit status is checked.
-          sudo -u builder bash -c 'cd ~/pkg && namcap PKGBUILD && makepkg -si --noconfirm'
+          sudo -Hu builder bash -c 'cd /home/builder/pkg && namcap PKGBUILD && makepkg -si --noconfirm'
       - name: Assert install
         run: |
           furrowly --version | grep -F "$VERSION"

@@ -288,6 +288,19 @@ async fn http_supervisor(s: HttpSupervisor) {
             .monitors
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = None;
+        *s.work.jobs.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        {
+            let mut status = s
+                .ctx
+                .http_status
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            *status = HttpStatus {
+                listening: false,
+                port: status.port,
+                error: None,
+            };
+        }
         if !again {
             return;
         }
@@ -545,10 +558,14 @@ pub async fn detach(config: &Config, config_arg: Option<&Path>) -> Result<()> {
     if answers(data_dir).await {
         return Ok(());
     }
-    // The service manager is a blocking command.
-    let managed = tokio::task::spawn_blocking(start_with_service_manager)
-        .await
-        .unwrap_or(false);
+    // The service manager is a blocking command, and its unit serves the default config.
+    let managed = if config_arg.is_none() {
+        tokio::task::spawn_blocking(start_with_service_manager)
+            .await
+            .unwrap_or(false)
+    } else {
+        false
+    };
     let up = start_core(
         || answers(data_dir),
         managed,

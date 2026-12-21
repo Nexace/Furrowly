@@ -37,7 +37,7 @@ pub fn to_matches(r: &SearchResponseDto) -> Vec<RemoteMatch> {
             let mut properties = HashMap::new();
             properties.insert("subtext".to_owned(), owned_str(plain_text(&subtext)));
             (
-                result.url.clone(),
+                url.as_str().to_owned(),
                 plain_text(&result.title),
                 ICON.to_owned(),
                 POSSIBLE_MATCH,

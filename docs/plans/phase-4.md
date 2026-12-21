@@ -1,6 +1,6 @@
 # Phase 4 — Desktop Applications Implementation Plan
 
-> **Assumes Phases 1–3 are merged; re-check interfaces against the code before executing.** Phase 2 and 3 interfaces used here are listed under "Interfaces from Phases 2–3" with their owning task in `docs/plans/phase-2.md` / `phase-3.md`.
+> **Assumes Phases 1–3 are merged; re-check interfaces against the code before executing.** Phase 2 and 3 interfaces used here are listed under "Interfaces from Phases 2–3" with their owning task in the Phase 2 plan / `phase-3.md`.
 
 > **Phase 6 runs before this phase** (`docs/plans/phase-6.md`): it owns `crates/furrowly-http` (router, Host/Origin/token guard, port `api.port` = 47615, token `api_token` in `credentials.toml` instead of `<data_dir>/http.token`), so Task 9's loopback endpoint mounts Phase 6's `furrowly_http::router` instead of building its own, and this phase's migration step number shifts by the one step Phase 6 adds.
 
@@ -12,7 +12,7 @@
 
 **Tech Stack:** Rust 2024 (Tokio, serde_json, axum 0.8, askama, pulldown-cmark, zbus 5, windows-sys); Swift 6, SwiftUI, Observation, Network.framework, App Intents, ServiceManagement, XcodeGen; Tauri 2 with vanilla JS (`node --test` + happy-dom for tests); TypeScript (Raycast); C#/.NET 9 (PowerToys Run); WebExtensions MV3 (Chrome, Firefox); GitHub Actions, `notarytool`, Tauri bundler, Homebrew, winget, Scoop, AUR.
 
-**Spec:** Notion page "Self-Growing Local Web Search Engine — Project Specification", sections 7 (UX), 9 (security) and the Phase 4 checklist in section 10. Builds on `docs/plans/phase-1.md` (crate layout, `Engine`, `SearchResult`/`Origin`, `IndexStatus`, `Config`).
+**Spec:** the project specification, sections 7 (UX), 9 (security) and the Phase 4 checklist in section 10. Builds on the Phase 1 plan (crate layout, `Engine`, `SearchResult`/`Origin`, `IndexStatus`, `Config`).
 
 ## Global Constraints
 

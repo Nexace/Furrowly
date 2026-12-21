@@ -105,8 +105,7 @@ impl Wikipedia {
         let agent = HeaderValue::from_str(&format!("Furrowly/0.1 ({contact}) bot"))
             .map_err(|_| ProviderError::NotConfigured)?;
         let base = self.base.replace("{lang}", &lang);
-        let mut url = Url::parse(&format!("{}/w/api.php", base.trim_end_matches('/')))
-            .map_err(|_| ProviderError::NotConfigured)?;
+        let mut url = super::super::endpoint(&base, "w/api.php")?;
         url.query_pairs_mut()
             .append_pair("action", "query")
             .append_pair("list", "search")

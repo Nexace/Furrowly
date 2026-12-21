@@ -8,8 +8,9 @@ render() {
   [[ -f $tpl ]] || { echo "render-manifest: no such template: $tpl" >&2; return 1; }
   [[ $version =~ ^[0-9A-Za-z.+-]+$ ]] || { echo "render-manifest: bad version: $version" >&2; return 1; }
   [[ $sha =~ ^[0-9a-fA-F]{64}$ ]] || { echo "render-manifest: bad sha256: $sha" >&2; return 1; }
-  out=$(sed -e "s/@VERSION@/$version/g" -e "s/@SHA256@/$sha/g" "$tpl")
-  if grep -qE '@(VERSION|SHA256)@' <<<"$out"; then
+  local pkgver=${version//-/_}
+  out=$(sed -e "s/@VERSION@/$version/g" -e "s/@PKGVER@/$pkgver/g" -e "s/@SHA256@/$sha/g" "$tpl")
+  if grep -qE '@(VERSION|PKGVER|SHA256)@' <<<"$out"; then
     echo "render-manifest: placeholder left in output" >&2
     return 1
   fi

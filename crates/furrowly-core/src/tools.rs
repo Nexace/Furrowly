@@ -1891,6 +1891,7 @@ async fn get_passage(engine: &Engine, args: GetPassageArgs) -> Result<ToolOutput
         hit.fetched_at,
         &format!("{}\n\n{}", hit.title, text),
     );
+    let safe_text = crate::research::sanitize(text);
     let mut metadata = json!({
         "ref": crate::local::passage_ref(hit.doc_id, hit.ordinal),
         "url": hit.url,
@@ -1898,12 +1899,12 @@ async fn get_passage(engine: &Engine, args: GetPassageArgs) -> Result<ToolOutput
         "fetched_at": hit.fetched_at,
         "content_hash": hit.content_hash,
         "ordinal": hit.ordinal,
-        "text": text,
+        "text": safe_text,
         "offset": start,
         "next_offset": next_offset,
         "truncated": truncated,
-        "est_tokens": est_tokens(text),
-        "bytes": text.len(),
+        "est_tokens": est_tokens(&safe_text),
+        "bytes": safe_text.len(),
     });
     if let Some(expected) = &args.content_hash {
         metadata["content_changed"] = json!(*expected != hit.content_hash);
@@ -4145,6 +4146,39 @@ mod tests {
             );
         }
         blocks
+    }
+
+    #[tokio::test]
+    async fn get_passage_sanitizes_content_and_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = "safe \u{1b}[31mred\u{1b}[0m \u{202e}rtl \u{e0041}tag";
+        let mut store = Store::open(&dir.path().join("furrowly.db")).unwrap();
+        store
+            .upsert_batch(&[NewDocument {
+                url: Url::parse("https://public.example/p").unwrap(),
+                title: "t".to_owned(),
+                markdown: text.to_owned(),
+                text: text.to_owned(),
+                passages: vec![text.to_owned()],
+                fetched_at: 1_700_000_000,
+                source: DocSource::Explicit,
+            }])
+            .unwrap();
+        drop(store);
+        let engine = engine_in(&dir, false).await;
+        let out = call_tool(&engine, "get_passage", json!({"ref": "doc:1#p0"}))
+            .await
+            .unwrap();
+        let joined = texts(&out).join("\n");
+        let structured = out.structured.to_string();
+        for bad in ['\u{1b}', '\u{202e}', '\u{e0041}'] {
+            assert!(!joined.contains(bad), "content leaked {bad:?}: {joined:?}");
+            assert!(
+                !structured.contains(bad),
+                "metadata leaked {bad:?}: {structured}"
+            );
+        }
+        assert!(out.structured["text"].as_str().unwrap().contains("safe"));
     }
 
     #[tokio::test]

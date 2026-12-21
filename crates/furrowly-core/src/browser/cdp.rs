@@ -258,10 +258,17 @@ impl CdpConn {
             msg["sessionId"] = json!(s);
         }
         let (tx, rx) = oneshot::channel();
-        self.pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(id, tx);
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.is_closed() {
+                return Err(BrowserError::Cdp("browser connection closed".into()));
+            }
+            pending.insert(id, tx);
+        }
+        let _guard = PendingGuard {
+            pending: &self.pending,
+            id,
+        };
         let res = tokio::time::timeout(timeout, async {
             self.out
                 .send(msg.to_string())
@@ -271,10 +278,6 @@ impl CdpConn {
                 .map_err(|e| BrowserError::Cdp(format!("{method}: {e}")))
         })
         .await;
-        self.pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&id);
         res.unwrap_or(Err(BrowserError::Timeout))
     }
 
@@ -292,6 +295,21 @@ impl CdpConn {
     /// Becomes `true` when the connection is gone.
     pub(crate) fn closed_watch(&self) -> watch::Receiver<bool> {
         self.closed.clone()
+    }
+}
+
+/// Removes one in-flight call from `pending` on return or cancellation.
+struct PendingGuard<'a> {
+    pending: &'a Pending,
+    id: u64,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.id);
     }
 }
 

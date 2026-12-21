@@ -175,11 +175,30 @@ fn rebuild_abstract(index: &serde_json::Value) -> String {
         })
         .collect();
     placed.sort_unstable();
-    placed
-        .into_iter()
-        .map(|(_, word)| word)
-        .collect::<Vec<_>>()
-        .join(" ")
+    // Expand only up to the size the snippet will keep: a single huge word or many positions
+    // must not materialize a multi-gigabyte string before `map_work` truncates it.
+    let mut out = String::new();
+    let mut chars = 0usize;
+    for (_, word) in placed {
+        if chars >= ABSTRACT_MAX {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+            chars += 1;
+            if chars >= ABSTRACT_MAX {
+                break;
+            }
+        }
+        for c in word.chars() {
+            if chars >= ABSTRACT_MAX {
+                break;
+            }
+            out.push(c);
+            chars += 1;
+        }
+    }
+    out
 }
 
 fn map_work(work: Work) -> Option<WebResult> {

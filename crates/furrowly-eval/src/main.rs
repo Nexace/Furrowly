@@ -6,6 +6,7 @@ use std::process::{Command, ExitCode};
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
+use furrowly_core::config::Config;
 use furrowly_core::rerank::RerankerSpec;
 use furrowly_eval::dataset::{
     NQ_ZIP_SHA256, NQ_ZIP_URL, build_nq_subset, check_manifest, load_dataset, sha256_file,
@@ -57,6 +58,9 @@ enum Cmd {
         queries: PathBuf,
         #[arg(long, required = true, num_args = 1..)]
         runs: Vec<PathBuf>,
+        /// Seeded index for titles; defaults to FURROWLY_DATA_DIR or the Furrowly data directory.
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
         #[arg(long)]
         out: PathBuf,
     },
@@ -302,14 +306,32 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 println!("wrote {} queries to {}", runs.len(), out.display());
             }
         },
-        Cmd::Judge { queries, runs, out } => {
+        Cmd::Judge {
+            queries,
+            runs,
+            data_dir,
+            out,
+        } => {
             let queries = read_queries(&queries)?;
             let runs = runs
                 .iter()
                 .map(|path| read_trec_run(path))
                 .collect::<Result<Vec<_>, _>>()?;
+            let data_dir = match data_dir {
+                Some(dir) => dir,
+                None => Config::load(None)
+                    .map(|c| c.data_dir)
+                    .unwrap_or_else(|_| Config::default().data_dir),
+            };
             let input = io::stdin();
-            let judged = live::judge(&queries, &runs, &out, input.lock(), io::stdout())?;
+            let judged = live::judge(
+                &queries,
+                &runs,
+                &data_dir.join("furrowly.db"),
+                &out,
+                input.lock(),
+                io::stdout(),
+            )?;
             println!("judged {judged} pairs");
         }
         Cmd::Pool {
@@ -623,6 +645,7 @@ fn gate_verdict(
     // Peak RSS is the max over both datasets' rerank runs; a missing one
     // leaves the gate input unmeasured so the gate fails.
     let mut peaks: Vec<Option<u64>> = Vec::new();
+    let mut incomplete = Vec::new();
     for dataset in GATE_DATASETS {
         let bm25 = results_dir.join(format!("{dataset}.furrowly-bm25.json"));
         let rerank = results_dir.join(format!("{dataset}.furrowly-rerank.json"));
@@ -642,6 +665,7 @@ fn gate_verdict(
             continue;
         }
         let bm25 = read_result_named(&bm25)?;
+        incomplete.extend(incomplete_run(dataset, qrels, &bm25.runs, &rerank.runs));
         inputs
             .ndcg
             .insert(dataset.to_string(), compare(qrels, &bm25, &rerank));
@@ -653,7 +677,12 @@ fn gate_verdict(
         .into_iter()
         .collect::<Option<Vec<u64>>>()
         .and_then(|v| v.into_iter().max());
-    Ok(gate(&inputs))
+    let mut verdict = gate(&inputs);
+    if !incomplete.is_empty() {
+        verdict.pass = false;
+        verdict.reasons.extend(incomplete);
+    }
+    Ok(verdict)
 }
 
 /// Semantic gate inputs: `furrowly-hybrid-vec` against `furrowly-bm25` per gate dataset, the

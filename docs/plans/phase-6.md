@@ -1,6 +1,6 @@
 # Phase 6 — All-in-One Implementation Plan
 
-> **Assumes Phases 1–3 are merged; re-check interfaces against the code before executing.** Phase 6 depends only on Phases 1–3 and runs right after Phase 3, before Phases 4 and 5. Every "Consumes" line names a Phase 1–3 interface from `docs/plans/phase-1.md`, `phase-2.md` or `phase-3.md` with its owning task. If the merged code differs, fix this plan first, then dispatch.
+> **Assumes Phases 1–3 are merged; re-check interfaces against the code before executing.** Phase 6 depends only on Phases 1–3 and runs right after Phase 3, before Phases 4 and 5. Every "Consumes" line names a Phase 1–3 interface from the Phase 1 plan, `phase-2.md` or `phase-3.md` with its owning task. If the merged code differs, fix this plan first, then dispatch.
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -10,7 +10,7 @@
 
 **Tech Stack:** Phases 1–3 stack plus axum 0.8 + tower-http (HTTP server; Tokio-native, already chosen by Phase 4, `DefaultBodyLimit` and tower layers cover the limits we need), subtle (constant-time token compare), getrandom, uuid (v4 job ids), tokio-tungstenite (raw CDP over WebSocket; chosen over chromiumoxide because we use about 30 CDP methods and chromiumoxide's generated protocol types add several MB against the 15 MB binary budget), hyper + hyper-util (egress proxy), jsonschema (`default-features = false`, so no remote `$ref` fetching), schemars (tool input schemas shared by MCP and HTTP), regex (Firecrawl path patterns).
 
-**Spec:** Notion page "Self-Growing Local Web Search Engine — Project Specification" (sections 5, 8, 9 and the roadmap), plus the Phase 6 scope the user set in the planning request (compatibility API, search filters, site map and bulk jobs, browser worker, structured extraction). Firecrawl and Tavily shapes come from their public API references, read 2026-11-29: `docs.firecrawl.dev/api-reference` (v2) and `docs.tavily.com/documentation/api-reference`.
+**Spec:** the project specification (sections 5, 8, 9 and the roadmap), plus the Phase 6 scope the user set in the planning request (compatibility API, search filters, site map and bulk jobs, browser worker, structured extraction). Firecrawl and Tavily shapes come from their public API references, read 2026-11-29: `docs.firecrawl.dev/api-reference` (v2) and `docs.tavily.com/documentation/api-reference`.
 
 ## Global Constraints
 
@@ -1450,4 +1450,4 @@ URL: <url>
 
 ## Phase 6 Done When
 
-`firecrawl-py` and `tavily-python` pointed at `http://127.0.0.1:47615` with the Furrowly token pass `scripts/compat-smoke.sh` for scrape, map, crawl, batch scrape, extract, search and extract; a JavaScript-only page returns its rendered text under `render: auto`; an agent drives a form through the MCP `browser_*` tools and cannot type into a password field; the browser SSRF tests and `job_resumes_after_restart_without_duplicates` pass; CI is green on macOS, Windows and Linux with `FURROWLY_REQUIRE_BROWSER=1`; `docs/benchmarks/phase-6.md` is published; the Notion spec lists Phase 6 as done.
+`firecrawl-py` and `tavily-python` pointed at `http://127.0.0.1:47615` with the Furrowly token pass `scripts/compat-smoke.sh` for scrape, map, crawl, batch scrape, extract, search and extract; a JavaScript-only page returns its rendered text under `render: auto`; an agent drives a form through the MCP `browser_*` tools and cannot type into a password field; the browser SSRF tests and `job_resumes_after_restart_without_duplicates` pass; CI is green on macOS, Windows and Linux with `FURROWLY_REQUIRE_BROWSER=1`; `docs/benchmarks/phase-6.md` is published; the project spec lists Phase 6 as done.

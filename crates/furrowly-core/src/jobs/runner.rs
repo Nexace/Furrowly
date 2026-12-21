@@ -35,8 +35,7 @@ use super::{BatchSpec, ExtractJobSpec, ItemStatus, JobItem, JobKind, JobRow, Job
 use crate::dataset::listpage::{MAX_LIST_LINKS, page_rows};
 use crate::dataset::{
     DEFAULT_MAX_FETCHES, DEFAULT_MAX_ROWS, DEFAULT_MAX_SECONDS, DatasetSpec, PageRows,
-    RowCandidate, STOP_MAX_FETCHES, STOP_MAX_ROWS, STOP_MAX_SECONDS, dataset_pages, normalize_key,
-    row_candidate,
+    RowCandidate, STOP_MAX_FETCHES, STOP_MAX_ROWS, STOP_MAX_SECONDS, normalize_key, row_candidate,
 };
 use crate::engine::{Engine, EngineError, Mode};
 use crate::map::SitemapMode;
@@ -581,8 +580,10 @@ async fn supervise_inner(ctx: &Arc<Ctx>, row: JobRow) {
                     .with_store(move |s| set_items(s, &again, None, "running", "pending", None))
                     .await;
                 match ctx.engine.job(&id, &Caller::local()).await {
-                    Ok(Some(fresh)) if requeued.is_ok() && !is_final(fresh.status) => row = fresh,
-                    _ => continue,
+                    Ok(None) => return,
+                    Ok(Some(fresh)) if is_final(fresh.status) => return,
+                    Ok(Some(fresh)) if requeued.is_ok() => row = fresh,
+                    _ => break,
                 }
             }
             _ => break,
@@ -817,9 +818,26 @@ async fn run_job(ctx: Arc<Ctx>, row: JobRow) -> Result<(), JobsError> {
     if let Plan::Dataset(d) = &*plan
         && !fresh
     {
-        // A restarted dataset counts the rows its finished pages already found.
-        for page in dataset_pages(&ctx.engine, &id, &Caller::local()).await? {
-            progress.keys.extend(page_keys(&page.rows, &d.spec.key));
+        // A restarted dataset counts the rows its finished pages already found, including
+        // pages finished above an item that was still pending when the job stopped.
+        let mut skip = 0u64;
+        loop {
+            let page = ctx
+                .engine
+                .job_done_results(&id, skip, 100, 10 << 20)
+                .await?;
+            skip += page.items.len() as u64;
+            for item in page.items {
+                if let Some(rows) = item
+                    .result
+                    .and_then(|v| serde_json::from_value::<PageRows>(v).ok())
+                {
+                    progress.keys.extend(page_keys(&rows.rows, &d.spec.key));
+                }
+            }
+            if page.next_skip.is_none() {
+                break;
+            }
         }
     }
 
@@ -1220,10 +1238,7 @@ fn page_keys<'a>(rows: &'a [RowCandidate], key: &'a str) -> impl Iterator<Item =
 async fn preload(ctx: &Ctx, id: &str, emitter: &mut Emitter) -> Result<(), JobsError> {
     let mut skip = 0u64;
     loop {
-        let page = ctx
-            .engine
-            .job_results(id, skip, 100, 10 << 20, &Caller::local())
-            .await?;
+        let page = ctx.engine.job_done_results(id, skip, 100, 10 << 20).await?;
         skip += page.items.len() as u64;
         for item in page.items {
             emitter.resolve(item.seq, item.result);
@@ -1488,8 +1503,10 @@ async fn complete(ctx: &Ctx, row: &JobRow, p: &mut Progress) -> Result<(), JobsE
     } else {
         WebhookEvent::Failed
     };
-    p.emitter
-        .send(i64::from(row.max_items) + 1, event, error.clone());
+    if p.emitter.held.is_empty() {
+        p.emitter
+            .send(i64::from(row.max_items) + 1, event, error.clone());
+    }
     let status = if ok {
         JobStatus::Completed
     } else {

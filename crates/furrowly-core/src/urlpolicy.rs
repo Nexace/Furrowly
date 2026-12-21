@@ -105,6 +105,15 @@ pub fn host_in_domain(host: &str, domain: &str) -> bool {
 /// True for names that only resolve on a private network (`*.localhost` is loopback by RFC 6761).
 pub fn is_intranet_host(host: &str) -> bool {
     let host = normalize_host(host);
+    // IP literals are handled by the private/reserved address checks, not as intranet names.
+    if host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<std::net::IpAddr>()
+        .is_ok()
+    {
+        return false;
+    }
     !host.contains('.')
         || ["local", "internal", "lan", "home.arpa", "corp", "localhost"]
             .iter()
@@ -301,6 +310,7 @@ mod tests {
             "http://example.com/",
             "https://example.com/a.PDF",
             "https://example.com/dir.png/page",
+            "https://[2606:4700:4700::1111]/",
         ] {
             assert!(is_crawlable(&u(s)), "{s}");
         }

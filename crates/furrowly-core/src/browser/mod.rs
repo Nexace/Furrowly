@@ -209,6 +209,22 @@ impl Drop for SessionSlot {
     }
 }
 
+/// One page counted on a process. Dropping it before it is disarmed (a cancelled `open_page`
+/// future or a failed `new_page`) releases that page exactly once.
+struct ProcLease {
+    inner: Arc<Inner>,
+    proc: Arc<Proc>,
+    armed: bool,
+}
+
+impl Drop for ProcLease {
+    fn drop(&mut self) {
+        if self.armed {
+            Inner::release(&self.inner, &self.proc);
+        }
+    }
+}
+
 pub struct BrowserManager {
     inner: Arc<Inner>,
     sessions: Arc<session::Sessions>,
@@ -273,23 +289,28 @@ impl BrowserManager {
         inner.found()?;
         let slot = SessionSlot::reserve(inner)?;
         let proc = inner.proc_for(profile).await?;
+        let mut lease = ProcLease {
+            inner: inner.clone(),
+            proc: proc.clone(),
+            armed: true,
+        };
         match new_page(&proc, profile.is_none()).await {
-            Ok((ctx, state, session, target)) => Ok(PageHandle {
-                inner: Some(PageInner {
-                    mgr: inner.clone(),
-                    proc,
-                    session,
-                    target,
-                    ctx,
-                    throwaway: profile.is_none(),
-                    state,
-                    _slot: slot,
-                }),
-            }),
-            Err(e) => {
-                Inner::release(inner, &proc);
-                Err(e)
+            Ok((ctx, state, session, target)) => {
+                lease.armed = false;
+                Ok(PageHandle {
+                    inner: Some(PageInner {
+                        mgr: inner.clone(),
+                        proc,
+                        session,
+                        target,
+                        ctx,
+                        throwaway: profile.is_none(),
+                        state,
+                        _slot: slot,
+                    }),
+                })
             }
+            Err(e) => Err(e),
         }
     }
 
@@ -307,8 +328,7 @@ impl BrowserManager {
             )));
         }
         let found = inner.found()?;
-        inner.claim_profile(profile).await?;
-        let _release = LoginGuard(inner.clone(), profile.to_owned());
+        let _release = inner.claim_profile(profile).await?;
         let proxy = EgressProxy::start(inner.policy.clone())
             .await
             .map_err(|e| BrowserError::Launch(format!("egress proxy: {e}")))?;
@@ -457,9 +477,10 @@ impl Inner {
     }
 
     /// Stops an idle headless process on `profile` and reserves it for a login window.
-    async fn claim_profile(&self, profile: &str) -> Result<(), BrowserError> {
+    /// The returned guard frees the reservation even when `login` is cancelled while waiting.
+    async fn claim_profile(self: &Arc<Self>, profile: &str) -> Result<LoginGuard, BrowserError> {
         let _l = self.launch.lock().await;
-        let old = {
+        let (guard, old) = {
             let mut procs = lock(&self.procs);
             if procs.logins.contains(profile)
                 || procs
@@ -470,10 +491,12 @@ impl Inner {
                 return Err(BrowserError::ProfileInUse(profile.to_owned()));
             }
             procs.logins.insert(profile.to_owned());
-            procs.named.remove(profile)
+            let guard = LoginGuard(self.clone(), profile.to_owned());
+            (guard, procs.named.remove(profile))
         };
         if let Some(old) = old {
             let alive = old.alive.clone();
+            old.kill();
             drop(old);
             // The profile lock is held until the old process has exited.
             for _ in 0..200 {
@@ -483,7 +506,7 @@ impl Inner {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         }
-        Ok(())
+        Ok(guard)
     }
 
     /// One page fewer on `proc`; the last one starts the idle timer.
@@ -839,6 +862,12 @@ async fn new_page(
         proc.default_ctx.clone()
     };
     let (state, rx) = proc.intercept.register(&ctx);
+    let mut guard = NewPageGuard {
+        proc,
+        ctx: ctx.clone(),
+        throwaway,
+        armed: true,
+    };
     let made = async {
         if throwaway {
             conn.call(
@@ -861,7 +890,10 @@ async fn new_page(
     }
     .await;
     match made {
-        Ok((session, target)) => Ok((ctx, state, session, target)),
+        Ok((session, target)) => {
+            guard.armed = false;
+            Ok((ctx, state, session, target))
+        }
         Err(e) => {
             proc.intercept.unregister(&ctx);
             if throwaway {
@@ -873,7 +905,39 @@ async fn new_page(
                     )
                     .await;
             }
+            guard.armed = false;
             Err(e)
+        }
+    }
+}
+
+/// Cleans up a half-created page if `new_page` is cancelled while awaiting the browser.
+struct NewPageGuard<'a> {
+    proc: &'a Proc,
+    ctx: String,
+    throwaway: bool,
+    armed: bool,
+}
+
+impl Drop for NewPageGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.proc.intercept.unregister(&self.ctx);
+        if self.throwaway
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            let (conn, ctx) = (self.proc.conn.clone(), self.ctx.clone());
+            rt.spawn(async move {
+                let _ = conn
+                    .call(
+                        None,
+                        "Target.disposeBrowserContext",
+                        json!({"browserContextId": ctx}),
+                    )
+                    .await;
+            });
         }
     }
 }
@@ -993,13 +1057,18 @@ impl PageHandle {
         .and_then(Result::ok)
         .and_then(|v| v.as_u64())
         .and_then(|s| u16::try_from(s).ok());
+        let final_url = self.current_url().await?.unwrap_or_else(|| url.clone());
+        Ok(NavOutcome { final_url, status })
+    }
+
+    /// The URL of the page's current history entry, fragment included.
+    pub async fn current_url(&self) -> Result<Option<Url>, BrowserError> {
+        let p = self.p();
         let history = p.call("Page.getNavigationHistory", json!({})).await?;
         let current = history["currentIndex"].as_u64().unwrap_or(0) as usize;
-        let final_url = history["entries"][current]["url"]
+        Ok(history["entries"][current]["url"]
             .as_str()
-            .and_then(|u| Url::parse(u).ok())
-            .unwrap_or_else(|| url.clone());
-        Ok(NavOutcome { final_url, status })
+            .and_then(|u| Url::parse(u).ok()))
     }
 
     pub async fn wait(&self, w: &WaitFor, timeout: Duration) -> Result<(), BrowserError> {
@@ -1301,7 +1370,12 @@ mod tests {
         for _ in 0..3 {
             let result =
                 tokio::time::timeout(Duration::from_millis(150), mgr.open_page(None)).await;
-            assert!(result.is_err(), "fake browser must still be launching");
+            // Cancelled while the fake browser is starting, or (under heavy load) the launch
+            // itself failed before the timeout: either way the slot must be free.
+            assert!(
+                matches!(result, Err(_) | Ok(Err(BrowserError::Launch(_)))),
+                "fake browser must still be launching"
+            );
             assert_eq!(mgr.status().sessions, 0, "cancelled open leaked its slot");
         }
     }

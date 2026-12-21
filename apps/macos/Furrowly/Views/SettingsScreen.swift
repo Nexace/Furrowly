@@ -283,7 +283,7 @@ struct SettingsScreen: View {
             if model.team?.bound == true {
                 Text(verbatim: "Bound · \(model.team?.keyCount ?? 0) keys")
             }
-            Toggle("Team mode", isOn: .constant(false))
+            Toggle("Team mode", isOn: .constant(model.team?.bound == true))
                 .disabled(true)
             Text(verbatim: "No toggle in the core \u{2014} set [team] bind in furrowly.toml.")
                 .font(Nebula.body(12, .regular))
