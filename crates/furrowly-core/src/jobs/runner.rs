@@ -37,7 +37,7 @@ use crate::dataset::{
     DEFAULT_MAX_FETCHES, DEFAULT_MAX_ROWS, DEFAULT_MAX_SECONDS, DatasetSpec, PageRows,
     RowCandidate, STOP_MAX_FETCHES, STOP_MAX_ROWS, STOP_MAX_SECONDS, normalize_key, row_candidate,
 };
-use crate::engine::{Engine, EngineError, Mode};
+use crate::engine::{Engine, EngineError, Mode, SearchRequest};
 use crate::map::SitemapMode;
 use crate::robots::MAX_CRAWL_DELAY;
 use crate::schedule::host_delay;
@@ -1031,9 +1031,11 @@ async fn seed_dataset(ctx: &Ctx, id: &str, spec: &DatasetSpec) -> Result<Option<
         .collect();
     for q in &spec.queries {
         // Seeding is not a user access: no discovery, no access counting.
-        let search =
-            ctx.engine
-                .search_untracked(q, Mode::Hybrid, DATASET_RESULTS_PER_QUERY, &spec.filters);
+        let search = ctx.engine.search(
+            SearchRequest::new(q, Mode::Hybrid, DATASET_RESULTS_PER_QUERY)
+                .with_filters(&spec.filters)
+                .untracked(),
+        );
         tokio::pin!(search);
         let found = loop {
             tokio::select! {

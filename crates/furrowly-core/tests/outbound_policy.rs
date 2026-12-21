@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use furrowly_core::config::{Config, ProviderConfig};
-use furrowly_core::engine::{Engine, EngineError, EngineOptions, Mode};
+use furrowly_core::engine::{Engine, EngineError, EngineOptions, Mode, SearchRequest};
 use furrowly_core::fetch::{Accept, FetchError, FetchLimits, FetchOptions, Fetcher};
 use furrowly_core::jobs::webhook::{WebhookError, WebhookTarget};
 use furrowly_core::scrape::{RenderMode, ScrapeOptions};
@@ -153,7 +153,10 @@ async fn local_provider_exceptions_do_not_widen_the_crawl_policy() {
     .with_secrets_file(dir.path().join("none.toml"));
 
     // The exception works: SearXNG on loopback answers a search.
-    let found = engine.search("rust", Mode::Live, 5).await.unwrap();
+    let found = engine
+        .search(SearchRequest::new("rust", Mode::Live, 5))
+        .await
+        .unwrap();
     assert!(!found.results.is_empty());
 
     // But the same hosts, and the same ports, are closed to every URL a page or user supplies.
@@ -338,7 +341,9 @@ async fn marginalia_key_is_never_sent_on_after_a_redirect() {
         ..Config::default()
     };
     let engine = local_engine(config, &dir, "").await;
-    let _ = engine.search("rust", Mode::Live, 5).await;
+    let _ = engine
+        .search(SearchRequest::new("rust", Mode::Live, 5))
+        .await;
     assert_not_followed(&a, &b).await;
 }
 

@@ -22,7 +22,7 @@ use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
-use furrowly_core::engine::{EngineError, IndexOutcome, Mode};
+use furrowly_core::engine::{EngineError, IndexOutcome, Mode, SearchRequest};
 use furrowly_core::feedback::Vote;
 use furrowly_core::merge::SearchResult;
 use furrowly_core::render::markdown_to_safe_html_with;
@@ -370,7 +370,11 @@ async fn search(
     {
         return html(StatusCode::OK, &results_page(q, mode, &cached, st.port));
     }
-    let found = match st.engine.search(q, mode, RESULT_LIMIT).await {
+    let found = match st
+        .engine
+        .search(SearchRequest::new(q, mode, RESULT_LIMIT))
+        .await
+    {
         Ok(found) => found,
         Err(e) => {
             let page = SearchPage::failed(q, mode, e.public_message());

@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use furrowly_core::config::{Config, ProviderConfig};
-use furrowly_core::engine::{Engine, IndexOutcome, Mode, NO_PROVIDER_NOTICE};
+use furrowly_core::engine::{Engine, IndexOutcome, Mode, NO_PROVIDER_NOTICE, SearchRequest};
 use furrowly_core::feedback::Vote;
 use furrowly_core::fetch::FetchLimits;
 use furrowly_core::merge::Origin;
@@ -73,7 +73,7 @@ async fn fetch_page_indexes_by_default() {
     assert!(out.markdown.contains("borrow checker"));
 
     let found = engine
-        .search("borrow checker", Mode::Local, 5)
+        .search(SearchRequest::new("borrow checker", Mode::Local, 5))
         .await
         .unwrap();
     assert_eq!(found.results.len(), 1);
@@ -148,7 +148,7 @@ async fn hybrid_search_merges_live_and_local() {
     engine.index_url(&url).await.unwrap();
 
     let found = engine
-        .search("rust ownership", Mode::Hybrid, 10)
+        .search(SearchRequest::new("rust ownership", Mode::Hybrid, 10))
         .await
         .unwrap();
     assert!(found.notices.is_empty(), "{:?}", found.notices);
@@ -175,7 +175,7 @@ async fn search_falls_back_to_local_when_live_blocked() {
     engine.index_url(&url).await.unwrap();
 
     let found = engine
-        .search("borrow checker", Mode::Hybrid, 10)
+        .search(SearchRequest::new("borrow checker", Mode::Hybrid, 10))
         .await
         .unwrap();
     assert_eq!(found.results.len(), 1);
@@ -195,7 +195,10 @@ async fn no_provider_live_and_hybrid_answer_locally_with_one_notice() {
     engine.index_url(&url).await.unwrap();
 
     for mode in [Mode::Live, Mode::Hybrid] {
-        let found = engine.search("borrow checker", mode, 10).await.unwrap();
+        let found = engine
+            .search(SearchRequest::new("borrow checker", mode, 10))
+            .await
+            .unwrap();
         assert_eq!(found.results.len(), 1, "{mode:?}");
         assert_eq!(found.results[0].origin, Origin::Local);
         assert_eq!(
@@ -211,7 +214,7 @@ async fn no_provider_live_and_hybrid_answer_locally_with_one_notice() {
          [[providers]] in furrowly.toml (searxng, tavily or brave), or use --mode local."
     );
     let found = engine
-        .search("borrow checker", Mode::Local, 10)
+        .search(SearchRequest::new("borrow checker", Mode::Local, 10))
         .await
         .unwrap();
     assert!(found.notices.is_empty(), "{:?}", found.notices);
@@ -230,7 +233,7 @@ async fn local_mode_makes_no_network_call() {
     engine.index_url(&url).await.unwrap();
 
     let found = engine
-        .search("borrow checker", Mode::Local, 10)
+        .search(SearchRequest::new("borrow checker", Mode::Local, 10))
         .await
         .unwrap();
     assert_eq!(found.results.len(), 1);
@@ -250,7 +253,7 @@ async fn offline_mode_makes_no_network_call() {
     engine.index_url(&url).await.unwrap();
 
     let found = engine
-        .search("borrow checker", Mode::Offline, 10)
+        .search(SearchRequest::new("borrow checker", Mode::Offline, 10))
         .await
         .unwrap();
     assert_eq!(found.results.len(), 1);
@@ -484,7 +487,10 @@ async fn update_settings_persists_and_rebuilds_providers() {
         .unwrap();
 
     assert_eq!(updated.providers.len(), 1);
-    let found = engine.search("anything", Mode::Live, 5).await.unwrap();
+    let found = engine
+        .search(SearchRequest::new("anything", Mode::Live, 5))
+        .await
+        .unwrap();
     assert_eq!(found.results.len(), 1);
     assert_eq!(found.results[0].title, "Searx hit");
     assert!(
@@ -598,12 +604,18 @@ async fn votes_reorder_search_results() {
         )
         .await
         .unwrap();
-    let found = engine.search("q", Mode::Live, 5).await.unwrap();
+    let found = engine
+        .search(SearchRequest::new("q", Mode::Live, 5))
+        .await
+        .unwrap();
     assert_eq!(found.results[0].title, "T4");
     assert_eq!(found.results[0].vote, Some(Vote::Up));
 
     engine.reset_feedback().await.unwrap();
-    let found = engine.search("q", Mode::Live, 5).await.unwrap();
+    let found = engine
+        .search(SearchRequest::new("q", Mode::Live, 5))
+        .await
+        .unwrap();
     assert_eq!(found.results[0].title, "T0");
 }
 

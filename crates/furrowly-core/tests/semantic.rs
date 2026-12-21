@@ -857,7 +857,7 @@ async fn private_url_refused() {
 // --- hybrid ---
 
 use chrono::NaiveDate;
-use furrowly_core::engine::{Mode, SearchResponse};
+use furrowly_core::engine::{Mode, SearchRequest, SearchResponse};
 use furrowly_core::filters::SearchFilters;
 use furrowly_core::prefs::RuleAction;
 
@@ -958,18 +958,26 @@ async fn hybrid_finds_paraphrase_bm25_misses() {
     // Keyword only: the car page shares no word with the query.
     let plain = keyword_only(&e)
         .await
-        .search(PARAPHRASE, Mode::Local, 10)
+        .search(SearchRequest::new(PARAPHRASE, Mode::Local, 10))
         .await
         .unwrap();
     assert_eq!(urls(&plain), [WATCH.0]);
 
-    let found = e.engine.search(PARAPHRASE, Mode::Local, 10).await.unwrap();
+    let found = e
+        .engine
+        .search(SearchRequest::new(PARAPHRASE, Mode::Local, 10))
+        .await
+        .unwrap();
     assert!(found.notices.is_empty(), "{:?}", found.notices);
     let mut top: Vec<String> = urls(&found).into_iter().take(2).collect();
     top.sort();
     assert_eq!(top, [CAR.0, WATCH.0], "{:?}", urls(&found));
     // The same through Hybrid mode with no provider: local results plus the usual notice.
-    let hybrid_mode = e.engine.search(PARAPHRASE, Mode::Hybrid, 10).await.unwrap();
+    let hybrid_mode = e
+        .engine
+        .search(SearchRequest::new(PARAPHRASE, Mode::Hybrid, 10))
+        .await
+        .unwrap();
     assert!(urls(&hybrid_mode).iter().any(|u| u == CAR.0));
     assert_eq!(hybrid_mode.notices, [NO_PROVIDER_NOTICE]);
 }
@@ -985,7 +993,11 @@ async fn embed_timeout_falls_back_with_notice() {
     .concat();
     let e = embedded(|c| c.semantic.timeout_ms = 100, slow).await;
     for _ in 0..4 {
-        let found = e.engine.search(PARAPHRASE, Mode::Local, 10).await.unwrap();
+        let found = e
+            .engine
+            .search(SearchRequest::new(PARAPHRASE, Mode::Local, 10))
+            .await
+            .unwrap();
         assert_eq!(urls(&found), [WATCH.0], "keyword results");
         assert_eq!(found.notices, [TIMEOUT_NOTICE]);
     }
@@ -1000,11 +1012,19 @@ async fn crashes_give_a_public_notice_then_turn_semantic_off() {
     let e = env(Some("crash"), true, PowerState::default()).await;
     let failed = "semantic search unavailable (the embedding worker failed); keyword results only";
     for _ in 0..3 {
-        let found = e.engine.search("bread", Mode::Local, 10).await.unwrap();
+        let found = e
+            .engine
+            .search(SearchRequest::new("bread", Mode::Local, 10))
+            .await
+            .unwrap();
         assert_eq!(urls(&found), [DOCS[0].0]);
         assert_eq!(found.notices, [failed]);
     }
-    let found = e.engine.search("bread", Mode::Local, 10).await.unwrap();
+    let found = e
+        .engine
+        .search(SearchRequest::new("bread", Mode::Local, 10))
+        .await
+        .unwrap();
     assert_eq!(urls(&found), [DOCS[0].0]);
     assert_eq!(
         found.notices,
@@ -1017,7 +1037,11 @@ async fn crashes_give_a_public_notice_then_turn_semantic_off() {
 #[tokio::test]
 async fn missing_model_gives_one_notice() {
     let e = env(None, false, PowerState::default()).await;
-    let found = e.engine.search("bread", Mode::Local, 10).await.unwrap();
+    let found = e
+        .engine
+        .search(SearchRequest::new("bread", Mode::Local, 10))
+        .await
+        .unwrap();
     assert_eq!(urls(&found), [DOCS[0].0]);
     assert_eq!(
         found.notices,
@@ -1031,14 +1055,21 @@ async fn missing_model_gives_one_notice() {
 async fn blocked_domain_not_reintroduced_by_vectors() {
     let e = embedded(|_| {}, alias()).await;
     assert!(with_host(
-        &e.engine.search(PARAPHRASE, Mode::Local, 10).await.unwrap(),
+        &e.engine
+            .search(SearchRequest::new(PARAPHRASE, Mode::Local, 10))
+            .await
+            .unwrap(),
         "garage.example"
     ));
     e.engine
         .set_rule("garage.example", RuleAction::Block)
         .await
         .unwrap();
-    let found = e.engine.search(PARAPHRASE, Mode::Local, 10).await.unwrap();
+    let found = e
+        .engine
+        .search(SearchRequest::new(PARAPHRASE, Mode::Local, 10))
+        .await
+        .unwrap();
     assert!(!with_host(&found, "garage.example"), "{:?}", urls(&found));
     assert!(with_host(&found, "time.example"));
     assert!(found.notices.is_empty(), "{:?}", found.notices);
@@ -1062,7 +1093,11 @@ async fn date_filter_applies_to_vector_hits() {
             store.set_doc_meta(id, None, Some(published)).unwrap();
         }
     }
-    let unfiltered = e.engine.search(PARAPHRASE, Mode::Local, 10).await.unwrap();
+    let unfiltered = e
+        .engine
+        .search(SearchRequest::new(PARAPHRASE, Mode::Local, 10))
+        .await
+        .unwrap();
     assert!(urls(&unfiltered).len() >= 5, "{:?}", urls(&unfiltered));
     let filters = SearchFilters {
         date_from: NaiveDate::from_ymd_opt(2023, 1, 1),
@@ -1071,7 +1106,7 @@ async fn date_filter_applies_to_vector_hits() {
     };
     let found = e
         .engine
-        .search_filtered(PARAPHRASE, Mode::Local, 10, &filters)
+        .search(SearchRequest::new(PARAPHRASE, Mode::Local, 10).with_filters(&filters))
         .await
         .unwrap();
     // The car page is a vector hit only, and the only dated page in range.
@@ -1089,8 +1124,15 @@ async fn semantic_off_is_the_keyword_search_unchanged() {
     .await;
     let plain = keyword_only(&e).await;
     for query in [PARAPHRASE, "repair", "mechanic car"] {
-        let off = e.engine.search(query, Mode::Local, 10).await.unwrap();
-        let reference = plain.search(query, Mode::Local, 10).await.unwrap();
+        let off = e
+            .engine
+            .search(SearchRequest::new(query, Mode::Local, 10))
+            .await
+            .unwrap();
+        let reference = plain
+            .search(SearchRequest::new(query, Mode::Local, 10))
+            .await
+            .unwrap();
         assert!(off.notices.is_empty(), "{:?}", off.notices);
         assert_eq!(
             serde_json::to_string(&(&off.results, &off.notices)).unwrap(),
@@ -1105,7 +1147,11 @@ async fn semantic_off_is_the_keyword_search_unchanged() {
 async fn rerank_runs_on_the_fused_pool() {
     // The "winner" page is a vector hit only; the fake reranker scores it highest.
     let e = embedded(|c| c.rerank.enabled = true, alias()).await;
-    let found = e.engine.search(PARAPHRASE, Mode::Local, 10).await.unwrap();
+    let found = e
+        .engine
+        .search(SearchRequest::new(PARAPHRASE, Mode::Local, 10))
+        .await
+        .unwrap();
     assert!(found.notices.is_empty(), "{:?}", found.notices);
     let order = urls(&found);
     assert_eq!(order[0], WINNER.0, "{order:?}");
@@ -1118,7 +1164,7 @@ async fn rerank_runs_on_the_fused_pool() {
     let fused_only = embedded(|_| {}, alias()).await;
     let found = fused_only
         .engine
-        .search(PARAPHRASE, Mode::Local, 10)
+        .search(SearchRequest::new(PARAPHRASE, Mode::Local, 10))
         .await
         .unwrap();
     assert_ne!(urls(&found)[0], WINNER.0);
@@ -1130,7 +1176,11 @@ async fn live_mode_never_embeds() {
     let crash = vec![("FAKE_RERANK_MODE".to_owned(), "crash".to_owned())];
     let e = hybrid(|_| {}, crash).await;
     for _ in 0..4 {
-        let found = e.engine.search(PARAPHRASE, Mode::Live, 10).await.unwrap();
+        let found = e
+            .engine
+            .search(SearchRequest::new(PARAPHRASE, Mode::Live, 10))
+            .await
+            .unwrap();
         // No provider: Live answers from the index, still without embedding.
         assert_eq!(found.notices, [NO_PROVIDER_NOTICE]);
     }
@@ -1138,7 +1188,11 @@ async fn live_mode_never_embeds() {
     assert_eq!(state, "idle", "the worker was never started");
     assert!(e.engine.semantic_active());
     // Local mode does embed, and fails visibly.
-    let found = e.engine.search(PARAPHRASE, Mode::Local, 10).await.unwrap();
+    let found = e
+        .engine
+        .search(SearchRequest::new(PARAPHRASE, Mode::Local, 10))
+        .await
+        .unwrap();
     assert_eq!(found.notices.len(), 1, "{:?}", found.notices);
 }
 
@@ -1148,7 +1202,11 @@ async fn hybrid_touches_each_returned_document_once() {
         let e = embedded(|c| c.ranking.personalize = personalize, alias()).await;
         let before = |url| doc_record(&e, url).access_count;
         let (car, watch) = (before(CAR.0), before(WATCH.0));
-        let found = e.engine.search(PARAPHRASE, Mode::Local, 10).await.unwrap();
+        let found = e
+            .engine
+            .search(SearchRequest::new(PARAPHRASE, Mode::Local, 10))
+            .await
+            .unwrap();
         assert!(urls(&found).iter().any(|u| u == CAR.0));
         // `ranking.personalize = false` refreshes recency but counts no access.
         let bump = i64::from(personalize);
@@ -1205,7 +1263,11 @@ async fn blank_query_never_embeds() {
             (Mode::Local, Vec::new()),
             (Mode::Live, vec![NO_PROVIDER_NOTICE]),
         ] {
-            let found = e.engine.search(query, mode, 10).await.unwrap();
+            let found = e
+                .engine
+                .search(SearchRequest::new(query, mode, 10))
+                .await
+                .unwrap();
             assert_eq!(found.notices, notices, "{query:?} {mode:?}");
         }
     }
@@ -1225,7 +1287,11 @@ async fn hybrid_touches_only_the_fused_pool() {
     };
     let before = counts(&e);
     // limit 1 makes the pool 2 documents: the BM25 hit and the nearest vector-only hit.
-    let found = e.engine.search(PARAPHRASE, Mode::Local, 1).await.unwrap();
+    let found = e
+        .engine
+        .search(SearchRequest::new(PARAPHRASE, Mode::Local, 1))
+        .await
+        .unwrap();
     assert_eq!(urls(&found), [WATCH.0]);
     let touched: Vec<&str> = docs
         .iter()
@@ -1462,7 +1528,7 @@ async fn hybrid_keeps_keyword_results_when_the_vector_table_is_gone() {
     break_with_sql(&e, "DROP TABLE doc_vectors");
     let found = e
         .engine
-        .search("watch repair", Mode::Local, 10)
+        .search(SearchRequest::new("watch repair", Mode::Local, 10))
         .await
         .unwrap();
     assert_eq!(urls(&found), [WATCH.0]);
@@ -1592,7 +1658,7 @@ async fn hybrid_keeps_keyword_results_when_the_hit_lookup_fails() {
     );
     let found = e
         .engine
-        .search("watch repair", Mode::Local, 10)
+        .search(SearchRequest::new("watch repair", Mode::Local, 10))
         .await
         .unwrap();
     assert_eq!(urls(&found), [WATCH.0]);
@@ -1630,7 +1696,7 @@ async fn a_selective_domain_filter_returns_every_eligible_vector_hit() {
     };
     let found = e
         .engine
-        .search_filtered(PARAPHRASE, Mode::Local, 10, &filters)
+        .search(SearchRequest::new(PARAPHRASE, Mode::Local, 10).with_filters(&filters))
         .await
         .unwrap();
     let mut got = urls(&found);
@@ -1747,7 +1813,10 @@ async fn a_changed_page_never_returns_old_vectors_and_keyword_search_keeps_servi
             .any(|(d, _)| *d == id)
     );
     // Keyword search still serves the new text, and tells the user one page is pending.
-    let found = engine.search("graphql", Mode::Local, 10).await.unwrap();
+    let found = engine
+        .search(SearchRequest::new("graphql", Mode::Local, 10))
+        .await
+        .unwrap();
     assert_eq!(urls(&found).first().map(String::as_str), Some(API));
     assert_eq!(
         found.notices,
@@ -1772,7 +1841,10 @@ async fn a_changed_page_never_returns_old_vectors_and_keyword_search_keeps_servi
         .remove(0);
     let hits = store.vector_search(MODEL, &v2, 1, None).unwrap();
     assert_eq!(hits[0].0, id);
-    let found = engine.search("graphql", Mode::Local, 10).await.unwrap();
+    let found = engine
+        .search(SearchRequest::new("graphql", Mode::Local, 10))
+        .await
+        .unwrap();
     assert!(found.notices.is_empty(), "{:?}", found.notices);
     assert_eq!(
         engine
@@ -1847,7 +1919,11 @@ async fn a_failed_document_that_changes_is_pending_again_then_embedded() {
     let status = e.engine.status().await.unwrap().vectors.unwrap();
     assert_eq!((status.backlog, status.failed), (1, 1));
     // Only the failed document waits: no notice (a build cannot fix it).
-    let found = e.engine.search("page", Mode::Local, 10).await.unwrap();
+    let found = e
+        .engine
+        .search(SearchRequest::new("page", Mode::Local, 10))
+        .await
+        .unwrap();
     assert!(found.notices.is_empty(), "{:?}", found.notices);
 
     // The page changes: it is pending again, not failed, and the notice is back.
@@ -1861,7 +1937,11 @@ async fn a_failed_document_that_changes_is_pending_again_then_embedded() {
     );
     let status = e.engine.status().await.unwrap().vectors.unwrap();
     assert_eq!((status.backlog, status.failed), (1, 0));
-    let found = e.engine.search("page", Mode::Local, 10).await.unwrap();
+    let found = e
+        .engine
+        .search(SearchRequest::new("page", Mode::Local, 10))
+        .await
+        .unwrap();
     assert_eq!(
         found.notices,
         [

@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use furrowly_core::budget::utc_day;
 use furrowly_core::config::{Config, ProviderConfig};
 use furrowly_core::crawler::{CrawlReport, RunMode};
-use furrowly_core::engine::{Engine, EngineOptions, Mode, OFFLINE_NOTICE};
+use furrowly_core::engine::{Engine, EngineOptions, Mode, OFFLINE_NOTICE, SearchRequest};
 use furrowly_core::fetch::FetchLimits;
 use furrowly_core::imports::chromium::read_chromium_bookmarks;
 use furrowly_core::imports::netscape::parse_netscape_html;
@@ -169,7 +169,11 @@ async fn first_run_import_produces_searchable_index() {
 
     let mut found = 0;
     for (_, unique) in &pages {
-        let hits = env.engine.search(unique, Mode::Local, 5).await.unwrap();
+        let hits = env
+            .engine
+            .search(SearchRequest::new(unique, Mode::Local, 5))
+            .await
+            .unwrap();
         if hits.results.iter().any(|r| r.origin == Origin::Local) {
             found += 1;
         }
@@ -198,7 +202,11 @@ async fn offline_search_works() {
         .await
         .unwrap();
 
-    let local = env.engine.search("okapi", Mode::Local, 10).await.unwrap();
+    let local = env
+        .engine
+        .search(SearchRequest::new("okapi", Mode::Local, 10))
+        .await
+        .unwrap();
     assert!(!local.offline);
     assert_eq!(local.results.len(), 1);
     assert!(
@@ -207,7 +215,11 @@ async fn offline_search_works() {
     );
 
     drop(provider);
-    let hybrid = env.engine.search("okapi", Mode::Hybrid, 10).await.unwrap();
+    let hybrid = env
+        .engine
+        .search(SearchRequest::new("okapi", Mode::Hybrid, 10))
+        .await
+        .unwrap();
     assert!(hybrid.offline, "{:?}", hybrid.notices);
     assert!(hybrid.notices.iter().any(|n| n == OFFLINE_NOTICE));
     assert_eq!(hybrid.results.len(), 1);
@@ -391,13 +403,13 @@ async fn refresh_stays_within_budgets_over_simulated_week() {
     // Search serves the refreshed text, not the replaced one.
     let v1 = env
         .engine
-        .search(&word("kzv", 1), Mode::Local, 100)
+        .search(SearchRequest::new(&word("kzv", 1), Mode::Local, 100))
         .await
         .unwrap();
     assert!(v1.results.len() >= 40, "{} pages at v1", v1.results.len());
     let v0 = env
         .engine
-        .search(&word("kzv", 0), Mode::Local, 200)
+        .search(SearchRequest::new(&word("kzv", 0), Mode::Local, 200))
         .await
         .unwrap();
     for i in (0..PAGES).filter(|i| i % 5 == 1) {

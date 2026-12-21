@@ -10,7 +10,7 @@ use serde_json::Value;
 use super::webhook::WebhookTarget;
 use super::{ItemResult, JobKind, JobPage, JobRow, JobStatus, NewJob};
 use crate::dataset::{DEFAULT_MAX_FETCHES, DatasetError, DatasetSpec};
-use crate::engine::{Engine, EngineError, Mode, indexable, public_text_for};
+use crate::engine::{Engine, EngineError, Mode, SearchRequest, indexable, public_text_for};
 use crate::filters::host_matches;
 use crate::map::{MapOptions, SitemapMode};
 use crate::scrape::ScrapeOptions;
@@ -558,7 +558,9 @@ impl Engine {
                 }
             }
             ExtractTargets::Query(q) => {
-                let found = self.search(q, Mode::Hybrid, QUERY_EXTRACT_URLS).await?;
+                let found = self
+                    .search(SearchRequest::new(q, Mode::Hybrid, QUERY_EXTRACT_URLS))
+                    .await?;
                 raw.extend(
                     found
                         .results

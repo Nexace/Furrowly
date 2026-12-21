@@ -10,7 +10,7 @@ use chrono::NaiveDate;
 use clap::ValueEnum;
 use furrowly_core::answer::{ANSWER_HEADER, Answer, AnswerDepth};
 use furrowly_core::browser::WaitFor;
-use furrowly_core::engine::{Engine, Mode, SearchResponse};
+use furrowly_core::engine::{Engine, Mode, SearchRequest, SearchResponse};
 use furrowly_core::extract::strip_markdown;
 use furrowly_core::filters::{Category, SearchFilters};
 use furrowly_core::map::MapOptions;
@@ -119,7 +119,9 @@ pub async fn search(
     let filters = filters
         .normalized()
         .map_err(|error| UsageError(error.to_string()))?;
-    let mut response = engine.search_filtered(query, mode, limit, &filters).await?;
+    let mut response = engine
+        .search(SearchRequest::new(query, mode, limit).with_filters(&filters))
+        .await?;
     // Nothing reaches the LLM unless `--answer` was given. A local run may index Advanced fetches.
     let mut answer = None;
     if let Some(depth) = options.answer {

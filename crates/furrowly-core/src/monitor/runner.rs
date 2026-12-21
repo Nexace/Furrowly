@@ -29,7 +29,7 @@ use super::store::{
     Snapshot,
 };
 use crate::budget::{fetch_allowance, utc_day};
-use crate::engine::{Engine, EngineError, Mode};
+use crate::engine::{Engine, EngineError, Mode, SearchRequest};
 use crate::extract::{MAX_SHAPE_INPUT_BYTES, Shape};
 use crate::governor::{PauseReason, should_pause};
 use crate::jobs::webhook::{WebhookEvent, WebhookSender};
@@ -449,7 +449,11 @@ impl Engine {
             (None, Some(query)) => {
                 // Untracked: a scheduled search is no reading, and must not queue crawls.
                 let found = self
-                    .search_untracked(query, Mode::Hybrid, SEARCH_RESULTS, &spec.filters)
+                    .search(
+                        SearchRequest::new(query, Mode::Hybrid, SEARCH_RESULTS)
+                            .with_filters(&spec.filters)
+                            .untracked(),
+                    )
                     .await?;
                 // A fallback's results or the index alone are not this search's results:
                 // comparing them would report them as new when the provider comes back.

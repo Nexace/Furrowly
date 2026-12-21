@@ -135,7 +135,7 @@ fn excluded_crawl_items_are_skipped() {
 #[tokio::test]
 async fn excluded_domain_is_never_returned_and_removal_reallows() {
     use furrowly_core::config::Config;
-    use furrowly_core::engine::{Engine, Mode};
+    use furrowly_core::engine::{Engine, Mode, SearchRequest};
     let dir = tempfile::tempdir().unwrap();
     {
         let mut store = Store::open(&dir.path().join("furrowly.db")).unwrap();
@@ -160,7 +160,7 @@ async fn excluded_domain_is_never_returned_and_removal_reallows() {
     .unwrap();
     assert_eq!(
         engine
-            .search("unicorn", Mode::Local, 10)
+            .search(SearchRequest::new("unicorn", Mode::Local, 10))
             .await
             .unwrap()
             .results
@@ -169,7 +169,7 @@ async fn excluded_domain_is_never_returned_and_removal_reallows() {
     );
     engine.add_excluded_domain("allowed.example").await.unwrap();
     let results = engine
-        .search("unicorn", Mode::Local, 10)
+        .search(SearchRequest::new("unicorn", Mode::Local, 10))
         .await
         .unwrap()
         .results;
@@ -183,7 +183,7 @@ async fn excluded_domain_is_never_returned_and_removal_reallows() {
     );
     assert_eq!(
         engine
-            .search("unicorn", Mode::Local, 10)
+            .search(SearchRequest::new("unicorn", Mode::Local, 10))
             .await
             .unwrap()
             .results

@@ -11,7 +11,7 @@
 //! directory); `EMBED_MODEL_DIR` is the installed embedding model. Without either, only the
 //! keyword numbers are printed.
 //!
-//! Method: `Engine::search_filtered(query, Local, 10)`, the first five queries run once and
+//! Method: `Engine::search(SearchRequest::new(query, Local, 10))`, the first five queries run once and
 //! discarded as warm-up, then every query timed once. Three passes: keyword only, semantic (after
 //! the backlog has been embedded through the real worker, `embed_backlog_tick` until empty), and
 //! keyword only again. The reported keyword-only p50 and p95 are the larger of the two runs (the
@@ -26,8 +26,7 @@ use std::time::Instant;
 
 use furrowly_core::chunk::chunk;
 use furrowly_core::config::Config;
-use furrowly_core::engine::{Engine, EngineOptions, Mode};
-use furrowly_core::filters::SearchFilters;
+use furrowly_core::engine::{Engine, EngineOptions, Mode, SearchRequest};
 use furrowly_core::governor::{FixedPower, PowerState};
 use furrowly_core::store::{DocSource, NewDocument, Store};
 use furrowly_core::urlnorm::Url;
@@ -107,17 +106,16 @@ async fn open(
 
 /// `(p50 ms, p95 ms, queries that came back with a notice)`.
 async fn measure(engine: &Engine, queries: &[String]) -> Result<(f64, f64, usize), Box<dyn Error>> {
-    let filters = SearchFilters::default();
     for q in queries.iter().take(WARMUP) {
         engine
-            .search_filtered(q, Mode::Local, LIMIT, &filters)
+            .search(SearchRequest::new(q, Mode::Local, LIMIT))
             .await?;
     }
     let (mut times, mut notices) = (Vec::new(), 0);
     for q in queries {
         let started = Instant::now();
         let found = engine
-            .search_filtered(q, Mode::Local, LIMIT, &filters)
+            .search(SearchRequest::new(q, Mode::Local, LIMIT))
             .await?;
         times.push(started.elapsed().as_secs_f64() * 1000.0);
         notices += usize::from(!found.notices.is_empty());
