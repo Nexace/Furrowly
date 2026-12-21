@@ -25,6 +25,7 @@ use crate::urlnorm::{Url, canonicalize};
 use tokio_util::sync::CancellationToken;
 
 /// Text shorter than this, in a page with scripts, makes `render: auto` render it.
+#[allow(dead_code)]
 pub const AUTO_RENDER_MIN_TEXT_CHARS: usize = 200;
 /// Total bytes of screenshots and `scrape` action results kept from one page's actions.
 const MAX_ACTION_OUTPUT: usize = 20 * 1024 * 1024;

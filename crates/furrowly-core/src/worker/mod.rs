@@ -36,6 +36,7 @@ pub const OFFICE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Jobs one child serves before it is replaced.
 pub const RECYCLE_AFTER_JOBS: u32 = 1_000;
 /// Default child memory limit.
+#[allow(dead_code)]
 pub const DEFAULT_MEMORY_MB: u32 = 512;
 /// How often the parent samples the child's memory where the OS cannot enforce it.
 const WATCHDOG_INTERVAL: Duration = Duration::from_millis(500);

@@ -15,8 +15,9 @@ use std::io::{self, Write};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use furrowly_core::rerank::proto::{MAX_DOCS, RerankRequest, RerankResponse, decode, encode};
-use furrowly_core::worker::proto::{read_msg, write_msg};
+use furrowly_core::proto::{
+    MAX_DOCS, RerankRequest, RerankResponse, decode, encode, read_msg, write_msg,
+};
 
 const DEFAULT_IDLE: Duration = Duration::from_secs(600);
 const DIMS: usize = 384;

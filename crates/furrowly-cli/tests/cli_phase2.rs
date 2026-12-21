@@ -4,8 +4,8 @@
 use std::path::{Path, PathBuf};
 
 use assert_cmd::Command;
-use furrowly_core::store::{DocSource, NewDocument, Store};
-use furrowly_core::urlnorm::canonicalize;
+use furrowly_core::eval::canonicalize;
+use furrowly_core::eval::{DocSource, NewDocument, Store};
 use tempfile::TempDir;
 
 /// A command isolated from the user's config, data and browsers.
@@ -355,11 +355,9 @@ fn secret_set_tavily_reads_stdin_only() {
     );
     let result = command.assert().success();
     assert!(!stdout(&result).contains(token) && !stderr(&result).contains(token));
-    let secrets = furrowly_core::secrets::load_secrets_with(
-        &dir.path().join("cfg/credentials.toml"),
-        &|_| None,
-    )
-    .unwrap();
+    let secrets =
+        furrowly_core::eval::load_secrets_with(&dir.path().join("cfg/credentials.toml"), &|_| None)
+            .unwrap();
     assert_eq!(secrets.tavily_api_key.as_deref(), Some(token));
 }
 

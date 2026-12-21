@@ -5,12 +5,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use furrowly_core::local::document_passages;
-use furrowly_core::rerank::WorkerStats;
-use furrowly_core::rerank::proto::{self, MAX_DOC_CHARS, MAX_DOCS, RerankRequest, RerankResponse};
-use furrowly_core::semantic::codec::{DIMS, MAX_PASSAGES_PER_DOC, pack};
-use furrowly_core::store::Store;
-use furrowly_core::worker::program::ProgramWorker;
+use furrowly_core::eval::ProgramWorker;
+use furrowly_core::eval::Store;
+use furrowly_core::eval::WorkerStats;
+use furrowly_core::eval::document_passages;
+use furrowly_core::eval::rerank_proto as proto;
+use furrowly_core::eval::rerank_proto::{MAX_DOC_CHARS, MAX_DOCS, RerankRequest, RerankResponse};
+use furrowly_core::eval::{DIMS, MAX_PASSAGES_PER_DOC, pack};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
@@ -194,7 +195,7 @@ pub async fn embed_index(
     index_dir: &Path,
     spec: &EmbedSpec,
 ) -> Result<EmbedStats, EvalError> {
-    let engine = |e: furrowly_core::store::StoreError| EvalError::Engine(e.to_string());
+    let engine = |e: furrowly_core::eval::StoreError| EvalError::Engine(e.to_string());
     let (model_dir, model_sha256) = model_identity(&spec.model_dir)?;
     // Measured before this process opens a Store, which would create the WAL and SHM files.
     let (_, existing) = settled_size(index_dir)?;
@@ -314,7 +315,7 @@ pub fn vector_scan(
             "need n > 0 divisible by passages-per-doc 1..={MAX_PASSAGES_PER_DOC} and queries > 0"
         )));
     }
-    let engine = |e: furrowly_core::store::StoreError| EvalError::Engine(e.to_string());
+    let engine = |e: furrowly_core::eval::StoreError| EvalError::Engine(e.to_string());
     let sql = |e: rusqlite::Error| EvalError::Engine(e.to_string());
     if db.exists() {
         return Err(EvalError::Parse(format!("{} already exists", db.display())));
@@ -357,8 +358,8 @@ pub fn vector_scan(
                 DIMS as i64,
                 passages_per_doc as i64,
                 blob,
-                furrowly_core::semantic::codec::model_version(EMBED_MODEL),
-                furrowly_core::chunk::CHUNKER_VERSION
+                furrowly_core::eval::model_version(EMBED_MODEL),
+                furrowly_core::eval::CHUNKER_VERSION
             ])
             .map_err(sql)?;
         }

@@ -7,9 +7,9 @@ use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 use furrowly_core::config::{Config, config_dir};
 use furrowly_core::engine::{Engine, ImportReport};
-use furrowly_core::feeds::parse_opml;
-use furrowly_core::imports::profiles::{Browser, Profile, current_os, discover_profiles};
-use furrowly_core::imports::{
+use furrowly_core::types::parse_opml;
+use furrowly_core::types::{Browser, Profile, current_os, discover_profiles};
+use furrowly_core::types::{
     FileFormat, ImportItem, ImportKind, chromium, detect_format, firefox, netscape, pocket,
     raindrop, safari,
 };
@@ -231,7 +231,7 @@ fn read_browsers(
 
 type Pending = (
     &'static str,
-    Result<Vec<ImportItem>, furrowly_core::imports::ImportError>,
+    Result<Vec<ImportItem>, furrowly_core::types::ImportError>,
 );
 
 /// Reads the files that exist in one profile. History is only touched when `history` is set

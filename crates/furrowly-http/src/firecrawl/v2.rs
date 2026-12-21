@@ -11,17 +11,17 @@ use axum::extract::rejection::BytesRejection;
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::post;
-use furrowly_core::browser::discover::NOT_FOUND_MESSAGE;
-use furrowly_core::browser::{BrowserError, PageAction, Target, WaitFor};
 use furrowly_core::engine::{Engine, EngineError, public_text_for};
-use furrowly_core::fetch::FetchError;
-use furrowly_core::map::{MAP_MAX_LIMIT, MapOptions, SitemapMode};
-use furrowly_core::research::sanitize;
-use furrowly_core::scrape::{Formats, RenderMode, ScrapeOptions, ScrapeOutput, ScreenshotOpts};
-use furrowly_core::status::DEADLINE_NOTICE;
-use furrowly_core::structured::extract::{ExtractRequest, ExtractTargets};
-use furrowly_core::structured::jschema::ExtractSchema;
-use furrowly_core::team::{Caller, restrict_scrape};
+use furrowly_core::types::BROWSER_NOT_FOUND_MESSAGE as NOT_FOUND_MESSAGE;
+use furrowly_core::types::DEADLINE_NOTICE;
+use furrowly_core::types::ExtractSchema;
+use furrowly_core::types::FetchError;
+use furrowly_core::types::sanitize;
+use furrowly_core::types::{BrowserError, PageAction, Target, WaitFor};
+use furrowly_core::types::{Caller, restrict_scrape};
+use furrowly_core::types::{ExtractRequest, ExtractTargets};
+use furrowly_core::types::{Formats, RenderMode, ScrapeOptions, ScrapeOutput, ScreenshotOpts};
+use furrowly_core::types::{MAP_MAX_LIMIT, MapOptions, SitemapMode};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::time::{Instant, timeout_at};
@@ -176,7 +176,7 @@ pub(crate) fn to_scrape_options(d: &ScrapeOptionsDto) -> Result<ScrapeOptions, S
     let wait = d.wait_for.min(MAX_WAIT_MS);
     Ok(ScrapeOptions {
         formats,
-        shape: furrowly_core::extract::Shape {
+        shape: furrowly_core::types::Shape {
             only_main_content: d.only_main_content,
             include_tags: d.include_tags.clone(),
             exclude_tags: d.exclude_tags.clone(),

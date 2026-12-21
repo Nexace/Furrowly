@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use furrowly_core::rerank::RerankerSpec;
+use furrowly_core::eval::RerankerSpec;
 use furrowly_eval::dataset::{Dataset, Doc, Query};
 use furrowly_eval::systems::{SystemKind, ingest, run, run_with};
 use tempfile::TempDir;
@@ -148,9 +148,9 @@ async fn rerank_top10_subset_of_bm25_top30() {
         .await
         .unwrap();
     // The 30-candidate pool equals BM25's top 30; recompute it through the public API.
-    let store = furrowly_core::store::Store::open(&dir.path().join("furrowly.db")).unwrap();
+    let store = furrowly_core::eval::Store::open(&dir.path().join("furrowly.db")).unwrap();
     for q in &ds.queries {
-        let pool: Vec<String> = furrowly_core::local::search_candidates(&store, &q.text, 30)
+        let pool: Vec<String> = furrowly_core::eval::search_candidates(&store, &q.text, 30)
             .unwrap()
             .into_iter()
             .map(|c| c.hit.url.path().rsplit('/').next().unwrap().to_owned())

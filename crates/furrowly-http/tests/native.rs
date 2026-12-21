@@ -8,7 +8,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Request, Response, StatusCode};
 use furrowly_core::config::Config;
 use furrowly_core::engine::{Engine, EngineOptions};
-use furrowly_core::fetch::FetchLimits;
+use furrowly_core::eval::FetchLimits;
 use furrowly_core::tools::{ToolContent, call_tool};
 use furrowly_http::{ApiState, router};
 use serde_json::{Value, json};

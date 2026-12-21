@@ -49,24 +49,24 @@
 
 use std::time::Instant;
 
-fn include(host: &str) -> furrowly_core::semantic::codec::DocFilter {
-    furrowly_core::local::LocalFilter {
+fn include(host: &str) -> furrowly_core::eval::DocFilter {
+    furrowly_core::eval::LocalFilter {
         include_domains: vec![host.into()],
         ..Default::default()
     }
     .scan_filter()
 }
 
-fn exclude(host: &str) -> furrowly_core::semantic::codec::DocFilter {
-    furrowly_core::local::LocalFilter {
+fn exclude(host: &str) -> furrowly_core::eval::DocFilter {
+    furrowly_core::eval::LocalFilter {
         exclude_domains: vec![host.into()],
         ..Default::default()
     }
     .scan_filter()
 }
 
-use furrowly_core::semantic::codec::{DIMS, pack, score_packed};
-use furrowly_core::store::Store;
+use furrowly_core::eval::Store;
+use furrowly_core::eval::{DIMS, pack, score_packed};
 use rusqlite::{Connection, params};
 
 const QUERIES: usize = 60;
@@ -151,8 +151,8 @@ fn main() {
                 hash,
                 DIMS as i64,
                 blob,
-                furrowly_core::semantic::codec::model_version(MODEL),
-                furrowly_core::chunk::CHUNKER_VERSION
+                furrowly_core::eval::model_version(MODEL),
+                furrowly_core::eval::CHUNKER_VERSION
             ])
             .expect("insert vectors");
         }

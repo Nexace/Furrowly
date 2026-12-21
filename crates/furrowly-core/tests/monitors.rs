@@ -7,13 +7,13 @@ use std::time::{Duration, Instant};
 
 use furrowly_core::config::{Config, ProviderConfig};
 use furrowly_core::engine::{Engine, EngineOptions};
-use furrowly_core::fetch::FetchLimits;
-use furrowly_core::governor::{FixedPower, PowerState};
-use furrowly_core::monitor::MonitorError;
-use furrowly_core::monitor::runner::{CheckReport, MonitorRunner};
-use furrowly_core::monitor::store::{EventKind, MonitorEvent, MonitorSpec, Owner};
-use furrowly_core::schedule::ManualClock;
-use furrowly_core::scrape::RenderMode;
+use furrowly_core::eval::FetchLimits;
+use furrowly_core::eval::ManualClock;
+use furrowly_core::eval::MonitorError;
+use furrowly_core::eval::RenderMode;
+use furrowly_core::eval::{CheckReport, MonitorRunner};
+use furrowly_core::eval::{EventKind, MonitorEvent, MonitorSpec, Owner};
+use furrowly_core::eval::{FixedPower, PowerState};
 use serde_json::Value;
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
@@ -609,7 +609,7 @@ async fn a_monitor_is_never_checked_twice_at_once() {
     );
 }
 
-fn webhook_to(hook: &MockServer) -> Option<furrowly_core::jobs::webhook::WebhookTarget> {
+fn webhook_to(hook: &MockServer) -> Option<furrowly_core::eval::WebhookTarget> {
     serde_json::from_value(serde_json::json!({ "url": format!("{}/hook", hook.uri()) })).ok()
 }
 
@@ -894,7 +894,7 @@ async fn unknown_monitor_is_an_error() {
 
 impl Rig {
     fn clock_now(&self) -> i64 {
-        use furrowly_core::schedule::Clock;
+        use furrowly_core::eval::Clock;
         self.clock.now()
     }
 }

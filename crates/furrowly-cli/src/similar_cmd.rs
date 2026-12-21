@@ -3,7 +3,7 @@
 
 use anyhow::Result;
 use furrowly_core::engine::{Engine, EngineError};
-use furrowly_core::semantic::similar::{SimilarMethod, SimilarRequest};
+use furrowly_core::types::{SimilarMethod, SimilarRequest};
 
 use crate::UsageError;
 use crate::manage::clean;

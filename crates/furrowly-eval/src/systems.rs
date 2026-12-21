@@ -10,14 +10,14 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
-use furrowly_core::chunk::chunk;
-use furrowly_core::local::{
-    Candidate, LocalFilter, apply_scores, hits_for_docs, search_candidates,
+use furrowly_core::eval::Url;
+use furrowly_core::eval::chunk;
+use furrowly_core::eval::rrf_fuse_local;
+use furrowly_core::eval::{DocSource, NewDocument, Store};
+use furrowly_core::eval::{
+    LocalCandidate as Candidate, LocalFilter, apply_scores, hits_for_docs, search_candidates,
 };
-use furrowly_core::merge::rrf_fuse_local;
-use furrowly_core::rerank::{Reranker, RerankerSpec, WorkerStats};
-use furrowly_core::store::{DocSource, NewDocument, Store};
-use furrowly_core::urlnorm::Url;
+use furrowly_core::eval::{Reranker, RerankerSpec, WorkerStats};
 use serde::{Deserialize, Serialize};
 use tantivy::collector::TopDocs;
 use tantivy::query::QueryParser;

@@ -86,6 +86,7 @@ impl RateGate {
 
     /// Waits for the slot and the interval, then counts one request against the daily cap.
     /// The count lands on the day the request actually starts, after any sleep.
+    #[allow(dead_code)] // Used by rate gate unit tests.
     pub async fn acquire(&self) -> Result<GatePermit<'_>, ProviderError> {
         let slot = self.slot.lock().await;
         self.start(slot, None).await

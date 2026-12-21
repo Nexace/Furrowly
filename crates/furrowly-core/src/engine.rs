@@ -65,6 +65,10 @@ use crate::urlpolicy::{
 };
 use crate::worker::{Isolation, Job, JobOutput, WorkerError, WorkerPool};
 
+pub use crate::engine_ops::{
+    BackgroundRunners, RunnerActivity, RunnerStartError, VectorBuildOutcome,
+};
+
 /// One week, the refresh interval of a page indexed on request.
 const WEEK_SECS: i64 = 604_800;
 /// Largest page of any listing the engine returns.

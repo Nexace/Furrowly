@@ -167,6 +167,7 @@ pub fn passage_at(
 /// Build an FTS5 query from user text: every token with a letter or digit
 /// becomes a quoted phrase, joined by implicit AND. `None` when nothing
 /// searchable remains.
+#[allow(dead_code)] // Used by local search unit tests.
 pub fn fts_query(user: &str) -> Option<String> {
     let terms = terms(user);
     if terms.is_empty() {
@@ -251,6 +252,7 @@ pub fn search_candidates(
 }
 
 /// Like [`search_docs`], keeping only documents that match the metadata filter.
+#[allow(dead_code)] // Used by local search unit tests.
 pub fn search_docs_filtered(
     store: &Store,
     query: &str,
@@ -263,6 +265,7 @@ pub fn search_docs_filtered(
 /// Like [`search_docs`], but hosts for which `blocked` is true are skipped before they count
 /// toward `limit` and are never touched. `count_access` false refreshes `last_accessed` only
 /// (the `ranking.personalize = false` privacy setting).
+#[allow(dead_code)] // Used by local search unit tests.
 pub fn search_docs_with(
     store: &Store,
     query: &str,
@@ -280,6 +283,7 @@ pub fn search_docs_with(
     )
 }
 
+#[allow(dead_code)] // Used by local search unit tests.
 pub fn search_docs_matching(
     store: &Store,
     query: &str,

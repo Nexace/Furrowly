@@ -102,6 +102,7 @@ pub struct OfficeText {
 
 /// Text of an Office document, plus notices for anything cut. `url` supplies the title when
 /// the document has none. Input over `PDF_MAX_BYTES` is refused before it is opened.
+#[allow(dead_code)] // Used by office unit tests.
 pub fn extract_office(bytes: &[u8], url: &Url) -> Result<(Extracted, Vec<String>), OfficeError> {
     extract_office_kind(bytes, url).map(|(extracted, notices, _)| (extracted, notices))
 }

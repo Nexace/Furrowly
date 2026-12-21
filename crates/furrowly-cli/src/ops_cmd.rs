@@ -9,11 +9,12 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use clap::Subcommand;
-use furrowly_core::backup::{self, BackupError, RestoreOptions};
 use furrowly_core::config::Config;
-use furrowly_core::doctor::{self, Options};
-use furrowly_core::fetch::{FetchLimits, Fetcher};
-use furrowly_core::observability;
+use furrowly_core::engine::Engine;
+use furrowly_core::types::{
+    BackupError, BreakerState, DoctorOptions, DoctorReport, KeyCarry, RestoreOptions,
+    backup_manifest_path, log_path, redact_value, run_doctor,
+};
 
 use crate::{ExitWith, UsageError};
 
@@ -51,17 +52,18 @@ pub async fn doctor(
         .and_then(|v| serde_json::from_value(v.clone()).ok());
     let breaker_states = diag.as_ref().and_then(breakers_from_diagnostics);
     let network_probe = if network {
-        // `probe_providers` takes the guarded client that follows no redirects from the
-        // fetcher itself: the provider keys travel on it.
-        let fetcher = Fetcher::new(FetchLimits::default()).map_err(|e| {
-            eprintln!("furrowly: doctor could not run: {e}");
-            anyhow::Error::from(ExitWith(3))
-        })?;
-        Some(doctor::probe_providers(&config.providers, &fetcher).await)
+        Some(
+            Engine::doctor_probe_providers(&config.providers)
+                .await
+                .map_err(|e| {
+                    eprintln!("furrowly: doctor could not run: {e}");
+                    anyhow::Error::from(ExitWith(3))
+                })?,
+        )
     } else {
         None
     };
-    let opts = Options {
+    let opts = DoctorOptions {
         deep,
         core_running: answers,
         storage_budget_bytes: config.storage_budget_bytes,
@@ -78,7 +80,7 @@ pub async fn doctor(
         probe_browser: true,
     };
     // Blocking calls run inline: the command has nothing else to schedule.
-    let report = doctor::run(&config.db_path(), opts);
+    let report = run_doctor(&config.db_path(), opts);
     // Refuse an export before printing a report that might imply it was written.
     if let Some(path) = export {
         write_export(config, &report, path)?;
@@ -108,9 +110,7 @@ pub async fn doctor(
 /// The provider breakers of a core's diagnostics. A core answered, so an absent or `null`
 /// field means no live provider (an empty list), not "no core". Only this field is read:
 /// another field a newer core changes must not hide it.
-fn breakers_from_diagnostics(
-    diag: &serde_json::Value,
-) -> Option<Vec<furrowly_core::provider::BreakerState>> {
+fn breakers_from_diagnostics(diag: &serde_json::Value) -> Option<Vec<BreakerState>> {
     let breakers = match diag.get("provider_breakers") {
         Some(v) if !v.is_null() => v.clone(),
         _ => serde_json::json!([]),
@@ -137,7 +137,7 @@ fn home_relative(path: &Path) -> String {
     }
 }
 
-fn write_export(config: &Config, report: &doctor::Report, path: &Path) -> Result<()> {
+fn write_export(config: &Config, report: &DoctorReport, path: &Path) -> Result<()> {
     write_export_inner(config, report, path).map_err(|e| {
         if e.downcast_ref::<ExitWith>().is_some() {
             e
@@ -148,9 +148,9 @@ fn write_export(config: &Config, report: &doctor::Report, path: &Path) -> Result
     })
 }
 
-fn write_export_inner(config: &Config, report: &doctor::Report, path: &Path) -> Result<()> {
+fn write_export_inner(config: &Config, report: &DoctorReport, path: &Path) -> Result<()> {
     let mut logs = VecDeque::new();
-    match std::fs::File::open(observability::log_path(&config.data_dir)) {
+    match std::fs::File::open(log_path(&config.data_dir)) {
         Ok(file) => {
             for line in BufReader::new(file).lines() {
                 let line = line?;
@@ -177,7 +177,7 @@ fn write_export_inner(config: &Config, report: &doctor::Report, path: &Path) -> 
         },
         "logs": logs,
     });
-    observability::redact_value(&mut doc);
+    redact_value(&mut doc);
     let mut options = std::fs::OpenOptions::new();
     options.create_new(true).write(true);
     #[cfg(unix)]
@@ -228,7 +228,7 @@ pub async fn backup(config: &Config, action: BackupAction) -> Result<()> {
     let db = config.db_path();
     match action {
         BackupAction::Create { file } => {
-            let manifest = backup::create(&db, &file).map_err(map)?;
+            let manifest = Engine::backup_create(&db, &file).map_err(map)?;
             println!(
                 "backup written: {} ({} documents, schema version {}, sha256 {})",
                 file.display(),
@@ -236,12 +236,12 @@ pub async fn backup(config: &Config, action: BackupAction) -> Result<()> {
                 manifest.schema_version,
                 manifest.sha256
             );
-            println!("manifest: {}", backup::manifest_path(&file).display());
+            println!("manifest: {}", backup_manifest_path(&file).display());
             println!("not included: {}", manifest.exclusions.join(", "));
             Ok(())
         }
         BackupAction::Verify { file } => {
-            let manifest = backup::verify(&file).map_err(map)?;
+            let manifest = Engine::backup_verify(&file).map_err(map)?;
             println!(
                 "backup OK: {} documents, schema version {}, made by furrowly {} (checksum and quick_check passed)",
                 manifest.documents, manifest.schema_version, manifest.furrowly_version
@@ -264,7 +264,7 @@ pub async fn restore(config: &Config, file: PathBuf, dry_run: bool) -> Result<()
         dry_run,
         job_retention_secs: i64::from(config.api.job_retention_hours) * 3600,
     };
-    let outcome = backup::restore(&file, &db, options).map_err(map)?;
+    let outcome = Engine::backup_restore(&file, &db, options).map_err(map)?;
     let m = &outcome.manifest;
     if outcome.dry_run {
         println!(
@@ -297,7 +297,7 @@ pub async fn restore(config: &Config, file: PathBuf, dry_run: bool) -> Result<()
 }
 
 /// What the restore did to team keys (I2), so the user can re-check them.
-fn print_key_carry(keys: &backup::KeyCarry) {
+fn print_key_carry(keys: &KeyCarry) {
     let ids = |ids: &[String]| {
         if ids.is_empty() {
             "none".to_owned()
@@ -306,7 +306,7 @@ fn print_key_carry(keys: &backup::KeyCarry) {
         }
     };
     match keys {
-        backup::KeyCarry::Carried {
+        KeyCarry::Carried {
             revoked,
             expiry_carried,
             live,
@@ -332,7 +332,7 @@ fn print_key_carry(keys: &backup::KeyCarry) {
                 ids(live)
             );
         }
-        backup::KeyCarry::Unchecked { reason, live } => {
+        KeyCarry::Unchecked { reason, live } => {
             eprintln!(
                 "warning: team key revocations were NOT carried over: {reason}. Keys revoked after this backup was made work again."
             );
@@ -376,7 +376,7 @@ mod tests {
     /// the restored file at the live name, exits 1.
     #[test]
     fn only_a_refusal_maps_to_the_usage_exit_code() {
-        use furrowly_core::backup::BackupError;
+        use furrowly_core::types::BackupError;
         let refused = super::map(BackupError::Refused("no".into()));
         assert!(refused.downcast_ref::<crate::UsageError>().is_some());
         let failed = super::map(BackupError::Io(std::io::Error::other(

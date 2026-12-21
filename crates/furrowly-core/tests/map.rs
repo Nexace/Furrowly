@@ -2,8 +2,8 @@ use std::time::Duration;
 
 use furrowly_core::config::Config;
 use furrowly_core::engine::Engine;
-use furrowly_core::fetch::FetchLimits;
-use furrowly_core::map::{MAP_MAX_LIMIT, MapOptions, MapResult, SitemapMode};
+use furrowly_core::eval::FetchLimits;
+use furrowly_core::eval::{MAP_MAX_LIMIT, MapOptions, MapResult, SitemapMode};
 use tempfile::TempDir;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};

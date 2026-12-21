@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use furrowly_core::rerank::{Reranker, RerankerSpec};
+use furrowly_core::proto::{Reranker, RerankerSpec};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn real_worker_scores_64_docs_under_limits() {

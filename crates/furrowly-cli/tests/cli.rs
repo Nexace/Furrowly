@@ -2,7 +2,7 @@
 //! so nothing here touches the network or the real user data.
 
 use assert_cmd::Command;
-use furrowly_core::store::{DocSource, NewDocument, Store};
+use furrowly_core::eval::{DocSource, NewDocument, Store};
 use tempfile::TempDir;
 use url::Url;
 

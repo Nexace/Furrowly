@@ -19,14 +19,16 @@ use std::time::{Duration, Instant};
 
 use common::{doc, index_with, stored};
 use furrowly_core::config::Config;
-use furrowly_core::doctor::{self, Options, Report, Status};
 use furrowly_core::engine::{Engine, EngineOptions};
-use furrowly_core::fetch::FetchLimits;
-use furrowly_core::jobs::runner::JobRunner;
-use furrowly_core::jobs::{BatchSpec, ItemStatus, JobKind, JobStatus, NewJob};
-use furrowly_core::store::{Store, StoreError};
-use furrowly_core::team::Caller;
-use furrowly_core::urlnorm::Url;
+use furrowly_core::eval::Caller;
+use furrowly_core::eval::FetchLimits;
+use furrowly_core::eval::JobRunner;
+use furrowly_core::eval::Url;
+use furrowly_core::eval::{BatchSpec, ItemStatus, JobKind, JobStatus, NewJob};
+use furrowly_core::eval::{
+    DoctorOptions as Options, DoctorReport as Report, DoctorStatus as Status, doctor,
+};
+use furrowly_core::eval::{Store, StoreError};
 use rusqlite::{Connection, ErrorCode};
 use serde_json::json;
 use tokio::sync::Notify;
@@ -297,7 +299,7 @@ fn kill(mut kid: Kid) {
 
 #[tokio::test]
 async fn import_rerun_after_reopen_skips_duplicates() {
-    use furrowly_core::imports::{ImportItem, ImportKind};
+    use furrowly_core::eval::{ImportItem, ImportKind};
     let dir = tempfile::tempdir().unwrap();
     let config = Config {
         data_dir: dir.path().to_path_buf(),

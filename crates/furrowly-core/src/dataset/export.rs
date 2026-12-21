@@ -101,6 +101,7 @@ pub fn write_csv(ds: &Dataset, with_sources: bool, w: &mut dyn Write) -> io::Res
     out.flush()
 }
 
+#[allow(dead_code)] // Used by export unit tests.
 pub fn write_json(ds: &Dataset, w: &mut dyn Write) -> io::Result<()> {
     serde_json::to_writer(w, ds).map_err(io::Error::from)
 }

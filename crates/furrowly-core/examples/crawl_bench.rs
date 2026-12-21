@@ -14,10 +14,10 @@ use std::error::Error;
 use std::time::{Duration, Instant};
 
 use furrowly_core::config::Config;
-use furrowly_core::crawler::{RunMode, worker_isolation};
 use furrowly_core::engine::{Engine, EngineOptions};
-use furrowly_core::fetch::FetchLimits;
-use furrowly_core::imports::{ImportItem, ImportKind};
+use furrowly_core::eval::FetchLimits;
+use furrowly_core::eval::{ImportItem, ImportKind};
+use furrowly_core::eval::{RunMode, worker_isolation};
 use wiremock::matchers::{method, path_regex};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
@@ -132,7 +132,7 @@ impl Respond for Site {
 async fn main() -> Result<(), Box<dyn Error>> {
     // The worker role comes first: nothing else may touch stdout.
     if std::env::args().nth(1).as_deref() == Some("__worker") {
-        furrowly_core::worker::serve_stdio()?;
+        furrowly_core::proto::serve_stdio()?;
         return Ok(());
     }
 

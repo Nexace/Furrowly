@@ -8,12 +8,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use common::{doc, hash_of, index_with, stored};
-use furrowly_core::backup::{
-    self, BACKUP_FORMAT, BackupError, KeyCarry, Manifest, RestoreOptions, manifest_path,
+use furrowly_core::eval::Scope;
+use furrowly_core::eval::Store;
+use furrowly_core::eval::{
+    BACKUP_FORMAT, BackupError, BackupManifest as Manifest, KeyCarry, RestoreOptions, backup,
+    backup_manifest_path as manifest_path,
 };
-use furrowly_core::doctor::{self, Options, Status};
-use furrowly_core::store::Store;
-use furrowly_core::team::Scope;
+use furrowly_core::eval::{DoctorOptions as Options, DoctorStatus as Status, doctor};
 use rusqlite::Connection;
 
 fn refusal(result: Result<impl std::fmt::Debug, BackupError>) -> String {

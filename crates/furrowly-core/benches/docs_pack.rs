@@ -9,15 +9,15 @@ use std::path::Path;
 use std::time::Duration;
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use furrowly_core::chunk::chunk;
-use furrowly_core::docs::rustdoc::rustdoc_documents;
-use furrowly_core::docs::{Ecosystem, PackageRef};
-use furrowly_core::local::search_package_passages;
-use furrowly_core::pack::read::{read_documents, read_manifest};
-use furrowly_core::pack::write::{PackMeta, PackWriter};
-use furrowly_core::pack::{PackDocument, PackPackage};
-use furrowly_core::store::{DocSource, NewDocument, Store};
-use furrowly_core::urlnorm::Url;
+use furrowly_core::eval::Url;
+use furrowly_core::eval::chunk;
+use furrowly_core::eval::rustdoc_documents;
+use furrowly_core::eval::search_package_passages;
+use furrowly_core::eval::{DocSource, NewDocument, Store};
+use furrowly_core::eval::{Ecosystem, PackageRef};
+use furrowly_core::eval::{PackDocument, PackPackage};
+use furrowly_core::eval::{PackMeta, PackWriter};
+use furrowly_core::eval::{read_documents, read_pack_manifest as read_manifest};
 
 const SEED: u64 = 0x00C0_FFEE_1234_5678;
 const VOCABULARY: usize = 5_000;

@@ -12,7 +12,7 @@ use axum::response::Html;
 use axum::routing::{get, post};
 use furrowly_core::config::Config;
 use furrowly_core::engine::Engine;
-use furrowly_core::fetch::FetchLimits;
+use furrowly_core::eval::FetchLimits;
 use furrowly_http::{
     ApiState, CSP, RequestHook, SameOrigin, UserInitiated, router, router_with, serve_listener,
 };

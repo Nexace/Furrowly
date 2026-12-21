@@ -8,10 +8,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use furrowly_core::config::{Config, ProviderConfig};
 use furrowly_core::engine::Engine;
-use furrowly_core::fetch::FetchLimits;
-use furrowly_core::scrape::{RenderMode, ScrapeOptions};
-use furrowly_core::store::{Store, StoreError};
-use furrowly_core::team::{AuditEntry, Caller, Scope, restrict_scrape, tool_decision, tool_scope};
+use furrowly_core::eval::FetchLimits;
+use furrowly_core::eval::{AuditEntry, Caller, Scope, restrict_scrape, tool_decision, tool_scope};
+use furrowly_core::eval::{RenderMode, ScrapeOptions};
+use furrowly_core::eval::{Store, StoreError};
 use furrowly_core::tools::{ToolError, call_tool, call_tool_as, tool_specs};
 use furrowly_testkit::mount_searxng;
 use serde_json::json;
@@ -522,18 +522,18 @@ fn firecrawl_scrape_helper_clears_index_for_search_keys() {
         },
     ] {
         let mut opts = ScrapeOptions {
-            formats: furrowly_core::scrape::Formats {
+            formats: furrowly_core::eval::Formats {
                 screenshot: opts
                     .profile
                     .is_none()
-                    .then_some(furrowly_core::scrape::ScreenshotOpts { full_page: false }),
+                    .then_some(furrowly_core::eval::ScreenshotOpts { full_page: false }),
                 ..Default::default()
             },
             ..opts
         };
         assert_eq!(
             restrict_scrape(&remote(Scope::Admin), &mut opts),
-            Err(furrowly_core::team::REMOTE_BROWSER_REFUSED)
+            Err(furrowly_core::eval::REMOTE_BROWSER_REFUSED)
         );
         assert!(restrict_scrape(&Caller::local(), &mut opts).is_ok());
     }
@@ -644,14 +644,14 @@ fn audit_limit_and_long_or_unicode_fields_capped() {
 
 // --- final review: revocation and the remote monitor cap ---
 
-fn monitor_spec(url: &str) -> furrowly_core::monitor::store::MonitorSpec {
+fn monitor_spec(url: &str) -> furrowly_core::eval::MonitorSpec {
     serde_json::from_value(json!({ "url": url })).unwrap()
 }
 
 #[tokio::test]
 async fn revoking_a_key_stops_its_monitors_and_jobs() {
-    use furrowly_core::jobs::{CrawlSpec, JobStatus};
-    use furrowly_core::monitor::store::Owner;
+    use furrowly_core::eval::Owner;
+    use furrowly_core::eval::{CrawlSpec, JobStatus};
     let e = env(None).await;
     let key = e
         .engine
@@ -674,7 +674,7 @@ async fn revoking_a_key_stops_its_monitors_and_jobs() {
     )
     .await
     .unwrap();
-    let url = furrowly_core::urlnorm::canonicalize(&page).unwrap();
+    let url = furrowly_core::eval::canonicalize(&page).unwrap();
     let job = e
         .engine
         .start_crawl(CrawlSpec::new(url), None, &caller)
@@ -708,8 +708,8 @@ async fn revoking_a_key_stops_its_monitors_and_jobs() {
 /// the sweep tears them down like a revoke, and they stop counting toward the remote caps.
 #[test]
 fn an_expired_keys_monitors_and_jobs_stop_at_expiry() {
-    use furrowly_core::jobs::{JobKind, JobStatus, NewJob};
-    use furrowly_core::monitor::store::Owner;
+    use furrowly_core::eval::Owner;
+    use furrowly_core::eval::{JobKind, JobStatus, NewJob};
     let (mut store, _db, _dir) = store();
     let exp = NOW + 100;
     let key = store
@@ -795,7 +795,7 @@ fn an_expired_keys_monitors_and_jobs_stop_at_expiry() {
 /// An expired key's monitors do not fill the remote monitor cap.
 #[test]
 fn expired_keys_do_not_count_toward_the_remote_monitor_cap() {
-    use furrowly_core::team::{KEY_MAX_MONITORS, REMOTE_MAX_MONITORS};
+    use furrowly_core::eval::{KEY_MAX_MONITORS, REMOTE_MAX_MONITORS};
     let (mut store, _db, _dir) = store();
     let exp = NOW + 100;
     let per_key = REMOTE_MAX_MONITORS / KEY_MAX_MONITORS;
@@ -830,8 +830,8 @@ fn expired_keys_do_not_count_toward_the_remote_monitor_cap() {
 
 #[test]
 fn remote_monitors_capped_across_keys() {
-    use furrowly_core::monitor::MonitorError;
-    use furrowly_core::team::{KEY_MAX_MONITORS, REMOTE_MAX_MONITORS};
+    use furrowly_core::eval::MonitorError;
+    use furrowly_core::eval::{KEY_MAX_MONITORS, REMOTE_MAX_MONITORS};
     let (mut store, _db, _dir) = store();
     let keys: Vec<String> = (0..4)
         .map(|i| {
@@ -885,7 +885,7 @@ fn audit_cap_keeps_the_newest_and_latest_reads_the_end_of_a_window() {
 /// never called again.
 #[test]
 fn replay_skips_events_of_owners_whose_keys_are_inactive() {
-    use furrowly_core::jobs::{JobKind, JobStatus, NewJob};
+    use furrowly_core::eval::{JobKind, JobStatus, NewJob};
     let (mut store, db, _dir) = store();
     let exp = NOW + 100;
     let dead = store
@@ -896,7 +896,7 @@ fn replay_skips_events_of_owners_whose_keys_are_inactive() {
         .create_api_key("live", Scope::Index, None, None, NOW)
         .unwrap()
         .id;
-    let hook: furrowly_core::jobs::webhook::WebhookTarget =
+    let hook: furrowly_core::eval::WebhookTarget =
         serde_json::from_value(json!({ "url": "https://hook.example/" })).unwrap();
     let mut monitor = |owner: Option<&str>, url: &str| {
         let mut spec = monitor_spec(url);

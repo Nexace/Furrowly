@@ -5,20 +5,20 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
-use furrowly_core::chunk::chunk;
 use furrowly_core::config::Config;
-use furrowly_core::docs::{DocsError, Ecosystem, PackageRef, PackageSpec, parse_spec};
 use furrowly_core::engine::{Engine, EngineError, EngineOptions};
-use furrowly_core::pack::engine::PackSelection;
-use furrowly_core::pack::read::read_manifest;
-use furrowly_core::pack::write::PackMeta;
-use furrowly_core::pack::{
+use furrowly_core::eval::Isolation;
+use furrowly_core::eval::ManualClock;
+use furrowly_core::eval::PackMeta;
+use furrowly_core::eval::PackSelection;
+use furrowly_core::eval::chunk;
+use furrowly_core::eval::read_pack_manifest as read_manifest;
+use furrowly_core::eval::{
     DOCUMENTS_PATH, IMPORT_BATCH, MANIFEST_PATH, PackDocument, PackError, PackManifest,
     estimated_db_bytes,
 };
-use furrowly_core::schedule::ManualClock;
-use furrowly_core::store::{DocSource, NewDocument, Store};
-use furrowly_core::worker::Isolation;
+use furrowly_core::eval::{DocSource, NewDocument, Store};
+use furrowly_core::eval::{DocsError, Ecosystem, PackageRef, PackageSpec, parse_spec};
 use rusqlite::{Connection, OpenFlags};
 use tempfile::TempDir;
 use url::Url;
@@ -130,7 +130,7 @@ impl Env {
     ) -> (
         TempDir,
         std::path::PathBuf,
-        furrowly_core::pack::write::WriteReport,
+        furrowly_core::eval::WriteReport,
     ) {
         let out_dir = TempDir::new().unwrap();
         let out = out_dir.path().join(name);
@@ -340,7 +340,7 @@ async fn export_then_import_into_fresh_engine() {
 #[tokio::test]
 async fn export_selection_by_package_prefix_and_all() {
     let a = Env::source().await;
-    let count = |report: &furrowly_core::pack::write::WriteReport| {
+    let count = |report: &furrowly_core::eval::WriteReport| {
         let (manifest, _) = read_manifest(&report.path).unwrap();
         assert_eq!(manifest.documents, report.documents);
         (manifest.documents, manifest.packages.len())

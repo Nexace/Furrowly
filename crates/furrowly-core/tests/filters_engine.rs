@@ -5,10 +5,10 @@ use std::time::Duration;
 
 use chrono::NaiveDate;
 use furrowly_core::config::{Config, ProviderConfig};
-use furrowly_core::crawler::RunMode;
 use furrowly_core::engine::{Engine, EngineError, Mode, SearchResponse};
-use furrowly_core::fetch::FetchLimits;
-use furrowly_core::filters::{Category, FilterError, SearchFilters};
+use furrowly_core::eval::FetchLimits;
+use furrowly_core::eval::RunMode;
+use furrowly_core::eval::{Category, FilterError, SearchFilters};
 use furrowly_testkit::{RUST_RESULTS, mount_searxng};
 use tempfile::TempDir;
 use wiremock::matchers::{method, path};

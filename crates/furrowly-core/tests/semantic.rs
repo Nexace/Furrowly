@@ -8,12 +8,12 @@ use std::time::Duration;
 
 use furrowly_core::config::Config;
 use furrowly_core::engine::{DocVectorState, Engine, EngineError, EngineOptions};
-use furrowly_core::governor::{FixedPower, PowerState};
-use furrowly_core::rerank::RerankerState;
-use furrowly_core::semantic::codec::DIMS;
-use furrowly_core::semantic::embed::{Embedder, EmbedderSpec, SemanticError};
-use furrowly_core::store::{DocSource, NewDocument, Store};
-use furrowly_core::urlnorm::Url;
+use furrowly_core::eval::DIMS;
+use furrowly_core::eval::RerankerState;
+use furrowly_core::eval::Url;
+use furrowly_core::eval::{DocSource, NewDocument, Store};
+use furrowly_core::eval::{Embedder, EmbedderSpec, SemanticError};
+use furrowly_core::eval::{FixedPower, PowerState};
 use tempfile::TempDir;
 
 const MODEL: &str = "minilm-l6-embed-int8";
@@ -298,12 +298,7 @@ async fn manual_build_ignores_the_battery_pause_and_clear_keeps_other_models() {
         let mut store = open_store(e.dir.path());
         let (id, _, hash) = store.embed_backlog("other", 1).unwrap().remove(0);
         store
-            .put_doc_vectors(
-                id,
-                "other",
-                &hash,
-                &furrowly_core::semantic::codec::pack(&[]),
-            )
+            .put_doc_vectors(id, "other", &hash, &furrowly_core::eval::pack(&[]))
             .unwrap();
     }
     assert_eq!(e.engine.clear_vectors().await.unwrap(), 2);
@@ -439,9 +434,9 @@ fn off_error_message_has_no_worker_text() {
 // --- similar ---
 
 use furrowly_core::engine::NO_PROVIDER_NOTICE;
-use furrowly_core::fetch::FetchLimits;
-use furrowly_core::semantic::similar::{SimilarMethod, SimilarRequest};
-use furrowly_core::worker::Isolation;
+use furrowly_core::eval::FetchLimits;
+use furrowly_core::eval::Isolation;
+use furrowly_core::eval::{SimilarMethod, SimilarRequest};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -539,7 +534,7 @@ fn local_only(url: &str) -> SimilarRequest {
     }
 }
 
-fn found(similar: &furrowly_core::semantic::similar::Similar) -> Vec<String> {
+fn found(similar: &furrowly_core::eval::Similar) -> Vec<String> {
     similar
         .results
         .iter()
@@ -858,8 +853,8 @@ async fn private_url_refused() {
 
 use chrono::NaiveDate;
 use furrowly_core::engine::{Mode, SearchResponse};
-use furrowly_core::filters::SearchFilters;
-use furrowly_core::prefs::RuleAction;
+use furrowly_core::eval::RuleAction;
+use furrowly_core::eval::SearchFilters;
 
 const CAR: (&str, &str) = ("https://garage.example/car", "car mechanic");
 const WATCH: (&str, &str) = ("https://time.example/watch", "watch repair shop");
@@ -945,7 +940,7 @@ async fn keyword_only(e: &Env) -> Engine {
     .unwrap()
 }
 
-fn doc_record(e: &Env, url: &str) -> furrowly_core::store::DocRecord {
+fn doc_record(e: &Env, url: &str) -> furrowly_core::eval::DocRecord {
     open_store(e.dir.path())
         .doc_by_url(&Url::parse(url).unwrap())
         .unwrap()
@@ -1322,7 +1317,7 @@ async fn replace_the_first_document(dir: &Path) {
     let dir = dir.to_path_buf();
     tokio::task::spawn_blocking(move || {
         let mut store = open_store(&dir);
-        let scope = furrowly_core::store::ClearScope::Domain("three.example".into());
+        let scope = furrowly_core::eval::ClearScope::Domain("three.example".into());
         assert_eq!(store.delete_documents(&scope).unwrap(), 1);
         store
             .upsert(&doc("https://new.example/n", "brand new words"))
@@ -1522,7 +1517,7 @@ async fn web_query_leaves_out_words_known_only_from_hidden_pages() {
     docs.push(("https://hid.example/h", "quuxify notes"));
     let engine = similar_env_with(&dir, &docs, false, true, Some(provider.uri())).await;
     engine
-        .set_rule("hid.example", furrowly_core::prefs::RuleAction::Block)
+        .set_rule("hid.example", furrowly_core::eval::RuleAction::Block)
         .await
         .unwrap();
     let (_site, url) = page_site(&article(
@@ -1565,7 +1560,7 @@ async fn hidden_neighbours_do_not_crowd_out_the_vector_method() {
     );
     let engine = similar_env(&dir, &docs, true, false).await;
     engine
-        .set_rule("hid.example", furrowly_core::prefs::RuleAction::Block)
+        .set_rule("hid.example", furrowly_core::eval::RuleAction::Block)
         .await
         .unwrap();
     let similar = engine
@@ -1651,7 +1646,7 @@ async fn a_selective_domain_filter_returns_every_eligible_vector_hit() {
         .await
         .unwrap()
         .remove(0);
-    let only = furrowly_core::local::LocalFilter {
+    let only = furrowly_core::eval::LocalFilter {
         include_domains: vec!["docs.example".into()],
         ..Default::default()
     }

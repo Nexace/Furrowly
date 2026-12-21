@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use furrowly_core::fetch::{
+use furrowly_core::eval::{
     Accept, Body, FEED_MAX_BYTES, FetchError, FetchLimits, FetchOptions, FetchOutcome, Fetcher,
     PDF_MAX_BYTES, RawPage, Validators,
 };

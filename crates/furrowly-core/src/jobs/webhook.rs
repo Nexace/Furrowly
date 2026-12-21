@@ -205,6 +205,7 @@ impl WebhookSender {
     }
 
     /// Replaces the waits between attempts (tests use zero).
+    #[allow(dead_code)] // Used by webhook unit tests.
     pub fn with_waits(mut self, waits: [Duration; ATTEMPTS - 1]) -> Self {
         self.waits = waits;
         self

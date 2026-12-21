@@ -12,16 +12,16 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use chrono::{DateTime, SecondsFormat};
-use furrowly_core::jobs::webhook::{WebhookEvent, WebhookTarget};
-use furrowly_core::jobs::{
+use furrowly_core::types::SitemapMode;
+use furrowly_core::types::{
     BatchSpec, CrawlSpec, ExtractJobSpec, ItemStatus, JobKind, JobRow, JobStatus, JobsError,
     MAX_RECOVERIES,
 };
-use furrowly_core::map::SitemapMode;
-use furrowly_core::structured::extract::{ExtractRequest, ExtractTargets, PageExtraction};
-use furrowly_core::team::{Caller, restrict_scrape};
-use furrowly_core::urlnorm::{Url, canonicalize};
-use furrowly_core::urlpolicy::{has_credentials, is_crawlable};
+use furrowly_core::types::{Caller, restrict_scrape};
+use furrowly_core::types::{ExtractRequest, ExtractTargets, PageExtraction};
+use furrowly_core::types::{Url, canonicalize};
+use furrowly_core::types::{WebhookEvent, WebhookTarget};
+use furrowly_core::types::{has_credentials, is_crawlable};
 use serde_json::{Map, Value, json};
 
 use super::dto::{
@@ -34,7 +34,7 @@ use super::v2::{
 };
 use crate::ApiState;
 use crate::team::{Base, Who, with_target};
-use furrowly_core::scrape::ScrapeOptions;
+use furrowly_core::types::ScrapeOptions;
 
 /// One status page: at most this many items and bytes (Global Constraints).
 const PAGE_ITEMS: usize = 100;

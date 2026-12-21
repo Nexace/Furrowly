@@ -16,12 +16,12 @@ use std::time::{Duration, Instant};
 
 use axum::body::{Body, to_bytes};
 use axum::http::Request;
-use furrowly_core::browser::discover::discover;
-use furrowly_core::browser::proxy::EgressPolicy;
 use furrowly_core::config::Config;
 use furrowly_core::engine::{Engine, EngineOptions};
-use furrowly_core::fetch::FetchLimits;
-use furrowly_core::jobs::runner::JobRunner;
+use furrowly_core::eval::EgressPolicy;
+use furrowly_core::eval::FetchLimits;
+use furrowly_core::eval::JobRunner;
+use furrowly_core::eval::discover_browser as discover;
 use furrowly_http::{ApiState, router};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;

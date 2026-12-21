@@ -8,7 +8,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Request, Response, StatusCode};
 use furrowly_core::config::Config;
 use furrowly_core::engine::Engine;
-use furrowly_core::fetch::FetchLimits;
+use furrowly_core::eval::FetchLimits;
 use furrowly_http::guard::{FORM_ROUTES, PAGE_ROUTES, PUBLIC_PAGES, session_value};
 use furrowly_http::{ApiState, router};
 use tempfile::TempDir;

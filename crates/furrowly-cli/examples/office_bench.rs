@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use furrowly_core::worker::{Isolation, Job, JobOutput, WorkerPool};
+use furrowly_core::eval::{Isolation, Job, JobOutput, WorkerPool};
 use url::Url;
 
 const WARM_RUNS: usize = 3;

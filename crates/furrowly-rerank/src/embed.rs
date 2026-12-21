@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use furrowly_core::rerank::proto::MAX_DOC_CHARS;
+use furrowly_core::proto::MAX_DOC_CHARS;
 use ort::session::Session;
 use ort::value::Tensor;
 use tokenizers::{

@@ -389,7 +389,7 @@ pub struct IndexStatusDto {
     pub vectors: Option<VectorsDto>,
     #[cfg(feature = "server")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub counters: Option<furrowly_core::observability::CountersSnapshot>,
+    pub counters: Option<furrowly_core::types::CountersSnapshot>,
     #[cfg(not(feature = "server"))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub counters: Option<serde_json::Value>,
@@ -400,7 +400,7 @@ pub struct IndexStatusDto {
         skip_serializing_if = "Vec::is_empty",
         deserialize_with = "deserialize_breakers"
     )]
-    pub provider_breakers: Vec<furrowly_core::provider::BreakerState>,
+    pub provider_breakers: Vec<furrowly_core::types::BreakerState>,
     #[cfg(not(feature = "server"))]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub provider_breakers: Vec<serde_json::Value>,
@@ -409,7 +409,7 @@ pub struct IndexStatusDto {
 #[cfg(feature = "server")]
 fn deserialize_breakers<'de, D: Deserializer<'de>>(
     deserializer: D,
-) -> Result<Vec<furrowly_core::provider::BreakerState>, D::Error> {
+) -> Result<Vec<furrowly_core::types::BreakerState>, D::Error> {
     #[derive(Deserialize)]
     struct WireBreaker {
         name: String,
@@ -427,7 +427,7 @@ fn deserialize_breakers<'de, D: Deserializer<'de>>(
                 // A newer core may add a state; an older client still reads the rest.
                 _ => "unknown",
             };
-            Ok(furrowly_core::provider::BreakerState {
+            Ok(furrowly_core::types::BreakerState {
                 name: b.name,
                 state,
                 cooldown_remaining_secs: b.cooldown_remaining_secs,

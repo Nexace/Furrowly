@@ -4,8 +4,7 @@ use std::io::Write;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-use furrowly_core::rerank::proto::{RerankRequest, RerankResponse, decode, encode};
-use furrowly_core::worker::proto::{read_msg, write_msg};
+use furrowly_core::proto::{RerankRequest, RerankResponse, decode, encode, read_msg, write_msg};
 
 const EXE: &str = env!("CARGO_BIN_EXE_fake_rerank_worker");
 

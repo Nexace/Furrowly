@@ -8,10 +8,10 @@ use std::time::Duration;
 
 use furrowly_core::config::{Config, ProviderConfig};
 use furrowly_core::engine::{Engine, EngineError, EngineOptions, Mode};
-use furrowly_core::fetch::{Accept, FetchError, FetchLimits, FetchOptions, Fetcher};
-use furrowly_core::jobs::webhook::{WebhookError, WebhookTarget};
-use furrowly_core::scrape::{RenderMode, ScrapeOptions};
-use furrowly_core::worker::Isolation;
+use furrowly_core::eval::Isolation;
+use furrowly_core::eval::{Accept, FetchError, FetchLimits, FetchOptions, Fetcher};
+use furrowly_core::eval::{RenderMode, ScrapeOptions};
+use furrowly_core::eval::{WebhookError, WebhookTarget};
 use furrowly_testkit::{RUST_RESULTS, mount_searxng};
 use tempfile::TempDir;
 use url::Url;
@@ -350,7 +350,7 @@ async fn brave_key_is_never_sent_on_after_a_redirect() {
         ..FetchLimits::default()
     })
     .unwrap();
-    let brave = furrowly_core::provider::Brave::new(
+    let brave = furrowly_core::eval::Brave::new(
         fetcher.no_redirect_client().clone(),
         a.uri(),
         "sekrit".into(),

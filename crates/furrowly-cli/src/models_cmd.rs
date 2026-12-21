@@ -7,12 +7,11 @@ use std::time::Duration;
 use anyhow::Result;
 use clap::Subcommand;
 use furrowly_core::config::Config;
-use furrowly_core::fetch::{FetchLimits, Fetcher};
-use furrowly_core::models::{
-    ModelError, ModelManifest, ModelState, install_model, manifest, manifests, model_state,
-    models_dir, remove_model,
+use furrowly_core::engine::Engine;
+use furrowly_core::types::{
+    ModelError, ModelManifest, ModelState, WORKER_MISSING, manifest, manifests, model_state,
+    models_dir, remove_model, worker_present,
 };
-use furrowly_core::rerank::{WORKER_MISSING, worker_present};
 
 use crate::UsageError;
 
@@ -116,20 +115,20 @@ pub async fn run(action: &ModelsAction, config: &Config, config_path: &Path) -> 
                     return Ok(());
                 }
             }
-            let client = Fetcher::new(FetchLimits {
-                timeout: Duration::from_secs(600),
-                ..Default::default()
-            })?
-            .client()
-            .clone();
             let mut shown = u64::MAX;
-            let installed = install_model(&dir, m, arch, &client, &mut |done, total| {
-                // Redraw once per tenth of a megabyte, not per chunk.
-                if done / 100_000 != shown {
-                    shown = done / 100_000;
-                    eprint!("\rDownloading {} / {}", mb(done), mb(total));
-                }
-            })
+            let installed = Engine::install_model_for(
+                &dir,
+                m,
+                arch,
+                Duration::from_secs(600),
+                &mut |done, total| {
+                    // Redraw once per tenth of a megabyte, not per chunk.
+                    if done / 100_000 != shown {
+                        shown = done / 100_000;
+                        eprint!("\rDownloading {} / {}", mb(done), mb(total));
+                    }
+                },
+            )
             .await;
             eprintln!();
             let installed = installed.map_err(|e| match e {

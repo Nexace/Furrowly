@@ -4,10 +4,10 @@
 
 use furrowly_core::config::{Config, ProviderConfig};
 use furrowly_core::engine::{Engine, EngineOptions};
-use furrowly_core::fetch::FetchLimits;
-use furrowly_core::store::{DocSource, NewDocument, Store};
+use furrowly_core::eval::FetchLimits;
+use furrowly_core::eval::Isolation;
+use furrowly_core::eval::{DocSource, NewDocument, Store};
 use furrowly_core::tools::{ToolError, call_tool, tool_specs};
-use furrowly_core::worker::Isolation;
 use serde_json::{Value, json};
 use std::time::Duration;
 use tempfile::TempDir;

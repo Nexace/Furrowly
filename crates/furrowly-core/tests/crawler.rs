@@ -5,18 +5,18 @@ use std::fs::OpenOptions;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use furrowly_core::budget::utc_day;
 use furrowly_core::config::Config;
-use furrowly_core::crawler::{CrawlDeps, CrawlReport, CrawlScope, Crawler, RunMode};
-use furrowly_core::fetch::{FetchLimits, Fetcher};
-use furrowly_core::frontier::{ApprovedDomain, Candidate, FrontierCaps};
-use furrowly_core::governor::{FixedPower, PauseReason, PowerState};
-use furrowly_core::prefs::RuleAction;
-use furrowly_core::robots::RobotsCache;
-use furrowly_core::schedule::{Clock, DAY, ManualClock, SystemClock, priority};
-use furrowly_core::snapshots::list_snapshots;
-use furrowly_core::store::{ContentKind, CrawlStatus, DocSource, Store};
-use furrowly_core::worker::{Isolation, WorkerPool};
+use furrowly_core::eval::RobotsCache;
+use furrowly_core::eval::RuleAction;
+use furrowly_core::eval::list_snapshots;
+use furrowly_core::eval::utc_day;
+use furrowly_core::eval::{ApprovedDomain, Candidate, FrontierCaps};
+use furrowly_core::eval::{Clock, DAY, ManualClock, SystemClock, priority};
+use furrowly_core::eval::{ContentKind, CrawlStatus, DocSource, Store};
+use furrowly_core::eval::{CrawlDeps, CrawlReport, CrawlScope, Crawler, RunMode};
+use furrowly_core::eval::{FetchLimits, Fetcher};
+use furrowly_core::eval::{FixedPower, PauseReason, PowerState};
+use furrowly_core::eval::{Isolation, WorkerPool};
 use tempfile::TempDir;
 use url::Url;
 use wiremock::matchers::{any, header, method, path};
@@ -190,7 +190,7 @@ impl Harness {
         self.sql("SELECT count(*) FROM frontier")
     }
 
-    fn doc(&self, url: &str) -> Option<furrowly_core::store::DocRecord> {
+    fn doc(&self, url: &str) -> Option<furrowly_core::eval::DocRecord> {
         self.store(|s| s.doc_by_url(&Url::parse(url).unwrap()).unwrap())
     }
 }

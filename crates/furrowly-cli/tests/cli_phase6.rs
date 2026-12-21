@@ -9,7 +9,7 @@ use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use assert_cmd::Command as Cli;
-use furrowly_core::browser::discover::NOT_FOUND_MESSAGE;
+use furrowly_core::eval::BROWSER_NOT_FOUND_MESSAGE as NOT_FOUND_MESSAGE;
 use serde_json::Value;
 use tempfile::TempDir;
 use wiremock::matchers::{method, path};

@@ -16,7 +16,7 @@ use axum::response::{IntoResponse, Json, Response};
 use axum::routing::post;
 use furrowly_api::proto::{IndexOutcome, IndexOutcomeDto};
 use furrowly_core::engine::IndexOutcome as CoreOutcome;
-use furrowly_core::urlnorm::canonicalize;
+use furrowly_core::types::canonicalize;
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::Semaphore;

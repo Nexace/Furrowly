@@ -5,10 +5,10 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, Response, StatusCode};
-use furrowly_core::browser::proxy::EgressPolicy;
 use furrowly_core::config::Config;
 use furrowly_core::engine::{Engine, EngineOptions};
-use furrowly_core::fetch::FetchLimits;
+use furrowly_core::eval::EgressPolicy;
+use furrowly_core::eval::FetchLimits;
 use furrowly_http::{ApiState, router};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -526,7 +526,7 @@ async fn render_error(exe: &str) -> (StatusCode, String) {
 async fn browser_failure_message_is_generic() {
     let (s, msg) = render_error("/definitely/not/a/browser").await;
     assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(msg, furrowly_core::browser::discover::NOT_FOUND_MESSAGE);
+    assert_eq!(msg, furrowly_core::eval::BROWSER_NOT_FOUND_MESSAGE);
 }
 
 #[cfg(unix)]

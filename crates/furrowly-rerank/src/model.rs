@@ -5,8 +5,7 @@ use std::io::Read;
 use std::path::{Component, Path};
 use std::sync::OnceLock;
 
-use furrowly_core::models::{ModelFile, manifest};
-use furrowly_core::rerank::proto::{MAX_DOC_CHARS, MAX_QUERY_CHARS};
+use furrowly_core::proto::{MAX_DOC_CHARS, MAX_QUERY_CHARS, ModelFile, manifest};
 use ort::environment::Environment;
 use ort::session::Session;
 use ort::session::builder::GraphOptimizationLevel;

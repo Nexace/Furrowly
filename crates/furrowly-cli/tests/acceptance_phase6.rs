@@ -20,11 +20,11 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use furrowly_core::browser::discover::discover;
-use furrowly_core::browser::proxy::EgressPolicy;
 use furrowly_core::config::{Config, ProviderConfig};
 use furrowly_core::engine::{Engine, EngineOptions};
-use furrowly_core::fetch::FetchLimits;
+use furrowly_core::eval::EgressPolicy;
+use furrowly_core::eval::FetchLimits;
+use furrowly_core::eval::discover_browser as discover;
 use furrowly_http::ApiState;
 use furrowly_testkit::mount_searxng;
 use serde_json::{Value, json};

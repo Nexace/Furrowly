@@ -13,10 +13,10 @@ use furrowly_api::{
 };
 use furrowly_core::config::{Config, ProviderConfig};
 use furrowly_core::engine::Engine;
-use furrowly_core::fetch::FetchLimits;
-use furrowly_core::governor::ProcessSampler;
-use furrowly_core::store::{DocSource, NewDocument, Store};
-use furrowly_core::urlnorm::{Url, canonicalize};
+use furrowly_core::eval::FetchLimits;
+use furrowly_core::eval::ProcessSampler;
+use furrowly_core::eval::{DocSource, NewDocument, Store};
+use furrowly_core::eval::{Url, canonicalize};
 use furrowly_testkit::{RUST_RESULTS, mount_searxng};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -1233,7 +1233,7 @@ async fn extended_settings_show_semantic_reranker_and_team_without_secrets() {
 
     let key = env
         .engine
-        .create_api_key("ci".into(), furrowly_core::team::Scope::Search, None, None)
+        .create_api_key("ci".into(), furrowly_core::eval::Scope::Search, None, None)
         .await
         .unwrap();
     let got = env.ok(method::SETTINGS_GET, json!({})).await;

@@ -7,12 +7,12 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use furrowly_core::config::Config;
-use furrowly_core::docs::{DocsEndpoints, DocsError, PackageSpec, parse_spec};
 use furrowly_core::engine::{Engine, EngineError, EngineOptions};
-use furrowly_core::fetch::FetchLimits;
-use furrowly_core::schedule::ManualClock;
-use furrowly_core::store::{DocSource, NewDocument, Store};
-use furrowly_core::worker::Isolation;
+use furrowly_core::eval::FetchLimits;
+use furrowly_core::eval::Isolation;
+use furrowly_core::eval::ManualClock;
+use furrowly_core::eval::{DocSource, NewDocument, Store};
+use furrowly_core::eval::{DocsEndpoints, DocsError, PackageSpec, parse_spec};
 use sha2::{Digest, Sha512};
 use tempfile::TempDir;
 use url::Url;
@@ -263,7 +263,7 @@ async fn crate_names_are_case_insensitive() {
     let env = Env::new().await;
     env.serve_json("0.1.0", DEMO_JSON, Some(1)).await;
     let mixed = PackageSpec {
-        ecosystem: furrowly_core::docs::Ecosystem::Crates,
+        ecosystem: furrowly_core::eval::Ecosystem::Crates,
         name: "Demo-Crate".into(),
         version: Some("0.1.0".into()),
     };

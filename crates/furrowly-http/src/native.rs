@@ -13,8 +13,8 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
-use furrowly_core::team::{Caller, tool_scope};
 use furrowly_core::tools::{ToolContent, ToolError, call_tool_as, tool_specs};
+use furrowly_core::types::{Caller, tool_scope};
 use serde_json::{Value, json};
 
 use crate::team::{Who, with_target};

@@ -11,8 +11,9 @@ use std::process::exit;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use furrowly_core::rerank::proto::{MAX_DOCS, RerankRequest, RerankResponse, decode, encode};
-use furrowly_core::worker::proto::{read_msg, write_msg};
+use furrowly_core::proto::{
+    MAX_DOCS, RerankRequest, RerankResponse, decode, encode, read_msg, write_msg,
+};
 use furrowly_rerank::embed::{DIMS, Embedder};
 use furrowly_rerank::model::{CrossEncoder, pinned_files, verify_dir};
 

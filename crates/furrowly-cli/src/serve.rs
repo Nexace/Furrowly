@@ -23,12 +23,8 @@ use furrowly_api::{
     TokenProvider, connect, listen, read_frame, write_frame,
 };
 use furrowly_core::config::{Config, SEMANTIC_GATE_PASSED, config_dir};
-use furrowly_core::crawler::RunMode;
-use furrowly_core::engine::Engine;
-use furrowly_core::governor::ProcessSampler;
-use furrowly_core::jobs::runner::RunnerActivity;
-use furrowly_core::secrets::secrets_path;
-use furrowly_core::semantic::try_vectors_lock;
+use furrowly_core::engine::{Engine, RunnerActivity};
+use furrowly_core::types::{ProcessSampler, RunMode, secrets_path, try_vectors_lock};
 use furrowly_http::token::{load_or_create_token, rotate_token};
 use furrowly_http::{ApiState, RequestHook};
 use serde_json::json;
@@ -729,8 +725,8 @@ fn spawn_detached(config_arg: Option<&Path>) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use furrowly_core::fetch::FetchLimits;
-    use furrowly_core::imports::{ImportItem, ImportKind};
+    use furrowly_core::types::FetchLimits;
+    use furrowly_core::types::{ImportItem, ImportKind};
     use wiremock::matchers::{method as wm_method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 

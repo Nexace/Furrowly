@@ -66,6 +66,7 @@ struct Dist {
 }
 
 /// Parse the trimmed registry response for one version.
+#[allow(dead_code)] // Used by npm unit tests.
 pub fn parse_version_doc(json: &[u8]) -> Result<NpmVersion, DocsError> {
     parse_version_doc_with(json, false)
 }

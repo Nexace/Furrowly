@@ -10,8 +10,8 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use common::{doc, stored};
-use furrowly_core::doctor::{self, Options, Status};
-use furrowly_core::store::Store;
+use furrowly_core::eval::Store;
+use furrowly_core::eval::{DoctorOptions as Options, DoctorStatus as Status, doctor};
 
 const CHILD_ENV: &str = "FURROWLY_DURABILITY_CHILD_DB";
 const COMMITTED: usize = 5;

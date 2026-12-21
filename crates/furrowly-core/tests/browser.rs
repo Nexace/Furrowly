@@ -6,10 +6,12 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::time::Duration;
 
-use furrowly_core::browser::discover::{NOT_FOUND_MESSAGE, discover};
-use furrowly_core::browser::proxy::EgressPolicy;
-use furrowly_core::browser::{BrowserError, BrowserManager, PageHandle};
 use furrowly_core::config::BrowserConfig;
+use furrowly_core::eval::EgressPolicy;
+use furrowly_core::eval::{
+    BROWSER_NOT_FOUND_MESSAGE as NOT_FOUND_MESSAGE, discover_browser as discover,
+};
+use furrowly_core::eval::{BrowserError, BrowserManager, PageHandle};
 use tempfile::TempDir;
 use url::Url;
 use wiremock::matchers::{any, method, path};
@@ -135,7 +137,7 @@ async fn renders_and_returns_html() {
     assert_eq!(out.final_url, target);
     let got = page.html().await.unwrap();
     assert!(got.contains("rendered by script"), "{got}");
-    page.wait(&furrowly_core::browser::WaitFor::Selector("#x".into()), NAV)
+    page.wait(&furrowly_core::eval::WaitFor::Selector("#x".into()), NAV)
         .await
         .unwrap();
     let shot = page.screenshot(true).await.unwrap();
@@ -765,7 +767,7 @@ async fn cdp_reader_death_closes_the_connection() {
         let _ = ws.send(Message::text(huge)).await;
         tokio::time::sleep(Duration::from_secs(30)).await;
     });
-    let conn = furrowly_core::browser::cdp::CdpConn::connect(&format!("ws://{addr}/"))
+    let conn = furrowly_core::eval::CdpConn::connect(&format!("ws://{addr}/"))
         .await
         .unwrap();
     let mut events = conn.events();
@@ -884,7 +886,7 @@ async fn oversized_cdp_messages_fail_only_their_owner() {
             .unwrap();
         tokio::time::sleep(Duration::from_secs(30)).await;
     });
-    let conn = furrowly_core::browser::cdp::CdpConn::connect(&format!("ws://{addr}/"))
+    let conn = furrowly_core::eval::CdpConn::connect(&format!("ws://{addr}/"))
         .await
         .unwrap();
     let mut events = conn.events();
@@ -925,7 +927,7 @@ async fn one_isolated_world_per_document() {
         );
     }
     page.wait(
-        &furrowly_core::browser::WaitFor::Selector("#never".into()),
+        &furrowly_core::eval::WaitFor::Selector("#never".into()),
         Duration::from_millis(500),
     )
     .await
@@ -954,7 +956,7 @@ async fn dialogs_are_dismissed() {
     let start = std::time::Instant::now();
     page.navigate(&url(&a, "/alert"), NAV).await.unwrap();
     page.wait(
-        &furrowly_core::browser::WaitFor::Selector("body#done".into()),
+        &furrowly_core::eval::WaitFor::Selector("body#done".into()),
         Duration::from_secs(5),
     )
     .await
@@ -1012,7 +1014,7 @@ async fn allowed_websocket_connects_through_the_proxy() {
     let page = mgr.open_page(None).await.unwrap();
     page.navigate(&url(&a, "/ws"), NAV).await.unwrap();
     page.wait(
-        &furrowly_core::browser::WaitFor::Selector("body[data-ws=hello]".into()),
+        &furrowly_core::eval::WaitFor::Selector("body[data-ws=hello]".into()),
         Duration::from_secs(10),
     )
     .await

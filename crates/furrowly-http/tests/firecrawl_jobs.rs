@@ -8,12 +8,12 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Request, StatusCode};
-use furrowly_core::browser::proxy::EgressPolicy;
 use furrowly_core::config::Config;
 use furrowly_core::engine::{Engine, EngineOptions};
-use furrowly_core::fetch::FetchLimits;
-use furrowly_core::jobs::runner::JobRunner;
-use furrowly_core::team::Caller;
+use furrowly_core::eval::Caller;
+use furrowly_core::eval::EgressPolicy;
+use furrowly_core::eval::FetchLimits;
+use furrowly_core::eval::JobRunner;
 use furrowly_http::{ApiState, router};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -875,10 +875,10 @@ async fn recovery_states_are_visible_in_the_status_body() {
     let (_, _, v) = get(&e, &uri).await;
     assert!(v.get("furrowly").is_none(), "a plain job adds nothing: {v}");
 
-    let mut store = furrowly_core::store::Store::open(&e.dir.path().join("furrowly.db")).unwrap();
-    let crash = |store: &mut furrowly_core::store::Store| {
+    let mut store = furrowly_core::eval::Store::open(&e.dir.path().join("furrowly.db")).unwrap();
+    let crash = |store: &mut furrowly_core::eval::Store| {
         store
-            .set_job_status(&id, furrowly_core::jobs::JobStatus::Running, None, 1, 60)
+            .set_job_status(&id, furrowly_core::eval::JobStatus::Running, None, 1, 60)
             .unwrap();
         store.recover_jobs().unwrap();
     };

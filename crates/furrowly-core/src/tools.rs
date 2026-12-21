@@ -3091,7 +3091,7 @@ mod tests {
         assert!(matches!(get(a, bad).await, Err(ToolError::InvalidArgs(_))));
     }
 
-    use crate::dataset::Row;
+    use crate::dataset::rows::Row;
 
     fn big_dataset(rows: usize, cell: usize) -> Dataset {
         Dataset {

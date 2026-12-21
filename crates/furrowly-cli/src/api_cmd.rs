@@ -6,18 +6,12 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 use clap::Subcommand;
-use furrowly_core::browser::discover::NOT_FOUND_MESSAGE;
-use furrowly_core::browser::{BrowserError, BrowserManager};
 use furrowly_core::config::{Config, config_dir};
-use furrowly_core::engine::Engine;
-use furrowly_core::jobs::JobsError;
-use furrowly_core::jobs::runner::{JobRunner, RunnerActivity};
-use furrowly_core::jobs::{JobRow, JobStatus, MAX_RECOVERIES};
-use furrowly_core::monitor::MonitorError;
-use furrowly_core::monitor::runner::MonitorRunner;
-use furrowly_core::secrets::secrets_path;
-use furrowly_core::team::Caller;
-use furrowly_core::urlnorm::canonicalize;
+use furrowly_core::engine::{Engine, RunnerActivity};
+use furrowly_core::types::{
+    BROWSER_NOT_FOUND_MESSAGE, BrowserError, BrowserManager, Caller, JobRow, JobStatus,
+    MAX_RECOVERIES, canonicalize, secrets_path,
+};
 use furrowly_http::token::{load_or_create_token, rotate_token};
 use furrowly_http::{ApiState, HttpError};
 use serde_json::{Value, json};
@@ -119,20 +113,16 @@ pub(crate) async fn run_http(
     shutdown: CancellationToken,
     ready: impl FnOnce(Option<RunnerActivity>, Option<Arc<AtomicBool>>),
 ) -> Result<()> {
-    // Expired job rows can hold hundreds of MB; drop them before serving, not a minute later.
-    state.engine.expire_jobs().await?;
-    let runner = start_runner(&state.engine, &state.jobs_notify, &shutdown)?;
-    let monitors = match start_monitors(&state.engine, &shutdown) {
-        Ok(monitors) => monitors,
-        Err(error) => {
-            // Do not leave the job runner (and its lock) running behind a failed start.
-            shutdown.cancel();
-            if let Some(runner) = runner {
-                runner.join().await;
-            }
-            return Err(error);
-        }
-    };
+    let runners = state
+        .engine
+        .start_runners(Arc::clone(&state.jobs_notify), shutdown.clone())
+        .await?;
+    if runners.job_already_running() {
+        eprintln!("notice: another process is running jobs; the API serves without the job runner");
+    }
+    if runners.monitors_already_running() {
+        eprintln!("notice: another process is running monitors; this one serves without them");
+    }
     let team = state.engine.team_config().bind.is_some().then(|| {
         let cfg = state.engine.team_config().clone();
         let (state, stop) = (state.clone(), shutdown.clone());
@@ -142,37 +132,14 @@ pub(crate) async fn run_http(
             }
         })
     });
-    ready(
-        runner.as_ref().map(JobRunner::activity),
-        monitors.as_ref().map(MonitorRunner::active),
-    );
+    ready(runners.job_activity(), runners.monitor_active());
     let outcome = furrowly_http::serve_listener(state, listener, shutdown.clone()).await;
     shutdown.cancel();
     if let Some(team) = team {
         let _ = team.await;
     }
-    if let Some(runner) = runner {
-        runner.join().await;
-    }
-    if let Some(monitors) = monitors {
-        monitors.join().await;
-    }
+    runners.join().await;
     Ok(outcome?)
-}
-
-/// Like [`start_runner`]: a monitor runner held by another process is not an error.
-fn start_monitors(
-    engine: &Arc<Engine>,
-    shutdown: &CancellationToken,
-) -> Result<Option<MonitorRunner>> {
-    match MonitorRunner::start(Arc::clone(engine), shutdown.clone()) {
-        Ok(runner) => Ok(Some(runner)),
-        Err(MonitorError::AlreadyRunning) => {
-            eprintln!("notice: another process is running monitors; this one serves without them");
-            Ok(None)
-        }
-        Err(error) => Err(error.into()),
-    }
 }
 
 /// A second signal during the shutdown drain (requests, jobs, webhooks) ends the process at
@@ -182,24 +149,6 @@ async fn force_exit_on_second_signal(engine: Arc<Engine>) {
     eprintln!("second signal: exiting now");
     let _ = tokio::time::timeout(Duration::from_secs(2), engine.browser().shutdown()).await;
     std::process::exit(130);
-}
-
-/// A runner held by another process (its lock) is not an error: the API still serves.
-fn start_runner(
-    engine: &Arc<Engine>,
-    notify: &Arc<tokio::sync::Notify>,
-    shutdown: &CancellationToken,
-) -> Result<Option<JobRunner>> {
-    match JobRunner::start(Arc::clone(engine), Arc::clone(notify), shutdown.clone()) {
-        Ok(runner) => Ok(Some(runner)),
-        Err(JobsError::Invalid(message)) if message.contains("already running") => {
-            eprintln!(
-                "notice: another process is running jobs; the API serves without the job runner"
-            );
-            Ok(None)
-        }
-        Err(error) => Err(error.into()),
-    }
 }
 
 #[derive(Subcommand)]
@@ -367,7 +316,7 @@ fn print_status(manager: &BrowserManager) {
     let state = manager.status();
     match state.found {
         Some(found) => println!("browser: {}", clean(&found.path.display().to_string())),
-        None => println!("{NOT_FOUND_MESSAGE}"),
+        None => println!("{BROWSER_NOT_FOUND_MESSAGE}"),
     }
     println!("running: {}", if state.running { "yes" } else { "no" });
     println!("sessions: {}", state.sessions);

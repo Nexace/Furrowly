@@ -6,7 +6,7 @@ use axum::extract::{Path, State};
 use axum::http::{StatusCode, Uri};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
-use furrowly_core::team::AUDIT_LIMIT;
+use furrowly_core::types::AUDIT_LIMIT;
 use serde_json::json;
 
 use crate::{ApiState, Family, error_response};

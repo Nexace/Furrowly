@@ -5,7 +5,7 @@ use std::path::Path;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use furrowly_core::secrets::{SecretKey, SecretsError, load_api_token_with, save_secret};
+use furrowly_core::types::{SecretKey, SecretsError, load_api_token_with, save_secret};
 
 /// `FURROWLY_API_TOKEN` wins; else the stored token; else a new one is generated and saved.
 pub fn load_or_create_token(secrets: &Path) -> Result<String, SecretsError> {
@@ -36,7 +36,7 @@ pub fn rotate_token(secrets: &Path) -> Result<String, SecretsError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use furrowly_core::secrets::secrets_path;
+    use furrowly_core::types::secrets_path;
 
     fn no_env(_: &str) -> Option<String> {
         None
