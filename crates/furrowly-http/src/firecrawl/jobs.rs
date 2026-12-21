@@ -29,10 +29,9 @@ use super::dto::{
     JobStartedDto, JobStatusDto, ScrapeOptionsDto, WebhookDto, batch_ignored_and_rejected,
     crawl_ignored_and_rejected, extract_ignored_and_rejected,
 };
-use super::v2::{
-    Fail, bad, check_url, decode, join, json_object, sanitize_json, to_scrape_options, untrusted,
-};
+use super::v2::{Fail, bad, check_url, decode, join, json_object, to_scrape_options};
 use crate::ApiState;
+use crate::policy::{sanitize_json, untrusted};
 use crate::team::{Base, Who, with_target};
 use furrowly_core::scrape::ScrapeOptions;
 

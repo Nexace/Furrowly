@@ -15,16 +15,14 @@ use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::post;
 use chrono::{DateTime, SecondsFormat};
-use furrowly_core::browser::BrowserError;
 use furrowly_core::chunk::chunk;
-use furrowly_core::engine::{Engine, EngineError, Mode, public_notice};
+use furrowly_core::engine::{Engine, EngineError, Mode};
 use furrowly_core::extract::strip_markdown;
-use furrowly_core::fetch::FetchError;
 use furrowly_core::filters::FilterError;
 use furrowly_core::research::sanitize;
 use furrowly_core::scrape::{RenderMode, ScrapeOptions, ScrapeOutput};
 use furrowly_core::status::{DEADLINE_NOTICE, ScrapeStatus, within};
-use furrowly_core::team::restrict_scrape;
+use furrowly_core::team::{Caller, restrict_scrape};
 use furrowly_core::urlnorm::Url;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -35,7 +33,7 @@ use super::dto::{
     TavilySearchDto, TavilySearchResponse, answer_depth, extract_ignored, search_ignored,
     to_filters,
 };
-use crate::firecrawl::v2::untrusted;
+use crate::policy::{engine_error as http_engine_error, public_notices, untrusted};
 use crate::team::Who;
 use crate::{ApiState, Family, error_response};
 
@@ -88,29 +86,9 @@ impl IntoResponse for Error {
     }
 }
 
-/// 400 for caller mistakes, 502 for fetch failures, 500 otherwise; text is always public,
-/// and for a `remote` (team key) caller never names the exclusion list.
 fn engine_error(e: &EngineError, remote: bool) -> Error {
-    let status = match e {
-        EngineError::Url(_)
-        | EngineError::Refused(_)
-        | EngineError::Unsupported(_)
-        | EngineError::InvalidFilter(_)
-        | EngineError::Shape(_)
-        | EngineError::Extract(_)
-        | EngineError::Fetch(FetchError::Blocked(_))
-        | EngineError::Browser(
-            BrowserError::BadProfileName
-            | BrowserError::NamedProfileDevToolsRefused
-            | BrowserError::UnknownProfile
-            | BrowserError::Blocked(_)
-            | BrowserError::Refused(_)
-            | BrowserError::ProfileInUse(_),
-        ) => StatusCode::BAD_REQUEST,
-        EngineError::Fetch(_) => StatusCode::BAD_GATEWAY,
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
-    };
-    Error::Simple(status, e.public_message_for(remote))
+    let (status, msg) = http_engine_error(e, remote);
+    Error::Simple(status, msg)
 }
 
 fn filter_error(e: &FilterError) -> Error {
@@ -269,15 +247,8 @@ const MAX_NOTICES_HEADER: usize = 512;
 /// ASCII is still replaced and the value capped, so no text can break or flood the header.
 /// A browser notice quotes the URL a page asked for; a header is unlabelled, so it says only
 /// that something was blocked. Any other URL a notice holds is redacted too.
-fn with_notices(response: Response, notices: &[String]) -> Response {
-    let mut public: Vec<String> = Vec::new();
-    for notice in notices {
-        let notice = public_notice(notice);
-        if !public.contains(&notice) {
-            public.push(notice);
-        }
-    }
-    let text: String = public
+fn with_notices(response: Response, notices: &[String], remote: bool) -> Response {
+    let text: String = public_notices(remote, notices)
         .join("; ")
         .chars()
         .map(|c| if c.is_ascii_graphic() { c } else { ' ' })
@@ -429,7 +400,7 @@ async fn search(
             .iter()
             .map(|r| r.url.to_string())
             .collect::<Vec<_>>();
-        late |= !fill_raw(st.engine.clone(), urls, &mut out, (text, index), deadline).await;
+        late |= !fill_raw(st.engine.clone(), urls, &mut out, text, &caller, deadline).await;
     }
 
     // Nothing reaches the LLM unless the body asked for an answer and `llm.base_url` is set.
@@ -472,6 +443,7 @@ async fn search(
     Ok(with_notices(
         with_ignored(untrusted(Json(body)), &ignored),
         &notices,
+        caller.remote,
     ))
 }
 
@@ -482,14 +454,17 @@ async fn fill_raw(
     engine: Arc<Engine>,
     urls: Vec<String>,
     out: &mut [TavilyResult],
-    (text, index): (bool, bool),
+    text: bool,
+    caller: &Caller,
     deadline: Option<tokio::time::Instant>,
 ) -> bool {
-    let opts = ScrapeOptions {
+    let mut opts = ScrapeOptions {
         render: RenderMode::Never,
-        index,
         ..ScrapeOptions::default()
     };
+    if restrict_scrape(caller, &mut opts).is_err() {
+        return true;
+    }
     let put =
         |out: &mut [TavilyResult],
          joined: Result<(usize, Result<ScrapeOutput, EngineError>), JoinError>| {
@@ -647,6 +622,7 @@ async fn extract(
     Ok(with_notices(
         with_ignored(untrusted(Json(body)), &ignored),
         &notices,
+        caller.remote,
     ))
 }
 
@@ -748,7 +724,7 @@ mod tests {
             "render failed: blocked: navigation to https://evil.example/a was blocked".to_owned(),
             "\u{1b}[31m\n".repeat(400),
         ];
-        let resp = with_notices(Response::default(), &notices);
+        let resp = with_notices(Response::default(), &notices, false);
         let value = resp.headers()["x-furrowly-notices"].to_str().unwrap();
         assert!(
             value.len() <= MAX_NOTICES_HEADER && value.is_ascii(),

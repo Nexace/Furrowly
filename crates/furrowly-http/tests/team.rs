@@ -2115,10 +2115,9 @@ async fn a_tool_the_listener_never_serves_looks_like_an_unknown_one() {
     );
 }
 
-/// A team key does not read from the Firecrawl or Tavily routes that a host is excluded: it
-/// gets the same generic policy refusal everywhere (it can still infer an exclusion by
-/// elimination for a URL it guesses; accepted risk R23). The owner (local token) keeps the
-/// reason.
+/// No compat or native tool route reveals the owner's exclusion list to a team key (a key can
+/// still infer by elimination for a URL it guesses; accepted risk R23). The owner (local
+/// token) keeps the reason.
 #[tokio::test]
 async fn compat_routes_do_not_reveal_exclusions_to_a_key() {
     let t = team().await;
@@ -2126,6 +2125,8 @@ async fn compat_routes_do_not_reveal_exclusions_to_a_key() {
     let key = t.key(Scope::Index).await;
     let page = t.page("/a");
     let requests = [
+        ("/api/v1/tools/fetch_page", json!({"url": page})),
+        ("/api/v1/tools/map_site", json!({"url": page})),
         ("/v2/scrape", json!({"url": page})),
         ("/v1/scrape", json!({"url": page})),
         ("/v2/map", json!({"url": page})),
@@ -2164,5 +2165,25 @@ async fn compat_routes_do_not_reveal_exclusions_to_a_key() {
         let text =
             String::from_utf8(to_bytes(r.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap();
         assert!(text.contains("excluded domain"), "owner {p}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn untrusted_header_consistent_across_native_and_compat_routes() {
+    let t = team().await;
+    let key = t.key(Scope::Search).await;
+    let page = t.page("/a");
+    for (p, body) in [
+        ("/api/v1/tools/fetch_page", json!({"url": page})),
+        ("/v2/scrape", json!({"url": page})),
+        ("/v1/scrape", json!({"url": page})),
+        ("/v2/map", json!({"url": page})),
+        ("/v1/map", json!({"url": page})),
+        ("/search", json!({"query": "rust"})),
+        ("/extract", json!({"urls": [page]})),
+    ] {
+        let r = t.post(&key, p, body).await;
+        assert_eq!(r.status(), 200, "{p}");
+        assert_eq!(r.headers()["x-furrowly-content"], "untrusted", "{p}");
     }
 }

@@ -12,8 +12,9 @@ use serde_json::{Map, Value, json};
 
 use super::dto::{CrawlRequestDto, FormatSpec, ScrapeRequestDto, ScrapeResponseDto};
 use super::jobs::{self, Which};
-use super::v2::{self, Fail, decode, json_object, untrusted};
+use super::v2::{self, Fail, decode, json_object};
 use crate::ApiState;
+use crate::policy::untrusted;
 use crate::team::{Base, Who, with_target};
 
 pub fn routes() -> Router<ApiState> {

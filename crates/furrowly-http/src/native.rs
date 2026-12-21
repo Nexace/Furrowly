@@ -10,13 +10,14 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
 use axum::extract::{Path, State};
-use axum::http::{HeaderValue, StatusCode};
-use axum::response::{IntoResponse, Json, Response};
+use axum::http::StatusCode;
+use axum::response::{Json, Response};
 use axum::routing::{get, post};
 use furrowly_core::team::{Caller, tool_scope};
-use furrowly_core::tools::{ToolContent, ToolError, call_tool_as, tool_specs};
+use furrowly_core::tools::{ToolContent, call_tool_as, tool_specs};
 use serde_json::{Value, json};
 
+use crate::policy::{tool_error_response, untrusted_if};
 use crate::team::{Who, with_target};
 use crate::{ApiState, Family, error_response};
 
@@ -93,36 +94,8 @@ async fn run(st: &ApiState, name: &str, args: Value, caller: &Caller) -> Respons
                 })
                 .collect();
             let body = json!({"content": content, "structured": output.structured});
-            let mut response = Json(body).into_response();
-            if untrusted {
-                response
-                    .headers_mut()
-                    .insert("x-furrowly-content", HeaderValue::from_static("untrusted"));
-            }
-            response
+            untrusted_if(Json(body), untrusted)
         }
-        Err(ToolError::UnknownTool(name)) => error_response(
-            Family::Native,
-            StatusCode::NOT_FOUND,
-            &format!("unknown tool: {name}"),
-        ),
-        Err(ToolError::InvalidArgs(message)) => {
-            error_response(Family::Native, StatusCode::BAD_REQUEST, &message)
-        }
-        Err(ToolError::Failed(message)) => {
-            error_response(Family::Native, StatusCode::BAD_GATEWAY, &message)
-        }
-        Err(ToolError::Forbidden(message)) => {
-            error_response(Family::Native, StatusCode::FORBIDDEN, &message)
-        }
-        Err(ToolError::RateLimited(message)) => {
-            error_response(Family::Native, StatusCode::TOO_MANY_REQUESTS, &message)
-        }
-        // Frozen as a failed run (502, same text); `kind` is the additive not-found signal.
-        Err(ToolError::NotFound(message)) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({"error": message, "kind": "not_found"})),
-        )
-            .into_response(),
+        Err(error) => tool_error_response(error),
     }
 }
