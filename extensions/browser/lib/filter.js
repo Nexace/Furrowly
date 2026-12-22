@@ -45,13 +45,13 @@ function privateHost(host) {
 }
 
 /** Why a URL must not be sent, or null if it may. */
-export function blockReason(url, incognito = false) {
+export function blockReason(url, incognito = false, corePort = CORE_PORT) {
   if (incognito) return "private window";
   let u;
   try { u = new URL(url); } catch { return "not a URL"; }
   if (u.protocol !== "http:" && u.protocol !== "https:") return "only http and https pages are indexed";
   if (u.username || u.password) return "URL carries credentials";
-  if (u.port === CORE_PORT && /^(127\.|localhost|\[::1\])/.test(u.hostname.replace(/\.+$/, ""))) return "Furrowly's own page";
+  if (u.port === String(corePort) && /^(127\.|localhost|\[::1\])/.test(u.hostname.replace(/\.+$/, ""))) return "Furrowly's own page";
   if (privateHost(u.hostname)) return "private or local address";
   if (sensitiveParams(u.search) || sensitivePath(u.pathname)) return "one-time or sign-in link";
   const frag = u.hash.slice(1);
@@ -61,5 +61,5 @@ export function blockReason(url, incognito = false) {
   return null;
 }
 
-export const shouldReport = (url, incognito) =>
-  typeof url === "string" && blockReason(url, incognito) === null;
+export const shouldReport = (url, incognito, corePort = CORE_PORT) =>
+  typeof url === "string" && blockReason(url, incognito, corePort) === null;

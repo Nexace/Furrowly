@@ -29,7 +29,7 @@ Windows builds are signed only if the release had signing secrets; otherwise Sma
 - **Installer:** run `Furrowly-<version>-windows-x64.msi` (or the `-setup.exe`).
 - **winget:** `winget install Furrowly.Furrowly`, once the manifest is accepted into the winget community repository.
 - **Scoop:** from the project's bucket, `scoop install furrowly` (manifest: `packaging/scoop`).
-- **Zip:** unzip `Furrowly-<version>-windows-x64.zip` anywhere and run `furrowly.exe`; `furrowly-desktop.exe` is the app, and `furrowly-rerank.exe` sits beside `furrowly.exe`.
+- **Zip:** unzip `Furrowly-<version>-windows-x64.zip` anywhere and run `furrowly.exe`; `furrowly-rerank.exe` sits beside `furrowly.exe`.
 
 ## Linux (x86_64)
 

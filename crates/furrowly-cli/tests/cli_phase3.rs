@@ -27,7 +27,13 @@ fn cmd(dir: &TempDir) -> Command {
         .env_remove("APPDATA")
         .env_remove("LOCALAPPDATA")
         .arg("--config")
-        .arg(dir.path().join("absent.toml"));
+        .arg({
+            let cfg = dir.path().join("absent.toml");
+            if !cfg.exists() {
+                let _ = std::fs::write(&cfg, "");
+            }
+            cfg
+        });
     command
 }
 

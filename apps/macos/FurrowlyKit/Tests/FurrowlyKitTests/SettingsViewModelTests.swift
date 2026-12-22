@@ -9,6 +9,8 @@ final class SettingsViewModelTests: XCTestCase {
         braveKeySet: Bool = false,
         tavily: Bool = false,
         tavilyKeySet: Bool = false,
+        marginalia: Bool = false,
+        marginaliaKeySet: Bool = false,
         budget: UInt64 = 500_000_000,
         allowlist: [String] = [],
         recordHistory: Bool = true,
@@ -20,6 +22,7 @@ final class SettingsViewModelTests: XCTestCase {
         if let searxng { providers.append(#"{"type":"searxng","base_url":"\#(searxng)"}"#) }
         if brave { providers.append(#"{"type":"brave","key_set":\#(braveKeySet)}"#) }
         if tavily { providers.append(#"{"type":"tavily","key_set":\#(tavilyKeySet)}"#) }
+        if marginalia { providers.append(#"{"type":"marginalia","key_set":\#(marginaliaKeySet)}"#) }
         let allow = allowlist.map { #""\#($0)""# }.joined(separator: ",")
         let json = #"{"providers":[\#(providers.joined(separator: ","))],"storage_budget_bytes":\#(budget),"budget_options":[500000000,1000000000,5000000000,10000000000],"crawl_allowlist":[\#(allow)],"record_history":\#(recordHistory),"browsing_integration":\#(browsingIntegration),"http_enabled":\#(httpEnabled),"http_port":\#(httpPort)}"#
         return Data(json.utf8)
@@ -317,6 +320,31 @@ final class SettingsViewModelTests: XCTestCase {
         await vm.save()
         XCTAssertNotNil(vm.errorMessage)
         XCTAssertTrue(updates(core).isEmpty)
+    }
+
+    func testMarginaliaEnablePreservesAndDisable() async throws {
+        let (vm, core) = await loaded(settingsJSON(brave: true, braveKeySet: true, marginalia: true, marginaliaKeySet: false))
+        XCTAssertTrue(vm.marginaliaEnabled)
+        XCTAssertFalse(vm.marginaliaKeySet)
+        XCTAssertTrue(vm.providerConfigured)
+
+        // Turning Brave off preserves Marginalia with nil api_key.
+        core.responses["settings.update"] = .success(settingsJSON(marginalia: true, marginaliaKeySet: false))
+        vm.braveEnabled = false
+        await vm.save()
+        var providers = try XCTUnwrap(try params(core)["providers"] as? [[String: Any]])
+        XCTAssertEqual(providers.count, 1)
+        XCTAssertEqual(providers.first?["type"] as? String, "marginalia")
+        XCTAssertNil(providers.first?["api_key"])
+
+        // Disabling Marginalia removes it.
+        core.responses["settings.update"] = .success(settingsJSON())
+        vm.marginaliaEnabled = false
+        await vm.save()
+        providers = try XCTUnwrap(try params(core)["providers"] as? [[String: Any]])
+        XCTAssertTrue(providers.isEmpty)
+        XCTAssertFalse(vm.marginaliaEnabled)
+        XCTAssertFalse(vm.providerConfigured)
     }
 
     func testUnknownProviderRoundTripsType() throws {

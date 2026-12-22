@@ -13,14 +13,14 @@ diagnostics go to stderr (`crates/furrowly-cli/src/mcp.rs`). Tools live in
 - Unknown request fields are ignored by every surface unless a file says otherwise.
   Unsupported option *values* return the surface's documented error naming the option.
 
-## Tools (36, alphabetical; frozen list)
+## Tools (37, alphabetical; frozen list; `excluded_domains` added in 1.1)
 
 `browser_click, browser_close, browser_navigate, browser_open, browser_press, browser_read,
 browser_screenshot, browser_scroll, browser_select, browser_snapshot, browser_type,
-browser_wait, dataset_cancel, dataset_get, dataset_start, extract, fetch_page, find_similar,
-get_passage, index_docs, index_inspect, index_status, index_url, map_site, monitor_add,
-monitor_check, monitor_list, monitor_log, monitor_remove, page_changes, related_pages,
-research, search_docs, search_local_index, search_passages, web_search`
+browser_wait, dataset_cancel, dataset_get, dataset_start, excluded_domains, extract, fetch_page,
+find_similar, get_passage, index_docs, index_inspect, index_status, index_url, map_site,
+monitor_add, monitor_check, monitor_list, monitor_log, monitor_remove, page_changes,
+related_pages, research, search_docs, search_local_index, search_passages, web_search`
 
 Input schemas are JSON Schema draft 2020-12 generated from the Rust arg structs in
 `tools.rs` (`spec::<T>()`); `tools/list` returns them verbatim. Golden tests:

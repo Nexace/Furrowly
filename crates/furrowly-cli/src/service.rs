@@ -381,6 +381,12 @@ fn platform_status() -> Result<String> {
 
 #[cfg(target_os = "linux")]
 fn linux_unit_dir() -> Result<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        return Ok(xdg.join("systemd").join("user"));
+    }
     Ok(home_dir()?.join(".config").join("systemd").join("user"))
 }
 
@@ -447,6 +453,14 @@ fn platform_status() -> Result<String> {
         .context("cannot run systemctl")?;
     let printed = String::from_utf8_lossy(&output.stdout);
     let state = printed.trim();
+    if state.is_empty() && !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        if detail.is_empty() {
+            bail!("systemctl --user failed with {}", output.status);
+        }
+        bail!("systemctl --user failed: {detail}");
+    }
     let state = if state.is_empty() { "unknown" } else { state };
     Ok(format!("systemd timer {UNIT_TIMER} is {state}"))
 }

@@ -84,4 +84,16 @@ final class DatasetsViewModelTests: XCTestCase {
         XCTAssertEqual(toolTitle("https://example.com/"), "example.com")
         XCTAssertEqual(toolTitle("https://example.com/my-item/"), "My item")
     }
+
+    func testLoadRecentUsesDatasetListCapability() async throws {
+        let core = FakeCore()
+        core.responses["dataset.list"] = .success(Data(#"{"datasets":[{"id":"ds-1","status":"completed","description":"W3C specs","rows":5,"done":5,"failed":0,"skipped":0,"pending":0,"running":0,"max_items":50,"created_at":1700000000,"finished_at":1700000010,"error":null}]}"#.utf8))
+        let vm = DatasetsViewModel(core: core, capabilities: ["tools", "datasets"])
+        await vm.loadRecent()
+        XCTAssertEqual(vm.recentDatasets.map(\.id), ["ds-1"])
+        XCTAssertEqual(vm.recentDatasets.first?.description, "W3C specs")
+
+        vm.updateCapabilities(["tools"])
+        XCTAssertTrue(vm.recentDatasets.isEmpty)
+    }
 }

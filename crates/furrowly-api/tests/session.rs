@@ -121,7 +121,17 @@ async fn first_call_must_be_hello() {
     let r = recv(&mut c).await.unwrap();
     assert_eq!(r["id"], 1);
     assert_eq!(err_code(&r), code::HANDSHAKE_REQUIRED as i64);
-    assert!(recv(&mut c).await.is_none());
+    // Connection stays open so the client can complete the handshake.
+    call(
+        &mut c,
+        2,
+        "hello",
+        json!({"client": "test/0", "versions": [1]}),
+    )
+    .await;
+    let r = recv(&mut c).await.unwrap();
+    assert_eq!(r["id"], 2);
+    assert_eq!(r["result"]["version"], 1);
 }
 
 #[tokio::test]

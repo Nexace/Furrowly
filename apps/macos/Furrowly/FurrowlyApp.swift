@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import FurrowlyKit
 import SwiftUI
@@ -89,24 +90,24 @@ struct FurrowlyApp: App {
                 }
             }
         }
-        .defaultSize(width: demoSize?.width ?? 1080, height: demoSize?.height ?? 790)
+        .defaultSize(width: demoSize?.width ?? 1080, height: demoSize?.height ?? 680)
         .commands {
             CommandGroup(after: .newItem) {
                 Button("Search") {
-                    openWindow(id: "search")
+                    focusMainWindow()
                     route = .search
                     NotificationCenter.default.post(name: .furrowlyFocusSearch, object: nil)
                 }
                 .keyboardShortcut("l", modifiers: .command)
                 Button("Quick Search") { openWindow(id: "quick") }
-                    .keyboardShortcut(.space, modifiers: [.option, .command])
+                    .keyboardShortcut("k", modifiers: .command)
                 Button("Index") {
-                    openWindow(id: "search")
+                    focusMainWindow()
                     route = .index
                 }
                 .keyboardShortcut("i", modifiers: [.command, .shift])
                 Button("Dashboard") {
-                    openWindow(id: "search")
+                    focusMainWindow()
                     route = .dashboard
                 }
                 .keyboardShortcut("d", modifiers: [.command, .shift])
@@ -116,7 +117,8 @@ struct FurrowlyApp: App {
             if let target {
                 ReaderWindow(
                     url: target.url, core: model.core, offline: model.searchMode == .offline,
-                    untrusted: target.untrusted
+                    untrusted: target.untrusted,
+                    fromQuickSearch: target.fromQuickSearch ?? false
                 )
                     .environment(model)
                     .environment(\.nebulaDensity, .dense)
@@ -129,6 +131,19 @@ struct FurrowlyApp: App {
                 .environment(model)
         }
             .windowResizability(.contentSize)
-        Settings { SettingsScreen(model: settings) }
+        Settings {
+            SettingsScreen(model: settings)
+                .frame(minWidth: 640, minHeight: 480)
+        }
+    }
+
+    @MainActor
+    private func focusMainWindow() {
+        if let window = NSApp.windows.first(where: { $0.identifier?.rawValue == MainWindow.windowIdentifier }) {
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        } else {
+            openWindow(id: "search")
+        }
     }
 }

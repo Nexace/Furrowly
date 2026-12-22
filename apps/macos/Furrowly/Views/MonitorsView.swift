@@ -11,6 +11,7 @@ struct MonitorsView: View {
     @State private var selectedID: String?
     @State private var adding = false
     @State private var confirmingRemove = false
+    @State private var isCompact = false
     @Environment(ToastCenter.self) private var toasts: ToastCenter?
 
     /// First load in flight: the watch list shows placeholder rows.
@@ -58,8 +59,17 @@ struct MonitorsView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .nebulaScrollEnd()
         }
+        .background {
+            GeometryReader { proxy in
+                Color.clear
+                    .onAppear { isCompact = proxy.size.width < 680 }
+                    .onChange(of: proxy.size.width) { _, width in
+                        isCompact = width < 680
+                    }
+            }
+        }
         .nebulaScrollFade()
-        .frame(minWidth: 640, minHeight: 480)
+        .frame(minWidth: 0, minHeight: 400)
         .task {
             if let appModel {
                 model.updateCapabilities(appModel.capabilities)
@@ -115,12 +125,14 @@ struct MonitorsView: View {
     }
 
     private var tabBar: some View {
-        HStack(spacing: 6) {
-            ForEach(MonitorTab.allCases) { item in
-                tabButton(item)
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(MonitorTab.allCases) { item in
+                    tabButton(item)
+                }
             }
+            .fixedSize()
         }
-        .fixedSize()
     }
 
     private func tabButton(_ item: MonitorTab) -> some View {
@@ -155,7 +167,10 @@ struct MonitorsView: View {
                 history(limit: 6)
             }
         case .searches:
-            watched(model.searches, emptyText: "No searches watched yet.")
+            VStack(alignment: .leading, spacing: 15) {
+                watched(model.searches, emptyText: "No searches watched yet.")
+                history(limit: 6)
+            }
         case .history:
             history(limit: nil)
         }
@@ -170,11 +185,22 @@ struct MonitorsView: View {
     }
 
     private func watched(_ list: [MonitorItem], emptyText: String) -> some View {
-        HStack(alignment: .top, spacing: 12) {
-            watchList(list, emptyText: emptyText)
-                .frame(width: 264)
-            detail(selected)
-                .frame(maxWidth: .infinity, alignment: .topLeading)
+        Group {
+            if isCompact {
+                VStack(alignment: .leading, spacing: 12) {
+                    watchList(list, emptyText: emptyText)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    detail(selected)
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
+                }
+            } else {
+                HStack(alignment: .top, spacing: 12) {
+                    watchList(list, emptyText: emptyText)
+                        .frame(width: 264)
+                    detail(selected)
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
+                }
+            }
         }
     }
 
@@ -315,6 +341,17 @@ struct MonitorsView: View {
         if let event = item.latestChangeEvent {
             if item.isSearch {
                 diffColumn(title: "NEW RESULTS", lines: event.afterLines, color: Nebula.green, marker: "+ ")
+            } else if isCompact {
+                VStack(alignment: .leading, spacing: 12) {
+                    diffColumn(
+                        title: "BEFORE \u{00B7} \(previousStamp(for: event))",
+                        lines: event.beforeLines, color: Nebula.dangerText, marker: "\u{2212} "
+                    )
+                    diffColumn(
+                        title: "AFTER \u{00B7} \(stampText(event.at))",
+                        lines: event.afterLines, color: Nebula.green, marker: "+ "
+                    )
+                }
             } else {
                 HStack(alignment: .top, spacing: 12) {
                     diffColumn(
@@ -383,13 +420,16 @@ struct MonitorsView: View {
         let all = model.events.sorted { $0.at > $1.at }
         let shown = limit.map { Array(all.prefix($0)) } ?? all
         let changes = model.events.filter { $0.kind == "change" }.count
+        let countLabel = changes == 0 && !all.isEmpty
+            ? "\(all.count) event\(all.count == 1 ? "" : "s") · 0 changes"
+            : "\(changes) recent change\(changes == 1 ? "" : "s")"
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("Alert history")
                     .font(Nebula.display(18))
                     .foregroundStyle(Nebula.text)
                 Spacer()
-                Text(verbatim: "\(changes) recent change\(changes == 1 ? "" : "s")")
+                Text(verbatim: countLabel)
                     .font(Nebula.body(12, .medium))
                     .foregroundStyle(Nebula.mutedStrong)
             }
@@ -414,6 +454,15 @@ struct MonitorsView: View {
 
     private func historyRow(_ event: MonitorEventItem) -> some View {
         let monitor = monitor(for: event.monitorID)
+        let summary = Labels.monitorSummary(event.summary)
+        let title: String
+        if let monitor {
+            title = monitor.isSearch
+                ? "\(kindLabel(event.kind)) \u{00B7} \"\(monitor.query ?? monitor.title)\""
+                : "\(kindLabel(event.kind)) \u{00B7} \(monitor.title)"
+        } else {
+            title = "\(kindLabel(event.kind)) \u{00B7} \(event.monitorID)"
+        }
         return Button {
             guard let monitor else { return }
             tab = monitor.isSearch ? .searches : .pages
@@ -421,22 +470,15 @@ struct MonitorsView: View {
         } label: {
             HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
-                    if monitor?.isSearch == true {
-                        Text(verbatim: event.summary)
-                            .font(Nebula.body(13, .semibold))
-                            .foregroundStyle(Nebula.text)
-                            .lineLimit(2)
-                    } else {
-                        Text(verbatim: "\(kindLabel(event.kind)) \u{00B7} \(monitor?.title ?? event.monitorID)")
-                            .font(Nebula.body(13, .semibold))
-                            .foregroundStyle(Nebula.text)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Text(verbatim: event.summary)
-                            .font(Nebula.body(12, .medium))
-                            .foregroundStyle(Nebula.mutedStrong)
-                            .lineLimit(1)
-                    }
+                    Text(verbatim: title)
+                        .font(Nebula.body(13, .semibold))
+                        .foregroundStyle(Nebula.text)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Text(verbatim: summary)
+                        .font(Nebula.body(12, .medium))
+                        .foregroundStyle(Nebula.mutedStrong)
+                        .lineLimit(2)
                 }
                 Spacer(minLength: 12)
                 Text(verbatim: stampText(event.at))

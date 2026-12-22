@@ -38,9 +38,16 @@ use crate::session::Handler;
 pub type Endpoint = String;
 pub type Stream = NamedPipeClient;
 
-/// `\\.\pipe\furrowly-core-<current user SID>`.
-pub fn pipe_name() -> Result<String, ListenError> {
-    Ok(format!(r"\\.\pipe\furrowly-core-{}", current_sid()?))
+/// `\\.\pipe\furrowly-core-<current user SID>-<data_dir hash>`.
+pub fn pipe_name(data_dir: &std::path::Path) -> Result<String, ListenError> {
+    let dir = std::fs::canonicalize(data_dir)
+        .or_else(|_| std::path::absolute(data_dir))
+        .unwrap_or_else(|_| data_dir.to_path_buf());
+    Ok(format!(
+        r"\\.\pipe\furrowly-core-{}-{}",
+        current_sid()?,
+        super::dir_hash(&dir)
+    ))
 }
 
 pub(crate) fn owner_matches(server_sid: &str, my_sid: &str) -> bool {

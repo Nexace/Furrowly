@@ -337,14 +337,23 @@ async fn popups_closed() {
     let page = e.mgr.open_page(None).await.unwrap();
     page.navigate(&url(&a, "/popup.html"), NAV).await.unwrap();
     settle().await;
-    // Without a user gesture the browser's own popup blocker already stops `window.open`.
-    assert!(page.take_notices().is_empty());
+    // Without a user gesture the browser's own popup blocker normally stops `window.open`;
+    // ignore unrelated browser-background egress blocks and check specifically for popups.
+    let notices = page.take_notices();
+    assert!(
+        !notices.iter().any(|n| n == "popup blocked"),
+        "unexpected popup blocked notice: {notices:?}"
+    );
     // A plain eval grants no user activation, so it cannot open one either.
     page.eval_isolated("document.getElementById('l').click()")
         .await
         .unwrap();
     settle().await;
-    assert!(page.take_notices().is_empty());
+    let notices = page.take_notices();
+    assert!(
+        !notices.iter().any(|n| n == "popup blocked"),
+        "unexpected popup blocked notice: {notices:?}"
+    );
     page.eval_isolated_with_gesture("document.getElementById('l').click()")
         .await
         .unwrap();

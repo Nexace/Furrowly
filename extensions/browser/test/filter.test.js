@@ -13,6 +13,7 @@ test("shouldReport only http(s), not incognito, no credentials", () => {
   assert.equal(shouldReport("http://a.com", true), false);
   assert.equal(shouldReport("http://127.0.0.1:47615/search", false), false);
   assert.equal(shouldReport("http://localhost:47615/search", false), false);
+  assert.equal(shouldReport("http://127.0.0.1:48000/search", false, "48000"), false);
   assert.equal(shouldReport(undefined, false), false);
 });
 

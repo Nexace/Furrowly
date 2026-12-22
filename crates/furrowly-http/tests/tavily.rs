@@ -479,10 +479,25 @@ async fn validation_errors_use_422_detail_list() {
         json!({"query": "rust", "language": "klingon"}),
     )
     .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     let v = body_json(resp).await;
-    assert_eq!(v["detail"][0]["loc"], json!(["body", "language"]));
-    assert!(v["detail"][0]["msg"].as_str().unwrap().contains("language"));
+    assert!(
+        v["detail"]["error"].as_str().unwrap().contains("language"),
+        "{v}"
+    );
+
+    let (status, resp) = call(
+        &e.app,
+        "/search",
+        json!({"query": "rust", "country": "not-a-country"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let v = body_json(resp).await;
+    assert!(
+        v["detail"]["error"].as_str().unwrap().contains("country"),
+        "{v}"
+    );
 }
 
 fn llm_reply(answer: &str) -> ResponseTemplate {

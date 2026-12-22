@@ -2,7 +2,7 @@ pkgbase = furrowly-bin
 	pkgdesc = Private, self-growing local web search
 	pkgver = @PKGVER@
 	pkgrel = 1
-	url = https://github.com/<owner>/furrowly
+	url = https://github.com/Nexace/Furrowly
 	arch = x86_64
 	license = MIT OR Apache-2.0
 	depends = webkit2gtk-4.1
@@ -12,7 +12,7 @@ pkgbase = furrowly-bin
 	provides = furrowly
 	conflicts = furrowly
 	options = !strip
-	source = furrowly-@VERSION@-linux-x86_64.tar.gz::https://github.com/<owner>/furrowly/releases/download/v@VERSION@/furrowly-@VERSION@-linux-x86_64.tar.gz
+	source = furrowly-@VERSION@-linux-x86_64.tar.gz::https://github.com/Nexace/Furrowly/releases/download/v@VERSION@/furrowly-@VERSION@-linux-x86_64.tar.gz
 	sha256sums = @SHA256@
 
 pkgname = furrowly-bin

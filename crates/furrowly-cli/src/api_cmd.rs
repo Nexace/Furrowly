@@ -161,7 +161,7 @@ pub(crate) async fn run_http(
 }
 
 /// Like [`start_runner`]: a monitor runner held by another process is not an error.
-fn start_monitors(
+pub(crate) fn start_monitors(
     engine: &Arc<Engine>,
     shutdown: &CancellationToken,
 ) -> Result<Option<MonitorRunner>> {
@@ -185,7 +185,7 @@ async fn force_exit_on_second_signal(engine: Arc<Engine>) {
 }
 
 /// A runner held by another process (its lock) is not an error: the API still serves.
-fn start_runner(
+pub(crate) fn start_runner(
     engine: &Arc<Engine>,
     notify: &Arc<tokio::sync::Notify>,
     shutdown: &CancellationToken,
@@ -241,13 +241,26 @@ async fn list(engine: &Engine, json: bool) -> Result<()> {
         return Ok(());
     }
     for row in &rows {
+        let mut details = format!("{}/{} done", row.counts.done, row.max_items);
+        if row.counts.failed > 0 {
+            details.push_str(&format!(", {} failed", row.counts.failed));
+        }
+        if row.counts.skipped > 0 {
+            details.push_str(&format!(", {} skipped", row.counts.skipped));
+        }
+        let status = if row.status == JobStatus::Completed
+            && (row.counts.failed > 0 || row.counts.skipped > 0)
+        {
+            "partial"
+        } else {
+            row.status.as_str()
+        };
         println!(
-            "{}  {}  {}  {}/{} done  {}",
+            "{}  {}  {}  {}  {}",
             row.id,
             row.kind.as_str(),
-            row.status.as_str(),
-            row.counts.done,
-            row.max_items,
+            status,
+            details,
             crate::age(Some(row.created_at))
         );
     }

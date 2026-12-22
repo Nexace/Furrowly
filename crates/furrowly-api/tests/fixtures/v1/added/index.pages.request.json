@@ -1,0 +1,10 @@
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "index.pages",
+  "params": {
+    "host": "example.com",
+    "limit": 50,
+    "offset": 0
+  }
+}

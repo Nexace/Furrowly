@@ -1,0 +1,23 @@
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": {
+    "datasets": [
+      {
+        "id": "62b13fdf-1ce1-41b8-bfc3-5e7f9233e084",
+        "status": "completed",
+        "description": "Example dataset",
+        "rows": 1,
+        "done": 1,
+        "failed": 0,
+        "skipped": 0,
+        "pending": 0,
+        "running": 0,
+        "max_items": 200,
+        "created_at": 1700000000,
+        "finished_at": 1700000010,
+        "error": null
+      }
+    ]
+  }
+}

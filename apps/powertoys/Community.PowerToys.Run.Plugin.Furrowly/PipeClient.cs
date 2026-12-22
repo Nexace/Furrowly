@@ -65,7 +65,7 @@ public sealed class PipeClient : IDisposable
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
     };
 
-    private const string ClientName = "furrowly-powertoys/1.0.0";
+    private const string ClientName = "furrowly-powertoys/1.1.0";
 
     private readonly string _pipeName;
     private readonly Func<PipeStream, bool> _ownerCheck;
@@ -82,12 +82,37 @@ public sealed class PipeClient : IDisposable
         _connectTimeoutMs = connectTimeoutMs;
     }
 
-    /// <summary>A client for <c>\\.\pipe\furrowly-core-&lt;current user SID&gt;</c> that checks the server owner.</summary>
+    /// <summary>A client for <c>\\.\pipe\furrowly-core-&lt;current user SID&gt;-&lt;data_dir hash&gt;</c> that checks the server owner.</summary>
     public static PipeClient ForCurrentUser()
     {
         using var identity = WindowsIdentity.GetCurrent();
         var sid = identity.User ?? throw CoreException.Protocol();
-        return new PipeClient("furrowly-core-" + sid.Value, ServerOwner.IsCurrentUser);
+        var dataDir = Environment.GetEnvironmentVariable("FURROWLY_DATA_DIR");
+        if (string.IsNullOrWhiteSpace(dataDir))
+        {
+            dataDir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "furrowly", "furrowly", "data");
+        }
+        return new PipeClient($"furrowly-core-{sid.Value}-{DataDirHash(dataDir)}", ServerOwner.IsCurrentUser);
+    }
+
+    /// <summary>FNV-1a 64-bit hash of the normalized path, matching <c>furrowly_api::transport::dir_hash</c>.</summary>
+    internal static string DataDirHash(string path)
+    {
+        var full = path;
+        try { full = Path.GetFullPath(path); } catch (Exception) { }
+        if (full.StartsWith(@"\\?\", StringComparison.Ordinal))
+            full = full[4..];
+        full = full.TrimEnd('\\', '/');
+        ulong h = 0xcbf29ce484222325UL;
+        foreach (var b in Encoding.UTF8.GetBytes(full))
+        {
+            var lower = b is >= (byte)'A' and <= (byte)'Z' ? (byte)(b + 32) : b;
+            h ^= lower;
+            h *= 0x00000100000001b3UL;
+        }
+        return h.ToString("x16");
     }
 
     public async Task<T> CallAsync<T>(string method, object @params, CancellationToken ct)
@@ -264,7 +289,7 @@ internal static class ServerOwner
             // TOKEN_USER starts with SID_AND_ATTRIBUTES, whose first field is the SID pointer.
             var owner = new SecurityIdentifier(Marshal.ReadIntPtr(buffer));
             using var current = WindowsIdentity.GetCurrent();
-            return owner.Equals(current.User);
+            return current.User is not null && owner.Equals(current.User);
         }
         catch (Exception e) when (e is ArgumentException or InvalidOperationException or IOException)
         {

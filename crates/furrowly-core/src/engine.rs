@@ -88,7 +88,7 @@ pub enum EngineError {
     Store(#[from] StoreError),
     #[error("fetch error: {0}")]
     Fetch(#[from] FetchError),
-    #[error("invalid URL: {0}")]
+    #[error("{0}")]
     Url(#[from] UrlError),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -329,6 +329,7 @@ pub const NO_PROVIDER_NOTICE: &str = "No search provider configured; showing loc
 const DISCOVER_TOP: usize = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum IndexOutcome {
     Indexed,
     Skipped(String),
@@ -425,6 +426,14 @@ pub struct Inspection {
     pub doc: DocRecord,
     pub snapshots: Vec<SnapshotInfo>,
     pub queued: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DomainPage {
+    pub url: String,
+    pub title: String,
+    pub fetched_at: i64,
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1449,20 +1458,27 @@ impl Engine {
                     format!("{}: {}", display_name(name), err.public_message())
                 }));
                 let mut provider = chain.provider;
+                let mut chain_results = chain.results;
                 if let Some(name) = provider {
+                    for r in &mut chain_results {
+                        r.provider.get_or_insert(name);
+                    }
                     notices.extend(chain.unapplied.iter().map(|k| filters::notice(name, *k)));
                     notices.extend(chain.notes);
                 }
-                let mut lists = vec![chain.results];
+                let mut lists = vec![chain_results];
                 // Any answer from a specialist, even an empty one, proves the network works.
                 let mut reached = false;
                 for (source, found) in specialists.iter().zip(asked) {
                     let name = source.name().as_str();
                     match found {
-                        Ok(found) => {
+                        Ok(mut found) => {
                             reached = true;
                             if !found.results.is_empty() {
                                 provider.get_or_insert(name);
+                                for r in &mut found.results {
+                                    r.provider.get_or_insert(name);
+                                }
                                 notices.extend(
                                     found.unapplied.iter().map(|k| filters::notice(name, *k)),
                                 );
@@ -1526,9 +1542,6 @@ impl Engine {
         {
             notices.push(format!("discovery: {}", err.public_message()));
         }
-        // shortcut: `rrf_merge` labels every live result with one provider name (the chain's,
-        // else the first specialist that answered); add a per-result source to `WebResult`
-        // when users need attribution.
         let merged = rrf_merge(&local, &web, provider, wide);
         let country_tld = f.country.as_deref().map(|cc| match cc {
             "GB" => "uk".to_owned(),
@@ -1712,15 +1725,33 @@ impl Engine {
         if prefs.is_excluded_url(&url) {
             return Ok((IndexOutcome::Skipped(EXCLUDED_TEXT.into()), None));
         }
-        if !self.robots.allowed(&self.fetcher, &url).await {
-            return Ok((IndexOutcome::Skipped("robots.txt".into()), None));
+        let policy = self.robots.policy(&self.fetcher, &url).await;
+        if !policy.allowed {
+            let reason = if policy.unreachable {
+                policy
+                    .reason
+                    .unwrap_or_else(|| "robots.txt unreachable".into())
+            } else {
+                "robots.txt".into()
+            };
+            return Ok((IndexOutcome::Skipped(reason), None));
         }
         let (final_url, page) = self.fetch_raw(&url).await?;
         if !final_indexable(&page, &final_url) || prefs.is_excluded_url(&final_url) {
             return Ok((IndexOutcome::Skipped(REDIRECT_REFUSED.into()), None));
         }
-        if final_url != url && !self.robots.allowed(&self.fetcher, &final_url).await {
-            return Ok((IndexOutcome::Skipped("robots.txt".into()), None));
+        if final_url != url {
+            let policy = self.robots.policy(&self.fetcher, &final_url).await;
+            if !policy.allowed {
+                let reason = if policy.unreachable {
+                    policy
+                        .reason
+                        .unwrap_or_else(|| "robots.txt unreachable".into())
+                } else {
+                    "robots.txt".into()
+                };
+                return Ok((IndexOutcome::Skipped(reason), None));
+            }
         }
         let parsed = self.parse(page, &final_url).await?;
         let outcome = self
@@ -2173,6 +2204,25 @@ impl Engine {
         Ok(outcome == IndexOutcome::Indexed && stored.is_some())
     }
 
+    /// Indexes `url` if needed and pins it, returning the [`IndexOutcome`] so callers can
+    /// report why a page was skipped.
+    pub async fn pin_with_outcome(&self, url: &str) -> Result<IndexOutcome, EngineError> {
+        let known = canonicalize(url)?;
+        if self
+            .with_store(move |store| store.set_pinned(&known, true))
+            .await?
+        {
+            return Ok(IndexOutcome::Indexed);
+        }
+        let (outcome, stored) = self.index_explicit(url, true).await?;
+        if outcome == IndexOutcome::Indexed && stored.is_none() {
+            return Ok(IndexOutcome::Skipped(
+                "the page could not be indexed".into(),
+            ));
+        }
+        Ok(outcome)
+    }
+
     pub async fn pinned(&self, limit: usize) -> Result<Vec<DocRecord>, EngineError> {
         let limit = limit.min(MAX_LIST);
         self.with_store(move |store| store.pinned_docs(limit)).await
@@ -2183,7 +2233,7 @@ impl Engine {
     pub async fn cached_page(&self, url: &str) -> Result<Option<FetchOutput>, EngineError> {
         let url = canonicalize(url)?;
         self.with_store(move |store| {
-            let Some(doc) = store.doc_by_url(&url)? else {
+            let Some(doc) = store.doc_by_url_or_variant(&url)? else {
                 return Ok(None);
             };
             let markdown = store.markdown(doc.id)?;
@@ -2251,12 +2301,21 @@ impl Engine {
             ForgetTarget::Url(url) => {
                 let url = canonicalize(&url)?;
                 self.with_store(move |store| {
-                    let ids = store.doc_by_url(&url)?.map(|d| d.id).into_iter().collect();
+                    let matched = store.doc_by_url_or_variant(&url)?;
+                    let ids = matched.as_ref().map(|d| d.id).into_iter().collect();
                     for table in ["frontier", "feeds"] {
                         store.conn().execute(
                             &format!("DELETE FROM {table} WHERE url = ?1"),
                             [url.as_str()],
                         )?;
+                        if let Some(doc) = &matched
+                            && doc.url != url
+                        {
+                            store.conn().execute(
+                                &format!("DELETE FROM {table} WHERE url = ?1"),
+                                [doc.url.as_str()],
+                            )?;
+                        }
                     }
                     Ok(ids)
                 })
@@ -2344,12 +2403,12 @@ impl Engine {
     pub async fn inspect(&self, url: &str) -> Result<Option<Inspection>, EngineError> {
         let url = canonicalize(url)?;
         self.with_store(move |store| {
-            let Some(doc) = store.doc_by_url(&url)? else {
+            let Some(doc) = store.doc_by_url_or_variant(&url)? else {
                 return Ok(None);
             };
             let queued = store.conn().query_row(
-                "SELECT EXISTS (SELECT 1 FROM frontier WHERE url = ?1)",
-                [url.as_str()],
+                "SELECT EXISTS (SELECT 1 FROM frontier WHERE url = ?1 OR url = ?2)",
+                [url.as_str(), doc.url.as_str()],
                 |row| row.get(0),
             )?;
             let snapshots = list_snapshots(store, doc.id)?;
@@ -2358,6 +2417,39 @@ impl Engine {
                 snapshots,
                 queued,
             }))
+        })
+        .await
+    }
+
+    /// Stored documents belonging to `host`, newest first.
+    pub async fn domain_pages(
+        &self,
+        host: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<DomainPage>, EngineError> {
+        let host = host.trim().to_ascii_lowercase();
+        let limit = i64::try_from(limit.min(MAX_LIST)).unwrap_or(i64::MAX);
+        let offset = i64::try_from(offset).unwrap_or(i64::MAX);
+        self.with_store(move |store| {
+            let mut stmt = store.conn().prepare(
+                "SELECT url, title, fetched_at, pinned
+                 FROM documents
+                 WHERE lower(host) = ?1
+                 ORDER BY fetched_at DESC, id DESC
+                 LIMIT ?2 OFFSET ?3",
+            )?;
+            let rows = stmt
+                .query_map(params![host, limit, offset], |row| {
+                    Ok(DomainPage {
+                        url: row.get(0)?,
+                        title: row.get(1)?,
+                        fetched_at: row.get(2)?,
+                        pinned: row.get::<_, i64>(3)? != 0,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
         })
         .await
     }

@@ -69,6 +69,23 @@ final class SearchViewModelTests: XCTestCase {
         XCTAssertNil(vm.errorMessage)
     }
 
+    func testEmptySubmitClearsPreviousResults() async {
+        let core = FakeCore()
+        core.responses["search"] = response(["https://a.com/"], notices: ["note"])
+        let vm = SearchViewModel(core: core)
+        vm.query = "rust"
+        await vm.submit()
+        XCTAssertEqual(vm.results.count, 1)
+        XCTAssertEqual(vm.notices, ["note"])
+
+        vm.query = "   "
+        await vm.submit()
+        XCTAssertTrue(vm.results.isEmpty)
+        XCTAssertTrue(vm.notices.isEmpty)
+        XCTAssertNil(vm.errorMessage)
+        XCTAssertEqual(core.calls.count, 1)
+    }
+
     func testNewerSubmitWinsOverSlowerOlder() async {
         let core = FakeCore()
         core.enqueue("search", response(["https://old.com/"]), delay: .milliseconds(300))

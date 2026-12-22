@@ -6,6 +6,6 @@ Publisher: Furrowly
 PackageName: Furrowly
 License: MIT OR Apache-2.0
 ShortDescription: Private, self-growing local web search
-PackageUrl: https://github.com/<owner>/furrowly
+PackageUrl: https://github.com/Nexace/Furrowly
 ManifestType: defaultLocale
 ManifestVersion: 1.9.0

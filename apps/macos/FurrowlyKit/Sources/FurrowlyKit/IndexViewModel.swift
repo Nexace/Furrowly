@@ -10,6 +10,8 @@ import Observation
 public final class IndexViewModel {
     public private(set) var status: IndexStatusDTO?
     public private(set) var domains: [DomainDTO] = []
+    public private(set) var domainPages: [String: [DomainPageDTO]] = [:]
+    public private(set) var loadingPagesFor: Set<String> = []
     public private(set) var pins: [PinDTO] = []
     public private(set) var hasMoreDomains = false
     public private(set) var message: String?
@@ -18,6 +20,8 @@ public final class IndexViewModel {
     public private(set) var capabilities: [String]
 
     public var showsPins: Bool { capabilities.contains("pins") }
+    public var showsPages: Bool { capabilities.contains("index_pages") }
+    public var canForget: Bool { capabilities.contains("index_forget") }
 
     @ObservationIgnored private let core: any CoreAPI
     private static let pageSize: UInt32 = 100
@@ -31,6 +35,7 @@ public final class IndexViewModel {
     public func updateCapabilities(_ capabilities: [String]) {
         self.capabilities = capabilities
         if !showsPins { pins = [] }
+        if !showsPages { domainPages = [:] }
     }
 
     public func load() async {
@@ -64,10 +69,40 @@ public final class IndexViewModel {
         }
     }
 
+    public func loadPages(for host: String) async {
+        guard showsPages else { return }
+        loadingPagesFor.insert(host)
+        defer { loadingPagesFor.remove(host) }
+        do {
+            let result: DomainPagesDTO = try await core.call(
+                "index.pages", DomainPagesParams(host: host, limit: 50, offset: 0))
+            domainPages[host] = result.pages
+        } catch {
+            message = Self.message(for: error)
+        }
+    }
+
+    public func forget(url: String, host: String) async {
+        guard canForget else { return }
+        do {
+            let result: ForgetResultDTO = try await core.call("index.forget", UrlParams(url: url))
+            await load()
+            if showsPages {
+                await loadPages(for: host)
+            }
+            if message == nil {
+                message = result.removed == 0 ? "Page was already removed." : "Removed \(url)."
+            }
+        } catch {
+            message = Self.message(for: error)
+        }
+    }
+
     public func clearDomain(_ domain: String) async {
         do {
             let result: ClearResultDTO = try await core.call(
                 "index.clear", ClearParams.domain(domain: domain))
+            domainPages.removeValue(forKey: domain)
             await load()
             if message == nil { message = "Removed \(Self.pages(result.removedDocuments)) from \(domain)." }
         } catch {
@@ -78,6 +113,7 @@ public final class IndexViewModel {
     public func clearAll() async {
         do {
             let result: ClearResultDTO = try await core.call("index.clear", ClearParams.all)
+            domainPages = [:]
             await load()
             if message == nil { message = "Removed \(Self.pages(result.removedDocuments))." }
         } catch {
@@ -94,7 +130,12 @@ public final class IndexViewModel {
             let outcome: IndexOutcomeDTO = try await core.call("index.add", UrlParams(url: url))
             switch outcome.outcome {
             case .indexed:
-                message = "Indexed \(url)."
+                let statusMessage = "Indexed \(url)."
+                await load()
+                if showsPages, let host = URL(string: url)?.host?.lowercased(), domainPages[host] != nil {
+                    await loadPages(for: host)
+                }
+                if message == nil { message = statusMessage }
             case .skipped:
                 message = outcome.reason.map { "Not indexed: \($0)" } ?? "Not indexed."
             case .disabled:
@@ -113,6 +154,7 @@ public final class IndexViewModel {
         do {
             let _: Empty = try await core.call("pins.add", UrlParams(url: url))
             await reloadPins()
+            setPagePinned(url: url, pinned: true)
             message = "Pinned \(url)."
         } catch {
             message = Self.message(for: error)
@@ -123,9 +165,20 @@ public final class IndexViewModel {
         do {
             let _: Empty = try await core.call("pins.remove", UrlParams(url: url))
             await reloadPins()
+            setPagePinned(url: url, pinned: false)
             message = "Unpinned \(url)."
         } catch {
             message = Self.message(for: error)
+        }
+    }
+
+    private func setPagePinned(url: String, pinned: Bool) {
+        for (host, pages) in domainPages {
+            if let index = pages.firstIndex(where: { $0.url == url }) {
+                var updated = pages
+                updated[index].pinned = pinned
+                domainPages[host] = updated
+            }
         }
     }
 

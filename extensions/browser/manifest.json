@@ -1,11 +1,12 @@
 {
   "manifest_version": 3,
   "name": "Furrowly",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Save pages to your private Furrowly search index. Sends URLs to the local Furrowly core only.",
   "permissions": ["activeTab", "storage"],
   "optional_permissions": ["webNavigation"],
   "host_permissions": ["http://127.0.0.1:47615/*"],
+  "optional_host_permissions": ["http://127.0.0.1/*", "http://localhost/*"],
   "incognito": "not_allowed",
   "background": {
     "service_worker": "background.js",

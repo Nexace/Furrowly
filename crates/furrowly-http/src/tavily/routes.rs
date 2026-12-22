@@ -114,14 +114,7 @@ fn engine_error(e: &EngineError, remote: bool) -> Error {
 }
 
 fn filter_error(e: &FilterError) -> Error {
-    let field = match e {
-        FilterError::BadLanguage(_) => "language",
-        FilterError::BadCountry(_) => "country",
-        FilterError::BadDomain(_) | FilterError::TooManyDomains => "domains",
-        FilterError::BadRange => "start_date",
-        FilterError::BadRecency | FilterError::RecencyAndRange => "time_range",
-    };
-    Error::invalid(field, e.to_string())
+    Error::bad(e.to_string())
 }
 
 fn decode<T: DeserializeOwned>(body: Result<Bytes, BytesRejection>) -> Result<T, Error> {

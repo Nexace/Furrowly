@@ -330,6 +330,9 @@ fn added_method_fixtures_roundtrip_and_parse() {
             method::PROVIDERS_TEST => roundtrip::<ProviderTestParams>(params),
             method::MODELS_STATUS => roundtrip::<Empty>(params),
             method::INDEX_EXCLUDED_DOMAINS => roundtrip::<Empty>(params),
+            method::INDEX_PAGES => roundtrip::<DomainPagesParams>(params),
+            method::INDEX_FORGET => roundtrip::<UrlParams>(params),
+            method::DATASET_LIST => roundtrip::<DatasetListParams>(params),
             method::MODELS_INSTALL => roundtrip::<ModelNameParams>(params),
             other => panic!("no params type for {other}"),
         };
@@ -354,6 +357,15 @@ fn added_method_fixtures_roundtrip_and_parse() {
             }
             method::INDEX_EXCLUDED_DOMAINS => {
                 serde_json::from_value::<Vec<String>>(result).expect("excluded domains");
+            }
+            method::INDEX_PAGES => {
+                serde_json::from_value::<DomainPagesDto>(result).expect("index.pages result");
+            }
+            method::INDEX_FORGET => {
+                serde_json::from_value::<ForgetResultDto>(result).expect("index.forget result");
+            }
+            method::DATASET_LIST => {
+                serde_json::from_value::<DatasetListDto>(result).expect("dataset.list result");
             }
             other => panic!("no result type for {other}"),
         }

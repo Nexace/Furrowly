@@ -34,6 +34,8 @@ pub struct WebResult {
     pub title: String,
     pub snippet: String,
     pub published: Option<i64>,
+    /// Originating provider or specialist name, when known.
+    pub provider: Option<&'static str>,
 }
 
 /// A provider's results plus which filters it could not apply and any extra notes.
@@ -556,6 +558,7 @@ pub(crate) fn web_result(url: &str, title: String, snippet: String) -> Option<We
         title,
         snippet,
         published: None,
+        provider: None,
     })
 }
 

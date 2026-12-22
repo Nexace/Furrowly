@@ -540,12 +540,16 @@ impl Config {
     }
 
     /// Load from `path`, or the platform config path when `None`. A missing
-    /// file means defaults; `FURROWLY_DATA_DIR` overrides `data_dir`.
+    /// default file means defaults; an explicit missing `path` is an error.
+    /// `FURROWLY_DATA_DIR` overrides `data_dir`.
     pub fn load(path: Option<&Path>) -> Result<Config, ConfigError> {
+        let explicit = path.is_some();
         let path = path.map_or_else(|| config_dir().join(CONFIG_FILE), Path::to_path_buf);
         let mut config = match std::fs::read_to_string(&path) {
             Ok(text) => toml::from_str(&text).map_err(|e| parse_error(&path, &text, &e))?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Config::default(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && !explicit => {
+                Config::default()
+            }
             Err(source) => return Err(ConfigError::Read { path, source }),
         };
         static WARNED: AtomicBool = AtomicBool::new(false);
@@ -1300,10 +1304,10 @@ base_url = "http://localhost:8888"
     }
 
     #[test]
-    fn missing_file_means_defaults() {
+    fn explicit_missing_file_errors() {
         let dir = tempfile::tempdir().unwrap();
-        let c = Config::load(Some(&dir.path().join("absent.toml"))).unwrap();
-        assert_eq!(c.storage_budget_bytes, 500_000_000);
+        let err = Config::load(Some(&dir.path().join("absent.toml"))).unwrap_err();
+        assert!(matches!(err, ConfigError::Read { .. }));
     }
 
     #[test]

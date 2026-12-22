@@ -1,4 +1,4 @@
-# Maintainer: Furrowly <https://github.com/<owner>/furrowly>
+# Maintainer: Furrowly <https://github.com/Nexace/Furrowly>
 pkgname=furrowly-bin
 _name=furrowly
 # pkgver may not contain '-', so release candidates (0.4.0-rc.1) become 0.4.0_rc.1
@@ -7,14 +7,14 @@ pkgver=${_ver//-/_}
 pkgrel=1
 pkgdesc='Private, self-growing local web search'
 arch=('x86_64')
-url='https://github.com/<owner>/furrowly'
+url='https://github.com/Nexace/Furrowly'
 license=('MIT OR Apache-2.0')
 depends=('webkit2gtk-4.1' 'gtk3' 'libayatana-appindicator')
 optdepends=('plasma-workspace: KRunner integration')
 provides=('furrowly')
 conflicts=('furrowly')
 options=('!strip')
-source=("furrowly-$_ver-linux-x86_64.tar.gz::https://github.com/<owner>/furrowly/releases/download/v$_ver/furrowly-$_ver-linux-x86_64.tar.gz")
+source=("furrowly-$_ver-linux-x86_64.tar.gz::https://github.com/Nexace/Furrowly/releases/download/v$_ver/furrowly-$_ver-linux-x86_64.tar.gz")
 sha256sums=('@SHA256@')
 
 package() {

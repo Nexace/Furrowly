@@ -13,6 +13,8 @@ struct DashboardView: View {
     /// Any figure the core could not refresh; the notice and the heading pill follow this.
     private var anyStale: Bool { model.isStatusStale || model.isQueueStale || model.isResourcesStale }
 
+    @State private var isCompact = false
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 15) {
@@ -31,9 +33,16 @@ struct DashboardView: View {
                 totals
                 resources
                     .nebulaAppear(delay: 0.12)
-                HStack(alignment: .top, spacing: 12) {
-                    jobs.nebulaAppear(delay: 0.16)
-                    health.nebulaAppear(delay: 0.20)
+                if isCompact {
+                    VStack(alignment: .leading, spacing: 12) {
+                        jobs.nebulaAppear(delay: 0.16)
+                        health.nebulaAppear(delay: 0.20)
+                    }
+                } else {
+                    HStack(alignment: .top, spacing: 12) {
+                        jobs.nebulaAppear(delay: 0.16)
+                        health.nebulaAppear(delay: 0.20)
+                    }
                 }
                 snapshot
             }
@@ -43,8 +52,17 @@ struct DashboardView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .nebulaScrollEnd()
         }
+        .background {
+            GeometryReader { proxy in
+                Color.clear
+                    .onAppear { isCompact = proxy.size.width < 680 }
+                    .onChange(of: proxy.size.width) { _, width in
+                        isCompact = width < 680
+                    }
+            }
+        }
         .nebulaScrollFade()
-        .frame(minWidth: 640, minHeight: 480)
+        .frame(minWidth: 0, minHeight: 400)
         .onAppear {
             if let appModel {
                 model.updateCapabilities(appModel.capabilities)
@@ -89,16 +107,29 @@ struct DashboardView: View {
     // MARK: totals
 
     private var totals: some View {
-        HStack(spacing: 12) {
-            statCard("Documents", number(model.resources?.documents ?? model.status?.documents), "Saved web pages")
-                .nebulaAppear(delay: 0.00)
-            statCard("Passages", number(model.status?.passages), "Searchable text segments")
-                .nebulaAppear(delay: 0.04)
-            statCard("Storage used", storage, "Index, cache, and model files")
-                .nebulaAppear(delay: 0.08)
+        Group {
+            if isCompact {
+                VStack(spacing: 12) {
+                    statCard("Documents", number(model.resources?.documents ?? model.status?.documents), "Saved web pages")
+                        .nebulaAppear(delay: 0.00)
+                    statCard("Passages", number(model.status?.passages), "Searchable text segments")
+                        .nebulaAppear(delay: 0.04)
+                    statCard("Storage used", storage, "Index, cache, and model files")
+                        .nebulaAppear(delay: 0.08)
+                }
+            } else {
+                HStack(spacing: 12) {
+                    statCard("Documents", number(model.resources?.documents ?? model.status?.documents), "Saved web pages")
+                        .nebulaAppear(delay: 0.00)
+                    statCard("Passages", number(model.status?.passages), "Searchable text segments")
+                        .nebulaAppear(delay: 0.04)
+                    statCard("Storage used", storage, "Index, cache, and model files")
+                        .nebulaAppear(delay: 0.08)
+                }
+                // Equal-height cards when one caption wraps in a narrow window.
+                .fixedSize(horizontal: false, vertical: true)
+            }
         }
-        // Equal-height cards when one caption wraps in a narrow window.
-        .fixedSize(horizontal: false, vertical: true)
     }
 
     private func statCard(_ title: String, _ value: String, _ caption: String) -> some View {
@@ -267,10 +298,17 @@ struct DashboardView: View {
             healthRow("Local search", localSearchHealth.0, localSearchHealth.1)
             divider
             if let http = model.resources?.http {
-                healthRow("Browser search", http.listening ? "Listening on \(http.port)" : "Off",
-                          http.listening ? Nebula.green : Nebula.mutedStrong)
+                healthRow("HTTP API", http.listening ? "Listening on \(http.port)" : "Off",
+                          http.listening ? Nebula.green : (http.error != nil ? Nebula.dangerText : Nebula.mutedStrong))
+                if let error = http.error {
+                    Text(verbatim: CoreError.clean(error))
+                        .font(Nebula.body(11, .regular))
+                        .foregroundStyle(Nebula.dangerText)
+                        .lineLimit(2)
+                        .textSelection(.enabled)
+                }
             } else {
-                healthRow("Browser search", "\u{2014}", Nebula.mutedStrong)
+                healthRow("HTTP API", "\u{2014}", Nebula.mutedStrong)
             }
             divider
             healthRow("Storage budget", model.storageText, Nebula.mutedStrong)

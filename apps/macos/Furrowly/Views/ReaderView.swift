@@ -42,7 +42,7 @@ struct ReaderView: View {
                 }
             }
         }
-        .frame(minWidth: 640, minHeight: 400)
+        .frame(minWidth: 360, minHeight: 400)
         .task { await model.load() }
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
@@ -157,6 +157,7 @@ struct ReaderView: View {
             NebulaTextAction(title: "Back to results") {
                 if let onBack { onBack() } else { dismiss() }
             }
+            .keyboardShortcut(.cancelAction)
             Spacer(minLength: 0)
             if let page = model.page, let url = Self.webURL(page.url) {
                 Button("Original page") { NSWorkspace.shared.open(url) }
@@ -305,21 +306,36 @@ struct MarkdownDocument: FileDocument {
 struct ReaderTarget: Hashable, Codable {
     var url: URL
     var untrusted: Bool
+    var fromQuickSearch: Bool? = nil
+
+    init(url: URL, untrusted: Bool, fromQuickSearch: Bool? = nil) {
+        self.url = url
+        self.untrusted = untrusted
+        self.fromQuickSearch = fromQuickSearch
+    }
 }
 
 /// Builds the reader state from the window's URL and the search mode that opened it.
 @MainActor
 struct ReaderWindow: View {
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.dismiss) private var dismiss
     @State private var model: ReaderViewModel
     let offline: Bool
+    let fromQuickSearch: Bool
 
-    init(url: URL, core: any CoreAPI, offline: Bool, untrusted: Bool = false) {
+    init(url: URL, core: any CoreAPI, offline: Bool, untrusted: Bool = false, fromQuickSearch: Bool = false) {
         _model = State(initialValue: ReaderViewModel(core: core, url: url, offline: offline, untrusted: untrusted))
         self.offline = offline
+        self.fromQuickSearch = fromQuickSearch
     }
 
     var body: some View {
-        ReaderView(model: model, offline: offline)
+        ReaderView(
+            model: model,
+            onBack: fromQuickSearch ? { openWindow(id: "quick"); dismiss() } : nil,
+            offline: offline
+        )
     }
 }
 

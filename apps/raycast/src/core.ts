@@ -39,7 +39,7 @@ export class RpcError extends Error {
   }
 }
 
-const VERSION = "1.0.0";
+const VERSION = "1.1.0";
 const CONNECT_TIMEOUT = 5_000;
 const HELLO_TIMEOUT = 10_000;
 const REQUEST_TIMEOUT = 30_000;

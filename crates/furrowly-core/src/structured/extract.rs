@@ -73,6 +73,14 @@ pub struct ExtractRequest {
     pub use_llm: bool,
 }
 
+fn html_title(html: &str) -> Option<String> {
+    let doc = scraper::Html::parse_document(html);
+    let sel = scraper::Selector::parse("title").ok()?;
+    let raw = doc.select(&sel).next()?.text().collect::<String>();
+    let text = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!text.is_empty()).then_some(text)
+}
+
 fn yes() -> bool {
     true
 }
@@ -434,6 +442,33 @@ impl Engine {
             if let Err(e) = apply_selectors(html, base, &req.selectors, schema, &mut f, base) {
                 page.error = Some(EngineError::Extract(e.to_string()).public_message());
                 return page;
+            }
+            if f.missing
+                .iter()
+                .any(|s| s.path.len() == 1 && s.path[0].eq_ignore_ascii_case("title"))
+                && let Some(title) = html_title(html)
+            {
+                let key = f
+                    .missing
+                    .iter()
+                    .find(|s| s.path.len() == 1 && s.path[0].eq_ignore_ascii_case("title"))
+                    .map(|s| s.path[0].clone())
+                    .unwrap_or_else(|| "title".to_owned());
+                if set_missing(
+                    &mut f.data,
+                    std::slice::from_ref(&key),
+                    Value::String(title),
+                ) {
+                    f.missing
+                        .retain(|s| !(s.path.len() == 1 && s.path[0] == key));
+                    f.provenance.push(Provenance {
+                        field: key,
+                        layer: Layer::OpenGraph,
+                        url: base.clone(),
+                        path: Some("title".to_owned()),
+                        grounded: None,
+                    });
+                }
             }
             f
         };

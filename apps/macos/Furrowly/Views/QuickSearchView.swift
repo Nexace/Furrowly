@@ -27,13 +27,22 @@ struct QuickSearchView: View {
             footer
         }
         .padding(16)
-        .frame(width: 600, alignment: .topLeading)
+        .frame(minWidth: 360, idealWidth: 560, maxWidth: 600, alignment: .topLeading)
         .nebulaGlass(radius: Nebula.radius24, fill: 0.64, raised: true, style: .frosted)
         .onAppear { fieldFocused = true }
         .onChange(of: model.results) { _, _ in selection = 0 }
         .onKeyPress(.upArrow) { move(-1); return .handled }
         .onKeyPress(.downArrow) { move(1); return .handled }
-        .onKeyPress(.escape) { dismiss(); return .handled }
+        .onKeyPress(.escape) {
+            if !DemoMode.isOn {
+                model.query = ""
+                settledQuery = ""
+                selection = 0
+                model.clear()
+            }
+            dismiss()
+            return .handled
+        }
     }
 
     // MARK: header and field
@@ -204,10 +213,10 @@ struct QuickSearchView: View {
         selection = min(max(selected + delta, 0), rows.count - 1)
     }
 
-    /// Opens a web result in the reader and closes the panel. Non-web results do nothing.
+    /// Opens a web result in the reader and closes the panel, keeping results so Back restores them.
     private func open(_ result: SearchResultDTO) {
         guard let url = ResultCard.webURL(result.url) else { return }
-        openWindow(id: "reader", value: ReaderTarget(url: url, untrusted: false))
+        openWindow(id: "reader", value: ReaderTarget(url: url, untrusted: false, fromQuickSearch: true))
         dismiss()
     }
 }

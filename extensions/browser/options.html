@@ -8,10 +8,13 @@
 <body class="options">
   <h1>Furrowly</h1>
   <label for="token">Extension token</label>
-  <p class="hint">Paste it from Furrowly › Settings › Browser. It is stored on this device and sent only to the local Furrowly core.</p>
+  <p class="hint">Run <code>furrowly api token</code> to print it (on macOS, you can also copy it from Furrowly › Settings › Browser). It is stored on this device and sent only to the local Furrowly core.</p>
   <input id="token" type="password" autocomplete="off" spellcheck="false">
+  <label for="port">Core port</label>
+  <p class="hint">Loopback HTTP port of your Furrowly core (default 47615).</p>
+  <input id="port" type="number" min="1" max="65535" step="1" autocomplete="off">
   <div class="row">
-    <button id="save" type="button">Save token</button>
+    <button id="save" type="button">Save settings</button>
     <button id="test" type="button">Test connection</button>
   </div>
   <hr>

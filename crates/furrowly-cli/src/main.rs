@@ -527,6 +527,13 @@ async fn run_main(cli: Cli, inherited: Option<std::net::TcpListener>) -> ExitCod
                     // Only the public form may leave the process: the Display can carry
                     // local paths and OS text from the store, filesystem and credentials.
                     eprintln!("furrowly: {}", engine_error.public_message());
+                    if let EngineError::Browser(
+                        furrowly_core::browser::BrowserError::Cdp(detail)
+                        | furrowly_core::browser::BrowserError::Launch(detail),
+                    ) = engine_error
+                    {
+                        eprintln!("detail: {detail}");
+                    }
                     let code = match engine_error {
                         // Invalid input and refusals (bad URL, filter, schema or selector,
                         // history off, credential URLs, bad domains) are usage errors.
@@ -623,232 +630,246 @@ async fn run(cli: Cli, inherited: Option<std::net::TcpListener>) -> anyhow::Resu
         return ops_cmd::backup(&config, action).await;
     }
     let engine = open_engine(config.clone()).await?;
+    // Long-lived server commands own the engine and shut down the browser themselves.
     match cli.command {
-        Command::Search {
-            query,
-            mode,
-            limit,
-            sites,
-            exclude_sites,
-            days,
-            from,
-            to,
-            lang,
-            country,
-            category,
-            answer,
-            json,
-        } => {
-            web_cmd::search(
-                &engine,
-                &query,
-                mode.into(),
+        Command::Api { action: None, port } => return api_cmd::api(engine, &config, port).await,
+        Command::Mcp { action: None } => return mcp::serve(engine).await,
+        _ => {}
+    }
+    let outcome: anyhow::Result<()> = async {
+        match cli.command {
+            Command::Search {
+                query,
+                mode,
                 limit,
+                sites,
+                exclude_sites,
+                days,
+                from,
+                to,
+                lang,
+                country,
+                category,
+                answer,
                 json,
-                web_cmd::SearchOptions {
-                    sites,
-                    exclude_sites,
-                    days,
-                    from,
-                    to,
-                    lang,
-                    country,
-                    category: category.map(Into::into),
-                    answer: answer.map(Into::into),
-                },
-            )
-            .await?
-        }
-        Command::Fetch {
-            url,
-            format,
-            no_index,
-            render,
-            wait_for,
-            screenshot,
-        } => {
-            let wait_for = wait_for.as_deref().map(web_cmd::wait_for_arg).transpose()?;
-            web_cmd::fetch(
-                &engine,
-                &url,
+            } => {
+                web_cmd::search(
+                    &engine,
+                    &query,
+                    mode.into(),
+                    limit,
+                    json,
+                    web_cmd::SearchOptions {
+                        sites,
+                        exclude_sites,
+                        days,
+                        from,
+                        to,
+                        lang,
+                        country,
+                        category: category.map(Into::into),
+                        answer: answer.map(Into::into),
+                    },
+                )
+                .await?
+            }
+            Command::Fetch {
+                url,
                 format,
                 no_index,
-                render.into(),
+                render,
                 wait_for,
-                screenshot.as_deref(),
-            )
-            .await?
-        }
-        Command::Map {
-            url,
-            search,
-            limit,
-            json,
-        } => web_cmd::map(&engine, &url, search, limit, json).await?,
-        Command::Extract {
-            urls,
-            query,
-            schema,
-            instructions,
-            selectors,
-            render,
-            json,
-        } => {
-            web_cmd::extract(
-                &engine,
-                web_cmd::ExtractOptions {
-                    urls,
-                    query,
-                    schema,
-                    instructions,
-                    selectors,
-                    render: render.into(),
-                    json,
-                },
-            )
-            .await?
-        }
-        Command::Index {
-            url,
-            domain,
-            pin,
-            max_pages,
-            depth,
-        } => manage::index(&engine, url, domain, pin, max_pages, depth).await?,
-        Command::Import { source } => imports::run(&engine, &config, source).await?,
-        Command::Crawl {
-            background,
-            max_pages,
-            json,
-        } => manage::crawl(&engine, &config, background, max_pages, json).await?,
-        Command::Pin { url } => manage::pin(&engine, &url, true).await?,
-        Command::Unpin { url } => manage::pin(&engine, &url, false).await?,
-        Command::Forget {
-            url,
-            domain,
-            history,
-        } => manage::forget(&engine, url, domain, history).await?,
-        Command::Export { out } => manage::export(&engine, out).await?,
-        Command::Inspect { url, domains, json } => {
-            manage::inspect(&engine, url, domains, json).await?
-        }
-        Command::Changes { url, since, json } => manage::changes(&engine, url, since, json).await?,
-        Command::Rule { action } => manage::rule(&engine, action).await?,
-        Command::Related { url, limit, json } => {
-            manage::related(&engine, &url, limit, json).await?
-        }
-        Command::Similar { url, limit, local } => {
-            similar_cmd::similar(&engine, &url, limit, local).await?
-        }
-        Command::Research {
-            query,
-            subqueries,
-            max_fetches,
-            max_tokens,
-            max_seconds,
-            json,
-        } => {
-            manage::research(
-                &engine,
-                &query,
+                screenshot,
+            } => {
+                let wait_for = wait_for.as_deref().map(web_cmd::wait_for_arg).transpose()?;
+                web_cmd::fetch(
+                    &engine,
+                    &url,
+                    format,
+                    no_index,
+                    render.into(),
+                    wait_for,
+                    screenshot.as_deref(),
+                )
+                .await?
+            }
+            Command::Map {
+                url,
+                search,
+                limit,
+                json,
+            } => web_cmd::map(&engine, &url, search, limit, json).await?,
+            Command::Extract {
+                urls,
+                query,
+                schema,
+                instructions,
+                selectors,
+                render,
+                json,
+            } => {
+                web_cmd::extract(
+                    &engine,
+                    web_cmd::ExtractOptions {
+                        urls,
+                        query,
+                        schema,
+                        instructions,
+                        selectors,
+                        render: render.into(),
+                        json,
+                    },
+                )
+                .await?
+            }
+            Command::Index {
+                url,
+                domain,
+                pin,
+                max_pages,
+                depth,
+            } => manage::index(&engine, url, domain, pin, max_pages, depth).await?,
+            Command::Import { source } => imports::run(&engine, &config, source).await?,
+            Command::Crawl {
+                background,
+                max_pages,
+                json,
+            } => manage::crawl(&engine, &config, background, max_pages, json).await?,
+            Command::Pin { url } => manage::pin(&engine, &url, true).await?,
+            Command::Unpin { url } => manage::pin(&engine, &url, false).await?,
+            Command::Forget {
+                url,
+                domain,
+                history,
+            } => manage::forget(&engine, url, domain, history).await?,
+            Command::Export { out } => manage::export(&engine, out).await?,
+            Command::Inspect { url, domains, json } => {
+                manage::inspect(&engine, url, domains, json).await?
+            }
+            Command::Changes { url, since, json } => {
+                manage::changes(&engine, url, since, json).await?
+            }
+            Command::Rule { action } => manage::rule(&engine, action).await?,
+            Command::Related { url, limit, json } => {
+                manage::related(&engine, &url, limit, json).await?
+            }
+            Command::Similar { url, limit, local } => {
+                similar_cmd::similar(&engine, &url, limit, local).await?
+            }
+            Command::Research {
+                query,
                 subqueries,
                 max_fetches,
                 max_tokens,
                 max_seconds,
                 json,
-            )
-            .await?
-        }
-        Command::Graph { action } => match action {
-            GraphAction::Rebuild => manage::graph_rebuild(&engine).await?,
-        },
-        Command::Topic { action } => manage::topic(&engine, action).await?,
-        Command::Prefs { action } => manage::prefs(&engine, action).await?,
-        Command::Exclude { action } => exclude_cmd::run(&engine, action).await?,
-        Command::Status { json } => {
-            let status = engine.status().await?;
-            let crawl = engine.crawl_status().await?;
-            if json {
-                let mut value = serde_json::to_value(&status)?;
-                value["crawl"] = serde_json::to_value(&crawl)?;
-                let diag = serve::diagnostics(&config.data_dir).await;
-                value["counters"] = diag
-                    .as_ref()
-                    .and_then(|v| v.get("counters").cloned())
-                    .unwrap_or_else(|| {
-                        serde_json::to_value(furrowly_core::observability::aggregate_log(
-                            &config.data_dir,
-                        ))
-                        .unwrap_or(serde_json::Value::Null)
-                    });
-                value["provider_breakers"] = diag
-                    .as_ref()
-                    .and_then(|v| v.get("provider_breakers").cloned())
-                    .unwrap_or(serde_json::Value::Null);
-                println!("{}", serde_json::to_string_pretty(&value)?);
-            } else {
-                println!("{} documents", status.documents);
-                println!("{} passages", status.passages);
-                println!(
-                    "{} MB used, {} MB budget",
-                    mb(status.index_bytes()),
-                    mb(status.budget_bytes)
-                );
-                if status.job_bytes > 0 {
-                    println!("{} MB of job results (not counted)", mb(status.job_bytes));
-                }
-                if status.model_bytes > 0 {
-                    println!("{} MB of models (not counted)", mb(status.model_bytes));
-                }
-                let r = &status.reranker;
-                if r.enabled {
-                    let state = match (&r.disabled_reason, r.installed, r.running) {
-                        (Some(why), _, _) => format!("disabled ({why})"),
-                        (None, false, _) => "model not installed".to_owned(),
-                        (None, true, true) => "running".to_owned(),
-                        (None, true, false) => "idle".to_owned(),
-                    };
-                    println!("reranker: {state}");
-                }
-                if let Some(v) = &status.vectors {
-                    println!("{}", manage::vectors_line(v));
-                }
-                manage::print_crawl_status(&crawl);
+            } => {
+                manage::research(
+                    &engine,
+                    &query,
+                    subqueries,
+                    max_fetches,
+                    max_tokens,
+                    max_seconds,
+                    json,
+                )
+                .await?
             }
+            Command::Graph { action } => match action {
+                GraphAction::Rebuild => manage::graph_rebuild(&engine).await?,
+            },
+            Command::Topic { action } => manage::topic(&engine, action).await?,
+            Command::Prefs { action } => manage::prefs(&engine, action).await?,
+            Command::Exclude { action } => exclude_cmd::run(&engine, action).await?,
+            Command::Status { json } => {
+                let status = engine.status().await?;
+                let crawl = engine.crawl_status().await?;
+                if json {
+                    let mut value = serde_json::to_value(&status)?;
+                    value["crawl"] = serde_json::to_value(&crawl)?;
+                    let diag = serve::diagnostics(&config.data_dir).await;
+                    value["counters"] = diag
+                        .as_ref()
+                        .and_then(|v| v.get("counters").cloned())
+                        .unwrap_or_else(|| {
+                            serde_json::to_value(furrowly_core::observability::aggregate_log(
+                                &config.data_dir,
+                            ))
+                            .unwrap_or(serde_json::Value::Null)
+                        });
+                    value["provider_breakers"] = diag
+                        .as_ref()
+                        .and_then(|v| v.get("provider_breakers").cloned())
+                        .unwrap_or(serde_json::Value::Null);
+                    println!("{}", serde_json::to_string_pretty(&value)?);
+                } else {
+                    println!("{} documents", status.documents);
+                    println!("{} passages", status.passages);
+                    println!(
+                        "{} MB used, {} MB budget",
+                        mb(status.index_bytes()),
+                        mb(status.budget_bytes)
+                    );
+                    if status.job_bytes > 0 {
+                        println!("{} MB of job results (not counted)", mb(status.job_bytes));
+                    }
+                    if status.model_bytes > 0 {
+                        println!("{} MB of models (not counted)", mb(status.model_bytes));
+                    }
+                    let r = &status.reranker;
+                    if r.enabled {
+                        let state = match (&r.disabled_reason, r.installed, r.running) {
+                            (Some(why), _, _) => format!("disabled ({why})"),
+                            (None, false, _) => "model not installed".to_owned(),
+                            (None, true, true) => "running".to_owned(),
+                            (None, true, false) => "idle".to_owned(),
+                        };
+                        println!("reranker: {state}");
+                    }
+                    if let Some(v) = &status.vectors {
+                        println!("{}", manage::vectors_line(v));
+                    }
+                    manage::print_crawl_status(&crawl);
+                }
+            }
+            Command::Docs { action } => docs_pack::docs(&engine, action).await?,
+            Command::Pack { action } => docs_pack::pack(&engine, action).await?,
+            Command::Api { action: None, .. } | Command::Mcp { action: None } => {
+                unreachable!("dispatched above")
+            }
+            Command::Jobs { action } => api_cmd::jobs(&engine, action).await?,
+            Command::Monitor { action } => {
+                monitor_cmd::run(&engine, &config, cli.config.as_deref(), action).await?;
+            }
+            Command::Vectors { action } => {
+                let path = cli.config.clone().unwrap_or_else(Config::default_path);
+                vectors_cmd::run(&engine, &config, &path, action).await?;
+            }
+            Command::Dataset { action } => {
+                dataset_cmd::run(&engine, &config, cli.config.as_deref(), action).await?;
+            }
+            Command::Browser { action } => api_cmd::browser(&engine, action).await?,
+            Command::Mcp { action: Some(_) } => anyhow::bail!("dispatched before the engine opens"),
+            Command::Serve { .. } => anyhow::bail!("serve is dispatched before the engine opens"),
+            Command::Secret { .. }
+            | Command::Doctor { .. }
+            | Command::Backup { .. }
+            | Command::Restore { .. }
+            | Command::Service { .. }
+            | Command::Models { .. }
+            | Command::Team { .. } => {
+                anyhow::bail!("dispatched before the engine opens")
+            }
+            Command::Api {
+                action: Some(_), ..
+            } => anyhow::bail!("the token is printed before startup"),
+            Command::Worker => anyhow::bail!("__worker is dispatched before startup"),
         }
-        Command::Docs { action } => docs_pack::docs(&engine, action).await?,
-        Command::Pack { action } => docs_pack::pack(&engine, action).await?,
-        Command::Api { action: None, port } => api_cmd::api(engine, &config, port).await?,
-        Command::Jobs { action } => api_cmd::jobs(&engine, action).await?,
-        Command::Monitor { action } => {
-            monitor_cmd::run(&engine, &config, cli.config.as_deref(), action).await?;
-        }
-        Command::Vectors { action } => {
-            let path = cli.config.clone().unwrap_or_else(Config::default_path);
-            vectors_cmd::run(&engine, &config, &path, action).await?;
-        }
-        Command::Dataset { action } => {
-            dataset_cmd::run(&engine, &config, cli.config.as_deref(), action).await?;
-        }
-        Command::Browser { action } => api_cmd::browser(&engine, action).await?,
-        Command::Mcp { action: None } => mcp::serve(engine).await?,
-        Command::Mcp { action: Some(_) } => anyhow::bail!("dispatched before the engine opens"),
-        Command::Serve { .. } => anyhow::bail!("serve is dispatched before the engine opens"),
-        Command::Secret { .. }
-        | Command::Doctor { .. }
-        | Command::Backup { .. }
-        | Command::Restore { .. }
-        | Command::Service { .. }
-        | Command::Models { .. }
-        | Command::Team { .. } => {
-            anyhow::bail!("dispatched before the engine opens")
-        }
-        Command::Api {
-            action: Some(_), ..
-        } => anyhow::bail!("the token is printed before startup"),
-        Command::Worker => anyhow::bail!("__worker is dispatched before startup"),
+        Ok(())
     }
-    Ok(())
+    .await;
+    engine.browser().shutdown().await;
+    outcome
 }
 
 /// The production engine. CLI integration tests point `map` and `extract` at a wiremock site

@@ -279,7 +279,13 @@ async fn import(engine: &Engine, file: &Path) -> Result<()> {
 /// Parse a user-written spec; an invalid one is a usage error (exit 2).
 fn spec(raw: &str) -> Result<PackageSpec> {
     parse_spec(raw).map_err(|error| {
-        anyhow::Error::from(UsageError(format!("invalid package spec {raw:?}: {error}")))
+        let msg = error.to_string();
+        let text = if msg.starts_with("invalid package spec") {
+            msg
+        } else {
+            format!("invalid package spec {raw:?}: {msg}")
+        };
+        anyhow::Error::from(UsageError(text))
     })
 }
 

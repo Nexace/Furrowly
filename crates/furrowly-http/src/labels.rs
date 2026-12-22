@@ -98,6 +98,25 @@ pub fn provenance(origin: &Origin, fetched_at: Option<i64>, now: i64) -> String 
     parts.join(" · ")
 }
 
+/// Metadata shown next to [`badge`], without repeating `Live` or `Cached`.
+pub fn provenance_detail(origin: &Origin, fetched_at: Option<i64>, now: i64) -> String {
+    let date = fetched_at.map(|t| relative_date(t, now));
+    let mut parts: Vec<String> = Vec::new();
+    match origin {
+        Origin::Live { provider } => {
+            parts.push(provider_name(provider).to_owned());
+        }
+        Origin::Local => {
+            parts.extend(date);
+        }
+        Origin::Both { provider } => {
+            parts.extend(date);
+            parts.push(format!("also on {}", provider_name(provider)));
+        }
+    }
+    parts.join(" · ")
+}
+
 /// The badge of a result: `Live` for a live-only result, `Cached` for one from the index.
 pub fn badge(origin: &Origin) -> &'static str {
     match origin {
@@ -196,6 +215,23 @@ mod tests {
             provider: "unknown",
         };
         assert_eq!(provenance(&odd, None, NOW), "Live · unknown");
+    }
+
+    #[test]
+    fn provenance_detail_omits_badge_word() {
+        let live = Origin::Live {
+            provider: "searxng",
+        };
+        let both = Origin::Both { provider: "brave" };
+        let at = Some(NOW - 3 * DAY);
+        assert_eq!(provenance_detail(&live, None, NOW), "SearXNG");
+        assert_eq!(provenance_detail(&Origin::Local, at, NOW), "3 days ago");
+        assert_eq!(provenance_detail(&Origin::Local, None, NOW), "");
+        assert_eq!(
+            provenance_detail(&both, at, NOW),
+            "3 days ago · also on Brave"
+        );
+        assert_eq!(provenance_detail(&both, None, NOW), "also on Brave");
     }
 
     #[test]

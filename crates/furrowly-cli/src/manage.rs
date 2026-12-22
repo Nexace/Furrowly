@@ -387,6 +387,13 @@ pub async fn index(
         (Some(url), None) => {
             let outcome = engine.index_url(&url).await?;
             println!("{}", outcome_label(&outcome));
+            if let furrowly_core::engine::IndexOutcome::Skipped(reason) = &outcome
+                && reason != "robots.txt"
+                && !reason.contains("excluded")
+                && !reason.contains("not a")
+            {
+                return Err(ExitWith(1).into());
+            }
         }
         _ => return Err(UsageError("give a URL or --domain".to_owned()).into()),
     }
@@ -394,13 +401,21 @@ pub async fn index(
 }
 
 pub async fn pin(engine: &Engine, url: &str, pinned: bool) -> Result<()> {
-    if engine.pin(url, pinned).await? {
-        println!("{}", if pinned { "pinned" } else { "unpinned" });
-        Ok(())
-    } else if pinned {
-        bail!("not pinned: the page could not be indexed")
-    } else {
-        bail!("not found: that page is not in the index")
+    if !pinned {
+        if engine.pin(url, false).await? {
+            println!("unpinned");
+            return Ok(());
+        }
+        bail!("not found: that page is not in the index");
+    }
+    use furrowly_core::engine::IndexOutcome;
+    match engine.pin_with_outcome(url).await? {
+        IndexOutcome::Indexed => {
+            println!("pinned");
+            Ok(())
+        }
+        IndexOutcome::Skipped(reason) => bail!("not pinned: {reason}"),
+        IndexOutcome::Disabled => bail!("not pinned: indexing is disabled"),
     }
 }
 

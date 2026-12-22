@@ -35,7 +35,10 @@ pub mod method {
     pub const INDEX_ADD: &str = "index.add";
     pub const INDEX_STATUS: &str = "index.status";
     pub const INDEX_DOMAINS: &str = "index.domains";
+    pub const INDEX_PAGES: &str = "index.pages";
+    pub const INDEX_FORGET: &str = "index.forget";
     pub const INDEX_EXCLUDED_DOMAINS: &str = "index.excluded_domains";
+    pub const DATASET_LIST: &str = "dataset.list";
     pub const INDEX_CLEAR: &str = "index.clear";
     pub const FEEDBACK_SET: &str = "feedback.set";
     pub const FEEDBACK_RESET: &str = "feedback.reset";
@@ -85,6 +88,9 @@ pub mod method {
         MODELS_STATUS,
         MODELS_INSTALL,
         INDEX_EXCLUDED_DOMAINS,
+        INDEX_PAGES,
+        INDEX_FORGET,
+        DATASET_LIST,
     ];
 }
 
@@ -101,6 +107,12 @@ pub mod capability {
     pub const SETTINGS_EXTENDED: &str = "settings_extended";
     /// `index.excluded_domains`.
     pub const EXCLUSIONS: &str = "exclusions";
+    /// `index.pages`.
+    pub const INDEX_PAGES: &str = "index_pages";
+    /// `index.forget`.
+    pub const INDEX_FORGET: &str = "index_forget";
+    /// `dataset.list`.
+    pub const DATASETS: &str = "datasets";
 }
 
 /// The core tools `tools.call` runs; any other name is refused.
@@ -461,6 +473,60 @@ pub struct DomainsParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DomainPagesParams {
+    pub host: String,
+    #[serde(default = "default_domains_limit")]
+    pub limit: u32,
+    #[serde(default)]
+    pub offset: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DomainPageDto {
+    pub url: String,
+    pub title: String,
+    pub fetched_at: i64,
+    pub pinned: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DomainPagesDto {
+    pub pages: Vec<DomainPageDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DatasetListParams {
+    #[serde(default = "default_dataset_limit")]
+    pub limit: u32,
+}
+
+fn default_dataset_limit() -> u32 {
+    50
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DatasetSummaryDto {
+    pub id: String,
+    pub status: String,
+    pub description: Option<String>,
+    pub rows: u64,
+    pub done: u64,
+    pub failed: u64,
+    pub skipped: u64,
+    pub pending: u64,
+    pub running: u64,
+    pub max_items: u32,
+    pub created_at: i64,
+    pub finished_at: Option<i64>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DatasetListDto {
+    pub datasets: Vec<DatasetSummaryDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DomainDto {
     pub domain: String,
     pub documents: u64,
@@ -479,6 +545,11 @@ pub enum ClearParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ClearResultDto {
     pub removed_documents: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ForgetResultDto {
+    pub removed: u64,
 }
 
 // feedback ------------------------------------------------------------------

@@ -570,13 +570,19 @@ impl Engine {
         failed: Option<(StatusInfo, String)>,
     ) -> Result<ScrapeOutput, EngineError> {
         let id = doc.id;
-        let markdown = self
+        let (markdown, language): (String, Option<String>) = self
             .with_store(move |store| {
                 let markdown = store.markdown(id)?;
+                let lang = store
+                    .conn()
+                    .query_row("SELECT lang FROM documents WHERE id = ?1", [id], |r| {
+                        r.get(0)
+                    })
+                    .unwrap_or(None);
                 if touch {
                     store.touch(id)?;
                 }
-                Ok(markdown)
+                Ok((markdown, lang))
             })
             .await?;
         let age = self.clock.now().saturating_sub(doc.fetched_at).max(0);
@@ -606,7 +612,7 @@ impl Engine {
             .to_owned(),
             title: doc.title,
             description: None,
-            language: None,
+            language,
             markdown,
             html: None,
             raw_html: None,
@@ -690,6 +696,8 @@ impl Engine {
         let mut notices = Vec::new();
 
         let mut allowed = false;
+        let mut robots_unreachable = false;
+        let mut robots_reason: Option<String> = None;
         let mut final_ok = true;
         let mut page = if forced {
             // Nothing is fetched here: `render` runs the URL gate (and robots, when indexing) first.
@@ -700,7 +708,12 @@ impl Engine {
             };
             self.page_from_render(r, keep_html).await?
         } else {
-            allowed = index && self.robots.allowed(&self.fetcher, &url).await;
+            if index {
+                let p = self.robots.policy(&self.fetcher, &url).await;
+                allowed = p.allowed;
+                robots_unreachable = p.unreachable;
+                robots_reason = p.reason;
+            }
             let conditional = validators.is_some();
             let fetched = self
                 .fetch_conditional(&url, validators.unwrap_or_default(), retry, cancel)
@@ -712,7 +725,10 @@ impl Engine {
             final_ok = final_indexable(&raw, &final_url);
             // A redirect can land on a path or origin robots.txt forbids.
             if allowed && final_url != url && final_ok {
-                allowed = self.robots.allowed(&self.fetcher, &final_url).await;
+                let p = self.robots.policy(&self.fetcher, &final_url).await;
+                allowed = p.allowed;
+                robots_unreachable = p.unreachable;
+                robots_reason = p.reason;
             }
             let (status, content_type) = (raw.status, raw.content_type.clone());
             let scripted = matches!(&raw.body, Body::Html(h) if has_script(h));
@@ -760,7 +776,14 @@ impl Engine {
                 if page.render.is_some() {
                     // The browser may have ended on another URL than the fetch.
                     final_ok = final_url_indexable(&page.final_url);
-                    allowed = index && self.robots.allowed(&self.fetcher, &page.final_url).await;
+                    if index {
+                        let p = self.robots.policy(&self.fetcher, &page.final_url).await;
+                        allowed = p.allowed;
+                        robots_unreachable = p.unreachable;
+                        robots_reason = p.reason;
+                    } else {
+                        allowed = false;
+                    }
                 }
             }
             page
@@ -770,7 +793,14 @@ impl Engine {
         }
         if forced {
             final_ok = final_url_indexable(&page.final_url);
-            allowed = index && self.robots.allowed(&self.fetcher, &page.final_url).await;
+            if index {
+                let p = self.robots.policy(&self.fetcher, &page.final_url).await;
+                allowed = p.allowed;
+                robots_unreachable = p.unreachable;
+                robots_reason = p.reason;
+            } else {
+                allowed = false;
+            }
         }
         // The page is judged once, after any render: an empty page, soft 404, login wall or
         // bot check is a failure, not a result, and nothing below stores it.
@@ -807,7 +837,12 @@ impl Engine {
         } else if !final_ok {
             IndexOutcome::Skipped(REDIRECT_REFUSED.into())
         } else if !allowed {
-            IndexOutcome::Skipped("robots.txt".into())
+            let reason = if robots_unreachable {
+                robots_reason.unwrap_or_else(|| "robots.txt unreachable".into())
+            } else {
+                "robots.txt".into()
+            };
+            IndexOutcome::Skipped(reason)
         } else {
             // The page arrived fine; a store failure must not lose it.
             self.store_page(

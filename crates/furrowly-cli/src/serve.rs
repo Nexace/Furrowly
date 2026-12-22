@@ -252,29 +252,43 @@ async fn http_supervisor(s: HttpSupervisor) {
         let serve_inherited = on && inherited_fits;
         let stop = s.shutdown.child_token();
         let mut tasks = Vec::new();
+        let mut retry_bind = false;
         if on {
             let listener = s
                 .inherited
                 .as_ref()
                 .filter(|_| serve_inherited)
                 .and_then(|listener| listener.try_clone().ok());
-            tasks.extend(
-                start_http(
-                    &s.ctx,
-                    s.token.clone(),
-                    listener,
-                    s.work.clone(),
-                    stop.clone(),
-                )
-                .await,
-            );
+            match start_http(
+                &s.ctx,
+                s.token.clone(),
+                listener,
+                s.work.clone(),
+                stop.clone(),
+            )
+            .await
+            {
+                (Some(task), bound) => {
+                    tasks.push(task);
+                    retry_bind = !bound;
+                }
+                (None, _) => retry_bind = true,
+            }
         }
         if !serve_inherited && let Some(listener) = &s.inherited {
             tasks.extend(refuse_connections(listener, stop.clone()));
         }
-        let again = tokio::select! {
-            changed = enabled.changed() => changed.is_ok(),
-            () = s.shutdown.cancelled() => false,
+        let again = if retry_bind {
+            tokio::select! {
+                changed = enabled.changed() => changed.is_ok(),
+                () = s.shutdown.cancelled() => false,
+                () = sleep(HTTP_RETRY_INTERVAL) => true,
+            }
+        } else {
+            tokio::select! {
+                changed = enabled.changed() => changed.is_ok(),
+                () = s.shutdown.cancelled() => false,
+            }
         };
         stop.cancel();
         for mut task in tasks {
@@ -329,18 +343,21 @@ fn refuse_connections(
     }))
 }
 
+/// How long to wait before retrying a failed HTTP loopback bind.
+const HTTP_RETRY_INTERVAL: Duration = Duration::from_secs(10);
+
 /// Starts the loopback HTTP API and the Phase 6 job runner in this process (the same
 /// `api_cmd::run_http` as `furrowly api`), sharing the engine, the token lock and `activity`.
-/// It serves `inherited` when given, else binds `127.0.0.1:<api.port>`. A port that cannot be
-/// bound (another `furrowly api` holds it) is logged and reported in `ctx.http_status`; IPC
-/// keeps running either way.
+/// It serves `inherited` when given, else binds `127.0.0.1:<api.port>`. When the port cannot
+/// be bound, jobs and monitors still run and the supervisor retries binding periodically.
+/// Returns `(task, bound)`.
 async fn start_http(
     ctx: &ServerContext,
     token: Arc<RwLock<String>>,
     inherited: Option<std::net::TcpListener>,
     work: HttpWork,
     shutdown: CancellationToken,
-) -> Option<JoinHandle<()>> {
+) -> (Option<JoinHandle<()>>, bool) {
     let status = ctx.http_status.clone();
     let set = move |listening: bool, port: u16, error: Option<String>| {
         *status.write().unwrap_or_else(PoisonError::into_inner) = HttpStatus {
@@ -364,7 +381,30 @@ async fn start_http(
             // HttpError's text is fixed (the port and an I/O error kind), safe to show.
             eprintln!("furrowly serve: HTTP API not started: {error}");
             set(false, port, Some(error.to_string()));
-            return None;
+            // Keep jobs and monitors running even while the HTTP port is unavailable.
+            let engine = ctx.engine.clone();
+            let jobs_notify = Arc::new(tokio::sync::Notify::new());
+            let task = tokio::spawn(async move {
+                let _ = engine.expire_jobs().await;
+                let runner = crate::api_cmd::start_runner(&engine, &jobs_notify, &shutdown)
+                    .ok()
+                    .flatten();
+                let monitors = crate::api_cmd::start_monitors(&engine, &shutdown)
+                    .ok()
+                    .flatten();
+                *work.jobs.lock().unwrap_or_else(PoisonError::into_inner) =
+                    runner.as_ref().map(|r| r.activity());
+                *work.monitors.lock().unwrap_or_else(PoisonError::into_inner) =
+                    monitors.as_ref().map(|m| m.active());
+                shutdown.cancelled().await;
+                if let Some(runner) = runner {
+                    runner.join().await;
+                }
+                if let Some(monitors) = monitors {
+                    monitors.join().await;
+                }
+            });
+            return (Some(task), false);
         }
     };
     let port = listener.local_addr().map_or(port, |addr| addr.port());
@@ -380,7 +420,7 @@ async fn start_http(
         })),
         last_search: Default::default(),
     };
-    Some(tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         let ready = |runner: Option<RunnerActivity>, any_monitor: Option<Arc<AtomicBool>>| {
             *work.jobs.lock().unwrap_or_else(PoisonError::into_inner) = runner;
             *work.monitors.lock().unwrap_or_else(PoisonError::into_inner) = any_monitor;
@@ -392,7 +432,8 @@ async fn start_http(
                 set(false, port, Some("the HTTP API stopped".to_owned()));
             }
         }
-    }))
+    });
+    (Some(task), true)
 }
 
 /// What keeps the core up on the HTTP side: requests in flight, the job runner once
@@ -555,6 +596,8 @@ async fn semantic_loop(s: SemanticLoop) {
 /// `furrowly serve --detach`: start a core if none answers, and return once it does.
 pub async fn detach(config: &Config, config_arg: Option<&Path>) -> Result<()> {
     let data_dir = &config.data_dir;
+    #[cfg(unix)]
+    furrowly_api::socket_path(data_dir)?;
     if answers(data_dir).await {
         return Ok(());
     }
@@ -566,17 +609,23 @@ pub async fn detach(config: &Config, config_arg: Option<&Path>) -> Result<()> {
     } else {
         false
     };
+    let mut exited = None;
     let up = start_core(
         || answers(data_dir),
         managed,
-        || spawn_detached(config_arg),
+        || spawn_detached(config_arg).map(Some),
         DETACH_WAIT,
+        &mut exited,
     )
     .await?;
     if up {
         return Ok(());
     }
-    eprintln!("furrowly: the core did not answer within 10 seconds");
+    if let Some(status) = exited {
+        eprintln!("furrowly: the core exited before answering ({status})");
+    } else {
+        eprintln!("furrowly: the core did not answer within 10 seconds");
+    }
     Err(ExitWith(1).into())
 }
 
@@ -586,22 +635,31 @@ pub async fn detach(config: &Config, config_arg: Option<&Path>) -> Result<()> {
 async fn start_core<P, F>(
     probe: P,
     managed: bool,
-    spawn: impl FnOnce() -> Result<()>,
+    spawn: impl FnOnce() -> Result<Option<std::process::Child>>,
     window: Duration,
+    exited: &mut Option<std::process::ExitStatus>,
 ) -> Result<bool>
 where
     P: Fn() -> F,
     F: Future<Output = bool>,
 {
     let end = Instant::now() + window;
-    if managed && answers_before(&probe, Instant::now() + window / 2).await {
+    if managed && answers_before(&probe, Instant::now() + window / 2, None).await {
         return Ok(true);
     }
-    spawn()?;
-    Ok(answers_before(&probe, end).await)
+    let mut child = spawn()?;
+    if answers_before(&probe, end, child.as_mut()).await {
+        return Ok(true);
+    }
+    *exited = child.and_then(|mut c| c.try_wait().ok().flatten());
+    Ok(false)
 }
 
-async fn answers_before<P, F>(probe: &P, end: Instant) -> bool
+async fn answers_before<P, F>(
+    probe: &P,
+    end: Instant,
+    mut child: Option<&mut std::process::Child>,
+) -> bool
 where
     P: Fn() -> F,
     F: Future<Output = bool>,
@@ -609,6 +667,11 @@ where
     loop {
         if probe().await {
             return true;
+        }
+        if let Some(child) = child.as_deref_mut()
+            && let Ok(Some(_)) = child.try_wait()
+        {
+            return false;
         }
         if Instant::now() >= end {
             return false;
@@ -701,7 +764,7 @@ fn start_with_service_manager() -> bool {
 }
 
 /// Runs `furrowly serve` in its own process group or session, without a console or stdio.
-fn spawn_detached(config_arg: Option<&Path>) -> Result<()> {
+fn spawn_detached(config_arg: Option<&Path>) -> Result<std::process::Child> {
     let mut command = std::process::Command::new(std::env::current_exe()?);
     if let Some(path) = config_arg {
         command.arg("--config").arg(path);
@@ -715,16 +778,61 @@ fn spawn_detached(config_arg: Option<&Path>) -> Result<()> {
     {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
+        Ok(command.spawn()?)
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+        Ok(spawn_detached_windows(&mut command)?)
     }
-    command.spawn()?;
-    Ok(())
+    #[cfg(not(any(unix, windows)))]
+    {
+        Ok(command.spawn()?)
+    }
+}
+
+/// Clears `HANDLE_FLAG_INHERIT` on the caller's std handles around `spawn` so a caller
+/// capturing stdout/stderr pipes does not hang waiting for the detached core to close them.
+#[cfg(windows)]
+fn spawn_detached_windows(
+    command: &mut std::process::Command,
+) -> std::io::Result<std::process::Child> {
+    use std::os::windows::process::CommandExt;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+    const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+    const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
+    unsafe extern "system" {
+        fn GetStdHandle(n_std_handle: u32) -> isize;
+        fn GetHandleInformation(h_object: isize, lpdw_flags: *mut u32) -> i32;
+        fn SetHandleInformation(h_object: isize, dw_mask: u32, dw_flags: u32) -> i32;
+    }
+    let mut saved = Vec::new();
+    for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: plain Win32 handle-flag queries on the process's standard handles.
+        unsafe {
+            let h = GetStdHandle(id);
+            let mut flags = 0u32;
+            if h != 0
+                && h != -1
+                && GetHandleInformation(h, &mut flags) != 0
+                && (flags & HANDLE_FLAG_INHERIT) != 0
+            {
+                let _ = SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+                saved.push(h);
+            }
+        }
+    }
+    command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    let spawned = command.spawn();
+    for h in saved {
+        // SAFETY: restoring the exact inherit flag we cleared above.
+        unsafe {
+            let _ = SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+        }
+    }
+    spawned
 }
 
 #[cfg(test)]
@@ -961,11 +1069,12 @@ mod tests {
         let spawned = AtomicUsize::new(0);
         let spawn = || {
             spawned.fetch_add(1, Ordering::SeqCst);
-            Ok(())
+            Ok(None)
         };
         // The service manager "started" a core that never answers: spawn directly, once.
         let none = || async { false };
-        let up = start_core(none, true, spawn, Duration::from_millis(400)).await;
+        let mut exited = None;
+        let up = start_core(none, true, spawn, Duration::from_millis(400), &mut exited).await;
         assert!(!up.unwrap());
         assert_eq!(spawned.load(Ordering::SeqCst), 1);
 
@@ -977,9 +1086,10 @@ mod tests {
             false,
             || {
                 spawned.fetch_add(1, Ordering::SeqCst);
-                Ok(())
+                Ok(None)
             },
             Duration::from_secs(2),
+            &mut exited,
         )
         .await;
         assert!(up.unwrap());
@@ -992,6 +1102,7 @@ mod tests {
             true,
             || panic!("the service manager's core answered"),
             Duration::from_secs(2),
+            &mut exited,
         )
         .await;
         assert!(up.unwrap());

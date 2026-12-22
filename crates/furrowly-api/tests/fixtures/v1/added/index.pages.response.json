@@ -1,0 +1,14 @@
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": {
+    "pages": [
+      {
+        "url": "https://example.com/",
+        "title": "Example Domain",
+        "fetched_at": 1700000000,
+        "pinned": false
+      }
+    ]
+  }
+}

@@ -11,7 +11,14 @@ struct SettingsScreen: View {
 
     @State private var tab: SettingsTab = .providers
     @State private var loaded = false
+    @State private var copiedSnippet: String?
+    @State private var tokenCopied = false
+    @State private var confirmingRotate = false
+    @State private var isSingleColumn = false
     @FocusState private var braveFocused: Bool
+    @FocusState private var tavilyFocused: Bool
+    @FocusState private var marginaliaFocused: Bool
+    @FocusState private var searxngFocused: Bool
     @Environment(ToastCenter.self) private var toasts: ToastCenter?
 
     private enum SettingsTab: String, CaseIterable, Identifiable {
@@ -37,12 +44,35 @@ struct SettingsScreen: View {
         var id: String { name }
     }
 
-    private static let snippets: [Snippet] = [
-        Snippet(name: "Claude Code", text: "claude mcp add --transport stdio furrowly -- furrowly mcp"),
-        Snippet(name: "Codex", text: "[mcp_servers.furrowly]\ncommand = \"furrowly\"\nargs = [\"mcp\"]"),
-        Snippet(name: "Cursor", text: "{\"mcpServers\":{\"furrowly\":{\"command\":\"furrowly\",\"args\":[\"mcp\"]}}}"),
-        Snippet(name: "OpenCode", text: "{\"mcp\":{\"servers\":{\"furrowly\":{\"type\":\"local\",\"command\":[\"furrowly\",\"mcp\"]}}}}"),
-    ]
+    private static var cliPath: String {
+        let bundled = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/furrowly").path
+        return FileManager.default.isExecutableFile(atPath: bundled) ? bundled : "furrowly"
+    }
+
+    private static func jsonEscape(_ value: String) -> String {
+        value.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+    }
+
+    private static func shellQuote(_ value: String) -> String {
+        guard value.contains(where: { $0.isWhitespace || $0 == "\"" || $0 == "'" || $0 == "\\" }) else {
+            return value
+        }
+        return "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private static var snippets: [Snippet] {
+        let path = cliPath
+        let shellPath = shellQuote(path)
+        let jsonPath = jsonEscape(path)
+        let tomlPath = jsonEscape(path)
+        return [
+            Snippet(name: "Claude Code", text: "claude mcp add --transport stdio furrowly -- \(shellPath) mcp"),
+            Snippet(name: "Codex", text: "[mcp_servers.furrowly]\ncommand = \"\(tomlPath)\"\nargs = [\"mcp\"]"),
+            Snippet(name: "Cursor", text: "{\"mcpServers\":{\"furrowly\":{\"command\":\"\(jsonPath)\",\"args\":[\"mcp\"]}}}"),
+            Snippet(name: "OpenCode", text: "{\"mcp\":{\"servers\":{\"furrowly\":{\"type\":\"local\",\"command\":[\"\(jsonPath)\",\"mcp\"]}}}}"),
+        ]
+    }
 
     var body: some View {
         ScrollView {
@@ -66,8 +96,17 @@ struct SettingsScreen: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .nebulaScrollEnd()
         }
+        .background {
+            GeometryReader { proxy in
+                Color.clear
+                    .onAppear { isSingleColumn = proxy.size.width < 900 }
+                    .onChange(of: proxy.size.width) { _, width in
+                        isSingleColumn = width < 900
+                    }
+            }
+        }
         .nebulaScrollFade()
-        .frame(minWidth: 640, minHeight: 480)
+        .frame(minWidth: 0, minHeight: 400)
         .task {
             await model.load()
             await model.loadModels()
@@ -75,6 +114,29 @@ struct SettingsScreen: View {
         }
         .onChange(of: braveFocused) { old, new in
             if old && !new { saveProviders() }
+        }
+        .onChange(of: tavilyFocused) { old, new in
+            if old && !new { saveProviders() }
+        }
+        .onChange(of: marginaliaFocused) { old, new in
+            if old && !new { saveProviders() }
+        }
+        .onChange(of: searxngFocused) { old, new in
+            if old && !new { saveProviders() }
+        }
+        .confirmationDialog(
+            "Rotate browser & API token?",
+            isPresented: $confirmingRotate,
+            titleVisibility: .visible
+        ) {
+            Button("Rotate token", role: .destructive) {
+                Task {
+                    await model.rotateToken()
+                    toasts?.show(model.errorMessage ?? "Token rotated.")
+                }
+            }
+        } message: {
+            Text("Any signed-in browser tab or extension using the current token will need the new one.")
         }
     }
 
@@ -109,9 +171,11 @@ struct SettingsScreen: View {
     }
 
     private var tabBar: some View {
-        HStack(spacing: 8) {
-            ForEach(SettingsTab.allCases) { item in
-                tabButton(item)
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(SettingsTab.allCases) { item in
+                    tabButton(item)
+                }
             }
         }
     }
@@ -140,21 +204,12 @@ struct SettingsScreen: View {
     @ViewBuilder private var content: some View {
         switch tab {
         case .providers:
-            VStack(alignment: .leading, spacing: 15) {
-                HStack(alignment: .top, spacing: 15) {
-                    VStack(spacing: 15) {
-                        providersCard
-                        privacyCard
-                    }
-                    VStack(spacing: 15) {
-                        modelsCard
-                        teamCard
-                    }
-                }
-                mcpBlock
-            }
+            providersCard
         case .privacy:
-            privacyCard
+            VStack(alignment: .leading, spacing: 15) {
+                privacyCard
+                tokenCard
+            }
         case .models:
             modelsCard
         case .mcp:
@@ -188,8 +243,12 @@ struct SettingsScreen: View {
 
     private var providersCard: some View {
         let configured = model.providerConfigured
-        let placeholder = model.braveKeySet && model.braveKey.isEmpty ? "Key saved" : "Brave API key"
-        let canTest = model.braveKeySet || !model.braveKey.isEmpty
+        let bravePlaceholder = model.braveKeySet && model.braveKey.isEmpty ? "Key saved" : "Brave API key"
+        let tavilyPlaceholder = model.tavilyKeySet && model.tavilyKey.isEmpty ? "Key saved" : "Tavily API key"
+        let marginaliaPlaceholder = model.marginaliaKeySet && model.marginaliaKey.isEmpty
+            ? "Key saved"
+            : "Optional \u{2014} leave blank for shared public key"
+        let canTestBrave = model.braveKeySet || !model.braveKey.isEmpty
         return card(
             "Web providers",
             pill: NebulaPill(
@@ -198,24 +257,29 @@ struct SettingsScreen: View {
                 fill: configured ? Nebula.green.opacity(0.14) : Nebula.line.opacity(0.4)
             )
         ) {
-            Text(verbatim: "Brave, Tavily, SearXNG and Marginalia")
+            Text(verbatim: "Brave, Tavily, SearXNG, and Marginalia")
                 .font(Nebula.body(13, .regular))
                 .foregroundStyle(Nebula.mutedStrong)
-            HStack(spacing: 8) {
-                NebulaKeyField(label: "Brave API key", placeholder: placeholder, text: $model.braveKey, focus: $braveFocused) {
-                    saveProviders()
-                }
-                Button {
-                    Task {
-                        await model.testBraveProvider()
-                        toasts?.show(model.providerTestMessage ?? "")
+            VStack(alignment: .leading, spacing: 6) {
+                Text(verbatim: "Brave Search")
+                    .font(Nebula.body(12, .semibold))
+                    .foregroundStyle(Nebula.mutedStrong)
+                HStack(spacing: 8) {
+                    NebulaKeyField(label: "Brave API key", placeholder: bravePlaceholder, text: $model.braveKey, focus: $braveFocused) {
+                        saveProviders()
                     }
-                } label: {
-                    Text(verbatim: model.isTestingProvider ? "Testing\u{2026}" : "Test")
+                    Button {
+                        Task {
+                            await model.testBraveProvider()
+                            toasts?.show(model.providerTestMessage ?? "")
+                        }
+                    } label: {
+                        Text(verbatim: model.isTestingProvider ? "Testing\u{2026}" : "Test")
+                    }
+                    .buttonStyle(NebulaQuietButtonStyle())
+                    .nebulaFocusRing()
+                    .disabled(model.isTestingProvider || !canTestBrave)
                 }
-                .buttonStyle(NebulaQuietButtonStyle())
-                .nebulaFocusRing()
-                .disabled(model.isTestingProvider || !canTest)
             }
             if let message = model.providerTestMessage {
                 Text(verbatim: message)
@@ -223,9 +287,117 @@ struct SettingsScreen: View {
                     .foregroundStyle(Nebula.text)
                     .textSelection(.enabled)
             }
-            Text("Keys are stored in furrowly.toml as plain text, readable only by your user.")
+            VStack(alignment: .leading, spacing: 6) {
+                Text(verbatim: "Tavily")
+                    .font(Nebula.body(12, .semibold))
+                    .foregroundStyle(Nebula.mutedStrong)
+                NebulaKeyField(label: "Tavily API key", placeholder: tavilyPlaceholder, text: $model.tavilyKey, focus: $tavilyFocused) {
+                    saveProviders()
+                }
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                Text(verbatim: "SearXNG instance URL")
+                    .font(Nebula.body(12, .semibold))
+                    .foregroundStyle(Nebula.mutedStrong)
+                TextField("https://searx.example.org", text: $model.searxngURL)
+                    .textFieldStyle(.plain)
+                    .font(Nebula.body(14, .regular))
+                    .foregroundStyle(Nebula.text)
+                    .focused($searxngFocused)
+                    .onSubmit { saveProviders() }
+                    .padding(.horizontal, 12)
+                    .frame(maxWidth: .infinity, minHeight: 44, maxHeight: 44, alignment: .leading)
+                    .background(Nebula.chrome, in: RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous)
+                            .strokeBorder(Nebula.line, lineWidth: 1)
+                    }
+                    .nebulaFieldFocus(searxngFocused)
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                Toggle("Marginalia", isOn: $model.marginaliaEnabled)
+                    .toggleStyle(.switch)
+                    .tint(Nebula.action)
+                    .font(Nebula.body(12, .semibold))
+                    .foregroundStyle(Nebula.mutedStrong)
+                    .onChange(of: model.marginaliaEnabled) { _, _ in
+                        Task {
+                            await model.save()
+                            if let error = model.errorMessage {
+                                toasts?.show(error)
+                            }
+                        }
+                    }
+                NebulaKeyField(
+                    label: "Marginalia API key",
+                    placeholder: marginaliaPlaceholder,
+                    text: $model.marginaliaKey,
+                    focus: $marginaliaFocused
+                ) {
+                    saveProviders()
+                }
+                Text("Uses a shared public key when left blank.")
+                    .font(Nebula.body(11, .regular))
+                    .foregroundStyle(Nebula.mutedStrong)
+            }
+            Text("Keys are stored locally in Furrowly\u{2019}s config file as plain text, readable only by your user.")
                 .font(Nebula.body(12, .regular))
                 .foregroundStyle(Nebula.mutedStrong)
+        }
+    }
+
+    private var tokenCard: some View {
+        card("Browser & API token") {
+            Text(verbatim: "Use this token to sign in to the local web search UI and pair the browser extension.")
+                .font(Nebula.body(13, .regular))
+                .foregroundStyle(Nebula.mutedStrong)
+                .fixedSize(horizontal: false, vertical: true)
+            if !model.httpStatusText.isEmpty {
+                Text(verbatim: model.httpStatusText)
+                    .font(Nebula.mono(11))
+                    .foregroundStyle(Nebula.mutedStrong)
+            }
+            if let token = model.token {
+                Text(verbatim: token)
+                    .font(Nebula.mono(12))
+                    .foregroundStyle(Nebula.text)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+                    .background(Nebula.bg.opacity(0.6), in: RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous))
+            } else {
+                Text(verbatim: "Hidden. Reveal or copy to use it.")
+                    .font(Nebula.body(12, .medium))
+                    .foregroundStyle(Nebula.mutedStrong)
+            }
+            HStack(spacing: 8) {
+                Button(model.token == nil ? "Reveal" : "Hide") {
+                    if model.token == nil {
+                        Task { await model.revealToken() }
+                    } else {
+                        model.hideToken()
+                    }
+                }
+                .buttonStyle(NebulaQuietButtonStyle())
+                .nebulaFocusRing()
+                Button(tokenCopied ? "Copied" : "Copy") {
+                    Task {
+                        if model.token == nil { await model.revealToken() }
+                        guard let token = model.token else { return }
+                        copy(token)
+                        tokenCopied = true
+                        toasts?.show("Token copied.")
+                        try? await Task.sleep(for: .seconds(2))
+                        tokenCopied = false
+                    }
+                }
+                .buttonStyle(NebulaQuietButtonStyle())
+                .nebulaFocusRing()
+                Spacer(minLength: 0)
+                Button("Rotate\u{2026}") { confirmingRotate = true }
+                    .buttonStyle(NebulaQuietButtonStyle(foreground: Nebula.dangerText))
+                    .nebulaFocusRing()
+            }
         }
     }
 
@@ -242,7 +414,13 @@ struct SettingsScreen: View {
     }
 
     private var modelsCard: some View {
-        card("Models") {
+        let isInstalled = model.embedModel?.installed == true
+        return card(
+            "Models",
+            pill: isInstalled
+                ? NebulaPill(text: "Installed", color: Nebula.green, fill: Nebula.green.opacity(0.14))
+                : nil
+        ) {
             if let embed = model.embedModel {
                 let megabytes = Int((Double(embed.sizeBytes) / 1_048_576).rounded())
                 let state = embed.installed ? "Installed" : "Not installed"
@@ -260,20 +438,22 @@ struct SettingsScreen: View {
                     .font(Nebula.body(13, .medium))
                     .foregroundStyle(Nebula.mutedStrong)
             }
-            HStack {
-                Button {
-                    guard let name = model.embedModel?.name else { return }
-                    Task {
-                        await model.installModel(name)
-                        toasts?.show(model.embedModel?.installed == true ? "Model installed." : (model.errorMessage ?? "Couldn\u{2019}t install the model."))
+            if !isInstalled {
+                HStack {
+                    Button {
+                        guard let name = model.embedModel?.name else { return }
+                        Task {
+                            await model.installModel(name)
+                            toasts?.show(model.embedModel?.installed == true ? "Model installed." : (model.errorMessage ?? "Couldn\u{2019}t install the model."))
+                        }
+                    } label: {
+                        Text(verbatim: model.isInstallingModel ? "Installing\u{2026}" : "Install model")
                     }
-                } label: {
-                    Text(verbatim: model.isInstallingModel ? "Installing\u{2026}" : "Install model")
+                    .buttonStyle(NebulaQuietButtonStyle())
+                    .nebulaFocusRing()
+                    .disabled(model.isInstallingModel || model.embedModel == nil)
+                    Spacer(minLength: 0)
                 }
-                .buttonStyle(NebulaQuietButtonStyle())
-                .nebulaFocusRing()
-                .disabled(model.isInstallingModel || model.embedModel == nil || model.embedModel?.installed == true)
-                Spacer(minLength: 0)
             }
         }
     }
@@ -285,21 +465,11 @@ struct SettingsScreen: View {
             }
             Toggle("Team mode", isOn: .constant(model.team?.bound == true))
                 .disabled(true)
-            Text(verbatim: "No toggle in the core \u{2014} set [team] bind in furrowly.toml.")
+            Text(verbatim: "Team mode is configured in Furrowly\u{2019}s config file and can\u{2019}t be toggled here yet.")
                 .font(Nebula.body(12, .regular))
                 .foregroundStyle(Nebula.mutedStrong)
                 .fixedSize(horizontal: false, vertical: true)
-            HStack {
-                Button {
-                } label: {
-                    Text(verbatim: "Manage keys")
-                }
-                .buttonStyle(NebulaQuietButtonStyle())
-                .nebulaFocusRing()
-                .disabled(true)
-                Spacer(minLength: 0)
-            }
-            Text(verbatim: "Use the CLI: furrowly team key add")
+            Text(verbatim: "Manage team keys from the command line.")
                 .font(Nebula.mono(11))
                 .foregroundStyle(Nebula.mutedStrong)
         }
@@ -312,12 +482,16 @@ struct SettingsScreen: View {
                     .font(Nebula.display(17))
                     .foregroundStyle(Nebula.text)
                 Spacer(minLength: 8)
-                Text(verbatim: "Local \u{00B7} stdio \u{2014} furrowly mcp")
+                Text(verbatim: "Local \u{00B7} stdio \u{2014} \(Self.cliPath) mcp")
                     .font(Nebula.mono(11))
                     .foregroundStyle(Nebula.mutedStrong)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
             }
             LazyVGrid(
-                columns: [GridItem(.flexible(), spacing: 15), GridItem(.flexible(), spacing: 15)],
+                columns: isSingleColumn
+                    ? [GridItem(.flexible(), alignment: .top)]
+                    : [GridItem(.adaptive(minimum: 320), spacing: 15, alignment: .top)],
                 alignment: .leading,
                 spacing: 15
             ) {
@@ -332,7 +506,15 @@ struct SettingsScreen: View {
                             .padding(10)
                             .background(Nebula.bg.opacity(0.6), in: RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous))
                         HStack {
-                            NebulaTextAction(title: "Copy") { copy(snippet.text) }
+                            NebulaTextAction(title: copiedSnippet == snippet.name ? "Copied" : "Copy") {
+                                copy(snippet.text)
+                                copiedSnippet = snippet.name
+                                toasts?.show("Copied \(snippet.name) snippet.")
+                                Task {
+                                    try? await Task.sleep(for: .seconds(2))
+                                    if copiedSnippet == snippet.name { copiedSnippet = nil }
+                                }
+                            }
                             Spacer(minLength: 0)
                         }
                     }
@@ -343,13 +525,17 @@ struct SettingsScreen: View {
 
     // MARK: actions
 
-    /// Entering a key turns Brave on, since the core stores a key only for an enabled provider.
+    /// Entering a key turns its provider on, since the core stores a key only for an enabled provider.
     private func saveProviders() {
-        let typed = !model.braveKey.isEmpty
-        if typed { model.braveEnabled = true }
+        let typedBrave = !model.braveKey.isEmpty
+        let typedTavily = !model.tavilyKey.isEmpty
+        let typedMarginalia = !model.marginaliaKey.isEmpty
+        if typedBrave { model.braveEnabled = true }
+        if typedTavily { model.tavilyEnabled = true }
+        if typedMarginalia { model.marginaliaEnabled = true }
         Task {
             await model.save()
-            guard typed else { return }
+            guard typedBrave || typedTavily || typedMarginalia else { return }
             toasts?.show(model.errorMessage ?? "Key saved.")
         }
     }

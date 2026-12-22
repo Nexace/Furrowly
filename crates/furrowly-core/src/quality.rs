@@ -250,7 +250,10 @@ pub fn assess(title: &str, text: &str, kind: ContentKind, signals: &HtmlSignals)
             return Verdict::Unusable(Unusable::Interstitial);
         }
         // A login wall is a short page with a password field and a sign-in prompt.
-        if signals.password_input && chars < 400 && contains_any(&head, &LOGIN) {
+        if signals.password_input
+            && chars < 400
+            && (contains_any(&head, &LOGIN) || contains_any(&title, &LOGIN))
+        {
             return Verdict::Unusable(Unusable::LoginWall);
         }
         // A 404 title ("404", "Page not found") over a short body; a longer page that merely

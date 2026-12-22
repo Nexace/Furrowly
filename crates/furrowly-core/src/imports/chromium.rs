@@ -56,25 +56,30 @@ fn walk_bookmarks(node: &Value, tags: &mut Vec<String>, out: &mut Vec<ImportItem
                 kind: ImportKind::Bookmark,
             });
         }
-        Some("folder") => {
-            let named = node
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|n| !n.is_empty());
-            if let Some(name) = named {
-                tags.push(name.to_owned());
-            }
-            if let Some(children) = node.get("children").and_then(Value::as_array) {
-                for child in children {
-                    walk_bookmarks(child, tags, out);
-                }
-            }
-            if named.is_some() {
-                tags.pop();
-            }
+        Some("folder") => walk_folder(node, tags, out),
+        None if node.get("children").and_then(Value::as_array).is_some() => {
+            walk_folder(node, tags, out);
         }
         _ => {}
+    }
+}
+
+fn walk_folder(node: &Value, tags: &mut Vec<String>, out: &mut Vec<ImportItem>) {
+    let named = node
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|n| !n.is_empty());
+    if let Some(name) = named {
+        tags.push(name.to_owned());
+    }
+    if let Some(children) = node.get("children").and_then(Value::as_array) {
+        for child in children {
+            walk_bookmarks(child, tags, out);
+        }
+    }
+    if named.is_some() {
+        tags.pop();
     }
 }
 

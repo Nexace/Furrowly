@@ -334,6 +334,27 @@ async fn login_refuses_a_wrong_token_and_cross_site_posts() {
 }
 
 #[tokio::test]
+async fn login_redirects_to_validated_next() {
+    let e = env().await;
+    let resp = e.send(empty(get("/search?q=rust"))).await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let html = text(resp).await;
+    assert!(
+        html.contains(r#"name="next" value="/search?q=rust""#),
+        "{html}"
+    );
+    let form = format!("token={TOK}&next=%2Fsearch%3Fq%3Drust");
+    let resp = e.send(body(post("/login", &form), &form)).await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(resp.headers()["location"], "/search?q=rust");
+
+    let evil = format!("token={TOK}&next=https%3A%2F%2Fevil.example%2F");
+    let resp = e.send(body(post("/login", &evil), &evil)).await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(resp.headers()["location"], "/");
+}
+
+#[tokio::test]
 async fn rotating_the_token_ends_the_session() {
     let e = env().await;
     let r = get("/suggest?q=s").header("cookie", cookie());

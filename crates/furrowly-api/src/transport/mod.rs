@@ -130,9 +130,23 @@ pub async fn listen<H: Handler>(
     }
     #[cfg(windows)]
     {
-        let _ = data_dir;
-        listen_on(&pipe_name()?, handler, activity, shutdown).await
+        listen_on(&pipe_name(data_dir)?, handler, activity, shutdown).await
     }
+}
+
+/// Stable 64-bit FNV-1a hash of a normalized data directory path, used to scope the
+/// Windows named pipe per index directory. Matches `PipeClient.DataDirHash` in PowerToys.
+#[cfg(any(windows, test))]
+pub(crate) fn dir_hash(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let trimmed = trimmed.trim_end_matches(['\\', '/']);
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in trimmed.bytes() {
+        h ^= u64::from(b.to_ascii_lowercase());
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{h:016x}")
 }
 
 /// Connect to this user's running core.
@@ -153,8 +167,8 @@ fn endpoint(data_dir: &Path) -> Result<Endpoint, ListenError> {
 }
 
 #[cfg(windows)]
-fn endpoint(_data_dir: &Path) -> Result<Endpoint, ListenError> {
-    pipe_name()
+fn endpoint(data_dir: &Path) -> Result<Endpoint, ListenError> {
+    pipe_name(data_dir)
 }
 
 #[derive(Debug)]
@@ -211,6 +225,15 @@ impl std::error::Error for ConnectError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dir_hash_normalizes_prefix_case_and_trailing_slash() {
+        let a = dir_hash(Path::new(r"\\?\C:\Users\Alice\AppData\Roaming\furrowly\"));
+        let b = dir_hash(Path::new(r"c:\users\alice\appdata\roaming\furrowly"));
+        assert_eq!(a, b);
+        assert_eq!(a.len(), 16);
+        assert_ne!(a, dir_hash(Path::new(r"C:\other\data")));
+    }
 
     #[test]
     fn since_last_is_none_until_touched_then_counts_up() {

@@ -328,9 +328,14 @@ fn open_index(path: &Path) -> Result<Connection, Check> {
         }
     }
     let unreadable = |error: &rusqlite::Error| {
+        let next = if cfg!(windows) && path.to_string_lossy().len() >= 260 {
+            "The path is 260 characters or longer, which exceeds the legacy Windows MAX_PATH limit. Use a shorter data_dir or enable Windows long paths."
+        } else {
+            "The directory may be read-only or unreadable: a WAL index needs its -shm file. Run the doctor as the user that owns the data directory, or copy the directory somewhere writable."
+        };
         could_not(
             format!("cannot open {} for reading: {error}", path.display()),
-            "The directory may be read-only or unreadable: a WAL index needs its -shm file. Run the doctor as the user that owns the data directory, or copy the directory somewhere writable.",
+            next,
         )
     };
     let conn = open_read_only(path).map_err(|error| match error.sqlite_error_code() {
@@ -678,12 +683,17 @@ fn check_jobs(ctx: &Ctx) -> Check {
 
 fn check_core_socket(ctx: &Ctx) -> Check {
     const NAME: &str = "core_socket";
+    let endpoint = if cfg!(windows) {
+        "named pipe"
+    } else {
+        "local socket"
+    };
     if ctx.opts.core_running {
-        Check::ok(NAME, "core answers on the local socket")
+        Check::ok(NAME, format!("core answers on the {endpoint}"))
     } else {
         Check::untested(
             NAME,
-            "no core answered the local socket probe; doctor did not start one",
+            format!("no core answered the {endpoint} probe; doctor did not start one"),
             "Start the core (`furrowly serve`) for live breaker/counter state; the checks below ran read-only.",
         )
     }
