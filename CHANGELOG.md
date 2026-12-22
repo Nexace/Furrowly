@@ -1,5 +1,9 @@
 # Changelog
 
+## [1.2.1]
+
+- Linux release builds now run on `ubuntu-24.04`. The `ubuntu-22.04` runner's glibc and libstdc++ were too old to link the prebuilt ONNX Runtime used by `furrowly-rerank`, which made the v1.2.0 Linux release build fail.
+
 ## [1.2.0]
 
 Windows and Linux desktop app, stronger Windows protection for stored keys, more provider and monitor test coverage, and macOS app fixes found in a code audit.

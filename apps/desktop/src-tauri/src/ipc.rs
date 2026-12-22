@@ -17,7 +17,7 @@ use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
 const API_VERSION: u32 = 1;
-const CLIENT_NAME: &str = "furrowly-desktop/1.2.0";
+const CLIENT_NAME: &str = "furrowly-desktop/1.2.1";
 const MAX_REQUEST_FRAME: usize = 64 * 1024;
 const MAX_RESPONSE_FRAME: usize = 8 * 1024 * 1024;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);

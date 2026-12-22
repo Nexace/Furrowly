@@ -86,7 +86,7 @@ furrowly api token                                 # print the local API token
 furrowly api --port 47633                          # serve the local HTTP API
 ```
 
-`GET /api/v1/ping` returns `{"api_version":1,"server":"furrowly/1.2.0"}`. A Tavily-style search is `POST /search` with `Authorization: Bearer <token>` and `{"query": "...", "max_results": 2}`:
+`GET /api/v1/ping` returns `{"api_version":1,"server":"furrowly/1.2.1"}`. A Tavily-style search is `POST /search` with `Authorization: Bearer <token>` and `{"query": "...", "max_results": 2}`:
 
 ```sh
 curl http://127.0.0.1:47633/api/v1/ping
