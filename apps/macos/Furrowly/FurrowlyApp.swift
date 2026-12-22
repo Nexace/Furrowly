@@ -115,11 +115,21 @@ struct FurrowlyApp: App {
         }
         WindowGroup(id: "reader", for: ReaderTarget.self) { $target in
             if let target {
+                #if DEBUG
                 ReaderWindow(
-                    url: target.url, core: model.core, offline: model.searchMode == .offline,
+                    url: target.url, core: DemoMode.isOn ? DemoCore() : model.core,
+                    offline: model.searchMode == .offline,
                     untrusted: target.untrusted,
                     fromQuickSearch: target.fromQuickSearch ?? false
                 )
+                #else
+                ReaderWindow(
+                    url: target.url, core: model.core,
+                    offline: model.searchMode == .offline,
+                    untrusted: target.untrusted,
+                    fromQuickSearch: target.fromQuickSearch ?? false
+                )
+                #endif
                     .environment(model)
                     .environment(\.nebulaDensity, .dense)
             } else {

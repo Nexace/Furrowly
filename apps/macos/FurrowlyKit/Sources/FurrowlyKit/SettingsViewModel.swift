@@ -395,7 +395,7 @@ public final class SettingsViewModel {
               let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https"
         else { return false }
-        return url.host != nil
+        return url.host?.isEmpty == false
     }
 
     private static func isDomain(_ text: String) -> Bool {

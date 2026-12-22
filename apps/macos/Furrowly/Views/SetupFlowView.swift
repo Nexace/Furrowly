@@ -271,7 +271,7 @@ struct SetupFlowView: View {
                             Button("Test") { Task { await settings.testBraveProvider() } }
                                 .buttonStyle(NebulaQuietButtonStyle())
                                 .nebulaFocusRing()
-                                .disabled(settings.isTestingProvider)
+                                .disabled(settings.isTestingProvider || (!settings.braveKeySet && settings.braveKey.isEmpty))
                         }
                     }
                 }
@@ -346,7 +346,10 @@ struct SetupFlowView: View {
 
     private func providerChip(_ name: String) -> some View {
         let selected = provider == name
-        return Button(name) { provider = name }
+        return Button(name) {
+            provider = name
+            providerError = nil
+        }
             .buttonStyle(.plain)
             .nebulaFocusRing()
             .font(Nebula.body(13, .semibold))

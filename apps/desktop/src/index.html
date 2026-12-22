@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Furrowly</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <nav class="sidebar" aria-label="Primary navigation">
+        <div class="brand">Furrowly</div>
+        <button type="button" class="nav-btn" data-view="search" aria-current="page">Search</button>
+        <button type="button" class="nav-btn" data-view="reader">Reader</button>
+        <button type="button" class="nav-btn" data-view="index">Index</button>
+        <button type="button" class="nav-btn" data-view="monitors">Monitors</button>
+        <button type="button" class="nav-btn" data-view="datasets">Datasets</button>
+        <button type="button" class="nav-btn" data-view="dashboard">Dashboard</button>
+        <button type="button" class="nav-btn" data-view="settings">Settings</button>
+        <div class="conn-pill" id="conn-pill" role="status" aria-live="polite">Connecting…</div>
+      </nav>
+
+      <main class="content">
+        <div id="banner" class="banner" role="alert" hidden></div>
+
+        <section id="view-search" class="view" aria-labelledby="heading-search">
+          <h1 id="heading-search">Search</h1>
+          <form id="search-form" class="search-form">
+            <label for="search-input" class="visually-hidden">Search query</label>
+            <input id="search-input" type="search" placeholder="Search your index or the web…" autocomplete="off" />
+            <button type="submit" class="primary">Search</button>
+          </form>
+          <div class="modes" role="tablist" aria-label="Search mode">
+            <button type="button" class="mode-btn" data-mode="local" role="tab" aria-selected="false">Local</button>
+            <button type="button" class="mode-btn" data-mode="hybrid" role="tab" aria-selected="true">All</button>
+            <button type="button" class="mode-btn" data-mode="live" role="tab" aria-selected="false">Web</button>
+            <button type="button" class="mode-btn" data-mode="offline" role="tab" aria-selected="false">Saved</button>
+          </div>
+          <div id="search-notices" class="notices"></div>
+          <ul id="search-results" class="results"></ul>
+        </section>
+
+        <section id="view-reader" class="view" aria-labelledby="heading-reader" hidden>
+          <div class="view-header">
+            <h1 id="heading-reader">Reader</h1>
+            <div id="reader-actions" class="row-actions"></div>
+          </div>
+          <div id="reader-meta" class="meta"></div>
+          <article id="reader-body" class="reader-body">
+            <p class="muted">Open any search result or indexed page to read it here.</p>
+          </article>
+        </section>
+
+        <section id="view-index" class="view" aria-labelledby="heading-index" hidden>
+          <div class="view-header">
+            <h1 id="heading-index">Index</h1>
+            <div class="row-actions">
+              <button type="button" id="index-refresh">Refresh</button>
+            </div>
+          </div>
+          <form id="index-add-form" class="inline-form">
+            <label for="index-add-url" class="visually-hidden">URL to add</label>
+            <input id="index-add-url" type="url" placeholder="https://example.com/docs" />
+            <button type="submit" class="primary">Add URL</button>
+          </form>
+          <div id="index-summary" class="meta"></div>
+          <div id="index-domains" class="card-list"></div>
+        </section>
+
+        <section id="view-monitors" class="view" aria-labelledby="heading-monitors" hidden>
+          <div class="view-header">
+            <h1 id="heading-monitors">Monitors</h1>
+            <button type="button" id="monitors-refresh">Refresh</button>
+          </div>
+          <form id="monitor-add-form" class="inline-form">
+            <label for="monitor-target" class="visually-hidden">URL or search query</label>
+            <input id="monitor-target" type="text" placeholder="Page URL (https://…) or search query" required />
+            <select id="monitor-kind" aria-label="Monitor type">
+              <option value="url">URL</option>
+              <option value="query">Query</option>
+            </select>
+            <select id="monitor-every" aria-label="Check interval">
+              <option value="15m">Every 15m</option>
+              <option value="1h" selected>Every 1h</option>
+              <option value="6h">Every 6h</option>
+              <option value="1d">Every 1d</option>
+            </select>
+            <button type="submit" class="primary">Add</button>
+          </form>
+          <h2>Active monitors</h2>
+          <div id="monitors-list" class="card-list"></div>
+          <h2>Change log</h2>
+          <div id="monitors-log" class="card-list"></div>
+        </section>
+
+        <section id="view-datasets" class="view" aria-labelledby="heading-datasets" hidden>
+          <div class="view-header">
+            <h1 id="heading-datasets">Datasets</h1>
+            <button type="button" id="datasets-refresh">Refresh</button>
+          </div>
+          <div id="datasets-list" class="card-list"></div>
+        </section>
+
+        <section id="view-dashboard" class="view" aria-labelledby="heading-dashboard" hidden>
+          <div class="view-header">
+            <h1 id="heading-dashboard">Dashboard</h1>
+            <button type="button" id="dashboard-refresh">Refresh</button>
+          </div>
+          <div id="dashboard-grid" class="stat-grid"></div>
+          <div id="dashboard-extra" class="card-list"></div>
+        </section>
+
+        <section id="view-settings" class="view" aria-labelledby="heading-settings" hidden>
+          <h1 id="heading-settings">Settings</h1>
+          <div id="settings-status" class="notice" hidden></div>
+
+          <section class="panel">
+            <h2>Search providers</h2>
+            <p class="muted">Configure live search providers. Keys are saved locally and never shown back.</p>
+            <div id="providers-form" class="provider-list"></div>
+            <div class="row-actions">
+              <button type="button" id="providers-save" class="primary">Save providers</button>
+            </div>
+          </section>
+
+          <section class="panel">
+            <h2>Local HTTP API token</h2>
+            <p class="muted">Used by local integrations talking to the loopback HTTP API.</p>
+            <div class="inline-form">
+              <input id="http-token-field" type="password" readonly aria-label="HTTP API token" value="" placeholder="Hidden" />
+              <button type="button" id="token-reveal">Reveal</button>
+              <button type="button" id="token-copy">Copy</button>
+              <button type="button" id="token-rotate">Rotate</button>
+            </div>
+          </section>
+
+          <section class="panel">
+            <h2>MCP setup snippet</h2>
+            <div class="inline-form">
+              <label for="mcp-client" class="visually-hidden">MCP client</label>
+              <select id="mcp-client">
+                <option value="claude">Claude</option>
+                <option value="cursor">Cursor</option>
+                <option value="opencode">OpenCode</option>
+                <option value="codex">Codex</option>
+                <option value="generic">Generic</option>
+              </select>
+              <button type="button" id="mcp-load">Load snippet</button>
+              <button type="button" id="mcp-copy">Copy</button>
+            </div>
+            <pre id="mcp-output" class="code-box">Select a client and choose Load snippet.</pre>
+          </section>
+
+          <section class="panel">
+            <h2>Privacy &amp; history</h2>
+            <label class="checkbox-row">
+              <input type="checkbox" id="setting-record-history" />
+              <span>Record search history locally</span>
+            </label>
+            <div class="row-actions">
+              <button type="button" id="history-clear">Clear search history</button>
+            </div>
+          </section>
+        </section>
+      </main>
+    </div>
+    <script src="app.js"></script>
+  </body>
+</html>

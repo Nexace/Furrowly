@@ -255,6 +255,11 @@ final class SettingsViewModelTests: XCTestCase {
         await vm.save()
         XCTAssertEqual(vm.errorMessage, "Enter an http or https URL.")
         XCTAssertTrue(updates(core).isEmpty)
+
+        vm.searxngURL = "https://"
+        await vm.save()
+        XCTAssertEqual(vm.errorMessage, "Enter an http or https URL.")
+        XCTAssertTrue(updates(core).isEmpty)
     }
 
     func testTurningEveryProviderOffIsSaved() async throws {

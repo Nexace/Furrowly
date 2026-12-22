@@ -1,0 +1,63 @@
+{
+  "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
+  "productName": "Furrowly",
+  "version": "1.2.0",
+  "identifier": "dev.furrowly.desktop",
+  "mainBinaryName": "furrowly-desktop",
+  "build": {
+    "frontendDist": "../src"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "Furrowly",
+        "width": 1024,
+        "height": 720,
+        "minWidth": 640,
+        "minHeight": 480
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "externalBin": [
+      "binaries/furrowly",
+      "binaries/furrowly-rerank"
+    ],
+    "resources": {
+      "../../../LICENSE-MIT": "licenses/LICENSE-MIT",
+      "../../../LICENSE-APACHE": "licenses/LICENSE-APACHE",
+      "../../../NOTICE": "licenses/NOTICE",
+      "../../../THIRD_PARTY_LICENSES.md": "licenses/THIRD_PARTY_LICENSES.md",
+      "../../../third_party/onnxruntime-1.31.0/LICENSE": "licenses/ONNXRUNTIME-LICENSE",
+      "../../../third_party/onnxruntime-1.31.0/ThirdPartyNotices.txt": "licenses/ONNXRUNTIME-THIRD-PARTY-NOTICES.txt"
+    },
+    "linux": {
+      "deb": {
+        "files": {
+          "/usr/bin/furrowly-krunner": "binaries/furrowly-krunner-x86_64-unknown-linux-gnu",
+          "/usr/share/krunner/dbusplugins/furrowly.desktop": "../../../packaging/linux/krunner/furrowly.desktop",
+          "/usr/share/dbus-1/services/dev.furrowly.KRunner.service": "../../../packaging/linux/krunner/dev.furrowly.KRunner.service"
+        }
+      }
+    },
+    "windows": {
+      "wix": {
+        "language": "en-US"
+      }
+    }
+  }
+}

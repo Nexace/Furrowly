@@ -297,6 +297,65 @@ mod tests {
         assert!(run("true", &[], &[], Duration::from_secs(5)).await.is_ok());
     }
 
+    #[test]
+    fn windows_env_preserves_quotes_and_xml_for_script_escape() {
+        let title = "O'Brien <alert> & \"test\"";
+        let body = "Line1\nLine2\t<a href='x'>click</a> & more";
+        let (prog, argv, env) =
+            command_with(Os::Windows, title, body, &powershell_path(Some(r"D:\Win")));
+        assert_eq!(
+            prog,
+            r"D:\Win\System32\WindowsPowerShell\v1.0\powershell.exe"
+        );
+        assert_eq!(argv[..3], ["-NoProfile", "-NonInteractive", "-Command"]);
+        assert!(argv[3].contains("[Security.SecurityElement]::Escape($env:FURROWLY_NOTE_TITLE)"));
+        assert!(argv[3].contains("[Security.SecurityElement]::Escape($env:FURROWLY_NOTE_BODY)"));
+        assert_eq!(env[0].0, "FURROWLY_NOTE_TITLE");
+        assert_eq!(env[0].1, title);
+        assert_eq!(env[1].0, "FURROWLY_NOTE_BODY");
+        assert_eq!(env[1].1, "Line1 Line2 <a href='x'>click</a> & more");
+    }
+
+    #[test]
+    fn linux_truncates_before_pango_escaping_and_handles_empty() {
+        let body = format!("{}{}", "a".repeat(199), "<>");
+        let (_, argv, env) = command_with(Os::Linux, "", &body, "ps.exe");
+        assert!(env.is_empty());
+        assert_eq!(argv[2], "");
+        // 200th char is '<', escaped to '&lt;'; '>' is truncated before escaping.
+        assert_eq!(argv[3].len(), 199 + "&lt;".len());
+        assert!(argv[3].ends_with("&lt;"));
+        assert!(!argv[3].contains('>'));
+    }
+
+    #[test]
+    fn windows_and_linux_empty_and_multibyte_inputs() {
+        let emoji_title = "🔔".repeat(80);
+        let emoji_body = "界".repeat(250);
+        let (_, linux_argv, linux_env) = command_with(Os::Linux, &emoji_title, &emoji_body, "ps");
+        assert!(linux_env.is_empty());
+        assert_eq!(linux_argv[2].chars().count(), TITLE_CHARS);
+        assert_eq!(linux_argv[3].chars().count(), BODY_CHARS);
+
+        let (_, _, win_env) = command_with(Os::Windows, "", "", "ps");
+        assert_eq!(
+            win_env,
+            vec![
+                ("FURROWLY_NOTE_TITLE".to_string(), String::new()),
+                ("FURROWLY_NOTE_BODY".to_string(), String::new()),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_returns_promptly_and_is_non_blocking() {
+        let start = std::time::Instant::now();
+        let res = run("sleep", &["10".into()], &[], Duration::from_millis(80)).await;
+        assert!(matches!(res, Err(NotifyError::Timeout)), "{res:?}");
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
     /// Shows a real notification. Run by hand on a desktop: `cargo test -p furrowly-core
     /// notify::tests::real_notification -- --ignored`.
     #[tokio::test]

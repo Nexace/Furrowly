@@ -1,0 +1,14 @@
+{
+  "name": "furrowly-desktop",
+  "version": "1.2.0",
+  "private": true,
+  "description": "Furrowly cross-platform desktop app (Tauri v2)",
+  "license": "MIT OR Apache-2.0",
+  "scripts": {
+    "tauri": "tauri",
+    "build": "echo 'Static frontend (no build step)'"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2"
+  }
+}

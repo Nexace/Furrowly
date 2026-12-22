@@ -431,7 +431,7 @@ struct MainWindow: View {
         .nebulaGlass(radius: Nebula.radius12, fill: 0.63)
         .help(label)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(compact ? "On this device: \(label)" : "")
+        .accessibilityLabel("On this device: \(label)")
     }
 }
 

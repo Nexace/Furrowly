@@ -174,6 +174,18 @@ final class IndexViewModelTests: XCTestCase {
         XCTAssertEqual(core.calls.filter { $0.method == "index.domains" }.count, 1)
     }
 
+    func testRefreshWithExplicitHostReloadsExpandedPages() async throws {
+        let core = core(domains: ["example.com"])
+        core.responses["index.pages"] = .success(Data(#"{"pages":[{"url":"https://www.example.com/a","title":"Page A","fetched_at":1764960000,"pinned":false}]}"#.utf8))
+        core.responses["index.add"] = .success(Data(#"{"outcome":"indexed"}"#.utf8))
+        let vm = IndexViewModel(core: core, capabilities: ["index_pages"])
+
+        await vm.loadPages(for: "example.com")
+        await vm.refresh(url: "https://www.example.com/a", host: "example.com")
+        XCTAssertEqual(core.calls.filter { $0.method == "index.pages" }.count, 2)
+        XCTAssertEqual(vm.message, "Indexed https://www.example.com/a.")
+    }
+
     func testPagesSkippedWithoutCapability() async {
         let core = core(domains: ["example.com"])
         let vm = IndexViewModel(core: core, capabilities: [])
