@@ -1,5 +1,40 @@
 # Changelog
 
+## [1.2.0]
+
+Windows and Linux desktop app, stronger Windows protection for stored keys, more provider and monitor test coverage, and macOS app fixes found in a code audit.
+
+### Windows and Linux desktop app
+
+- New Tauri v2 desktop app in `apps/desktop` for Windows and Linux. It talks to the local core over the user-scoped local socket or named pipe, reuses a running core or starts `furrowly serve` itself, and stops the core it started when you quit from the tray.
+- Screens: Search (Local/All/Web/Saved), Reader (Markdown with horizontally scrollable tables and `dir="auto"` text), Index library (expandable sites with Open, Re-index, Pin/Unpin, Delete and Remove site), Monitors (add, check, remove, change log, native notifications for new alerts), Datasets, Dashboard, and Settings (Brave, Tavily, SearXNG and Marginalia with Test, HTTP token reveal/copy/rotate, MCP config snippets, history toggle/clear).
+- System tray with Show and Quit; closing the window hides it to the tray. Keyboard shortcuts: `/` focuses search and `1`-`7` switch views. The window can shrink to 640 px and follows light/dark mode.
+- Page-derived content is rendered with DOM APIs only (no `innerHTML`), under a strict Content Security Policy. The webview can only call an allowlisted set of core methods.
+- Packaging through `Release (Windows and Linux)`: `.msi`, `-setup.exe`, `.AppImage` and `.deb`, bundling `furrowly` and `furrowly-rerank` (plus `furrowly-krunner` and its KRunner files in the `.deb`) and the license texts.
+
+### Windows
+
+- `credentials.toml` is now written with a protected owner-only DACL (your user and SYSTEM, inherited entries removed). Loading checks the DACL and refuses the file with an `icacls` hint if another user has read access, without printing the key. `docs/privacy.md` is updated.
+
+### Tests
+
+- Offline wiremock integration tests for the Brave, Tavily, SearXNG and Marginalia providers: request shape and headers, result parsing, limits, empty results, authentication failures, rate limits and server errors.
+- Unit tests for monitor notification formatting on Windows and Linux, notification timeouts, and monitor check deduplication, label sanitization and muting.
+
+### macOS app
+
+- VoiceOver now reads the "On this device" status card in the regular-width sidebar instead of an empty label.
+- The Marginalia toggle no longer saves settings while Settings is still loading.
+- Saving provider settings shows an error when saving fails after editing only the SearXNG URL.
+- SearXNG URL validation rejects `https://` without a host.
+- Onboarding disables the Brave Test button until a key is entered or saved, and clears the previous provider error when you switch provider chips.
+- Clearing a site's pages or the whole cache collapses the expanded site row instead of leaving it open with stale content.
+- Pin/Unpin in an expanded site row shows a confirmation, and Re-index reloads the expanded site's pages even when the URL host differs from the site key.
+- Quick Search no longer runs the same search twice after pressing Return, and clears old results when the query is emptied.
+- The empty-state "Clear search" button fully resets the search, like the field's clear button.
+- In debug demo mode, the Reader window uses the demo core instead of the real one.
+- The core launcher clears its termination handler if starting the core fails.
+
 ## [1.1.0]
 
 Bug-fix and polish release from end-to-end and UI testing on macOS, Linux and Windows, plus macOS app usability improvements.

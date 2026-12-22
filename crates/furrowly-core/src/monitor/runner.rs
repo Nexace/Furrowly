@@ -1009,4 +1009,50 @@ mod tests {
         assert_eq!(shared.reserve("b.test", 1_500, 2_000), Duration::ZERO);
         assert_eq!(shared.reserve("a.test", 60_000, 2_000), Duration::ZERO);
     }
+
+    #[test]
+    fn claim_deduplicates_concurrent_checks_and_releases_on_drop() {
+        let shared = MonitorShared::default();
+        let first = shared.claim("mon-1");
+        assert!(first.is_some());
+        assert!(shared.claim("mon-1").is_none());
+        assert!(shared.claim("mon-2").is_some());
+        drop(first);
+        assert!(shared.claim("mon-1").is_some());
+    }
+
+    #[test]
+    fn label_sanitizes_control_and_bidi_chars_and_truncates() {
+        let raw = format!("host\u{202E}.ex\u{0007}ample{}", "x".repeat(50));
+        let cleaned = label(&raw, 12);
+        assert_eq!(cleaned, "host.example");
+        assert!(!cleaned.contains('\u{202E}') && !cleaned.contains('\u{0007}'));
+    }
+
+    #[test]
+    fn is_muted_respects_until_timestamp() {
+        let mut monitor = Monitor {
+            id: "m1".into(),
+            kind: MonitorKind::Page,
+            url: None,
+            selector: None,
+            query: None,
+            interval_secs: 3600,
+            owner: None,
+            enabled: true,
+            last_check_at: None,
+            next_check_at: 0,
+            fail_count: 0,
+            last_error: None,
+            muted_until: Some(1_000),
+            state_lost: false,
+            min_change_chars: 1,
+            checks: 0,
+        };
+        assert!(is_muted(&monitor, 999));
+        assert!(!is_muted(&monitor, 1_000));
+        assert!(!is_muted(&monitor, 1_001));
+        monitor.muted_until = None;
+        assert!(!is_muted(&monitor, 500));
+    }
 }

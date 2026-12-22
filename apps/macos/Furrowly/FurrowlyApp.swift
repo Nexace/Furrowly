@@ -115,8 +115,14 @@ struct FurrowlyApp: App {
         }
         WindowGroup(id: "reader", for: ReaderTarget.self) { $target in
             if let target {
+                #if DEBUG
+                let core: any CoreAPI = DemoMode.isOn ? DemoCore() : model.core
+                #else
+                let core: any CoreAPI = model.core
+                #endif
                 ReaderWindow(
-                    url: target.url, core: model.core, offline: model.searchMode == .offline,
+                    url: target.url, core: core,
+                    offline: model.searchMode == .offline,
                     untrusted: target.untrusted,
                     fromQuickSearch: target.fromQuickSearch ?? false
                 )

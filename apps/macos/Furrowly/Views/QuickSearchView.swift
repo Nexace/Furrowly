@@ -81,15 +81,29 @@ struct QuickSearchView: View {
                     if !pending, rows.indices.contains(selected) {
                         open(rows[selected])
                     } else {
-                        Task { await model.submit() }
+                        let submitted = trimmed
+                        guard !submitted.isEmpty else {
+                            settledQuery = ""
+                            model.clear()
+                            return
+                        }
+                        Task {
+                            await model.submit()
+                            if trimmed == submitted { settledQuery = submitted }
+                        }
                     }
                 }
                 .task(id: model.query) {
+                    let current = trimmed
+                    guard !current.isEmpty else {
+                        settledQuery = ""
+                        model.clear()
+                        return
+                    }
                     // Same 150 ms debounce as SearchView: each keystroke cancels the previous wait.
                     do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
-                    guard !trimmed.isEmpty else { return }
                     await model.submit()
-                    settledQuery = trimmed
+                    if trimmed == current { settledQuery = current }
                 }
             if model.isSearching {
                 ProgressView()

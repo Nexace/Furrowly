@@ -377,7 +377,13 @@ struct SearchView: View {
                     kind: .empty, title: "No matching pages",
                     message: "No saved pages match \u{201C}\(model.query)\u{201D}. Try a shorter query.",
                     status: "\(Labels.modeTitle(model.mode)) scope", actionTitle: "Clear search",
-                    action: { model.query = ""; hasSearched = false; searchFocused = true })
+                    action: {
+                        model.query = ""
+                        hasSearched = false
+                        lastSubmittedQuery = nil
+                        model.clear()
+                        searchFocused = true
+                    })
             }
         } else if model.results.isEmpty {
             threads

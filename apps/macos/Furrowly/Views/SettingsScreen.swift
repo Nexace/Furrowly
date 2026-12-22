@@ -321,6 +321,7 @@ struct SettingsScreen: View {
                     .font(Nebula.body(12, .semibold))
                     .foregroundStyle(Nebula.mutedStrong)
                     .onChange(of: model.marginaliaEnabled) { _, _ in
+                        guard loaded else { return }
                         Task {
                             await model.save()
                             if let error = model.errorMessage {
@@ -535,8 +536,11 @@ struct SettingsScreen: View {
         if typedMarginalia { model.marginaliaEnabled = true }
         Task {
             await model.save()
-            guard typedBrave || typedTavily || typedMarginalia else { return }
-            toasts?.show(model.errorMessage ?? "Key saved.")
+            if let error = model.errorMessage {
+                toasts?.show(error)
+            } else if typedBrave || typedTavily || typedMarginalia {
+                toasts?.show("Key saved.")
+            }
         }
     }
 

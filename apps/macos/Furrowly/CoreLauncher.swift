@@ -50,6 +50,7 @@ enum CoreLauncher {
             do {
                 try process.run()
             } catch {
+                process.terminationHandler = nil
                 continuation.resume()
                 return
             }

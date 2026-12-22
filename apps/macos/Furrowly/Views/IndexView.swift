@@ -81,6 +81,7 @@ struct IndexView: View {
             Button("Clear Pages", role: .destructive) {
                 guard let domain = pendingDomain else { return }
                 pendingDomain = nil
+                if expandedDomain == domain { expandedDomain = nil }
                 Task { await model.clearDomain(domain) }
             }
         } message: {
@@ -92,6 +93,7 @@ struct IndexView: View {
             titleVisibility: .visible
         ) {
             Button("Clear Cache", role: .destructive) {
+                expandedDomain = nil
                 Task { await model.clearAll() }
             }
         } message: {
@@ -378,7 +380,7 @@ struct IndexView: View {
                 }
                 NebulaTextAction(title: "Re-index") {
                     Task {
-                        await model.refresh(url: page.url)
+                        await model.refresh(url: page.url, host: host)
                         toasts?.show(model.message ?? "Indexing finished.")
                     }
                 }
@@ -387,8 +389,10 @@ struct IndexView: View {
                         Task {
                             if page.pinned {
                                 await model.unpin(url: page.url)
+                                toasts?.show(model.message ?? "Unpinned.")
                             } else {
                                 await model.pin(url: page.url)
+                                toasts?.show(model.message ?? "Pinned.")
                             }
                         }
                     }

@@ -121,7 +121,7 @@ public final class IndexViewModel {
         }
     }
 
-    public func refresh(url: String) async {
+    public func refresh(url: String, host: String? = nil) async {
         let url = url.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !url.isEmpty else { return }
         isLoading = true
@@ -132,8 +132,9 @@ public final class IndexViewModel {
             case .indexed:
                 let statusMessage = "Indexed \(url)."
                 await load()
-                if showsPages, let host = URL(string: url)?.host?.lowercased(), domainPages[host] != nil {
-                    await loadPages(for: host)
+                let targetHost = host ?? URL(string: url)?.host?.lowercased()
+                if showsPages, let targetHost, domainPages[targetHost] != nil {
+                    await loadPages(for: targetHost)
                 }
                 if message == nil { message = statusMessage }
             case .skipped:
