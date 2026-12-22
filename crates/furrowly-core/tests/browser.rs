@@ -638,17 +638,27 @@ async fn workers_and_cross_site_frames_are_guarded_and_still_run() {
     let e = env_with(&a, 60, &["site.test"]);
     let page = e.mgr.open_page(None).await.unwrap();
     page.navigate(&url(&a, "/workers.html"), NAV).await.unwrap();
-    settle().await;
-    let seen: Vec<String> = a
-        .received_requests()
-        .await
-        .unwrap()
-        .iter()
-        .map(|r| r.url.path().to_owned())
-        .collect();
-    for p in ["/from-frame", "/from-worker", "/from-sw", "/from-shared"] {
+    let expected = ["/from-frame", "/from-worker", "/from-sw", "/from-shared"];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let seen = loop {
+        let seen: Vec<String> = a
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.url.path().to_owned())
+            .collect();
+        if expected.iter().all(|p| seen.iter().any(|s| s == p))
+            || tokio::time::Instant::now() >= deadline
+        {
+            break seen;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    for p in expected {
         assert!(seen.iter().any(|s| s == p), "{p} never ran: {seen:?}");
     }
+    tokio::time::sleep(Duration::from_millis(200)).await;
     for r in a.received_requests().await.unwrap() {
         let ua = r.headers.get("user-agent").unwrap().to_str().unwrap();
         assert!(ua.ends_with(" Furrowly/0.1"), "{}: {ua}", r.url.path());
