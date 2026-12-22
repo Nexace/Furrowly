@@ -65,7 +65,7 @@ public sealed class PipeClient : IDisposable
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
     };
 
-    private const string ClientName = "furrowly-powertoys/1.2.0";
+    private const string ClientName = "furrowly-powertoys/1.2.1";
 
     private readonly string _pipeName;
     private readonly Func<PipeStream, bool> _ownerCheck;

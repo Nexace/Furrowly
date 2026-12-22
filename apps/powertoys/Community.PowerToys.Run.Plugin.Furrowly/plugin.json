@@ -4,7 +4,7 @@
   "IsGlobal": false,
   "Name": "Furrowly",
   "Author": "Furrowly",
-  "Version": "1.2.0",
+  "Version": "1.2.1",
   "Language": "csharp",
   "Description": "Search your private Furrowly index and the web.",
   "IcoPathDark": "Images\\furrowly.png",

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Furrowly",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Save pages to your private Furrowly search index. Sends URLs to the local Furrowly core only.",
   "permissions": ["activeTab", "storage"],
   "optional_permissions": ["webNavigation"],

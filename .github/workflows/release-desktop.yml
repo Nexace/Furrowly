@@ -221,7 +221,8 @@ jobs:
   linux:
     needs: prepare
     if: needs.prepare.outputs.desktop == 'true'
-    runs-on: ubuntu-22.04 # older glibc for AppImage reach
+    # The ort 2.0.0-rc.15 prebuilt ONNX Runtime needs glibc 2.38+ / libstdc++ from Ubuntu 24.04+.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
