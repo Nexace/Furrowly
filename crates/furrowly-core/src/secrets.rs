@@ -5,7 +5,8 @@
 //! argv. On Unix the file is created owner-only (0600) and loading refuses a
 //! file that group or others can read. On Windows the file is given a protected
 //! owner-only DACL (current user and SYSTEM, inherited ACEs removed) and loading
-//! refuses a file whose DACL grants read access to any other principal.
+//! refuses a file whose DACL grants read access to any principal other than
+//! the current user, SYSTEM or `BUILTIN\Administrators`.
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -428,7 +429,7 @@ mod win_acl {
         CreateWellKnownSid, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation,
         GetLengthSid, GetTokenInformation, INHERIT_ONLY_ACE, IsValidSid, NO_INHERITANCE,
         PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_MAX_SID_SIZE,
-        TOKEN_QUERY, TOKEN_USER, TokenUser, WinLocalSystemSid,
+        TOKEN_QUERY, TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
     };
     use windows_sys::Win32::Storage::FileSystem::{FILE_ALL_ACCESS, FILE_READ_DATA};
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -501,17 +502,20 @@ mod win_acl {
     }
 
     fn system_sid() -> io::Result<Vec<u8>> {
+        well_known_sid(WinLocalSystemSid)
+    }
+
+    /// `BUILTIN\Administrators` (S-1-5-32-544), treated like `root` on Unix.
+    fn administrators_sid() -> io::Result<Vec<u8>> {
+        well_known_sid(WinBuiltinAdministratorsSid)
+    }
+
+    fn well_known_sid(
+        kind: windows_sys::Win32::Security::WELL_KNOWN_SID_TYPE,
+    ) -> io::Result<Vec<u8>> {
         let mut len = SECURITY_MAX_SID_SIZE;
         let mut buf = vec![0u8; len as usize];
-        if unsafe {
-            CreateWellKnownSid(
-                WinLocalSystemSid,
-                null_mut(),
-                buf.as_mut_ptr().cast(),
-                &mut len,
-            )
-        } == 0
-        {
+        if unsafe { CreateWellKnownSid(kind, null_mut(), buf.as_mut_ptr().cast(), &mut len) } == 0 {
             return Err(io::Error::last_os_error());
         }
         buf.truncate(len as usize);
@@ -574,7 +578,10 @@ mod win_acl {
     }
 
     /// Returns `true` only when the file has a non-null DACL and no ACE grants
-    /// read access to any principal other than the current user or Local System.
+    /// read access to any principal other than the current user, Local System or
+    /// `BUILTIN\Administrators`. Administrators is allowed on load because a
+    /// file written by an older version inherits it from its parent directory,
+    /// and members of that group can already take ownership of the file.
     pub(super) fn is_dacl_owner_only(file: &File) -> io::Result<bool> {
         let mut dacl: *mut ACL = null_mut();
         let mut sd: PSECURITY_DESCRIPTOR = null_mut();
@@ -612,8 +619,10 @@ mod win_acl {
         }
         let mut user = current_user_sid()?;
         let mut system = system_sid()?;
+        let mut admins = administrators_sid()?;
         let user_sid: PSID = user.as_mut_ptr().cast();
         let sys_sid: PSID = system.as_mut_ptr().cast();
+        let admins_sid: PSID = admins.as_mut_ptr().cast();
         let read_mask = FILE_READ_DATA | GENERIC_READ | GENERIC_ALL;
 
         for i in 0..info.AceCount {
@@ -632,7 +641,8 @@ mod win_acl {
                         let ace_sid: PSID = (&raw const ace.SidStart).cast_mut().cast();
                         let is_owner = unsafe { EqualSid(ace_sid, user_sid) } != 0;
                         let is_system = unsafe { EqualSid(ace_sid, sys_sid) } != 0;
-                        if !is_owner && !is_system {
+                        let is_admins = unsafe { EqualSid(ace_sid, admins_sid) } != 0;
+                        if !is_owner && !is_system && !is_admins {
                             return Ok(false);
                         }
                     }
