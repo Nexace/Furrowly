@@ -15,11 +15,15 @@ use url::Url;
 type Client = RunningService<RoleClient, ()>;
 
 async fn start(dir: &TempDir) -> Client {
+    let cfg = dir.path().join("absent.toml");
+    if !cfg.exists() {
+        let _ = std::fs::write(&cfg, "");
+    }
     let bin = assert_cmd::cargo::cargo_bin("furrowly");
     let transport = TokioChildProcess::new(tokio::process::Command::new(bin).configure(|cmd| {
         cmd.env("FURROWLY_DATA_DIR", dir.path())
             .arg("--config")
-            .arg(dir.path().join("absent.toml"))
+            .arg(&cfg)
             .arg("mcp");
     }))
     .expect("spawn furrowly mcp");

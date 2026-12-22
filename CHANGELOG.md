@@ -1,5 +1,77 @@
 # Changelog
 
+## [1.1.0]
+
+Bug-fix and polish release from end-to-end and UI testing on macOS, Linux and Windows, plus macOS app usability improvements.
+
+### Core, CLI and local API
+
+- When the loopback HTTP port is busy, the core keeps running jobs, datasets and monitors, and retries binding every 10 seconds instead of leaving jobs queued.
+- `inspect`, `forget` and `page.get` find pages stored under the post-redirect URL (for example `www.rust-lang.org` stored as `rust-lang.org`).
+- Failed index attempts report the real cause (network error, blocked private address, HTTP error) instead of `skipped: robots.txt`; `furrowly map` distinguishes an unreachable `robots.txt` from a disallow rule. `furrowly index <url>` exits 1 when indexing fails.
+- `https://react.dev/` no longer returns HTTP 404 to Furrowly: `text/markdown` was removed from the outgoing `Accept` header.
+- Dataset rows no longer pick up publisher or author names from JSON-LD (for example Wikipedia's "Contributors to Wikimedia projects").
+- `extract` falls back to the HTML `<title>` for a `title` field; search snippets no longer keep leftover Markdown link syntax or backslash escapes.
+- Wikipedia math is kept as readable formula text instead of being dropped.
+- Stack Exchange specialist results are attributed to `stackexchange` instead of `github`; local ranking weighs title matches more heavily.
+- Login-wall detection also checks the page `<title>`.
+- Fetch JSON reports `indexed` in snake_case, and cached fetches keep `language`.
+- `furrowly jobs ls` shows `partial` with failed/skipped counts when a completed crawl did not finish every item; docs indexing no longer reports duplicate pages as changed.
+- `furrowly serve --detach` rejects an invalid `FURROWLY_SOCKET` immediately instead of waiting 10 seconds.
+- An explicit `--config <missing file>` is an error instead of silently using defaults.
+- `furrowly service` respects `$XDG_CONFIG_HOME` on Linux and reports `systemctl --user` failures.
+- One-shot CLI commands shut down the browser and clean up temporary browser profiles; local CLI errors include browser detail.
+- `furrowly index <url> --pin` reports why a page could not be pinned.
+- Removed doubled error prefixes such as `invalid URL: invalid URL:`.
+- Chrome bookmark files whose root folders omit `"type": "folder"` import correctly.
+- The local socket stays open after a `Handshake required` error so the client can send `hello`.
+- Crawl jobs that finish with failures are no longer reported as fully completed.
+- New read-only local API methods `index.pages` and `dataset.list`, and `index.forget` to remove one page (used by the macOS app).
+
+### Windows
+
+- `serve --detach` and `monitor add` no longer leak the caller's stdout/stderr handles, so callers that capture output no longer hang.
+- The named pipe is scoped to the data directory, like the Unix socket, so a core on another index no longer makes `doctor` or `restore` think the default index is in use.
+- `furrowly.exe` embeds a `longPathAware` manifest, and `doctor` names the 260-character path limit instead of blaming permissions.
+- `doctor` says "named pipe" instead of "local socket" on Windows.
+- The PowerToys plugin computes the same per-index pipe name and builds without the `CS8604` warning.
+
+### Web UI and browser extension
+
+- Wide tables in the reader scroll horizontally instead of collapsing into narrow vertical strips.
+- Search results show the `Cached`/`Live` label once; snippets are cut at word boundaries with an ellipsis.
+- Arabic and other right-to-left text renders with `dir="auto"`.
+- `/search` paginates past the first 20 results.
+- `POST /read` returns 400 for addresses blocked by the private-address policy instead of 500.
+- Signing in returns to the page that was requested.
+- Pages have a proper heading hierarchy, larger touch targets, labelled row actions and consistent spacing.
+- The hybrid-search notice no longer mentions the CLI flag `--mode local`.
+- Tavily `/search` returns 400 for an invalid `country`, as the contract says.
+- The sign-in page and extension tell users on every platform to run `furrowly api token`; the macOS Settings path is mentioned only as a macOS option.
+- The extension follows dark mode, fits its 280 px popup, and lets you set a different loopback port.
+
+### macOS app
+
+- The Datasets tab loads existing datasets, including ones created from the CLI.
+- Settings › Privacy can reveal, copy and rotate the browser/API token.
+- The Index tab refreshes after adding a URL, and site rows expand into a library browser with Open, Re-index, Pin/Unpin and Delete for each saved page.
+- ⌘L, ⇧⌘I and ⇧⌘D focus the existing window instead of opening duplicates.
+- The search history list no longer covers the mode chips, and Escape dismisses it; submitting an empty search clears stale results.
+- Quick Search clears the previous query, fits narrow windows, and returns from the Reader to its results.
+- Onboarding waits for the core and shows the real model size.
+- Provider settings cover Brave, Tavily, SearXNG and Marginalia; the Providers tab shows only provider settings.
+- MCP snippets use the bundled `furrowly` binary path and confirm when copied.
+- Dashboard names the HTTP API instead of "Browser search"; monitor alert history shows correct counts, titles and grammar.
+- Removed the disabled "Manage keys" button; hid "Install model" once installed; unified Quick Search on ⌘K; tightened the result focus ring; Escape closes the Reader.
+- The window can shrink to 640 px for split-screen use: the sidebar becomes a compact icon rail (with a toggle), and Settings uses a single column when narrow. The default height fits 1280×800 displays.
+- Notices in the app no longer mention CLI flags or `furrowly.toml`.
+
+### Docs and packaging
+
+- `docs/contracts/mcp.md` lists all 37 tools.
+- `docs/install.md` no longer mentions a `furrowly-desktop.exe` that is not shipped.
+- Packaging templates point at `Nexace/Furrowly` instead of the `<owner>` placeholder.
+
 ## [1.0.0]
 
 First stable release. Furrowly is a local-first search engine with a private index of the web pages you and your AI agents read. It includes the `furrowly` command line, the `furrowly mcp` MCP server, a local HTTP API, and the macOS app.

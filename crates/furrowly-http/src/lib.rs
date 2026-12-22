@@ -320,7 +320,7 @@ async fn guard(State(st): State<ApiState>, req: Request, next: Next) -> Response
             return error_response(fam, status, msg);
         }
         if path != "/login" && !guard::page_session_ok(req.headers(), &current_token(&st)) {
-            return pages::sign_in(StatusCode::UNAUTHORIZED, None);
+            return pages::sign_in(StatusCode::UNAUTHORIZED, None, None);
         }
         return admitted(&st, next, req).await;
     }
@@ -343,7 +343,8 @@ async fn guard(State(st): State<ApiState>, req: Request, next: Next) -> Response
         if !guard::PUBLIC_PAGES.contains(&path.as_str())
             && !guard::page_session_ok(req.headers(), &current_token(&st))
         {
-            return pages::sign_in(StatusCode::UNAUTHORIZED, None);
+            let next = req.uri().path_and_query().map(|pq| pq.as_str());
+            return pages::sign_in(StatusCode::UNAUTHORIZED, None, next);
         }
         // A cross-site navigation only gets the handler's confirmation page: not use.
         if guard::user_initiated(req.headers()) {

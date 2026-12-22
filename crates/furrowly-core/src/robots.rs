@@ -22,7 +22,7 @@ pub const MAX_CRAWL_DELAY: Duration = Duration::from_secs(600);
 
 enum Policy {
     AllowAll,
-    DisallowAll,
+    DisallowAll(Option<String>),
     Rules(Robot),
 }
 
@@ -40,6 +40,9 @@ pub struct RobotsPolicy {
     /// The verdict comes from a robots.txt failure (5xx, 429, network error, unusable body), so it
     /// is likely transient and worth retrying soon.
     pub unreachable: bool,
+    /// Specific fetch/block reason when `unreachable` is true (e.g. blocked private address or
+    /// network error). `None` for generic/HTTP 429/5xx robots failures.
+    pub reason: Option<String>,
 }
 
 /// A metered robots lookup: the policy (`None` when the daily allowance deferred the fetch, so
@@ -97,7 +100,7 @@ impl RobotsCache {
         self.policy_metered(fetcher, url, None)
             .await
             .policy
-            .unwrap_or_else(|| verdict(&Policy::DisallowAll, url))
+            .unwrap_or_else(|| verdict(&Policy::DisallowAll(None), url))
     }
 
     /// Like [`policy`](Self::policy), but the robots.txt fetch reads at most `max_bytes` (the
@@ -143,13 +146,15 @@ fn verdict(policy: &Policy, url: &Url) -> RobotsPolicy {
             crawl_delay: None,
             sitemaps: Vec::new(),
             unreachable: false,
+            reason: None,
         },
         // Only failures produce DisallowAll.
-        Policy::DisallowAll => RobotsPolicy {
+        Policy::DisallowAll(reason) => RobotsPolicy {
             allowed: false,
             crawl_delay: None,
             sitemaps: Vec::new(),
             unreachable: true,
+            reason: reason.clone(),
         },
         Policy::Rules(robot) => {
             let host = host_key(url);
@@ -168,6 +173,7 @@ fn verdict(policy: &Policy, url: &Url) -> RobotsPolicy {
                     })
                     .collect(),
                 unreachable: false,
+                reason: None,
             }
         }
     }
@@ -181,7 +187,7 @@ async fn load(
     max_bytes: Option<usize>,
 ) -> (Option<(Policy, Duration)>, u64) {
     let Ok(robots_url) = url.join("/robots.txt") else {
-        return (Some((Policy::DisallowAll, FAILURE_TTL)), 0);
+        return (Some((Policy::DisallowAll(None), FAILURE_TTL)), 0);
     };
     let opts = FetchOptions {
         accept: Accept::Robots,
@@ -201,11 +207,11 @@ async fn load(
                         .map_or(Policy::AllowAll, Policy::Rules);
                     (policy, TTL)
                 }
-                _ => (Policy::DisallowAll, FAILURE_TTL),
+                _ => (Policy::DisallowAll(None), FAILURE_TTL),
             };
             (Some(loaded), bytes_read)
         }
-        Ok(FetchOutcome::NotModified { .. }) => (Some((Policy::DisallowAll, FAILURE_TTL)), 0),
+        Ok(FetchOutcome::NotModified { .. }) => (Some((Policy::DisallowAll(None), FAILURE_TTL)), 0),
         Err(error) => {
             let bytes_read = error.bytes_read();
             let cause = match error {
@@ -221,7 +227,10 @@ async fn load(
                 FetchError::Http(status) if status != 429 && (400..500).contains(&status) => {
                     Some((Policy::AllowAll, TTL))
                 }
-                _ => Some((Policy::DisallowAll, FAILURE_TTL)),
+                FetchError::Http(429)
+                | FetchError::Http(500..=599)
+                | FetchError::RateLimited { .. } => Some((Policy::DisallowAll(None), FAILURE_TTL)),
+                other => Some((Policy::DisallowAll(Some(other.to_string())), FAILURE_TTL)),
             };
             (loaded, bytes_read)
         }

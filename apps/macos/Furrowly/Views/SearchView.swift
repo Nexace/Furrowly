@@ -20,6 +20,8 @@ struct SearchView: View {
     @State private var hasSearched = false
     /// Query last submitted (or whose results arrived); popover stays hidden until text differs again.
     @State private var lastSubmittedQuery: String?
+    /// True after Escape dismisses the history dropdown; resets when the query changes.
+    @State private var recentDismissed = false
     @Namespace private var scopeSpace
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -42,7 +44,7 @@ struct SearchView: View {
                 .nebulaScrollEnd()
             }
             .nebulaScrollFade()
-            .frame(minWidth: 560, minHeight: 400)
+            .frame(minWidth: 0, minHeight: 400)
             .onChange(of: selectedIndex) { _, index in
                 guard let index, model.results.indices.contains(index) else { return }
                 proxy.scrollTo(index, anchor: .center)
@@ -62,6 +64,9 @@ struct SearchView: View {
                 hasSearched = true
                 lastSubmittedQuery = model.query
             }
+        }
+        .onChange(of: model.query) { _, _ in
+            recentDismissed = false
         }
         .onChange(of: model.mode) { _, mode in
             appModel?.searchMode = mode
@@ -113,6 +118,13 @@ struct SearchView: View {
     }
 
     private func submit() {
+        let trimmed = model.query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            hasSearched = false
+            lastSubmittedQuery = nil
+            model.clear()
+            return
+        }
         hasSearched = true
         lastSubmittedQuery = model.query
         Task { await model.submit() }
@@ -147,6 +159,10 @@ struct SearchView: View {
                     .transition(.opacity)
             }
             searchField
+            if showRecent {
+                recentMenu
+                    .transition(.opacity)
+            }
             scope
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -177,6 +193,13 @@ struct SearchView: View {
                 .focused($searchFocused)
                 .onSubmit { submit() }
                 .onKeyPress(.downArrow) { moveSelection(1) }
+                .onKeyPress(.escape) {
+                    if showRecent {
+                        recentDismissed = true
+                        return .handled
+                    }
+                    return .ignored
+                }
                 .task(id: model.query) {
                     // Debounce lives here: each keystroke cancels the previous wait and its fetch.
                     do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
@@ -189,6 +212,9 @@ struct SearchView: View {
             if !model.query.isEmpty {
                 Button {
                     model.query = ""
+                    hasSearched = false
+                    lastSubmittedQuery = nil
+                    model.clear()
                     searchFocused = true
                 } label: {
                     Image(systemName: "xmark.circle.fill")
@@ -215,15 +241,6 @@ struct SearchView: View {
         // A pill: frosted glass with a top highlight and a faint lift, flat when Reduce Transparency is on.
         .nebulaGlass(radius: Nebula.radius24, fill: 0.72, raised: true, style: .frosted)
         .nebulaFieldFocus(searchFocused, radius: Nebula.radius24)
-        .overlay(alignment: .top) {
-            if showRecent {
-                recentMenu
-                    .offset(y: 64)
-                    .transition(.opacity)
-                    .zIndex(1)
-            }
-        }
-        .zIndex(1)
     }
 
     /// Recents matching the typed text; popover shows only while editing unsubmitted text.
@@ -232,7 +249,7 @@ struct SearchView: View {
     }
 
     private var showRecent: Bool {
-        searchFocused && !model.query.isEmpty && model.query != lastSubmittedQuery && !filteredRecent.isEmpty
+        searchFocused && !recentDismissed && !model.query.isEmpty && model.query != lastSubmittedQuery && !filteredRecent.isEmpty
     }
 
     /// Up to five recent queries under the field while it is focused and has at least one character.
@@ -268,45 +285,48 @@ struct SearchView: View {
 
     /// Local, All, Web and Saved only: the four search modes. The selected one gets an orange outline on a tinted fill.
     private var scope: some View {
-        HStack(spacing: 2) {
-            ForEach(Self.scopes, id: \.mode) { item in
-                let selected = model.mode == item.mode
-                Button {
-                    withAnimation(reduceMotion ? nil : Nebula.Motion.standard) { model.mode = item.mode }
-                } label: {
-                    HStack(spacing: 7) {
-                        Image(systemName: item.symbol)
-                            .font(Nebula.body(13, .medium))
-                            .foregroundStyle(selected ? Nebula.accentText : Nebula.mutedStrong)
-                            .accessibilityHidden(true)
-                        Text(verbatim: item.title)
-                            .font(Nebula.body(13, selected ? .semibold : .medium))
-                    }
-                    .foregroundStyle(selected ? Nebula.text : Nebula.mutedStrong)
-                    .padding(.horizontal, 14)
-                    .frame(height: 44)
-                    .background {
-                        if selected {
-                            // Outline is accentText (4.88:1 on tint) so it reads as a control edge in both densities.
-                            RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous)
-                                .fill(Nebula.tint)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous)
-                                        .strokeBorder(Nebula.accentText, lineWidth: 1)
-                                )
-                                .matchedGeometryEffect(id: "scope", in: scopeSpace)
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 2) {
+                ForEach(Self.scopes, id: \.mode) { item in
+                    let selected = model.mode == item.mode
+                    Button {
+                        withAnimation(reduceMotion ? nil : Nebula.Motion.standard) { model.mode = item.mode }
+                    } label: {
+                        HStack(spacing: 7) {
+                            Image(systemName: item.symbol)
+                                .font(Nebula.body(13, .medium))
+                                .foregroundStyle(selected ? Nebula.accentText : Nebula.mutedStrong)
+                                .accessibilityHidden(true)
+                            Text(verbatim: item.title)
+                                .font(Nebula.body(13, selected ? .semibold : .medium))
+                                .lineLimit(1)
                         }
+                        .foregroundStyle(selected ? Nebula.text : Nebula.mutedStrong)
+                        .padding(.horizontal, 14)
+                        .frame(height: 44)
+                        .background {
+                            if selected {
+                                // Outline is accentText (4.88:1 on tint) so it reads as a control edge in both densities.
+                                RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous)
+                                    .fill(Nebula.tint)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous)
+                                            .strokeBorder(Nebula.accentText, lineWidth: 1)
+                                    )
+                                    .matchedGeometryEffect(id: "scope", in: scopeSpace)
+                            }
+                        }
+                        .contentShape(Rectangle())
                     }
-                    .contentShape(Rectangle())
+                    .buttonStyle(.plain)
+                    .nebulaFocusRing()
+                    .help(item.help ?? "")
+                    .accessibilityAddTraits(selected ? .isSelected : [])
                 }
-                .buttonStyle(.plain)
-                .nebulaFocusRing()
-                .help(item.help ?? "")
-                .accessibilityAddTraits(selected ? .isSelected : [])
             }
+            .padding(3)
+            .nebulaGlass(radius: Nebula.radius12, fill: 0.85)
         }
-        .padding(3)
-        .nebulaGlass(radius: Nebula.radius12, fill: 0.85)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Search scope")
     }
@@ -405,7 +425,7 @@ struct SearchView: View {
             if !model.notices.isEmpty {
                 SearchStateCard(
                     kind: .degraded, title: "Some results are limited",
-                    message: model.notices.joined(separator: " "),
+                    message: model.notices.map(Labels.friendlyNotice).joined(separator: " "),
                     status: Labels.modeTitle(model.mode))
             }
             HStack {
@@ -436,7 +456,11 @@ struct SearchView: View {
         .focusable()
         .focusEffectDisabled()
         .focused($resultsFocused)
-        .nebulaFieldFocus(resultsFocused, radius: Nebula.radius16)
+        .onChange(of: resultsFocused) { _, focused in
+            if focused, selectedIndex == nil, !model.results.isEmpty {
+                selectedIndex = 0
+            }
+        }
         .onKeyPress(.downArrow) { moveSelection(1) }
         .onKeyPress(.upArrow) { moveSelection(-1) }
         .onKeyPress(keys: [.return, .space]) { openSelected($0) }

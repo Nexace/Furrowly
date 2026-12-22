@@ -77,12 +77,15 @@ pub fn rrf_merge(
 
     counted.clear();
     for (index, hit) in live.iter().enumerate() {
+        let hit_provider = hit.provider.unwrap_or(provider);
         let url = canonical_key(&hit.url);
         let result = SearchResult {
             url: url.clone(),
             title: hit.title.clone(),
             snippet: hit.snippet.clone(),
-            origin: Origin::Live { provider },
+            origin: Origin::Live {
+                provider: hit_provider,
+            },
             fetched_at: None,
             published_at: hit.published,
             vote: None,
@@ -94,7 +97,9 @@ pub fn rrf_merge(
                 {
                     *score += reciprocal_rank(index);
                     if existing.origin == Origin::Local {
-                        existing.origin = Origin::Both { provider };
+                        existing.origin = Origin::Both {
+                            provider: hit_provider,
+                        };
                     }
                 }
             }
@@ -177,6 +182,7 @@ mod tests {
             title: title.to_owned(),
             snippet: format!("{title} live snippet"),
             published: None,
+            provider: None,
         }
     }
 

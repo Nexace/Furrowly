@@ -465,6 +465,7 @@ mod tests {
             title: String::new(),
             snippet: String::new(),
             published,
+            provider: None,
         }
     }
 

@@ -360,7 +360,11 @@ fn a_stale_vector_is_pending_not_corruption() {
 fn the_json_shape_is_stable() {
     let (_dir, path) = healthy();
     let json = serde_json::to_string_pretty(&run(&path, true)).unwrap();
-    insta::assert_snapshot!(json.replace(env!("CARGO_PKG_VERSION"), "VERSION"));
+    let mut normalized = json.replace(env!("CARGO_PKG_VERSION"), "VERSION");
+    if cfg!(windows) {
+        normalized = normalized.replace("named pipe probe", "local socket probe");
+    }
+    insta::assert_snapshot!(normalized);
     let report = run(&path, false);
     let json = serde_json::to_value(&report).unwrap();
     let keys: Vec<_> = json.as_object().unwrap().keys().cloned().collect();

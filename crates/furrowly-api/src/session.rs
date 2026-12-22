@@ -173,14 +173,17 @@ where
 
         if !greeted {
             if req.method != method::HELLO {
-                let _ = reply(error(
+                if !reply(error(
                     id,
                     code::HANDSHAKE_REQUIRED,
                     "Handshake required",
                     None,
                 ))
-                .await;
-                return Ok(());
+                .await
+                {
+                    return Ok(());
+                }
+                continue;
             }
             let Ok(hello) = serde_json::from_value::<HelloParams>(params) else {
                 if !reply(error(id, code::INVALID_PARAMS, "Invalid params", None)).await {

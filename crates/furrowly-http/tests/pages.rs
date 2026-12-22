@@ -583,22 +583,24 @@ async fn results_show_provenance_and_dates() {
         .mount(&e.live)
         .await;
     let html = text(e.get("/search?q=ownership").await).await;
-    assert!(html.contains("Live · SearXNG"), "{html}");
     assert!(
-        html.contains("Cached · 3 days ago · also on SearXNG"),
+        html.contains(r#"<span class="badge live">Live</span> <span class="prov">SearXNG</span>"#),
         "{html}"
     );
     assert!(
-        html.contains(r#"<span class="badge live">Live</span>"#),
-        "{html}"
-    );
-    assert!(
-        html.contains(r#"<span class="badge cached">Cached</span>"#),
+        html.contains(
+            r#"<span class="badge cached">Cached</span> <span class="prov">3 days ago · also on SearXNG</span>"#
+        ),
         "{html}"
     );
 
     let html = text(e.get("/search?q=ownership&mode=local").await).await;
-    assert!(html.contains("Cached · 3 days ago"), "{html}");
+    assert!(
+        html.contains(
+            r#"<span class="badge cached">Cached</span> <span class="prov">3 days ago</span>"#
+        ),
+        "{html}"
+    );
     assert!(
         !html.contains("also on") && !html.contains("Live"),
         "{html}"
@@ -719,10 +721,14 @@ async fn twenty_results_stay_small() {
     let e = env_with(Opts::default(), &links).await;
     let html = text(e.get("/search?q=words&mode=live").await).await;
     assert_eq!(html.matches("class=\"result\"").count(), 20);
+    assert!(html.contains("page=2"), "pagination next link: {html}");
     assert!(html.len() < 200 * 1024, "{} bytes", html.len());
     assert!(!html.contains(&"word ".repeat(100)), "snippets are cut");
     assert!(!html.contains(&"T".repeat(250)), "titles are cut");
     assert!(html.contains('…'));
+    let page2 = text(e.get("/search?q=words&mode=live&page=2").await).await;
+    assert_eq!(page2.matches("class=\"result\"").count(), 10);
+    assert!(page2.contains("Previous"), "{page2}");
 }
 
 // ---- reader --------------------------------------------------------------------------
@@ -798,6 +804,21 @@ async fn read_rejects_missing_and_bad_urls() {
     let resp = e.get("/read?url=not%20a%20url").await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     assert!(text(resp).await.contains(r#"role="alert""#));
+}
+
+#[tokio::test]
+async fn read_fetch_ssrf_blocked_returns_400() {
+    let e = env_with(
+        Opts {
+            allow_private: false,
+            ..Opts::default()
+        },
+        &[],
+    )
+    .await;
+    let body = "url=http%3A%2F%2F127.0.0.1%3A9%2Fblocked";
+    let resp = e.send(with(form("/read", body), body)).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -1454,7 +1475,7 @@ async fn reader_links_into_this_server_are_text() {
             .await,
     )
     .await;
-    let body = &html[html.find(r#"<div class="body">"#).unwrap()..];
+    let body = &html[html.find(r#"<div class="body" dir="auto">"#).unwrap()..];
     let all = hrefs(body);
     assert_eq!(all, ["https://external.example/z"], "{body}");
     assert!(

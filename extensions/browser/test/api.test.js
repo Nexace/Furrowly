@@ -30,7 +30,7 @@ test("indexUrl sends bearer token and JSON", async () => {
 test("401 surfaces pairing message", async () => {
   await assert.rejects(
     withFetch(reply(401, { error: "unauthorized" }), () => indexUrl(cfg, "https://a.com")),
-    { message: "Pair the extension: paste the token from Furrowly › Settings › Browser." },
+    { message: "Pair the extension: run `furrowly api token` (or on macOS, copy it from Furrowly › Settings › Browser)." },
   );
 });
 
@@ -86,6 +86,16 @@ test("checkConnection authenticates against a protected endpoint", async () => {
   assert.equal(seen.init.headers.Authorization, "Bearer t");
   await assert.rejects(
     withFetch(reply(401, { error: "unauthorized" }), () => checkConnection({ base: cfg.base, token: "wrong" })),
-    { message: "Pair the extension: paste the token from Furrowly › Settings › Browser." },
+    { message: "Pair the extension: run `furrowly api token` (or on macOS, copy it from Furrowly › Settings › Browser)." },
   );
+});
+
+test("parsePort validates loopback port numbers", async () => {
+  const { parsePort, baseForPort } = await import("../lib/api.js");
+  assert.equal(parsePort("47615"), 47615);
+  assert.equal(parsePort(8080), 8080);
+  assert.equal(baseForPort(8080), "http://127.0.0.1:8080");
+  for (const bad of ["", "0", "-1", "65536", "abc", "47615.5"]) {
+    assert.throws(() => parsePort(bad), `expected reject for ${bad}`);
+  }
 });

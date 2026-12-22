@@ -1,4 +1,4 @@
-import { checkConnection, loadCfg } from "./lib/api.js";
+import { DEFAULT_PORT, baseForPort, checkConnection, loadCfg, parsePort } from "./lib/api.js";
 
 const ext = globalThis.browser ?? globalThis.chrome;
 const $ = (id) => document.getElementById(id);
@@ -6,18 +6,37 @@ const say = (m) => { $("status").textContent = m; };
 
 const cfg = await loadCfg();
 $("token").value = cfg.token;
+$("port").value = String(cfg.port);
 $("visits").checked = cfg.visitIndexing;
 
+async function ensureHostPermission(port) {
+  if (port === DEFAULT_PORT || !ext.permissions?.request) return true;
+  return ext.permissions.request({ origins: [`http://127.0.0.1:${port}/*`] });
+}
+
 $("save").addEventListener("click", async () => {
-  await ext.storage.local.set({ token: $("token").value.trim() });
-  say("Token saved.");
+  let port;
+  try {
+    port = parsePort($("port").value);
+  } catch (e) {
+    say(e.message);
+    return;
+  }
+  const ok = await ensureHostPermission(port);
+  if (!ok) {
+    say(`Host permission not granted for port ${port}.`);
+    return;
+  }
+  await ext.storage.local.set({ token: $("token").value.trim(), port });
+  say("Settings saved.");
 });
 
 $("test").addEventListener("click", async () => {
   say("Testing…");
   try {
+    const port = parsePort($("port").value);
     const cfg = await loadCfg();
-    await checkConnection({ ...cfg, token: $("token").value.trim() });
+    await checkConnection({ ...cfg, base: baseForPort(port), port, token: $("token").value.trim() });
     say("Connected to Furrowly.");
   } catch (e) {
     say(e.message);

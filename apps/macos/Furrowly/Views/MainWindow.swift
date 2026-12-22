@@ -39,6 +39,8 @@ enum Route: String, CaseIterable, Identifiable {
 
 /// The app window: the Nebula backdrop, the glass sidebar and the current screen.
 struct MainWindow: View {
+    static let windowIdentifier = "furrowly.main"
+
     @Binding var route: Route
     let search: SearchViewModel
     let index: IndexViewModel
@@ -52,6 +54,9 @@ struct MainWindow: View {
     @Environment(\.openWindow) private var openWindow
     @Namespace private var navSpace
     @State private var hoveredRoute: Route?
+    @AppStorage("furrowly.sidebarHidden") private var sidebarHiddenWide = false
+    @State private var compactSidebarHidden = false
+    @State private var isNarrow = false
     #if DEBUG
     @State private var demoReader = ReaderViewModel(
         core: DemoCore(), url: URL(string: "https://sqlite.org/fts5.html#the_bm25_function")!, offline: false
@@ -72,18 +77,28 @@ struct MainWindow: View {
                         .transition(.opacity.combined(with: .offset(y: -6)))
                 }
                 HStack(alignment: .top, spacing: 0) {
-                    if !inSetup { sidebar }
+                    if showsSidebar { sidebar(compact: isNarrow) }
                     screen
                         .id(route)
                         .transition(.opacity.combined(with: .offset(y: 10)))
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 .nebulaMotion(route, Nebula.Motion.slow)
+                .nebulaMotion(showsSidebar, Nebula.Motion.fast)
                 .padding(.leading, 12)
                 .padding(.trailing, inSetup ? 12 : 0)
                 .padding(.vertical, 12)
             }
             .nebulaMotion(showsBanner, Nebula.Motion.standard)
+        }
+        .background {
+            GeometryReader { proxy in
+                Color.clear
+                    .onAppear { isNarrow = proxy.size.width < 760 }
+                    .onChange(of: proxy.size.width) { _, width in
+                        isNarrow = width < 760
+                    }
+            }
         }
         .environment(\.nebulaDensity, density)
         .overlay(alignment: .bottom) {
@@ -94,7 +109,7 @@ struct MainWindow: View {
             }
         }
         .nebulaMotion(toasts?.message, Nebula.Motion.standard)
-        .frame(minWidth: 860, minHeight: 600)
+        .frame(minWidth: 640, minHeight: 600)
         .navigationTitle(route.title)
         .toolbar { toolbarItems }
         .toolbarBackground(.hidden, for: .windowToolbar)
@@ -139,6 +154,19 @@ struct MainWindow: View {
     /// Setup takes the whole window: no sidebar, and `.setup` never shows the search screen.
     private var inSetup: Bool { showSetup || route == .setup }
 
+    private var showsSidebar: Bool {
+        guard !inSetup else { return false }
+        return isNarrow ? !compactSidebarHidden : !sidebarHiddenWide
+    }
+
+    private func toggleSidebar() {
+        if isNarrow {
+            compactSidebarHidden.toggle()
+        } else {
+            sidebarHiddenWide.toggle()
+        }
+    }
+
     @ViewBuilder private var screen: some View {
         if inSetup {
             SetupFlowView(settings: settingsVM, onFinish: {
@@ -172,18 +200,43 @@ struct MainWindow: View {
         // sharedBackgroundVisibility needs the macOS 26 SDK (Swift 6.2); older Xcodes skip it.
         #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
+            if !inSetup {
+                ToolbarItem(placement: .navigation) { sidebarToggleButton }
+                    .sharedBackgroundVisibility(.hidden)
+            }
             ToolbarItem(placement: .principal) { titleLabel }
                 .sharedBackgroundVisibility(.hidden)
             ToolbarItem(placement: .primaryAction) { shortcutChip }
                 .sharedBackgroundVisibility(.hidden)
         } else {
+            if !inSetup {
+                ToolbarItem(placement: .navigation) { sidebarToggleButton }
+            }
             ToolbarItem(placement: .principal) { titleLabel }
             ToolbarItem(placement: .primaryAction) { shortcutChip }
         }
         #else
+        if !inSetup {
+            ToolbarItem(placement: .navigation) { sidebarToggleButton }
+        }
         ToolbarItem(placement: .principal) { titleLabel }
         ToolbarItem(placement: .primaryAction) { shortcutChip }
         #endif
+    }
+
+    private var sidebarToggleButton: some View {
+        Button(action: toggleSidebar) {
+            Image(systemName: "sidebar.left")
+                .font(Nebula.body(13, .medium))
+                .foregroundStyle(Nebula.mutedStrong)
+                .frame(width: 28, height: 28)
+                .background(Nebula.surface, in: RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous).strokeBorder(Nebula.line))
+        }
+        .buttonStyle(.plain)
+        .nebulaFocusRing()
+        .help(showsSidebar ? "Hide sidebar" : "Show sidebar")
+        .accessibilityLabel(showsSidebar ? "Hide sidebar" : "Show sidebar")
     }
 
     private var titleLabel: some View {
@@ -208,46 +261,49 @@ struct MainWindow: View {
         }
         .buttonStyle(.plain)
         .nebulaFocusRing()
-        .keyboardShortcut("k", modifiers: .command)
         .help("Quick search")
         .accessibilityLabel("Quick search")
     }
 
     // MARK: sidebar
 
-    private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 6) {
+    private func sidebar(compact: Bool) -> some View {
+        VStack(alignment: compact ? .center : .leading, spacing: 6) {
             HStack(spacing: 10) {
                 Image("FurrowlyMark")
                     .interpolation(.high)
                     .resizable()
                     .frame(width: 31, height: 31)
                     .accessibilityHidden(true)
-                Text("Furrowly")
-                    .font(Nebula.display(19))
-                    .foregroundStyle(Nebula.text)
+                if !compact {
+                    Text("Furrowly")
+                        .font(Nebula.display(19))
+                        .foregroundStyle(Nebula.text)
+                }
             }
             .padding(.bottom, 17)
-            VStack(alignment: .leading, spacing: 3) {
-                Text("YOUR WORKSPACE")
-                    .font(Nebula.mono(10))
-                    .tracking(1)
-                    .foregroundStyle(Nebula.mutedStrong)
+            VStack(alignment: compact ? .center : .leading, spacing: 3) {
+                if !compact {
+                    Text("YOUR WORKSPACE")
+                        .font(Nebula.mono(10))
+                        .tracking(1)
+                        .foregroundStyle(Nebula.mutedStrong)
+                }
                 ForEach(Route.allCases.filter { $0 != .setup && $0 != .reader && $0 != .quick }) { item in
-                    navRow(item)
+                    navRow(item, compact: compact)
                 }
             }
             Spacer(minLength: 12)
-            quickSearchRow
-            status
+            quickSearchRow(compact: compact)
+            status(compact: compact)
         }
-        .padding(16)
-        .frame(width: 192)
+        .padding(compact ? 10 : 16)
+        .frame(width: compact ? 64 : 192)
         .frame(maxHeight: .infinity)
         .nebulaGlass(radius: Nebula.radius20, fill: 0.55)
     }
 
-    private func navRow(_ item: Route) -> some View {
+    private func navRow(_ item: Route, compact: Bool) -> some View {
         let selected = route == item
         return Button {
             route = item
@@ -258,12 +314,16 @@ struct MainWindow: View {
                     .foregroundStyle(selected ? Nebula.accentText : Nebula.mutedStrong)
                     .frame(width: 18)
                     .accessibilityHidden(true)
-                Text(verbatim: item.title)
-                    .font(Nebula.body(14, selected ? .semibold : .medium))
-                Spacer(minLength: 0)
+                if !compact {
+                    Text(verbatim: item.title)
+                        .font(Nebula.body(14, selected ? .semibold : .medium))
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                }
             }
             .foregroundStyle(Nebula.text)
-            .padding(10)
+            .padding(compact ? 0 : 10)
+            .frame(maxWidth: compact ? 44 : .infinity)
             .frame(height: 44)
             .background {
                 if selected {
@@ -282,53 +342,64 @@ struct MainWindow: View {
         .nebulaFocusRing()
         .onHover { hoveredRoute = $0 ? item : (hoveredRoute == item ? nil : hoveredRoute) }
         .nebulaMotion(hoveredRoute, Nebula.Motion.fast)
+        .help(item.title)
+        .accessibilityLabel(item.title)
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
-    /// Opens the Quick search window; the same window ⌥⌘Space opens from the Furrowly menu.
-    private var quickSearchRow: some View {
+    /// Opens the Quick search window; the same window ⌘K opens from the Furrowly menu.
+    private func quickSearchRow(compact: Bool) -> some View {
         Button {
             openWindow(id: "quick")
         } label: {
-            // The label never truncates: the hint drops out when the row is too narrow for both.
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 10) {
-                    Image(systemName: "bolt")
-                        .font(Nebula.body(14, .regular))
-                        .frame(width: 18)
-                        .accessibilityHidden(true)
-                    Text("Quick search")
-                        .font(Nebula.body(14, .medium))
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                    Spacer(minLength: 0)
-                    Text(verbatim: "\u{2325}\u{2318}Space")
-                        .font(Nebula.mono(10))
-                        .foregroundStyle(Nebula.mutedStrong)
+            if compact {
+                Image(systemName: "bolt")
+                    .font(Nebula.body(14, .regular))
+                    .foregroundStyle(Nebula.text)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            } else {
+                // The label never truncates: the hint drops out when the row is too narrow for both.
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "bolt")
+                            .font(Nebula.body(14, .regular))
+                            .frame(width: 18)
+                            .accessibilityHidden(true)
+                        Text("Quick search")
+                            .font(Nebula.body(14, .medium))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                        Spacer(minLength: 0)
+                        Text(verbatim: "\u{2318}K")
+                            .font(Nebula.mono(10))
+                            .foregroundStyle(Nebula.mutedStrong)
+                    }
+                    HStack(spacing: 10) {
+                        Image(systemName: "bolt")
+                            .font(Nebula.body(14, .regular))
+                            .frame(width: 18)
+                            .accessibilityHidden(true)
+                        Text("Quick search")
+                            .font(Nebula.body(14, .medium))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                        Spacer(minLength: 0)
+                    }
                 }
-                HStack(spacing: 10) {
-                    Image(systemName: "bolt")
-                        .font(Nebula.body(14, .regular))
-                        .frame(width: 18)
-                        .accessibilityHidden(true)
-                    Text("Quick search")
-                        .font(Nebula.body(14, .medium))
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                    Spacer(minLength: 0)
-                }
+                .foregroundStyle(Nebula.text)
+                .padding(10)
+                .frame(height: 44)
+                .contentShape(Rectangle())
             }
-            .foregroundStyle(Nebula.text)
-            .padding(10)
-            .frame(height: 44)
-            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .nebulaFocusRing()
-        .help("Quick search  ⌥⌘Space")
+        .help("Quick search  \u{2318}K")
+        .accessibilityLabel("Quick search")
     }
 
-    private var status: some View {
+    private func status(compact: Bool) -> some View {
         let ready = appModel.map { state in
             if case .connected = state.connection { return true }
             return false
@@ -337,25 +408,30 @@ struct MainWindow: View {
             if case .connecting = state.connection { return true }
             return false
         } ?? false
+        let label = ready ? "Local index ready" : connecting ? "Connecting to core…" : "Core not connected"
         return HStack(spacing: 8) {
             Image(systemName: ready ? "checkmark.shield" : "exclamationmark.shield")
                 .font(Nebula.body(15, .regular))
                 .foregroundStyle(ready ? Nebula.green : Nebula.dangerText)
                 .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("On this device")
-                    .font(Nebula.body(12, .semibold))
-                    .foregroundStyle(Nebula.text)
-                Text(ready ? "Local index ready" : connecting ? "Connecting to core…" : "Core not connected")
-                    .font(Nebula.body(10, .medium))
-                    .foregroundStyle(Nebula.mutedStrong)
+            if !compact {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("On this device")
+                        .font(Nebula.body(12, .semibold))
+                        .foregroundStyle(Nebula.text)
+                    Text(verbatim: label)
+                        .font(Nebula.body(10, .medium))
+                        .foregroundStyle(Nebula.mutedStrong)
+                }
+                Spacer(minLength: 0)
             }
-            Spacer(minLength: 0)
         }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(compact ? 10 : 10)
+        .frame(maxWidth: compact ? 44 : .infinity, alignment: compact ? .center : .leading)
         .nebulaGlass(radius: Nebula.radius12, fill: 0.63)
+        .help(label)
         .accessibilityElement(children: .combine)
+        .accessibilityLabel(compact ? "On this device: \(label)" : "")
     }
 }
 
@@ -382,6 +458,7 @@ private struct WindowStyler: NSViewRepresentable {
     }
 
     private static func style(_ window: NSWindow) {
+        window.identifier = NSUserInterfaceItemIdentifier(MainWindow.windowIdentifier)
         window.titlebarAppearsTransparent = true
         window.styleMask.insert(.fullSizeContentView)
         window.titleVisibility = .hidden

@@ -94,7 +94,7 @@ public final class DashboardViewModel {
             resourcesFailures = 0
             isResourcesStale = false
             errorMessage = resources.http.error.map {
-                "Browser search is off: \(CoreError.clean($0))"
+                "HTTP API is off: \(CoreError.clean($0))"
             }
             updatedAt = .now
         } catch {

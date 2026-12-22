@@ -33,10 +33,14 @@ public final class SearchViewModel {
     }
 
     /// Runs a search for `query`. A newer call cancels and supersedes an older one still running.
+    /// An empty or whitespace-only query clears previous results.
     public func submit() async {
         errorMessage = nil
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+        guard !text.isEmpty else {
+            clear()
+            return
+        }
         searchToken += 1
         let token = searchToken
         searchTask?.cancel()
@@ -44,6 +48,18 @@ public final class SearchViewModel {
         let task = Task { await self.runSearch(SearchParams(query: text, mode: mode, limit: limit), token: token) }
         searchTask = task
         await task.value
+    }
+
+    /// Cancels any in-flight search and clears previous results and notices.
+    public func clear() {
+        searchToken += 1
+        searchTask?.cancel()
+        searchTask = nil
+        isSearching = false
+        results = []
+        notices = []
+        resultsQuery = ""
+        errorMessage = nil
     }
 
     /// Applies a search route. A link (`.url`) only fills the query; the user submits it. An intent submits.

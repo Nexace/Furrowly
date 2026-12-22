@@ -152,7 +152,7 @@ struct DemoCore: CoreAPI {
 
     private static let monitorLogJSON = #"""
     {"events":[
-      {"id":2,"monitor_id":"m1","at":1778730240,"kind":"change","summary":"1 lines added, 1 removed on webkit.org","added":1,"removed":1,
+      {"id":2,"monitor_id":"m1","at":1778730240,"kind":"change","summary":"1 line added, 1 removed on webkit.org","added":1,"removed":1,
        "diff":"--- before\n+++ after\n@@ -1 +1 @@\n- Cookies are stored for at most 7 days.\n+ Cookies are partitioned by top-level site and cleared after 7 days.\n"},
       {"id":4,"monitor_id":"s1","at":1778643840,"kind":"change","summary":"2 new results for \"browser storage quota\"","added":2,"removed":0,
        "diff":"+ https://example.org/storage-quota-tracker\n+ https://example.org/browser-storage-limits\n"},

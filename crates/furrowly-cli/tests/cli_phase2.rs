@@ -10,7 +10,11 @@ use tempfile::TempDir;
 
 /// A command isolated from the user's config, data and browsers.
 fn cmd(dir: &TempDir) -> Command {
-    cmd_with(dir, &dir.path().join("absent.toml"))
+    let cfg = dir.path().join("absent.toml");
+    if !cfg.exists() {
+        let _ = std::fs::write(&cfg, "");
+    }
+    cmd_with(dir, &cfg)
 }
 
 fn cmd_with(dir: &TempDir, config: &Path) -> Command {

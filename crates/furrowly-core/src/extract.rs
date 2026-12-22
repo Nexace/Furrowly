@@ -400,6 +400,34 @@ fn too_deep(doc: &Document) -> bool {
     false
 }
 
+/// Replace `<math>` elements with a plain text `<span>` holding their `alttext` or TeX
+/// annotation (HTML-escaped), so formulas survive [`DROP`] without keeping untrusted MathML.
+fn preserve_math(doc: &Document) {
+    let nodes: Vec<_> = doc.select("math").nodes().to_vec();
+    for node in nodes {
+        let sel = dom_query::Selection::from(node);
+        let raw = node
+            .attr("alttext")
+            .map(|v| v.to_string())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                let tex = sel.select(r#"annotation[encoding="application/x-tex"]"#);
+                let t = tex.text().to_string();
+                (!t.trim().is_empty()).then_some(t)
+            });
+        if let Some(raw) = raw {
+            let escaped = raw
+                .trim()
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('"', "&quot;")
+                .replace('\'', "&#39;");
+            sel.replace_with_html(format!("<span>{escaped}</span>"));
+        }
+    }
+}
+
 /// The one scrub for untrusted pages, used by [`sanitize`] and [`shape_html`].
 /// Removes [`DROP`] elements, every `on*` attribute and [`STRIP_ATTRS`], and any
 /// [`URL_ATTRS`] value that, ignoring case, whitespace and control characters
@@ -408,6 +436,7 @@ fn too_deep(doc: &Document) -> bool {
 /// `remove_base64_images` is false. With a `base`, `href` and `src` are also
 /// resolved against it and anything but http(s) and mailto is dropped.
 fn scrub(doc: &Document, base: Option<&Url>, remove_base64_images: bool) {
+    preserve_math(doc);
     doc.select(DROP).remove();
     for node in doc.select("*").nodes() {
         let is_img = node
@@ -782,11 +811,28 @@ fn strip_inline(s: &str) -> String {
                 '~' | '_' if next == Some(c) => i += 1,
                 ']' if next == Some('(') && !no_close_left => {
                     let mut j = i + 1;
-                    while j < chars.len() && chars[j] != ')' {
-                        j += if chars[j] == '\\' { 2 } else { 1 };
+                    let mut depth = 1usize;
+                    let mut in_quote = false;
+                    while j < chars.len() && depth > 0 {
+                        match chars[j] {
+                            '\\' => j += 2,
+                            '"' => {
+                                in_quote = !in_quote;
+                                j += 1;
+                            }
+                            '(' if !in_quote => {
+                                depth += 1;
+                                j += 1;
+                            }
+                            ')' if !in_quote => {
+                                depth -= 1;
+                                j += 1;
+                            }
+                            _ => j += 1,
+                        }
                     }
-                    if j < chars.len() {
-                        i = j + 1;
+                    if depth == 0 {
+                        i = j;
                     } else {
                         no_close_left = true;
                     }

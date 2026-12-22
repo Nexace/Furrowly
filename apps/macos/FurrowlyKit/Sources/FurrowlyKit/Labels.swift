@@ -76,6 +76,19 @@ public enum Labels {
         }
     }
 
+    /// Rewrites core CLI-oriented notices into copy that fits the macOS GUI.
+    public static func friendlyNotice(_ notice: String) -> String {
+        if notice.contains("[[providers]]") || notice.contains("--mode local") {
+            return "No web search provider is configured. Add one in Settings › Providers, or switch to Local or Saved only."
+        }
+        return notice
+    }
+
+    /// Fixes `"1 lines"` grammar emitted by the core monitor summary formatter.
+    public static func monitorSummary(_ summary: String) -> String {
+        summary.replacingOccurrences(of: "1 lines", with: "1 line")
+    }
+
     private static func parts(_ leading: [String], _ fetchedAt: Int64?, _ now: Date) -> [String] {
         guard let fetchedAt else { return leading }
         let age = retrieval(fetchedAt, now: now)

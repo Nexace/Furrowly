@@ -24,6 +24,7 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use furrowly_core::engine::{EngineError, IndexOutcome, Mode};
 use furrowly_core::feedback::Vote;
+use furrowly_core::fetch::FetchError;
 use furrowly_core::merge::SearchResult;
 use furrowly_core::render::markdown_to_safe_html_with;
 use furrowly_core::schedule::{Clock, SystemClock};
@@ -53,7 +54,9 @@ const STYLE: &str = include_str!("../static/style.css");
 pub struct CachedSearch {
     pub q: String,
     pub mode: Mode,
+    pub page: usize,
     pub results: Vec<SearchResult>,
+    pub has_next: bool,
     pub notices: Vec<String>,
 }
 
@@ -104,6 +107,9 @@ struct ResultView {
 struct SearchPage {
     q: String,
     mode: &'static str,
+    page: usize,
+    prev_href: Option<String>,
+    next_href: Option<String>,
     modes: Vec<ModeLink>,
     results: Vec<ResultView>,
     notices: Vec<String>,
@@ -129,6 +135,9 @@ impl SearchPage {
         SearchPage {
             q: q.to_owned(),
             mode: labels::mode_param(mode),
+            page: 1,
+            prev_href: None,
+            next_href: None,
             modes,
             results: Vec::new(),
             notices: Vec::new(),
@@ -177,6 +186,7 @@ struct ReadPage {
 #[template(path = "signin.html")]
 struct SignInPage {
     error: Option<&'static str>,
+    next: String,
 }
 
 #[derive(Template)]
@@ -223,11 +233,121 @@ fn clip(text: &str, max: usize) -> String {
     out
 }
 
+/// Like [`clip`], but cuts at the last word boundary within `max` characters when possible.
+fn clip_words(text: &str, max: usize) -> String {
+    let cleaned: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if cleaned.chars().count() <= max {
+        return cleaned;
+    }
+    let prefix: String = cleaned.chars().take(max).collect();
+    let trimmed = if let Some((idx, _)) = prefix
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| c.is_whitespace())
+    {
+        if idx > 0 {
+            prefix[..idx].trim_end()
+        } else {
+            prefix.trim_end()
+        }
+    } else {
+        prefix.trim_end()
+    };
+    let mut out = trimmed.to_owned();
+    out.push('…');
+    out
+}
+
+/// Normalizes heading tags inside reader HTML so they start at `<h2>` and never skip levels
+/// below the page's `<h1>`.
+fn normalize_headings(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    let mut prev_level: usize = 1;
+    let mut stack: Vec<usize> = Vec::new();
+    let mut open_level: Option<usize> = None;
+
+    while let Some(pos) = rest.find('<') {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 1..];
+        let is_close = after.starts_with('/');
+        let tag_start = if is_close { &after[1..] } else { after };
+        let bytes = tag_start.as_bytes();
+        let is_heading = bytes.len() >= 2
+            && (bytes[0] == b'h' || bytes[0] == b'H')
+            && (b'1'..=b'6').contains(&bytes[1])
+            && bytes
+                .get(2)
+                .is_some_and(|&b| b == b'>' || b.is_ascii_whitespace() || b == b'/');
+        if is_heading {
+            let level = (bytes[1] - b'0') as usize;
+            let mapped = if is_close {
+                open_level
+                    .take()
+                    .or_else(|| stack.pop())
+                    .unwrap_or(level.max(2))
+            } else {
+                let next = if level <= 1 {
+                    2
+                } else {
+                    level.clamp(2, (prev_level + 1).min(6))
+                };
+                prev_level = next;
+                stack.push(next);
+                open_level = Some(next);
+                next
+            };
+            out.push('<');
+            if is_close {
+                out.push('/');
+            }
+            out.push('h');
+            out.push((b'0' + mapped as u8) as char);
+            rest = &tag_start[2..];
+        } else {
+            out.push('<');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Validates a post-login redirect target: must be a same-origin relative path.
+pub(crate) fn sanitize_next(raw: Option<&str>) -> String {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "/".to_owned();
+    };
+    if !s.starts_with('/') || s.starts_with("//") {
+        return "/".to_owned();
+    }
+    if s.chars().any(|c| c == '\\' || c.is_control()) {
+        return "/".to_owned();
+    }
+    let path = s.split(['?', '#']).next().unwrap_or(s);
+    if path.contains(':') || path == "/login" {
+        return "/".to_owned();
+    }
+    s.to_owned()
+}
+
+fn web_notice(notice: &str) -> String {
+    clip(
+        &notice.replace("or use --mode local.", "or select Local."),
+        NOTICE_CHARS,
+    )
+}
+
 fn status_of(error: &EngineError) -> StatusCode {
     match error {
-        EngineError::Url(_) | EngineError::Refused(_) | EngineError::InvalidFilter(_) => {
-            StatusCode::BAD_REQUEST
-        }
+        EngineError::Url(_)
+        | EngineError::Refused(_)
+        | EngineError::InvalidFilter(_)
+        | EngineError::Fetch(FetchError::Blocked(_)) => StatusCode::BAD_REQUEST,
+        EngineError::Fetch(_) => StatusCode::BAD_GATEWAY,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
@@ -264,6 +384,17 @@ fn search_href(q: &str, mode: Mode) -> String {
     format!(
         "/search?{}",
         encoded(&[("q", q), ("mode", labels::mode_param(mode))])
+    )
+}
+
+fn search_page_href(q: &str, mode: Mode, page: usize) -> String {
+    if page <= 1 {
+        return search_href(q, mode);
+    }
+    let p = page.to_string();
+    format!(
+        "/search?{}",
+        encoded(&[("q", q), ("mode", labels::mode_param(mode)), ("page", &p)])
     )
 }
 
@@ -309,8 +440,8 @@ fn result_view(r: &SearchResult, now: i64, port: u16) -> ResultView {
         title,
         href,
         shown_url,
-        snippet: clip(r.snippet.trim(), SNIPPET_CHARS),
-        provenance: labels::provenance(&r.origin, r.fetched_at, now),
+        snippet: clip_words(r.snippet.trim(), SNIPPET_CHARS),
+        provenance: labels::provenance_detail(&r.origin, r.fetched_at, now),
         badge,
         badge_class: if badge == "Live" { "live" } else { "cached" },
         read_href: web.as_ref().map(|u| read_href(u.as_str())),
@@ -365,12 +496,20 @@ async fn search(
             },
         );
     }
+    let page = params
+        .get("page")
+        .and_then(|p| p.parse::<usize>().ok())
+        .filter(|&p| p >= 1)
+        .unwrap_or(1)
+        .min(50);
     if params.get("voted").is_some()
-        && let Some(cached) = cached_search(&st, q, mode)
+        && let Some(cached) = cached_search(&st, q, mode, page)
     {
         return html(StatusCode::OK, &results_page(q, mode, &cached, st.port));
     }
-    let found = match st.engine.search(q, mode, RESULT_LIMIT).await {
+    let offset = (page - 1) * RESULT_LIMIT;
+    let fetch_limit = offset + RESULT_LIMIT + 1;
+    let found = match st.engine.search(q, mode, fetch_limit).await {
         Ok(found) => found,
         Err(e) => {
             let page = SearchPage::failed(q, mode, e.public_message());
@@ -379,15 +518,20 @@ async fn search(
     };
     // History is a convenience: failing to save it never hides the results.
     let _ = st.engine.record_search(q, mode).await;
+    let has_next = found.results.len() > offset + RESULT_LIMIT;
+    let results: Vec<SearchResult> = found
+        .results
+        .into_iter()
+        .skip(offset)
+        .take(RESULT_LIMIT)
+        .collect();
     let cached = CachedSearch {
         q: q.to_owned(),
         mode,
-        results: found.results.into_iter().take(RESULT_LIMIT).collect(),
-        notices: found
-            .notices
-            .iter()
-            .map(|n| clip(n, NOTICE_CHARS))
-            .collect(),
+        page,
+        results,
+        has_next,
+        notices: found.notices.iter().map(|n| web_notice(n)).collect(),
     };
     if let Ok(mut slot) = st.last_search.lock() {
         *slot = Some(cached.clone());
@@ -395,18 +539,25 @@ async fn search(
     html(StatusCode::OK, &results_page(q, mode, &cached, st.port))
 }
 
-fn cached_search(st: &ApiState, q: &str, mode: Mode) -> Option<CachedSearch> {
+fn cached_search(st: &ApiState, q: &str, mode: Mode, page: usize) -> Option<CachedSearch> {
     st.last_search
         .lock()
         .ok()?
         .as_ref()
-        .filter(|cached| cached.q == q && cached.mode == mode)
+        .filter(|cached| cached.q == q && cached.mode == mode && cached.page == page)
         .cloned()
 }
 
 fn results_page(q: &str, mode: Mode, cached: &CachedSearch, port: u16) -> SearchPage {
     let now = SystemClock.now();
+    let prev_href = (cached.page > 1).then(|| search_page_href(q, mode, cached.page - 1));
+    let next_href = cached
+        .has_next
+        .then(|| search_page_href(q, mode, cached.page + 1));
     SearchPage {
+        page: cached.page,
+        prev_href,
+        next_href,
         results: cached
             .results
             .iter()
@@ -452,9 +603,9 @@ async fn read_page(
             // Up to 2 MiB of Markdown: keep it off the async workers. Links back into this
             // server stay text, like the ones of the results.
             let Ok(body) = tokio::task::spawn_blocking(move || {
-                markdown_to_safe_html_with(&markdown, &|link| {
+                normalize_headings(&markdown_to_safe_html_with(&markdown, &|link| {
                     Url::parse(link).is_ok_and(|u| !points_here(&u, port))
-                })
+                }))
             })
             .await
             else {
@@ -568,12 +719,23 @@ async fn read_fetch(
 }
 
 /// The sign-in page the guard shows a page request without a session.
-pub(crate) fn sign_in(status: StatusCode, error: Option<&'static str>) -> Response {
-    html(status, &SignInPage { error })
+pub(crate) fn sign_in(
+    status: StatusCode,
+    error: Option<&'static str>,
+    next: Option<&str>,
+) -> Response {
+    html(
+        status,
+        &SignInPage {
+            error,
+            next: sanitize_next(next),
+        },
+    )
 }
 
 /// Signs this browser in: the API token from the sign-in form sets the session cookie, then
-/// back to the home page. A form post, so the token never sits in a URL or the history.
+/// redirects to the validated `next` path (or `/`). A form post, so the token never sits in a
+/// URL or the history.
 async fn login(
     State(st): State<ApiState>,
     _: SameOrigin,
@@ -583,14 +745,15 @@ async fn login(
         Ok(p) => p,
         Err((status, msg)) => return plain(status, msg),
     };
+    let next = sanitize_next(params.get("next"));
     let token = current_token(&st);
     let given = params.get("token").unwrap_or_default().trim();
     if !guard::token_eq(given.as_bytes(), token.as_bytes()) {
         let error = "That is not the current API token. Copy it again and paste it here.";
-        return sign_in(StatusCode::UNAUTHORIZED, Some(error));
+        return sign_in(StatusCode::UNAUTHORIZED, Some(error), Some(&next));
     }
     match HeaderValue::from_str(&guard::session_cookie(&token)) {
-        Ok(cookie) => ([(header::SET_COOKIE, cookie)], Redirect::to("/")).into_response(),
+        Ok(cookie) => ([(header::SET_COOKIE, cookie)], Redirect::to(&next)).into_response(),
         Err(_) => plain(StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
     }
 }
@@ -792,6 +955,31 @@ mod tests {
         assert_eq!(
             (v.up_value, v.down_value, v.up_on, v.down_on),
             ("up", "clear", false, true)
+        );
+    }
+
+    #[test]
+    fn word_clip_headings_next_and_notice() {
+        assert_eq!(clip_words("hello world again", 12), "hello world…");
+        assert_eq!(clip_words("short text", 20), "short text");
+        assert_eq!(clip_words("abcdefghijklmnop", 5), "abcde…");
+
+        assert_eq!(
+            normalize_headings("<h3>Sub</h3><h5>Deep</h5><h4>Back</h4>"),
+            "<h2>Sub</h2><h3>Deep</h3><h4>Back</h4>"
+        );
+        assert_eq!(normalize_headings("<h1>Title</h1>"), "<h2>Title</h2>");
+
+        assert_eq!(sanitize_next(Some("/search?q=rust")), "/search?q=rust");
+        assert_eq!(sanitize_next(Some("https://evil.example")), "/");
+        assert_eq!(sanitize_next(Some("//evil.example/x")), "/");
+        assert_eq!(sanitize_next(Some("/\\evil")), "/");
+        assert_eq!(sanitize_next(Some("/login")), "/");
+        assert_eq!(sanitize_next(None), "/");
+
+        assert_eq!(
+            web_notice("Configure one, or use --mode local."),
+            "Configure one, or select Local."
         );
     }
 

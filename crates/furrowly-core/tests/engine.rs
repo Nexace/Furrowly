@@ -361,7 +361,10 @@ async fn robots_5xx_disallows_indexing() {
     let (engine, _dir) = engine_with(&live, |_| {}).await;
 
     let out = engine.fetch_page(&url, true).await.unwrap();
-    assert_eq!(out.indexed, IndexOutcome::Skipped("robots.txt".into()));
+    assert_eq!(
+        out.indexed,
+        IndexOutcome::Skipped("robots.txt unreachable".into())
+    );
 }
 
 #[tokio::test]
@@ -376,7 +379,10 @@ async fn robots_429_disallows_indexing() {
     let (engine, _dir) = engine_with(&live, |_| {}).await;
 
     let out = engine.fetch_page(&url, true).await.unwrap();
-    assert_eq!(out.indexed, IndexOutcome::Skipped("robots.txt".into()));
+    assert_eq!(
+        out.indexed,
+        IndexOutcome::Skipped("robots.txt unreachable".into())
+    );
 }
 
 async fn redirect_site() -> MockServer {

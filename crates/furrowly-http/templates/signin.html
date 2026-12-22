@@ -3,10 +3,11 @@
 {% block content %}
 <section class="confirm">
 <h1>Sign in to Furrowly</h1>
-<p>These pages show your searches and saved pages, so each browser signs in once with your Furrowly API token. Run <code>furrowly api token</code> to print it, or copy the browser token from Furrowly › Settings on macOS.</p>
+<p>These pages show your searches and saved pages, so each browser signs in once with your Furrowly API token. Run <code>furrowly api token</code> to print it (on macOS, you can also copy it from Furrowly › Settings).</p>
 {% if let Some(message) = error %}<p class="error" role="alert">{{ message }}</p>
 {% endif %}
 <form class="search" action="/login" method="post">
+<input type="hidden" name="next" value="{{ next }}">
 <label class="visually-hidden" for="token">API token</label>
 <input id="token" type="password" name="token" maxlength="512" autocomplete="off" autofocus required>
 <button type="submit">Sign in</button>

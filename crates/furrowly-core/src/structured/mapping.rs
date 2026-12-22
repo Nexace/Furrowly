@@ -461,7 +461,7 @@ fn names_for(field: &str) -> Names {
     (plain, dotted)
 }
 
-/// Matching props at the item root and one level down, in prop order.
+/// Matching props at the item root first, then one level down, in prop order.
 fn candidates<'a>(props: &'a Map<String, Value>, names: &Names) -> Vec<(&'a Value, String)> {
     let (plain, dotted) = names;
     let matches = |key: &str| plain.iter().any(|name| name == &normalize(key));
@@ -470,14 +470,31 @@ fn candidates<'a>(props: &'a Map<String, Value>, names: &Names) -> Vec<(&'a Valu
         if matches(key) {
             out.push((value, key.clone()));
         }
+    }
+    for (key, value) in props {
         let nested = match value {
             Value::Object(map) => Some(map),
             Value::Array(elements) => elements.first().and_then(Value::as_object),
             _ => None,
         };
         if let Some(map) = nested {
+            // Do not let author/publisher/creator sub-object names masquerade as the page's title/name.
+            let is_attribution = matches!(
+                normalize(key).as_str(),
+                "author"
+                    | "publisher"
+                    | "creator"
+                    | "editor"
+                    | "copyrightholder"
+                    | "maintainer"
+                    | "provider"
+                    | "sourceorganization"
+            );
             for (child, value) in map {
-                if matches(child) {
+                if matches(child)
+                    && !(is_attribution
+                        && matches!(normalize(child).as_str(), "name" | "title" | "headline"))
+                {
                     out.push((value, format!("{key}.{child}")));
                 }
             }
@@ -792,6 +809,50 @@ mod tests {
                 }}}
             }})),
             &url(),
+        );
+        assert!(f.data.get("name").is_none());
+    }
+
+    #[test]
+    fn root_name_beats_author_and_publisher_name() {
+        let html = r#"<html><head><script type="application/ld+json">{
+            "@context": "https://schema.org",
+            "@type": "Article",
+            "author": {"@type": "Organization", "name": "Contributors to Wikimedia projects"},
+            "publisher": {"@type": "Organization", "name": "Wikimedia Foundation, Inc."},
+            "name": "Okapi BM25",
+            "url": "https://en.wikipedia.org/wiki/Okapi_BM25"
+        }</script></head><body></body></html>"#;
+        let wiki = Url::parse("https://en.wikipedia.org/wiki/Okapi_BM25").unwrap();
+        let f = map_structured(
+            &read_all(html, &wiki),
+            &schema(json!({"type": "object", "properties": {
+                "name": {"type": "string"},
+                "url": {"type": "string"}
+            }})),
+            &wiki,
+        );
+        assert_eq!(f.data["name"], "Okapi BM25");
+        assert_eq!(f.data["url"], "https://en.wikipedia.org/wiki/Okapi_BM25");
+    }
+
+    #[test]
+    fn attribution_name_never_fills_missing_title() {
+        let html = r#"<html><head><script type="application/ld+json">{
+            "@context": "https://schema.org",
+            "@type": "Article",
+            "author": {"@type": "Organization", "name": "Contributors to Wikimedia projects"},
+            "publisher": {"@type": "Organization", "name": "Wikimedia Foundation, Inc."},
+            "url": "https://en.wikipedia.org/wiki/Okapi_BM25"
+        }</script></head><body></body></html>"#;
+        let wiki = Url::parse("https://en.wikipedia.org/wiki/Okapi_BM25").unwrap();
+        let f = map_structured(
+            &read_all(html, &wiki),
+            &schema(json!({"type": "object", "properties": {
+                "name": {"type": "string"},
+                "url": {"type": "string"}
+            }})),
+            &wiki,
         );
         assert!(f.data.get("name").is_none());
     }

@@ -10,13 +10,16 @@ struct IndexView: View {
     let model: IndexViewModel
 
     @Environment(AppModel.self) private var appModel: AppModel?
+    @Environment(\.openWindow) private var openWindow
     @State private var addURL = ""
     @State private var pinURL = ""
     @State private var filter = ""
+    @State private var expandedDomain: String?
     @State private var pendingDomain: String?
     @State private var confirmingClearAll = false
     @State private var adding = false
     @State private var addError: String?
+    @State private var isCompact = false
     @FocusState private var addFocused: Bool
     @FocusState private var filterFocused: Bool
     @FocusState private var pinFocused: Bool
@@ -47,8 +50,17 @@ struct IndexView: View {
             .nebulaMotion(adding, Nebula.Motion.standard)
             .nebulaScrollEnd()
         }
+        .background {
+            GeometryReader { proxy in
+                Color.clear
+                    .onAppear { isCompact = proxy.size.width < 680 }
+                    .onChange(of: proxy.size.width) { _, width in
+                        isCompact = width < 680
+                    }
+            }
+        }
         .nebulaScrollFade()
-        .frame(minWidth: 640, minHeight: 480)
+        .frame(minWidth: 0, minHeight: 400)
         .task {
             if let appModel {
                 model.updateCapabilities(appModel.capabilities)
@@ -187,10 +199,12 @@ struct IndexView: View {
             Divider().overlay(Nebula.line)
             NebulaTableRow(isHeader: true) {
                 Text("Site").frame(maxWidth: .infinity, alignment: .leading)
-                Text("Pages").frame(width: 70, alignment: .trailing)
-                Text("Size").frame(width: 90, alignment: .trailing)
-                Text("Last fetched").frame(width: 130, alignment: .leading)
-                Color.clear.frame(width: 70)
+                Text("Pages").frame(width: isCompact ? 52 : 70, alignment: .trailing)
+                Text("Size").frame(width: isCompact ? 72 : 90, alignment: .trailing)
+                if !isCompact {
+                    Text("Last fetched").frame(width: 130, alignment: .leading)
+                }
+                Color.clear.frame(width: isCompact ? 52 : 70)
             }
             if loading {
                 ForEach(0..<3, id: \.self) { _ in
@@ -231,29 +245,173 @@ struct IndexView: View {
     }
 
     private func domainRow(_ domain: DomainDTO) -> some View {
-        NebulaTableRow {
-            HStack(spacing: 10) {
-                Image(systemName: "doc.text")
-                    .font(Nebula.body(13, .regular))
-                    .foregroundStyle(Nebula.mutedStrong)
-                    .accessibilityHidden(true)
-                Text(verbatim: domain.domain)
-                    .font(Nebula.body(14, .semibold))
-                    .foregroundStyle(Nebula.text)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+        let expanded = expandedDomain == domain.domain
+        return VStack(spacing: 0) {
+            NebulaTableRow {
+                Button {
+                    let expanding = !expanded
+                    withAnimation(Nebula.Motion.fast) {
+                        expandedDomain = expanding ? domain.domain : nil
+                    }
+                    if expanding && model.showsPages {
+                        Task { await model.loadPages(for: domain.domain) }
+                    }
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                            .font(Nebula.body(11, .semibold))
+                            .foregroundStyle(Nebula.mutedStrong)
+                            .frame(width: 12)
+                            .accessibilityHidden(true)
+                        Text(verbatim: domain.domain)
+                            .font(Nebula.body(14, .semibold))
+                            .foregroundStyle(Nebula.text)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .nebulaFocusRing()
+                .accessibilityLabel(expanded ? "Collapse \(domain.domain)" : "Expand \(domain.domain)")
+                Text(verbatim: domain.documents.formatted())
+                    .frame(width: isCompact ? 52 : 70, alignment: .trailing)
+                Text(verbatim: Self.size(domain.bytes))
+                    .frame(width: isCompact ? 72 : 90, alignment: .trailing)
+                if !isCompact {
+                    Text(verbatim: Labels.retrieval(domain.lastFetched, now: .now))
+                        .frame(width: 130, alignment: .leading)
+                }
+                NebulaTextAction(title: "Clear") { pendingDomain = domain.domain }
+                    .frame(width: isCompact ? 52 : 70, alignment: .trailing)
+                    .accessibilityLabel("Clear pages from \(domain.domain)")
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            Text(verbatim: domain.documents.formatted())
-                .frame(width: 70, alignment: .trailing)
-            Text(verbatim: Self.size(domain.bytes))
-                .frame(width: 90, alignment: .trailing)
-            Text(verbatim: Labels.retrieval(domain.lastFetched, now: .now))
-                .frame(width: 130, alignment: .leading)
-            NebulaTextAction(title: "Clear") { pendingDomain = domain.domain }
-                .frame(width: 70, alignment: .trailing)
-                .accessibilityLabel("Clear pages from \(domain.domain)")
+            if expanded {
+                expandedContent(for: domain)
+            }
         }
+    }
+
+    @ViewBuilder
+    private func expandedContent(for domain: DomainDTO) -> some View {
+        if !model.showsPages {
+            HStack(spacing: 12) {
+                Text(verbatim: "\(domain.documents.formatted()) page\(domain.documents == 1 ? "" : "s") · \(Self.size(domain.bytes)) stored")
+                    .font(Nebula.body(12, .medium))
+                    .foregroundStyle(Nebula.mutedStrong)
+                Spacer(minLength: 8)
+                if let url = Self.domainURL(domain.domain) {
+                    Button("Open in Reader") {
+                        openWindow(id: "reader", value: ReaderTarget(url: url, untrusted: false))
+                    }
+                    .buttonStyle(NebulaQuietButtonStyle())
+                    .nebulaFocusRing()
+                }
+            }
+            .padding(.horizontal, isCompact ? 20 : 38)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Nebula.chrome.opacity(0.35))
+        } else if model.loadingPagesFor.contains(domain.domain) && model.domainPages[domain.domain] == nil {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Loading saved pages\u{2026}")
+                    .font(Nebula.body(12, .medium))
+                    .foregroundStyle(Nebula.mutedStrong)
+            }
+            .padding(.horizontal, isCompact ? 20 : 38)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Nebula.chrome.opacity(0.35))
+        } else if let pages = model.domainPages[domain.domain], !pages.isEmpty {
+            VStack(spacing: 0) {
+                ForEach(pages) { page in
+                    pageRow(page, host: domain.domain)
+                    Divider().overlay(Nebula.line.opacity(0.45))
+                }
+            }
+            .background(Nebula.chrome.opacity(0.35))
+        } else {
+            Text("No saved pages returned for this site.")
+                .font(Nebula.body(12, .medium))
+                .foregroundStyle(Nebula.mutedStrong)
+                .padding(.horizontal, isCompact ? 20 : 38)
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Nebula.chrome.opacity(0.35))
+        }
+    }
+
+    private func pageRow(_ page: DomainPageDTO, host: String) -> some View {
+        let displayTitle = page.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? page.url : page.title
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(verbatim: displayTitle)
+                            .font(Nebula.body(13, .medium))
+                            .foregroundStyle(Nebula.text)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        if page.pinned {
+                            NebulaPill(text: "Pinned")
+                        }
+                    }
+                    Text(verbatim: page.url)
+                        .font(Nebula.mono(11))
+                        .foregroundStyle(Nebula.mutedStrong)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Spacer(minLength: 8)
+                Text(verbatim: Labels.retrieval(page.fetchedAt, now: .now))
+                    .font(Nebula.body(11, .regular))
+                    .foregroundStyle(Nebula.mutedStrong)
+                    .monospacedDigit()
+            }
+            HStack(spacing: 12) {
+                if let url = URL(string: page.url) {
+                    NebulaTextAction(title: "Open") {
+                        openWindow(id: "reader", value: ReaderTarget(url: url, untrusted: false))
+                    }
+                }
+                NebulaTextAction(title: "Re-index") {
+                    Task {
+                        await model.refresh(url: page.url)
+                        toasts?.show(model.message ?? "Indexing finished.")
+                    }
+                }
+                if model.showsPins {
+                    NebulaTextAction(title: page.pinned ? "Unpin" : "Pin") {
+                        Task {
+                            if page.pinned {
+                                await model.unpin(url: page.url)
+                            } else {
+                                await model.pin(url: page.url)
+                            }
+                        }
+                    }
+                }
+                if model.canForget {
+                    NebulaTextAction(title: "Delete") {
+                        Task {
+                            await model.forget(url: page.url, host: host)
+                            toasts?.show(model.message ?? "Page removed.")
+                        }
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(.horizontal, isCompact ? 20 : 38)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private static func domainURL(_ domain: String) -> URL? {
+        if domain.contains("://") { return URL(string: domain) }
+        return URL(string: "https://\(domain)/")
     }
 
     // MARK: pins

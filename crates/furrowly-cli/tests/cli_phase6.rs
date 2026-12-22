@@ -37,8 +37,16 @@ fn cmd_with(dir: &TempDir, config: &Path) -> Cli {
     command
 }
 
+fn default_cfg(dir: &TempDir) -> std::path::PathBuf {
+    let cfg = dir.path().join("absent.toml");
+    if !cfg.exists() {
+        let _ = std::fs::write(&cfg, "");
+    }
+    cfg
+}
+
 fn cmd(dir: &TempDir) -> Cli {
-    cmd_with(dir, &dir.path().join("absent.toml"))
+    cmd_with(dir, &default_cfg(dir))
 }
 
 fn stdout(assert: &assert_cmd::assert::Assert) -> String {
@@ -178,7 +186,7 @@ fn api_token_prints_43_chars_and_rotates() {
 fn api_serves_ping() {
     let dir = tempfile::tempdir().unwrap();
     let port = free_port();
-    let api = start_api(&dir, &dir.path().join("absent.toml"), port);
+    let api = start_api(&dir, &default_cfg(&dir), port);
     assert_eq!(
         api.line.trim_end(),
         format!("Furrowly API on http://127.0.0.1:{port} (run \"furrowly api token\" for the key)")
@@ -226,7 +234,7 @@ fn api_shuts_down_cleanly_on_sigterm_and_sighup() {
     for signal in ["TERM", "HUP"] {
         let dir = tempfile::tempdir().unwrap();
         let port = free_port();
-        let mut api = start_api(&dir, &dir.path().join("absent.toml"), port);
+        let mut api = start_api(&dir, &default_cfg(&dir), port);
         wait_ping(port);
         send_signal(&api.child, signal);
         let status = exit_within_10s(&mut api.child);
@@ -240,7 +248,7 @@ fn api_shuts_down_cleanly_on_sigterm_and_sighup() {
 fn api_second_signal_forces_exit_during_drain() {
     let dir = tempfile::tempdir().unwrap();
     let port = free_port();
-    let mut api = start_api(&dir, &dir.path().join("absent.toml"), port);
+    let mut api = start_api(&dir, &default_cfg(&dir), port);
     wait_ping(port);
     let token = stdout(&cmd(&dir).args(["api", "token"]).assert().success());
     // A host that accepts the connection and never answers keeps the scrape in flight.
@@ -291,7 +299,7 @@ fn mcp_shuts_down_cleanly_on_sigterm() {
         .env("FURROWLY_CONFIG_DIR", dir.path().join("cfg"))
         .env("HOME", dir.path().join("home"))
         .arg("--config")
-        .arg(dir.path().join("absent.toml"))
+        .arg(default_cfg(&dir))
         .arg("mcp")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -340,7 +348,7 @@ fn api_does_not_print_token() {
         .to_owned();
     assert_eq!(token.len(), 43);
     let port = free_port();
-    let api = start_api(&dir, &dir.path().join("absent.toml"), port);
+    let api = start_api(&dir, &default_cfg(&dir), port);
     assert!(!api.line.contains(&token), "{}", api.line);
     let (out, err) = api.stop();
     assert!(!out.contains(&token), "{out}");

@@ -66,4 +66,23 @@ final class LabelsTests: XCTestCase {
         XCTAssertEqual(Labels.modeTitle(.local), "Local")
         XCTAssertEqual(Labels.modeTitle(.offline), "Offline")
     }
+
+    func testFriendlyNoticeAndMonitorSummary() {
+        XCTAssertEqual(
+            Labels.friendlyNotice("Configure one under [[providers]] in furrowly.toml, or use --mode local."),
+            "No web search provider is configured. Add one in Settings › Providers, or switch to Local or Saved only."
+        )
+        XCTAssertEqual(
+            Labels.friendlyNotice("Live search timed out."),
+            "Live search timed out."
+        )
+        XCTAssertEqual(
+            Labels.monitorSummary("baseline stored: 1 lines on example.com"),
+            "baseline stored: 1 line on example.com"
+        )
+        XCTAssertEqual(
+            Labels.monitorSummary("2 lines added on example.com"),
+            "2 lines added on example.com"
+        )
+    }
 }

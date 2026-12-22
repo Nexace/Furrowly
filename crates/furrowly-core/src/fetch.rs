@@ -502,8 +502,9 @@ impl Fetcher {
         let request_query = url.query().map(str::to_owned);
         let accept = match opts.accept {
             Accept::Page => {
-                let mut accept =
-                    String::from("text/html, application/xhtml+xml, text/plain, text/markdown");
+                // Omit text/markdown: some hosts (e.g. react.dev) return 404 when it is requested.
+                // `classify` still accepts text/markdown if a server sends it unprompted.
+                let mut accept = String::from("text/html, application/xhtml+xml, text/plain");
                 if allow_pdf {
                     accept.push_str(", application/pdf");
                 }

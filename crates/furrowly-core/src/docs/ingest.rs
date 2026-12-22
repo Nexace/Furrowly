@@ -386,6 +386,12 @@ impl Engine {
         if drafts.is_empty() {
             return Err(DocsError::NotAvailable("the package has no documentation".into()).into());
         }
+        // Dedup by URL within one ingest pass so duplicate entries do not trigger false changes.
+        let mut seen_urls = std::collections::HashSet::with_capacity(drafts.len());
+        let drafts: Vec<DocDraft> = drafts
+            .into_iter()
+            .filter(|d| seen_urls.insert(d.url.clone()))
+            .collect();
         let fetched_at = self.clock.now();
         let mut ids = Vec::with_capacity(drafts.len());
         let mut rest = drafts.into_iter();

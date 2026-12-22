@@ -245,6 +245,69 @@ const DOC_COLUMNS: &str = "id, url, title, source, fetched_at, last_accessed, ac
     pinned, etag, last_modified, content_kind, crawl_status, fail_count, refresh_interval_secs, \
     next_refresh_at, changed_at, content_hash, length(CAST(markdown AS BLOB))";
 
+/// Generates exact URL plus common post-redirect equivalents (www. prefix,
+/// trailing slash, http/https scheme) in preference order without duplicates.
+pub fn url_lookup_variants(url: &Url) -> Vec<Url> {
+    let mut out = Vec::with_capacity(8);
+    let mut push = |u: Url| {
+        if !out.contains(&u) {
+            out.push(u);
+        }
+    };
+    push(url.clone());
+
+    let mut base_variants = vec![url.clone()];
+    if let Some(host) = url.host_str() {
+        let alt_host = match host.strip_prefix("www.") {
+            Some(stripped) if !stripped.is_empty() => Some(stripped.to_owned()),
+            None => Some(format!("www.{host}")),
+            _ => None,
+        };
+        if let Some(alt_host) = alt_host {
+            let mut alt = url.clone();
+            if alt.set_host(Some(&alt_host)).is_ok() {
+                push(alt.clone());
+                base_variants.push(alt);
+            }
+        }
+    }
+
+    let with_slash: Vec<Url> = base_variants
+        .iter()
+        .filter_map(|u| {
+            let path = u.path();
+            if path == "/" {
+                return None;
+            }
+            let alt_path = if let Some(stripped) = path.strip_suffix('/') {
+                stripped.to_owned()
+            } else {
+                format!("{path}/")
+            };
+            let mut alt = u.clone();
+            alt.set_path(&alt_path);
+            Some(alt)
+        })
+        .collect();
+    for u in with_slash {
+        push(u.clone());
+        base_variants.push(u);
+    }
+
+    for u in base_variants {
+        let alt_scheme = match u.scheme() {
+            "https" => "http",
+            "http" => "https",
+            _ => continue,
+        };
+        let mut alt = u.clone();
+        if alt.set_scheme(alt_scheme).is_ok() {
+            push(alt);
+        }
+    }
+    out
+}
+
 fn doc_record(row: &Row<'_>) -> rusqlite::Result<DocRecord> {
     let url: String = row.get(1)?;
     let url = Url::parse(&url).map_err(|error| {
@@ -586,6 +649,17 @@ impl Store {
                 doc_record,
             )
             .optional()?)
+    }
+
+    /// Looks up `url`, falling back to common post-redirect equivalents (`www.` toggle,
+    /// trailing `/` toggle, `http`/`https` toggle) when no exact row is stored.
+    pub fn doc_by_url_or_variant(&self, url: &Url) -> Result<Option<DocRecord>, StoreError> {
+        for candidate in url_lookup_variants(url) {
+            if let Some(doc) = self.doc_by_url(&candidate)? {
+                return Ok(Some(doc));
+            }
+        }
+        Ok(None)
     }
 
     pub fn doc_id_by_hash(&self, hash: &str) -> Result<Option<(i64, Url)>, StoreError> {
@@ -2983,6 +3057,42 @@ mod tests {
         assert_eq!(
             store.index_bytes_cached().unwrap(),
             index_bytes(store.conn()).unwrap()
+        );
+    }
+
+    #[test]
+    fn doc_by_url_or_variant_matches_redirect_equivalents() {
+        let (_dir, mut store) = open_store();
+        let stored = url("https://rust-lang.org/learn");
+        store
+            .upsert(&NewDocument {
+                url: stored.clone(),
+                title: "Rust Learn".into(),
+                markdown: "hello rust".into(),
+                text: "hello rust".into(),
+                passages: vec!["hello rust".into()],
+                source: DocSource::Explicit,
+                fetched_at: 100,
+            })
+            .unwrap();
+        for probe in [
+            "https://rust-lang.org/learn",
+            "https://www.rust-lang.org/learn",
+            "https://www.rust-lang.org/learn/",
+            "https://rust-lang.org/learn/",
+            "http://www.rust-lang.org/learn",
+        ] {
+            let found = store
+                .doc_by_url_or_variant(&url(probe))
+                .unwrap()
+                .expect(probe);
+            assert_eq!(found.url, stored);
+        }
+        assert!(
+            store
+                .doc_by_url_or_variant(&url("https://other.example/learn"))
+                .unwrap()
+                .is_none()
         );
     }
 }

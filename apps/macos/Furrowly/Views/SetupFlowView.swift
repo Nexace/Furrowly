@@ -15,6 +15,8 @@ struct SetupFlowView: View {
     @FocusState private var keyFocused: Bool
     @State private var providerError: String?
     @State private var modelError: String?
+    @State private var loadingModels = false
+    @State private var isCompact = false
     @Environment(ToastCenter.self) private var toasts: ToastCenter?
 
     private let providers = ["Brave", "Tavily", "SearXNG", "Marginalia"]
@@ -30,13 +32,36 @@ struct SetupFlowView: View {
         // Scrolls when the step is taller than the window, so the card never clips its own buttons.
         ScrollView {
             HStack(alignment: .top, spacing: 16) {
-                brandPanel
+                if !isCompact { brandPanel }
                 card
             }
             .frame(maxWidth: .infinity)
         }
+        .background {
+            GeometryReader { proxy in
+                Color.clear
+                    .onAppear { isCompact = proxy.size.width < 760 }
+                    .onChange(of: proxy.size.width) { _, width in
+                        isCompact = width < 760
+                    }
+            }
+        }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .task { await settings.loadModels() }
+        .task { await loadModelsWithRetry() }
+    }
+
+    /// Waits briefly for the core to finish launching on first run before showing an error.
+    private func loadModelsWithRetry() async {
+        guard settings.embedModel == nil else { return }
+        loadingModels = true
+        defer { loadingModels = false }
+        for attempt in 0..<5 {
+            await settings.loadModels()
+            if settings.embedModel != nil || Task.isCancelled { return }
+            if attempt < 4 {
+                try? await Task.sleep(for: .milliseconds(600))
+            }
+        }
     }
 
     private func go(_ to: Int) {
@@ -209,25 +234,46 @@ struct SetupFlowView: View {
     private var providerStep: some View {
         VStack(alignment: .leading, spacing: 18) {
             heading(eyebrow: "STEP 02 / 03", title: "Add a web provider", text: "Optional. Search the live web alongside pages already in your local index.")
-            HStack(spacing: 6) {
-                ForEach(providers, id: \.self) { name in
-                    providerChip(name)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(providers, id: \.self) { name in
+                        providerChip(name)
+                    }
                 }
             }
             VStack(alignment: .leading, spacing: 10) {
-                Text("\(provider) Search API key")
+                Text(provider == "SearXNG" ? "SearXNG instance URL" : (provider == "Marginalia" ? "Marginalia API key (optional)" : "\(provider) Search API key"))
                     .font(Nebula.body(15, .semibold))
                     .foregroundStyle(Nebula.text)
-                HStack(spacing: 8) {
-                    NebulaKeyField(
-                        label: "\(provider) API key", placeholder: "Paste your key",
-                        text: $settings.braveKey, focus: $keyFocused
-                    )
-                        .disabled(provider != "Brave")
-                    Button("Test") { Task { await settings.testBraveProvider() } }
-                        .buttonStyle(NebulaQuietButtonStyle())
-                        .nebulaFocusRing()
-                        .disabled(provider != "Brave" || settings.isTestingProvider)
+                if provider == "SearXNG" {
+                    TextField("https://searx.example.org", text: $settings.searxngURL)
+                        .textFieldStyle(.plain)
+                        .font(Nebula.body(14, .regular))
+                        .foregroundStyle(Nebula.text)
+                        .focused($keyFocused)
+                        .padding(.horizontal, 12)
+                        .frame(maxWidth: .infinity, minHeight: 44, maxHeight: 44, alignment: .leading)
+                        .background(Nebula.chrome, in: RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous)
+                                .strokeBorder(Nebula.line, lineWidth: 1)
+                        }
+                        .nebulaFieldFocus(keyFocused)
+                } else {
+                    HStack(spacing: 8) {
+                        NebulaKeyField(
+                            label: "\(provider) API key",
+                            placeholder: provider == "Marginalia" ? "Optional \u{2014} leave blank for shared public key" : "Paste your key",
+                            text: provider == "Tavily" ? $settings.tavilyKey : (provider == "Marginalia" ? $settings.marginaliaKey : $settings.braveKey),
+                            focus: $keyFocused
+                        )
+                        if provider == "Brave" {
+                            Button("Test") { Task { await settings.testBraveProvider() } }
+                                .buttonStyle(NebulaQuietButtonStyle())
+                                .nebulaFocusRing()
+                                .disabled(settings.isTestingProvider)
+                        }
+                    }
                 }
                 if let providerError {
                     Text(verbatim: providerError)
@@ -235,7 +281,7 @@ struct SetupFlowView: View {
                         .foregroundStyle(Nebula.dangerText)
                         .textSelection(.enabled)
                 }
-                if let message = settings.providerTestMessage {
+                if let message = settings.providerTestMessage, provider == "Brave" {
                     Text(verbatim: message)
                         .font(Nebula.body(13, .regular))
                         .foregroundStyle(Nebula.mutedStrong)
@@ -244,7 +290,7 @@ struct SetupFlowView: View {
             .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
             .nebulaGlass(radius: Nebula.radius16, fill: 0.6)
-            Text("Keys are stored in furrowly.toml as plain text, readable only by your user. When you choose Web or All, the provider receives your query and requested filters. Saved pages stay here.")
+            Text("Keys are stored locally in Furrowly\u{2019}s config file as plain text, readable only by your user. When you choose Web or All, the provider receives your query and requested filters. Saved pages stay here.")
                 .font(Nebula.body(12, .regular))
                 .foregroundStyle(Nebula.mutedStrong)
             Spacer(minLength: 0)
@@ -263,13 +309,28 @@ struct SetupFlowView: View {
         }
     }
 
-    /// Saves a typed Brave key before step 3. On failure the step stays and the core's message shows here.
+    /// Saves typed provider credentials before step 3. On failure the step stays and the core's message shows here.
     private func continueFromProvider() {
-        guard !settings.braveKey.isEmpty else {
+        let hasInput: Bool
+        switch provider {
+        case "Brave":
+            hasInput = !settings.braveKey.isEmpty
+            if hasInput { settings.braveEnabled = true }
+        case "Tavily":
+            hasInput = !settings.tavilyKey.isEmpty
+            if hasInput { settings.tavilyEnabled = true }
+        case "SearXNG":
+            hasInput = !settings.searxngURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case "Marginalia":
+            settings.marginaliaEnabled = true
+            hasInput = true
+        default:
+            hasInput = false
+        }
+        guard hasInput else {
             go(3)
             return
         }
-        settings.braveEnabled = true
         providerError = nil
         Task {
             await settings.save()
@@ -277,20 +338,17 @@ struct SetupFlowView: View {
                 providerError = message
                 toasts?.show(message)
             } else {
-                toasts?.show("Key saved.")
+                toasts?.show("Saved.")
                 go(3)
             }
         }
     }
 
-    /// Only Brave is wired in this build; the other providers stay visible but cannot be picked.
     private func providerChip(_ name: String) -> some View {
         let selected = provider == name
-        let available = name == "Brave"
         return Button(name) { provider = name }
             .buttonStyle(.plain)
             .nebulaFocusRing()
-            .disabled(!available)
             .font(Nebula.body(13, .semibold))
             .foregroundStyle(selected ? Nebula.accentText : Nebula.mutedStrong)
             .padding(.horizontal, 10)
@@ -299,7 +357,6 @@ struct SetupFlowView: View {
                 selected ? Nebula.tint : Nebula.line.opacity(0.35),
                 in: RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous)
             )
-            .help(available ? "" : "Not supported in this build yet")
             .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
@@ -307,7 +364,11 @@ struct SetupFlowView: View {
 
     private var meaningStep: some View {
         let model = settings.embedModel
-        let sizeMB = model.map { "\($0.sizeBytes / 1_048_576)" } ?? "130"
+        let sizeText: String = {
+            guard let model else { return "Checking download size\u{2026}" }
+            let megabytes = Int((Double(model.sizeBytes) / 1_048_576).rounded())
+            return "Approximately \(megabytes) MB download · Off by default"
+        }()
         return VStack(alignment: .leading, spacing: 18) {
             heading(eyebrow: "STEP 03 / 03", title: "Search by meaning", text: "Optional. An on-device model can match related ideas, not just exact words.")
             VStack(alignment: .leading, spacing: 10) {
@@ -319,13 +380,20 @@ struct SetupFlowView: View {
                 .toggleStyle(.switch)
                 .tint(Nebula.action)
                 .disabled(model == nil)
-                if model == nil, let loadError = settings.errorMessage {
+                if model == nil && loadingModels {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Starting Furrowly core\u{2026}")
+                            .font(Nebula.body(13, .regular))
+                            .foregroundStyle(Nebula.mutedStrong)
+                    }
+                } else if model == nil, let loadError = settings.errorMessage {
                     Text(verbatim: loadError)
                         .font(Nebula.body(13, .regular))
                         .foregroundStyle(Nebula.dangerText)
                         .textSelection(.enabled)
                 }
-                Text("Approximately \(sizeMB) MB download · Off by default")
+                Text(verbatim: sizeText)
                     .font(Nebula.body(13, .semibold))
                     .foregroundStyle(Nebula.mutedStrong)
                 Text("Only the model download needs a connection. Once installed, embeddings are generated on this device.")

@@ -13,7 +13,9 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use furrowly_core::config::{Config, ProviderConfig};
-use furrowly_core::engine::{DomainStats, Engine, EngineError, IndexOutcome as CoreOutcome, Mode};
+use furrowly_core::engine::{
+    DomainStats, Engine, EngineError, ForgetTarget, IndexOutcome as CoreOutcome, Mode,
+};
 use furrowly_core::feedback::Vote as CoreVote;
 use furrowly_core::fetch::{FetchLimits, Fetcher};
 use furrowly_core::frontier::QueuedUrl;
@@ -33,15 +35,16 @@ use serde_json::Value;
 use tokio::task::JoinHandle;
 
 use crate::proto::{
-    ApiMode, ClearParams, ClearResultDto, DOMAINS_LIMIT_MAX, DomainDto, DomainsParams, Empty,
-    FeedbackParams, HISTORY_LIMIT_MAX, HistoryEntryDto, HistoryParams, HttpStatusDto, IndexOutcome,
-    IndexOutcomeDto, IndexStatusDto, InstallProgressDto, ModelDto, ModelKind, ModelNameParams,
-    OriginDto, PageDto, PageFormat, PageParams, PageSource, PinDto, ProviderDto,
-    ProviderErrorClass, ProviderTestParams, ProviderTestResultDto, QUEUE_LIMIT_MAX, QueueItemDto,
-    QueueParams, QueueState, RerankerStatusDto, ResourcesDto, RpcError, SEARCH_LIMIT_MAX,
-    SearchParams, SearchResponseDto, SearchResultDto, SettingsDto, SettingsPatchDto,
-    TOOLS_CALL_ALLOWED, TeamStatusDto, TokenDto, ToolContentDto, ToolResultDto, ToolsCallParams,
-    UrlParams, VectorsDto, Vote, capability, code, method,
+    ApiMode, ClearParams, ClearResultDto, DOMAINS_LIMIT_MAX, DatasetListDto, DatasetListParams,
+    DatasetSummaryDto, DomainDto, DomainPageDto, DomainPagesDto, DomainPagesParams, DomainsParams,
+    Empty, FeedbackParams, ForgetResultDto, HISTORY_LIMIT_MAX, HistoryEntryDto, HistoryParams,
+    HttpStatusDto, IndexOutcome, IndexOutcomeDto, IndexStatusDto, InstallProgressDto, ModelDto,
+    ModelKind, ModelNameParams, OriginDto, PageDto, PageFormat, PageParams, PageSource, PinDto,
+    ProviderDto, ProviderErrorClass, ProviderTestParams, ProviderTestResultDto, QUEUE_LIMIT_MAX,
+    QueueItemDto, QueueParams, QueueState, RerankerStatusDto, ResourcesDto, RpcError,
+    SEARCH_LIMIT_MAX, SearchParams, SearchResponseDto, SearchResultDto, SettingsDto,
+    SettingsPatchDto, TOOLS_CALL_ALLOWED, TeamStatusDto, TokenDto, ToolContentDto, ToolResultDto,
+    ToolsCallParams, UrlParams, VectorsDto, Vote, capability, code, method,
 };
 use crate::session::Handler;
 use crate::transport::Activity;
@@ -56,7 +59,7 @@ const PINS_LIMIT: usize = 200;
 /// Longest error or skip text relayed from the engine or from the HTTP listener.
 const MAX_TEXT: usize = 200;
 /// Capabilities this core advertises; each only when its method table is present.
-const CAPABILITIES: [&str; 8] = [
+const CAPABILITIES: [&str; 11] = [
     "pins",
     "crawl_queue",
     "resources_live",
@@ -65,6 +68,9 @@ const CAPABILITIES: [&str; 8] = [
     capability::MODELS,
     capability::SETTINGS_EXTENDED,
     capability::EXCLUSIONS,
+    capability::INDEX_PAGES,
+    capability::INDEX_FORGET,
+    capability::DATASETS,
 ];
 /// How long `providers.test` waits for its one search.
 const PROVIDER_TEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -494,6 +500,9 @@ fn required_capability(name: &str) -> Option<&'static str> {
         method::PROVIDERS_TEST => Some(capability::PROVIDER_TEST),
         method::MODELS_STATUS | method::MODELS_INSTALL => Some(capability::MODELS),
         method::INDEX_EXCLUDED_DOMAINS => Some(capability::EXCLUSIONS),
+        method::INDEX_PAGES => Some(capability::INDEX_PAGES),
+        method::INDEX_FORGET => Some(capability::INDEX_FORGET),
+        method::DATASET_LIST => Some(capability::DATASETS),
         _ => None,
     }
 }
@@ -531,6 +540,76 @@ async fn call(inner: &Inner, name: &str, params: Value) -> Result<Value, RpcErro
         }
         method::INDEX_EXCLUDED_DOMAINS => {
             reply(engine.excluded_domains().await.map_err(engine_error)?)
+        }
+        method::INDEX_PAGES => {
+            let p: DomainPagesParams = parse(params)?;
+            let pages = engine
+                .domain_pages(
+                    &p.host,
+                    limit(p.limit, DOMAINS_LIMIT_MAX),
+                    p.offset as usize,
+                )
+                .await
+                .map_err(engine_error)?;
+            reply(DomainPagesDto {
+                pages: pages
+                    .into_iter()
+                    .map(|p| DomainPageDto {
+                        url: p.url,
+                        title: p.title,
+                        fetched_at: p.fetched_at,
+                        pinned: p.pinned,
+                    })
+                    .collect(),
+            })
+        }
+        method::DATASET_LIST => {
+            let p: DatasetListParams = parse(params)?;
+            let cap = limit(p.limit, 200);
+            let jobs = engine
+                .jobs(
+                    cap.saturating_mul(4).max(50),
+                    &furrowly_core::team::Caller::local(),
+                )
+                .await
+                .map_err(|_| internal())?;
+            let mut datasets = Vec::new();
+            for row in jobs
+                .into_iter()
+                .filter(|r| r.kind == furrowly_core::jobs::JobKind::Dataset)
+                .take(cap)
+            {
+                let description = row
+                    .request
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let rows = row.counts.done.into();
+                datasets.push(DatasetSummaryDto {
+                    id: row.id,
+                    status: row.status.as_str().to_owned(),
+                    description,
+                    rows,
+                    done: row.counts.done.into(),
+                    failed: row.counts.failed.into(),
+                    skipped: row.counts.skipped.into(),
+                    pending: row.counts.pending.into(),
+                    running: row.counts.running.into(),
+                    max_items: row.max_items,
+                    created_at: row.created_at,
+                    finished_at: row.finished_at,
+                    error: row.error,
+                });
+            }
+            reply(DatasetListDto { datasets })
+        }
+        method::INDEX_FORGET => {
+            let p: UrlParams = parse(params)?;
+            let removed = engine
+                .forget(ForgetTarget::Url(p.url))
+                .await
+                .map_err(engine_error)?;
+            reply(ForgetResultDto { removed })
         }
         method::INDEX_CLEAR => {
             let scope = match parse(params)? {

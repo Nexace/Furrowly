@@ -10,7 +10,7 @@ async function onCompleted(details) {
     const cfg = await loadCfg();
     if (!cfg.visitIndexing || !cfg.token) return;
     const tab = await ext.tabs.get(details.tabId);
-    if (!shouldReport(details.url, tab.incognito)) return;
+    if (!shouldReport(details.url, tab.incognito, String(cfg.port))) return;
     await reportVisit(cfg, details.url);
   } catch {
     /* core down, unpaired or integration off: ignore */

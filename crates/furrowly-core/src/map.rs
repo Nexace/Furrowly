@@ -171,6 +171,9 @@ impl Engine {
             if policy.allowed {
                 self.map_walk(&seed, opts, &mut pace, &mut found, &mut out.notices)
                     .await;
+            } else if policy.unreachable {
+                out.notices
+                    .push("robots.txt could not be fetched; skipping crawl walk".into());
             } else {
                 out.notices
                     .push("robots.txt disallows the seed page".into());

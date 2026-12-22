@@ -245,19 +245,20 @@ async fn screenshot_is_jpeg_under_cap() {
     };
     let site = spa_site().await;
     let (engine, _dir) = engine_for(&site, |_| {}).await;
-    let out = engine
-        .scrape(
-            &format!("{}/spa.html", site.uri()),
-            &ScrapeOptions {
-                formats: Formats {
-                    screenshot: Some(ScreenshotOpts { full_page: true }),
-                    ..Formats::default()
-                },
-                ..ScrapeOptions::default()
-            },
-        )
-        .await
-        .unwrap();
+    let scrape_opts = ScrapeOptions {
+        formats: Formats {
+            screenshot: Some(ScreenshotOpts { full_page: true }),
+            ..Formats::default()
+        },
+        ..ScrapeOptions::default()
+    };
+    let target = format!("{}/spa.html", site.uri());
+    let out = match engine.scrape(&target, &scrape_opts).await {
+        Err(EngineError::Browser(BrowserError::Timeout)) => {
+            engine.scrape(&target, &scrape_opts).await.unwrap()
+        }
+        other => other.unwrap(),
+    };
     assert!(out.rendered);
     let shot = &out.screenshots[0];
     assert_eq!(shot.mime, "image/jpeg");

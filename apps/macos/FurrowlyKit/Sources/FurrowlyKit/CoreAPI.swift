@@ -42,7 +42,7 @@ public enum CoreError: Error, Equatable, Sendable {
 
     /// Bound a core-supplied message (it may echo untrusted text) to `maxRPCMessage` scalars and replace
     /// control, format (bidi overrides, zero-width) and line/paragraph separator characters with a space.
-    static func clean(_ message: String) -> String {
+    public static func clean(_ message: String) -> String {
         var out = String.UnicodeScalarView()
         for scalar in message.unicodeScalars.prefix(maxRPCMessage) {
             switch scalar.properties.generalCategory {

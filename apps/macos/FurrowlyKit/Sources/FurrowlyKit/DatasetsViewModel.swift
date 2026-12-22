@@ -51,6 +51,8 @@ private struct StartedDataset: Codable, Sendable { var id: String }
 public final class DatasetsViewModel {
     public private(set) var capabilities: [String]
     public var hasTools: Bool { capabilities.contains("tools") }
+    public var hasDatasetList: Bool { capabilities.contains("datasets") }
+    public private(set) var recentDatasets: [DatasetSummaryDTO] = []
     public private(set) var job: DatasetJobItem?
     public private(set) var jobID: String?
     public private(set) var table: DatasetTable?
@@ -68,7 +70,20 @@ public final class DatasetsViewModel {
         self.capabilities = capabilities
         self.interval = interval
     }
-    public func updateCapabilities(_ capabilities: [String]) { self.capabilities = capabilities }
+    public func updateCapabilities(_ capabilities: [String]) {
+        self.capabilities = capabilities
+        if !hasDatasetList { recentDatasets = [] }
+    }
+
+    public func loadRecent() async {
+        guard hasDatasetList else { return }
+        do {
+            let result: DatasetListDTO = try await core.call("dataset.list", DatasetListParams(limit: 20))
+            recentDatasets = result.datasets
+        } catch {
+            errorMessage = toolMessage(error)
+        }
+    }
 
     public func load(id: String, key: String? = nil) async {
         guard hasTools else { return }

@@ -135,6 +135,18 @@ final class IndexViewModelTests: XCTestCase {
         XCTAssertEqual(vm.message, "Not indexed: robots.txt")
     }
 
+    func testRefreshReloadsAfterIndexed() async throws {
+        let core = core(domains: ["docs.rs", "docs.python.org"])
+        core.responses["index.add"] = .success(Data(#"{"outcome":"indexed"}"#.utf8))
+        let vm = IndexViewModel(core: core, capabilities: [])
+
+        await vm.refresh(url: "https://docs.python.org/3/tutorial/index.html")
+        XCTAssertEqual(vm.message, "Indexed https://docs.python.org/3/tutorial/index.html.")
+        XCTAssertEqual(core.calls.filter { $0.method == "index.status" }.count, 1)
+        XCTAssertEqual(core.calls.filter { $0.method == "index.domains" }.count, 1)
+        XCTAssertEqual(vm.domains.map(\.domain), ["docs.rs", "docs.python.org"])
+    }
+
     func testInvalidUrlMessage() async {
         let core = FakeCore()
         core.responses["index.add"] = .failure(.rpc(code: -32602, message: "invalid url"))
@@ -142,5 +154,32 @@ final class IndexViewModelTests: XCTestCase {
 
         await vm.refresh(url: "nope")
         XCTAssertEqual(vm.message, "invalid url")
+    }
+
+    func testLoadPagesAndForget() async throws {
+        let core = core(domains: ["example.com"])
+        core.responses["index.pages"] = .success(Data(#"{"pages":[{"url":"https://example.com/a","title":"Page A","fetched_at":1764960000,"pinned":false}]}"#.utf8))
+        core.responses["index.forget"] = .success(Data(#"{"removed":1}"#.utf8))
+        let vm = IndexViewModel(core: core, capabilities: ["index_pages", "index_forget", "pins"])
+
+        await vm.loadPages(for: "example.com")
+        XCTAssertEqual(vm.domainPages["example.com"]?.map(\.title), ["Page A"])
+
+        await vm.forget(url: "https://example.com/a", host: "example.com")
+        let forget = try XCTUnwrap(core.calls.first { $0.method == "index.forget" })
+        XCTAssertEqual(try XCTUnwrap(JSONSerialization.jsonObject(with: forget.params) as? NSDictionary),
+                       ["url": "https://example.com/a"])
+        XCTAssertEqual(vm.message, "Removed https://example.com/a.")
+        XCTAssertEqual(core.calls.filter { $0.method == "index.pages" }.count, 2)
+        XCTAssertEqual(core.calls.filter { $0.method == "index.domains" }.count, 1)
+    }
+
+    func testPagesSkippedWithoutCapability() async {
+        let core = core(domains: ["example.com"])
+        let vm = IndexViewModel(core: core, capabilities: [])
+        await vm.loadPages(for: "example.com")
+        XCTAssertTrue(core.calls.isEmpty)
+        XCTAssertFalse(vm.showsPages)
+        XCTAssertFalse(vm.canForget)
     }
 }

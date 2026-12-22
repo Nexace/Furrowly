@@ -11,6 +11,7 @@ struct DatasetsView: View {
     @Environment(AppModel.self) private var appModel: AppModel?
     @State private var creating = false
     @State private var exportMessage: String?
+    @State private var isCompact = false
     @Environment(ToastCenter.self) private var toasts: ToastCenter?
 
     var body: some View {
@@ -22,6 +23,9 @@ struct DatasetsView: View {
                         .font(Nebula.body(13, .regular))
                         .foregroundStyle(Nebula.dangerText)
                         .textSelection(.enabled)
+                }
+                if model.recentDatasets.count > 1 {
+                    recentPicker
                 }
                 if !model.hasTools {
                     notice("Dataset tools aren\u{2019}t available in this core connection.")
@@ -45,15 +49,22 @@ struct DatasetsView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .nebulaScrollEnd()
         }
+        .background {
+            GeometryReader { proxy in
+                Color.clear
+                    .onAppear { isCompact = proxy.size.width < 680 }
+                    .onChange(of: proxy.size.width) { _, width in
+                        isCompact = width < 680
+                    }
+            }
+        }
         .nebulaScrollFade()
-        .frame(minWidth: 640, minHeight: 480)
+        .frame(minWidth: 0, minHeight: 400)
         .task {
             if let appModel {
                 model.updateCapabilities(appModel.capabilities)
             }
-            if model.job == nil, DemoMode.isOn {
-                await model.load(id: "ds-demo")
-            }
+            await loadLastDatasetIfNeeded()
             if model.job?.isRunning == true {
                 model.startPolling()
             }
@@ -61,12 +72,87 @@ struct DatasetsView: View {
         .onDisappear {
             model.stop()
         }
+        .onChange(of: model.jobID) { _, id in
+            guard !DemoMode.isOn, let id, !id.isEmpty else { return }
+            UserDefaults.standard.set(id, forKey: Self.lastDatasetKey)
+        }
         .onChange(of: appModel?.connection) { _, state in
             guard case .connected(let capabilities) = state else { return }
             model.updateCapabilities(capabilities)
+            Task {
+                await loadLastDatasetIfNeeded()
+                if model.job?.isRunning == true {
+                    model.startPolling()
+                }
+            }
         }
         .sheet(isPresented: $creating) {
             NewDatasetSheet(model: model)
+        }
+    }
+
+    private static let lastDatasetKey = "furrowly.lastDatasetID"
+
+    private func loadLastDatasetIfNeeded() async {
+        guard model.job == nil else { return }
+        if DemoMode.isOn {
+            await model.load(id: "ds-demo")
+            return
+        }
+        guard model.hasTools else { return }
+        if model.hasDatasetList {
+            await model.loadRecent()
+        }
+        if let lastID = UserDefaults.standard.string(forKey: Self.lastDatasetKey), !lastID.isEmpty {
+            await model.load(id: lastID)
+            if model.job != nil { return }
+        }
+        if let first = model.recentDatasets.first {
+            await model.load(id: first.id)
+        }
+    }
+
+    private var recentPicker: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(model.recentDatasets) { summary in
+                    let selected = model.jobID == summary.id
+                    let label = summary.description?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let title = label.flatMap { $0.isEmpty ? nil : $0 } ?? summary.id
+                    Button {
+                        Task {
+                            await model.load(id: summary.id)
+                            if model.job?.isRunning == true {
+                                model.startPolling()
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text(verbatim: title)
+                                .font(Nebula.body(12, selected ? .semibold : .medium))
+                                .foregroundStyle(selected ? Nebula.accentText : Nebula.text)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Text(verbatim: "\(summary.rows)")
+                                .font(Nebula.mono(10))
+                                .foregroundStyle(Nebula.mutedStrong)
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(height: 32)
+                        .background(
+                            selected ? Nebula.tint : Nebula.surface,
+                            in: RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: Nebula.radius12, style: .continuous)
+                                .strokeBorder(selected ? Nebula.accentText : Nebula.line, lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .nebulaFocusRing()
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
         }
     }
 
@@ -136,9 +222,16 @@ struct DatasetsView: View {
                 Spacer(minLength: 12)
                 statusPill(job)
             }
-            HStack(spacing: 12) {
-                readOnlyField("Fields", model.table.map { $0.columns.joined(separator: ", ") } ?? "\u{2014}")
-                readOnlyField("Key column", DemoMode.isOn && model.job?.id == "ds-demo" ? "URL" : (model.table?.keyColumn ?? "\u{2014}"))
+            if isCompact {
+                VStack(spacing: 12) {
+                    readOnlyField("Fields", model.table.map { $0.columns.joined(separator: ", ") } ?? "\u{2014}")
+                    readOnlyField("Key column", DemoMode.isOn && model.job?.id == "ds-demo" ? "URL" : (model.table?.keyColumn ?? "\u{2014}"))
+                }
+            } else {
+                HStack(spacing: 12) {
+                    readOnlyField("Fields", model.table.map { $0.columns.joined(separator: ", ") } ?? "\u{2014}")
+                    readOnlyField("Key column", DemoMode.isOn && model.job?.id == "ds-demo" ? "URL" : (model.table?.keyColumn ?? "\u{2014}"))
+                }
             }
             progress(job)
             if job.isRunning {

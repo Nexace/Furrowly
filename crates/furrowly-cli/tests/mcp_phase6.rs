@@ -22,7 +22,11 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 type Client = RunningService<RoleClient, ()>;
 
 async fn start(dir: &TempDir) -> Client {
-    start_with(dir, &dir.path().join("absent.toml")).await
+    let cfg = dir.path().join("absent.toml");
+    if !cfg.exists() {
+        let _ = std::fs::write(&cfg, "");
+    }
+    start_with(dir, &cfg).await
 }
 
 async fn start_with(dir: &TempDir, config: &std::path::Path) -> Client {

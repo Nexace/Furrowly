@@ -181,6 +181,7 @@ impl Engine {
                                 title: r.title,
                                 snippet: r.snippet,
                                 published: r.published_at,
+                                provider: Some(p),
                             });
                         }
                     }

@@ -1,6 +1,7 @@
 {% extends "base.html" %}
 {% block title %}{% if q.is_empty() %}Furrowly{% else %}{{ q }} — Furrowly{% endif %}{% endblock %}
 {% block content %}
+<h1 class="visually-hidden">{% if q.is_empty() %}Furrowly{% else %}Search results for {{ q }}{% endif %}</h1>
 <form class="search" action="/search" method="get" role="search">
 <label class="visually-hidden" for="q">Search</label>
 <input id="q" type="search" name="q" value="{{ q }}" maxlength="512" autocomplete="off" autofocus>
@@ -20,19 +21,26 @@
 {% endif %}
 <ol class="results">
 {% for r in results %}<li class="result">
-<h2 class="title">{% if let Some(href) = r.href %}<a href="{{ href }}" rel="noopener noreferrer nofollow">{{ r.title }}</a>{% else %}{{ r.title }}{% endif %}</h2>
+<h2 class="title" id="t-{{ loop.index }}" dir="auto">{% if let Some(href) = r.href %}<a href="{{ href }}" rel="noopener noreferrer nofollow">{{ r.title }}</a>{% else %}{{ r.title }}{% endif %}</h2>
 <p class="url">{{ r.shown_url }}</p>
-{% if !r.snippet.is_empty() %}<p class="snippet">{{ r.snippet }}</p>
-{% endif %}<p class="meta"><span class="badge {{ r.badge_class }}">{{ r.badge }}</span> <span class="prov">{{ r.provenance }}</span>
-{% if let Some(read) = r.read_href %}<a class="read" href="{{ read }}" rel="noopener noreferrer nofollow">Read</a>
+{% if !r.snippet.is_empty() %}<p class="snippet" dir="auto">{{ r.snippet }}</p>
+{% endif %}<p class="meta"><span class="badge {{ r.badge_class }}">{{ r.badge }}</span>{% if !r.provenance.is_empty() %} <span class="prov">{{ r.provenance }}</span>{% endif %}
+{% if let Some(read) = r.read_href %}<a class="read" id="r-{{ loop.index }}" href="{{ read }}" rel="noopener noreferrer nofollow" aria-labelledby="r-{{ loop.index }} t-{{ loop.index }}">Read</a>
 {% endif %}</p>
 {% if let Some(url) = r.vote_url %}<form class="vote" action="/feedback" method="post">
 <input type="hidden" name="q" value="{{ q }}">
 <input type="hidden" name="mode" value="{{ mode }}">
 <input type="hidden" name="url" value="{{ url }}">
-<button type="submit" name="vote" value="{{ r.up_value }}" aria-pressed="{{ r.up_on }}" title="Show this result higher" aria-label="Show this result higher">👍</button>
-<button type="submit" name="vote" value="{{ r.down_value }}" aria-pressed="{{ r.down_on }}" title="Show this result lower" aria-label="Show this result lower">👎</button>
+<button type="submit" id="u-{{ loop.index }}" name="vote" value="{{ r.up_value }}" aria-pressed="{{ r.up_on }}" title="Show this result higher" aria-labelledby="u-{{ loop.index }} t-{{ loop.index }}">👍</button>
+<button type="submit" id="d-{{ loop.index }}" name="vote" value="{{ r.down_value }}" aria-pressed="{{ r.down_on }}" title="Show this result lower" aria-labelledby="d-{{ loop.index }} t-{{ loop.index }}">👎</button>
 </form>
 {% endif %}</li>
 {% endfor %}</ol>
+{% if prev_href.is_some() || next_href.is_some() %}
+<nav class="pager" aria-label="Pagination">
+{% if let Some(prev) = prev_href %}<a class="button" href="{{ prev }}" rel="noopener noreferrer nofollow">Previous</a>{% endif %}
+<span class="page-num">Page {{ page }}</span>
+{% if let Some(next) = next_href %}<a class="button" href="{{ next }}" rel="noopener noreferrer nofollow">Next</a>{% endif %}
+</nav>
+{% endif %}
 {% endblock %}

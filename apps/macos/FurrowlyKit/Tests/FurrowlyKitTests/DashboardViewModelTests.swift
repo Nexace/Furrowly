@@ -131,7 +131,7 @@ final class DashboardViewModelTests: XCTestCase {
         try await waitUntil { vm.resources != nil }
         vm.stop()
 
-        XCTAssertEqual(vm.errorMessage, "Browser search is off: address in use")
+        XCTAssertEqual(vm.errorMessage, "HTTP API is off: address in use")
     }
 
     func testStaleFlagsRequireConsecutiveFailuresAndResetOnSuccess() async throws {

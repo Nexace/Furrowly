@@ -62,3 +62,25 @@ settings patch may set `semantic_enabled`; switching it on is refused while the 
 model is not installed (`-32602`) or the worker is missing (`-32004`, as for
 `models.install`). `reranker_status` or `team` is left out when the core cannot read it. A patch with any invalid field changes nothing, in the
 file or in the running core.
+
+## Added methods (`index_pages`, `index_forget`, `datasets`)
+
+With the `index_pages` capability, `index.pages` lists indexed pages for one host, newest first:
+
+- Request params: `{"host": string, "limit"?: number, "offset"?: number}` (default limit 50, max 200).
+- Response result: `{"pages": [{"url": string, "title": string, "fetched_at": number, "pinned": boolean}]}`.
+
+With the `index_forget` capability, `index.forget` removes one indexed page by URL:
+
+- Request params: `{"url": string}`.
+- Response result: `{"removed": number}`.
+
+With the `datasets` capability, `dataset.list` lists recent dataset jobs (read-only):
+
+- Request params: `{"limit"?: number}` (default limit 50, max 200).
+- Response result: `{"datasets": [{"id": string, "status": string, "description": string | null, "rows": number, "done": number, "failed": number, "skipped": number, "pending": number, "running": number, "max_items": number, "created_at": number, "finished_at": number | null, "error": string | null}]}`.
+
+On Windows, the named pipe is scoped to both the user SID and the normalized data directory:
+`\\.\pipe\furrowly-core-<SID>-<fnv1a64(data_dir)>`, where `data_dir` is canonicalized (or
+absolutized if it does not yet exist), stripped of any leading `\\?\`, trimmed of trailing `\`/`/`,
+and ASCII-lowercased before hashing.

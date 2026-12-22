@@ -11,8 +11,10 @@ public final class SettingsViewModel {
     public var searxngURL = ""
     public var braveKey = ""
     public var tavilyKey = ""
+    public var marginaliaKey = ""
     public var braveEnabled = false
     public var tavilyEnabled = false
+    public var marginaliaEnabled = false
     public var budget: UInt64 = 0
     public var allowlistText = ""
     public var recordHistory = true
@@ -21,6 +23,7 @@ public final class SettingsViewModel {
 
     public private(set) var braveKeySet = false
     public private(set) var tavilyKeySet = false
+    public private(set) var marginaliaKeySet = false
     public private(set) var httpPort: UInt16 = 0
     public private(set) var token: String?
     public private(set) var errorMessage: String?
@@ -33,7 +36,9 @@ public final class SettingsViewModel {
 
     public var embedModel: ModelDTO? { models.first { $0.kind == .embed } }
     public var providerConfigured: Bool {
-        braveKeySet || tavilyKeySet || !braveKey.isEmpty || !tavilyKey.isEmpty || !trimmedSearxngURL.isEmpty
+        braveKeySet || tavilyKeySet || marginaliaEnabled || marginaliaKeySet
+            || !braveKey.isEmpty || !tavilyKey.isEmpty || !marginaliaKey.isEmpty
+            || !trimmedSearxngURL.isEmpty
     }
 
     public static let budgetOptions: [(UInt64, String)] = [
@@ -189,16 +194,17 @@ public final class SettingsViewModel {
         let changed = url != base.searxng
             || braveEnabled != base.brave
             || tavilyEnabled != base.tavily
+            || marginaliaEnabled != base.marginalia
             || !braveKey.isEmpty
             || !tavilyKey.isEmpty
+            || !marginaliaKey.isEmpty
         guard changed else { return nil }
         var list: [ProviderPatch] = []
         if !url.isEmpty { list.append(.searxng(baseUrl: url)) }
         if braveEnabled { list.append(.brave(apiKey: braveKey.isEmpty ? nil : braveKey)) }
         if tavilyEnabled { list.append(.tavily(apiKey: tavilyKey.isEmpty ? nil : tavilyKey)) }
-        // Marginalia has no toggle yet (config file only): echo it back so a save keeps it.
-        if baseline.providers.contains(where: { if case .marginalia = $0 { true } else { false } }) {
-            list.append(.marginalia(apiKey: nil))
+        if marginaliaEnabled {
+            list.append(.marginalia(apiKey: marginaliaKey.isEmpty ? nil : marginaliaKey))
         }
         return list
     }
@@ -258,6 +264,8 @@ public final class SettingsViewModel {
         braveKeySet = providers.braveKey
         tavilyEnabled = providers.tavily
         tavilyKeySet = providers.tavilyKey
+        marginaliaEnabled = providers.marginalia
+        marginaliaKeySet = providers.marginaliaKey
         budget = settings.storageBudgetBytes
         allowlistText = settings.crawlAllowlist.joined(separator: "\n")
         recordHistory = settings.recordHistory
@@ -267,6 +275,7 @@ public final class SettingsViewModel {
         team = settings.team
         braveKey = ""
         tavilyKey = ""
+        marginaliaKey = ""
         baseline = settings
         if let snapshot { restore(user, over: snapshot) }
     }
@@ -275,8 +284,10 @@ public final class SettingsViewModel {
         if user.searxngURL != snapshot.searxngURL { searxngURL = user.searxngURL }
         if user.braveKey != snapshot.braveKey { braveKey = user.braveKey }
         if user.tavilyKey != snapshot.tavilyKey { tavilyKey = user.tavilyKey }
+        if user.marginaliaKey != snapshot.marginaliaKey { marginaliaKey = user.marginaliaKey }
         if user.braveEnabled != snapshot.braveEnabled { braveEnabled = user.braveEnabled }
         if user.tavilyEnabled != snapshot.tavilyEnabled { tavilyEnabled = user.tavilyEnabled }
+        if user.marginaliaEnabled != snapshot.marginaliaEnabled { marginaliaEnabled = user.marginaliaEnabled }
         if user.budget != snapshot.budget { budget = user.budget }
         if user.allowlistText != snapshot.allowlistText { allowlistText = user.allowlistText }
         if user.recordHistory != snapshot.recordHistory { recordHistory = user.recordHistory }
@@ -293,8 +304,10 @@ public final class SettingsViewModel {
             searxngURL = user.searxngURL
             braveKey = user.braveKey
             tavilyKey = user.tavilyKey
+            marginaliaKey = user.marginaliaKey
             braveEnabled = user.braveEnabled
             tavilyEnabled = user.tavilyEnabled
+            marginaliaEnabled = user.marginaliaEnabled
             budget = user.budget
             allowlistText = user.allowlistText
             recordHistory = user.recordHistory
@@ -313,8 +326,10 @@ public final class SettingsViewModel {
         var searxngURL: String
         var braveKey: String
         var tavilyKey: String
+        var marginaliaKey: String
         var braveEnabled: Bool
         var tavilyEnabled: Bool
+        var marginaliaEnabled: Bool
         var budget: UInt64
         var allowlistText: String
         var recordHistory: Bool
@@ -327,8 +342,10 @@ public final class SettingsViewModel {
             searxngURL: searxngURL,
             braveKey: braveKey,
             tavilyKey: tavilyKey,
+            marginaliaKey: marginaliaKey,
             braveEnabled: braveEnabled,
             tavilyEnabled: tavilyEnabled,
+            marginaliaEnabled: marginaliaEnabled,
             budget: budget,
             allowlistText: allowlistText,
             recordHistory: recordHistory,
@@ -351,8 +368,8 @@ public final class SettingsViewModel {
 
     private static func providerState(
         _ providers: [ProviderDTO]
-    ) -> (searxng: String, brave: Bool, braveKey: Bool, tavily: Bool, tavilyKey: Bool) {
-        var state = (searxng: "", brave: false, braveKey: false, tavily: false, tavilyKey: false)
+    ) -> (searxng: String, brave: Bool, braveKey: Bool, tavily: Bool, tavilyKey: Bool, marginalia: Bool, marginaliaKey: Bool) {
+        var state = (searxng: "", brave: false, braveKey: false, tavily: false, tavilyKey: false, marginalia: false, marginaliaKey: false)
         for provider in providers {
             switch provider {
             case .searxng(let url):
@@ -363,7 +380,10 @@ public final class SettingsViewModel {
             case .tavily(let keySet):
                 state.tavily = true
                 state.tavilyKey = keySet
-            case .marginalia, .unknown:
+            case .marginalia(let keySet):
+                state.marginalia = true
+                state.marginaliaKey = keySet
+            case .unknown:
                 break
             }
         }

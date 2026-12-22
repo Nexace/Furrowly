@@ -8,11 +8,15 @@ use url::Url;
 
 /// A command isolated from the user's config and data.
 fn cmd(dir: &TempDir) -> Command {
+    let cfg = dir.path().join("absent.toml");
+    if !cfg.exists() {
+        let _ = std::fs::write(&cfg, "");
+    }
     let mut command = Command::cargo_bin("furrowly").unwrap();
     command
         .env("FURROWLY_DATA_DIR", dir.path())
         .arg("--config")
-        .arg(dir.path().join("absent.toml"));
+        .arg(cfg);
     command
 }
 

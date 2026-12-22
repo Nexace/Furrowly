@@ -866,7 +866,7 @@ fn ranked_each(
     let (conditions, filter_args) = filter_sql(filter);
     let mut sql = String::from(
         "SELECT p.doc_id, d.url, d.title, d.fetched_at, d.published_at, d.lang, p.text,
-                bm25(passages_fts, 5.0, 1.0) AS rank, p.ordinal, d.content_hash
+                bm25(passages_fts, 12.0, 1.0) AS rank, p.ordinal, d.content_hash
          FROM passages_fts
          JOIN passages p ON p.id = passages_fts.rowid
          JOIN documents d ON d.id = p.doc_id
@@ -977,9 +977,25 @@ fn filter_sql(filter: &LocalFilter) -> (Vec<String>, Vec<Value>) {
     (clauses, values)
 }
 
-/// The snippet is the best passage's text, capped at 300 characters.
+/// The snippet is the best passage's plain text, capped at 300 characters.
 fn snippet(text: &str) -> String {
-    text.chars().take(300).collect()
+    let mut out = String::with_capacity(text.len().min(300));
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if out.chars().count() >= 300 {
+            break;
+        }
+        if c == '\\'
+            && let Some(&next) = chars.peek()
+            && next.is_ascii_punctuation()
+        {
+            out.push(next);
+            chars.next();
+            continue;
+        }
+        out.push(c);
+    }
+    out
 }
 
 #[cfg(test)]

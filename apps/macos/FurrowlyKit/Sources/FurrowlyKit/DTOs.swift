@@ -351,6 +351,63 @@ public struct DomainDTO: Codable, Sendable, Equatable {
     public var lastFetched: Int64?
 }
 
+public struct DomainPagesParams: Codable, Sendable, Equatable {
+    public var host: String
+    public var limit: UInt32
+    public var offset: UInt32
+
+    public init(host: String, limit: UInt32 = 50, offset: UInt32 = 0) {
+        self.host = host
+        self.limit = limit
+        self.offset = offset
+    }
+}
+
+public struct DomainPageDTO: Codable, Sendable, Equatable, Identifiable {
+    public var url: String
+    public var title: String
+    public var fetchedAt: Int64
+    public var pinned: Bool
+
+    public var id: String { url }
+}
+
+public struct DomainPagesDTO: Codable, Sendable, Equatable {
+    public var pages: [DomainPageDTO]
+}
+
+public struct ForgetResultDTO: Codable, Sendable, Equatable {
+    public var removed: UInt64
+}
+
+public struct DatasetListParams: Codable, Sendable, Equatable {
+    public var limit: UInt32
+
+    public init(limit: UInt32 = 50) {
+        self.limit = limit
+    }
+}
+
+public struct DatasetSummaryDTO: Codable, Sendable, Equatable, Identifiable {
+    public var id: String
+    public var status: String
+    public var description: String?
+    public var rows: UInt64
+    public var done: UInt64
+    public var failed: UInt64
+    public var skipped: UInt64
+    public var pending: UInt64
+    public var running: UInt64
+    public var maxItems: UInt32
+    public var createdAt: Int64
+    public var finishedAt: Int64?
+    public var error: String?
+}
+
+public struct DatasetListDTO: Codable, Sendable, Equatable {
+    public var datasets: [DatasetSummaryDTO]
+}
+
 public enum ClearParams: Sendable, Equatable {
     case all
     case domain(domain: String)
