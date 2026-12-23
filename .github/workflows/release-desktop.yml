@@ -268,7 +268,8 @@ jobs:
           [[ -n $b ]] || { echo "no Tauri bundle directory found" >&2; exit 1; }
           cp "$b"/appimage/*.AppImage "$out/Furrowly-$V-linux-x86_64.AppImage"
           cp "$b"/deb/*.deb "$out/furrowly_${V}_amd64.deb"
-          dpkg-deb -c "$out/furrowly_${V}_amd64.deb" > deb.lst
+          # Tar listing prefixes vary by tar/dpkg version ("./usr/...", "/usr/..." or "usr/..."); normalize to "./usr/..." form.
+          dpkg-deb -c "$out/furrowly_${V}_amd64.deb" | awk '{ sub(/^\.?\//, "", $NF); $NF = "./" $NF; print }' > deb.lst
           # Licence texts come from bundle.resources (docs/release-notes-for-desktop-bundles.md).
           for l in LICENSE-MIT LICENSE-APACHE NOTICE THIRD_PARTY_LICENSES.md ONNXRUNTIME-LICENSE ONNXRUNTIME-THIRD-PARTY-NOTICES.txt; do
             grep -q "/licenses/$l\$" deb.lst || { echo "deb is missing licenses/$l" >&2; exit 1; }
