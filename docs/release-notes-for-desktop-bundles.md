@@ -1,10 +1,12 @@
-# Desktop bundle changes still to make in `apps/desktop/src-tauri`
+# Desktop bundle contents
 
-`apps/desktop` is not on the `p8/release` branch, so Task 17 could not edit `tauri.conf.json`. Apply the following there when the branch is merged. Nothing here has been built or run.
+`apps/desktop` is on `main`. The v1.2.1 release builds the Windows and Linux desktop app from `apps/desktop/src-tauri/tauri.conf.json` and publishes the files below. Licence files and the ONNX Runtime notices were checked in the v1.2.1 DMG, MSI, NSIS setup.exe, zip, deb, AppImage and Linux tarball.
 
-## 1. Licence files in every Tauri bundle (MSI, NSIS, deb, AppImage)
+## 1. Licence files in every desktop bundle
 
-Every artifact must carry `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE` and `THIRD_PARTY_LICENSES.md`. Add them to `bundle.resources` in `apps/desktop/src-tauri/tauri.conf.json` (the map form, Tauri 2; keys are paths relative to `tauri.conf.json`, so the repository root is `../../../`):
+Every artifact carries `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE` and `THIRD_PARTY_LICENSES.md`.
+
+`apps/desktop/src-tauri/tauri.conf.json` maps those files, plus the ONNX Runtime texts, into `bundle.resources`:
 
 ```json
 {
@@ -13,23 +15,31 @@ Every artifact must carry `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE` and `THIRD_P
       "../../../LICENSE-MIT": "licenses/LICENSE-MIT",
       "../../../LICENSE-APACHE": "licenses/LICENSE-APACHE",
       "../../../NOTICE": "licenses/NOTICE",
-      "../../../THIRD_PARTY_LICENSES.md": "licenses/THIRD_PARTY_LICENSES.md"
+      "../../../THIRD_PARTY_LICENSES.md": "licenses/THIRD_PARTY_LICENSES.md",
+      "../../../third_party/onnxruntime-1.31.0/LICENSE": "licenses/ONNXRUNTIME-LICENSE",
+      "../../../third_party/onnxruntime-1.31.0/ThirdPartyNotices.txt": "licenses/ONNXRUNTIME-THIRD-PARTY-NOTICES.txt"
     }
   }
 }
 ```
 
-If `bundle.resources` already lists other files, merge the four entries into the same map (an array and a map cannot be mixed).
+Where they land:
 
-Where they land: the Windows install folder (`licenses\` beside the app), the deb under the app's resource directory (`/usr/lib/<productName>/licenses/`), and the same relative path inside the AppImage. `release-desktop.yml` already fails the Linux job if the `.deb` has no `/licenses/<file>` entry for each of the four files, and `verify-linux-packages.yml` checks `dpkg -L furrowly` after install. Nothing checks the MSI or NSIS installers yet: after the first build, list the MSI (`msiexec /a furrowly.msi /qn TARGETDIR=...`) or install it once on a clean Windows machine and look for `licenses\`.
+- macOS DMG: beside `Furrowly.app`
+- Windows zip: in the `furrowly` folder
+- Windows MSI and NSIS: a `licenses` folder in the install directory
+- Linux tarball: `usr/share/licenses/furrowly/`
+- deb and AppImage: `/usr/lib/Furrowly/licenses/`
+
+`release-desktop.yml` fails the Linux job if the `.deb` has no `/licenses/<file>` entry for each of the four project licence files and the two ONNX Runtime files.
 
 ## 2. furrowly-rerank and the ONNX Runtime licence
 
-The bundles ship `furrowly-rerank` as `externalBin` (already staged by `release-desktop.yml`; the `externalBin` entries are still to be written in `tauri.conf.json`). `NOTICE` says the ONNX Runtime licence and `ThirdPartyNotices.txt` must accompany any release that ships the worker, and their texts are now vendored in `third_party/onnxruntime-1.31.0/` (copied from the ONNX Runtime version `ort` pins). Include both files (not retyped) under `licenses/onnxruntime/` in every artifact that ships the worker, using one more `resources` entry per file in the same form as above. This is an open item; Task 17 did not invent the texts.
+The bundles ship `furrowly-rerank` as `externalBin` in `tauri.conf.json`. `NOTICE` says the ONNX Runtime licence and `ThirdPartyNotices.txt` must accompany any release that ships the worker. Those texts are vendored in `third_party/onnxruntime-1.31.0/` and ship as `ONNXRUNTIME-LICENSE` and `ONNXRUNTIME-THIRD-PARTY-NOTICES.txt`.
 
 ## 3. Names the workflows rely on
 
-`release-desktop.yml` and `verify-*.yml` expect these artifact names, so the Tauri `productName` and bundle targets must keep producing them:
+`release-desktop.yml`, `release-macos.yml` and `verify-*.yml` expect these artifact names, so the Tauri `productName` and bundle targets must keep producing them:
 
 | Artifact | Name |
 | --- | --- |

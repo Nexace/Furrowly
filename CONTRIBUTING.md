@@ -10,7 +10,8 @@ Furrowly is licensed under either the Apache License 2.0 or the MIT licence, at 
 
 - **Rust** 1.92 or newer (the workspace uses the 2024 edition). Install it with [rustup](https://rustup.rs/), with the `rustfmt` and `clippy` components.
 - **macOS app:** Xcode with the macOS SDK, and [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`). Only needed for `apps/macos`.
-- **Node.js** 22 or newer. Only needed for `apps/raycast`, `extensions/browser` and the licence script.
+- **Windows and Linux desktop app:** the [Tauri v2 prerequisites](https://v2.tauri.app/start/prerequisites/) for your OS. Only needed for `apps/desktop`.
+- **Node.js** 22 or newer. Needed for `apps/desktop`, `apps/raycast`, `extensions/browser` and the licence script.
 - **.NET** for `apps/powertoys` (Windows only).
 - A **Chrome, Chromium or Edge** installed, for the tests that draw JavaScript pages. Models for the reranker and semantic-search tests are downloaded in CI; see `.github/workflows/ci.yml` for the exact steps.
 
@@ -52,6 +53,7 @@ Other parts, each with its own checks:
 | --- | --- |
 | macOS app library | `cargo build -p furrowly-cli`, then `FURROWLY_BIN=$PWD/target/debug/furrowly swift test --package-path apps/macos/FurrowlyKit` |
 | macOS app | `cd apps/macos && xcodegen && xcodebuild -project Furrowly.xcodeproj -scheme Furrowly CODE_SIGNING_ALLOWED=NO build` |
+| Windows and Linux desktop app | in `apps/desktop`: `npm ci`, then `npx tauri build` (or `npx tauri dev` to run it) |
 | Raycast extension | in `apps/raycast`: `npm ci`, `npm test`, `npm run lint`, `npm run build` |
 | Browser extension | in `extensions/browser`: `npm ci`, `npm test`, `npm run lint` |
 | Third-party licence list | `node scripts/third-party-licenses.mjs --check` (rerun without `--check` to regenerate `THIRD_PARTY_LICENSES.md` after changing dependencies) |

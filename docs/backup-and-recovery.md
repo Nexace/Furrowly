@@ -60,11 +60,11 @@ A damaged index file gives a `FAILED` check with guidance, never a crash. Furrow
 
 ```json
 {
-  "version": "1.0.0",
+  "version": "1.2.1",
   "status": "OK",
   "exit_code": 0,
   "checks": [
-    {"name": "schema_version", "status": "OK", "reason": "schema version 9", "next_step": null}
+    {"name": "schema_version", "status": "OK", "reason": "schema version 10", "next_step": null}
   ]
 }
 ```

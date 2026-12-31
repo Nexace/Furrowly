@@ -50,7 +50,7 @@ This is the release-candidate manual checklist carried over from Phase 7; the Ph
 
 Record the version, machine, architecture, and any differences in Notes. Set each Result to Pass, Fail, or Not run. Log every failure below as a fix or known issue. Do not record tokens or API keys.
 
-Install paths have not yet been tested on clean machines, and the release pipeline has not been run on a real tag. Windows and Linux desktop bundles are planned, not present in this branch; test the release artifacts actually available. See [install](install.md) and [known issues](known-issues.md).
+Install paths have not yet been tested on clean machines. The release pipeline has been run on real tags: v1.0.0 and v1.2.1 are published. v1.2.1 ships the macOS DMG and the Windows and Linux desktop bundles listed in [install.md](install.md). Test those release artifacts. See [known issues](known-issues.md).
 
 ### Maintainer pre-flight
 
@@ -64,7 +64,7 @@ Install paths have not yet been tested on clean machines, and the release pipeli
 shasum -a 256 -c SHA256SUMS
 ```
 
-The ONNX Runtime licence files ship in the DMG, zip, tarball, deb and AUR package (the Tauri bundles need the change in the desktop-bundles note). Treat a missing required file as a failure. Checksums from the same release page detect corruption, not who built the files. See [macOS signing](release/macos-signing.md).
+The ONNX Runtime licence files ship in the DMG, zip, tarball, deb, AppImage, MSI and NSIS installer. Treat a missing required file as a failure. Checksums from the same release page detect corruption, not who built the files. See [macOS signing](release/macos-signing.md) and [desktop bundle contents](release-notes-for-desktop-bundles.md).
 
 ### Platform checks
 
