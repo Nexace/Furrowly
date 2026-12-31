@@ -581,8 +581,8 @@ Models and data are listed in `NOTICE`.
 - writeable 0.6.4: Unicode-3.0
 - yoke 0.8.4: Unicode-3.0
 - yoke-derive 0.8.4: Unicode-3.0
-- zbus 5.19.0: MIT
-- zbus_macros 5.19.0: MIT
+- zbus 5.19.3: MIT
+- zbus_macros 5.19.3: MIT
 - zbus_names 4.3.5: MIT
 - zcheapstr 1.4.0: MIT
 - zerocopy 0.8.66: BSD-2-Clause OR Apache-2.0 OR MIT
@@ -601,9 +601,9 @@ Models and data are listed in `NOTICE`.
 - zstd 0.14.5: BSD-3-Clause
 - zstd-safe 8.4.0: BSD-3-Clause
 - zstd-sys 2.2.0+zstd.1.6.0: BSD-3-Clause AND BSD-2-Clause
-- zvariant 5.15.1: MIT
+- zvariant 5.15.3: MIT
 - zvariant_derive 5.15.1: MIT
-- zvariant_utils 4.2.0: MIT
+- zvariant_utils 4.2.2: MIT
 
 ## Crates whose package carries no licence file
 
@@ -875,7 +875,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-Used by: adler2 2.0.1, allocator-api2 0.2.22, anyhow 1.0.105, async-channel 2.5.0, async-executor 1.14.1, async-io 2.6.0, async-lock 3.5.0, async-process 2.6.0, async-recursion 1.2.0, async-signal 0.2.15, async-task 4.8.0, async-trait 0.1.92, atomic-waker 1.1.2, blocking 1.7.0, concurrent-queue 2.5.0, dary_heap 0.3.9, displaydoc 0.2.7, dtoa 1.0.11, dyn-clone 1.0.20, endi 1.1.1, erased-serde 0.4.11, event-listener 5.4.2, event-listener-strategy 0.5.4, fastrand 2.5.0, futures-lite 2.7.0, hermit-abi 0.5.3, inventory 0.3.25, itoa 1.0.19, lazy_static 1.5.1, linux-raw-sys 0.12.1, minimal-lexical 0.2.1, monostate 0.1.18, monostate-impl 0.1.18, once_cell 1.21.4, oneshot 0.1.13, ordered-stream 0.2.0, parking 2.2.1, paste 1.0.15, pastey 0.2.3, pin-project-lite 0.2.19, piper 0.2.5, polling 3.12.0, portable-atomic 1.15.0, portable-atomic-util 0.2.8, prettyplease 0.3.0, proc-macro-crate 3.5.0, proc-macro2 1.0.107, quote 1.0.47, ref-cast 1.0.27, ref-cast-impl 1.0.27, rustc-hash 2.1.3, rustix 1.1.6, rustversion 1.0.23, semver 1.0.28, serde 1.0.230, serde_core 1.0.230, serde_derive 1.0.230, serde_derive_internals 0.30.0, serde_json 1.0.157, serde_path_to_error 0.1.20, serde_repr 0.1.21, servo_arc 0.5.0, simd_cesu8 1.2.0, syn 2.0.119, syn 3.0.10, thiserror 1.0.69, thiserror 2.0.21, thiserror-impl 1.0.69, thiserror-impl 2.0.21, typed-path 0.13.0, typeid 1.0.3, typetag 0.2.23, typetag-impl 0.2.23, unicode-ident 1.0.27, utf8-zero 0.8.1, wasi 0.11.1+wasi-snapshot-preview1, wasip2 1.0.4+wasi-0.2.12, wiremock 0.6.5, wit-bindgen 0.57.1, zmij 1.0.23, zvariant_utils 4.2.0
+Used by: adler2 2.0.1, allocator-api2 0.2.22, anyhow 1.0.105, async-channel 2.5.0, async-executor 1.14.1, async-io 2.6.0, async-lock 3.5.0, async-process 2.6.0, async-recursion 1.2.0, async-signal 0.2.15, async-task 4.8.0, async-trait 0.1.92, atomic-waker 1.1.2, blocking 1.7.0, concurrent-queue 2.5.0, dary_heap 0.3.9, displaydoc 0.2.7, dtoa 1.0.11, dyn-clone 1.0.20, endi 1.1.1, erased-serde 0.4.11, event-listener 5.4.2, event-listener-strategy 0.5.4, fastrand 2.5.0, futures-lite 2.7.0, hermit-abi 0.5.3, inventory 0.3.25, itoa 1.0.19, lazy_static 1.5.1, linux-raw-sys 0.12.1, minimal-lexical 0.2.1, monostate 0.1.18, monostate-impl 0.1.18, once_cell 1.21.4, oneshot 0.1.13, ordered-stream 0.2.0, parking 2.2.1, paste 1.0.15, pastey 0.2.3, pin-project-lite 0.2.19, piper 0.2.5, polling 3.12.0, portable-atomic 1.15.0, portable-atomic-util 0.2.8, prettyplease 0.3.0, proc-macro-crate 3.5.0, proc-macro2 1.0.107, quote 1.0.47, ref-cast 1.0.27, ref-cast-impl 1.0.27, rustc-hash 2.1.3, rustix 1.1.6, rustversion 1.0.23, semver 1.0.28, serde 1.0.230, serde_core 1.0.230, serde_derive 1.0.230, serde_derive_internals 0.30.0, serde_json 1.0.157, serde_path_to_error 0.1.20, serde_repr 0.1.21, servo_arc 0.5.0, simd_cesu8 1.2.0, syn 2.0.119, syn 3.0.10, thiserror 1.0.69, thiserror 2.0.21, thiserror-impl 1.0.69, thiserror-impl 2.0.21, typed-path 0.13.0, typeid 1.0.3, typetag 0.2.23, typetag-impl 0.2.23, unicode-ident 1.0.27, utf8-zero 0.8.1, wasi 0.11.1+wasi-snapshot-preview1, wasip2 1.0.4+wasi-0.2.12, wiremock 0.6.5, wit-bindgen 0.57.1, zmij 1.0.23, zvariant_utils 4.2.2
 
 ```text
 Apache License
@@ -3274,7 +3274,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-Used by: zbus 5.19.0, zbus_macros 5.19.0, zbus_names 4.3.5, zvariant 5.15.1, zvariant_derive 5.15.1
+Used by: zbus 5.19.3, zbus_macros 5.19.3, zbus_names 4.3.5, zvariant 5.15.3, zvariant_derive 5.15.1
 
 ```text
 The MIT License (MIT)
