@@ -73,8 +73,11 @@ jobs:
           Invoke-WebRequest $env:MSI_URL -OutFile furrowly.msi
           $p = Start-Process msiexec -ArgumentList '/i', "$PWD\furrowly.msi", '/qn', '/norestart' -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "msiexec install exit $($p.ExitCode)" }
-          $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
-          $out = furrowly --version
+          # The MSI installs furrowly.exe to Program Files\Furrowly and does not add it to PATH,
+          # so call it by its installed path instead of relying on PATH.
+          $exe = Join-Path $env:ProgramFiles 'Furrowly\furrowly.exe'
+          if (-not (Test-Path $exe)) { throw "furrowly.exe not found at $exe" }
+          $out = & $exe --version
           if ($out -notmatch [regex]::Escape($env:VERSION)) { throw "unexpected version: $out" }
           $menus = "$env:ProgramData\Microsoft\Windows\Start Menu\Programs", "$env:APPDATA\Microsoft\Windows\Start Menu\Programs"
           if (-not (Get-ChildItem $menus -Recurse -Filter 'Furrowly*.lnk' -ErrorAction SilentlyContinue)) { throw 'no Start-menu shortcut' }

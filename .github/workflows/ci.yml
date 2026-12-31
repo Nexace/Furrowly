@@ -197,6 +197,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: bash scripts/release-checksums.sh --self-check
+      - name: Container steps that run under sh use no bash-only syntax
+        run: python3 scripts/check-workflow-shells.py
 
   doc-links:
     runs-on: ubuntu-latest
