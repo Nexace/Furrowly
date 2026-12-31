@@ -12,7 +12,7 @@ Please give us a reasonable time to fix a problem before you publish it.
 
 ## Supported versions
 
-Furrowly 1.0.x is the supported release line. Security fixes go into the latest 1.0.x release; older versions are not supported.
+Furrowly 1.2.x is the supported release line. Security fixes go into the latest 1.2.x release; older versions are not supported.
 
 ## What is in scope
 

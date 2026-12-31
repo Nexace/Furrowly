@@ -3,6 +3,7 @@
 ## [1.2.1]
 
 - Linux release builds now run on `ubuntu-24.04`. The `ubuntu-22.04` runner's glibc and libstdc++ were too old to link the prebuilt ONNX Runtime used by `furrowly-rerank`, which made the v1.2.0 Linux release build fail.
+- Published downloads for this release: `Furrowly-1.2.1-macos-universal.dmg`; `Furrowly-1.2.1-windows-x64.msi`, `Furrowly-1.2.1-windows-x64-setup.exe` and `Furrowly-1.2.1-windows-x64.zip`; `Furrowly-1.2.1-linux-x86_64.AppImage`, `furrowly_1.2.1_amd64.deb` and `furrowly-1.2.1-linux-x86_64.tar.gz`; plus `SHA256SUMS` and a `.sha256` for each file.
 
 ## [1.2.0]
 
