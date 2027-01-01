@@ -2,7 +2,7 @@
 
 **A private search engine that grows from what you and your AI agents read.**
 
-Furrowly is a small, self-hosted search engine, written in Rust, that builds a private index of the web pages you and your AI agents read. It runs on your computer, works offline on the pages it has saved, and shows where every result came from (your index or the web). It has a command line (`furrowly`), an MCP server for AI agents (`furrowly mcp`), a local HTTP API, and a macOS app.
+Furrowly is a small, self-hosted search engine, written in Rust, that builds a private index of the web pages you and your AI agents read. It runs on your computer, works offline on the pages it has saved, and shows where every result came from (your index or the web). It has a command line (`furrowly`), an MCP server for AI agents (`furrowly mcp`), a local HTTP API, a macOS app, and a Tauri desktop app for Windows and Linux.
 
 [![Furrowly demo video](docs/assets/video/furrowly-demo.gif)](docs/assets/video/furrowly-demo.mp4)
 
@@ -30,9 +30,15 @@ Furrowly is a small, self-hosted search engine, written in Rust, that builds a p
 
 ## Install
 
-Prebuilt Linux (x86_64) downloads require glibc 2.39 or newer (Ubuntu 24.04+, Debian 13+, or current Arch Linux); see [docs/install.md](docs/install.md#linux-x86_64).
+Downloads are on the [latest GitHub release](https://github.com/Nexace/Furrowly/releases/latest) (currently v1.2.1). Check each file against `SHA256SUMS` or its `.sha256`. Full steps: [docs/install.md](docs/install.md).
 
-**macOS (Apple silicon).** Download `furrowly-macos-arm64.tar.gz` from the [v1.0.0 GitHub release](https://github.com/Nexace/Furrowly/releases/tag/v1.0.0) and check it against the attached `.sha256`. Extract it and copy `furrowly` (and `furrowly-rerank`, the optional worker) to `~/.local/bin`. The build is signed ad hoc and not notarized, so macOS blocks the first launch: right-click > Open, or System Settings > Privacy & Security > Open Anyway ([docs/install.md](docs/install.md)).
+**macOS (14 or later).** Download `Furrowly-<version>-macos-universal.dmg`, open it, and drag Furrowly to Applications. The app bundle includes `furrowly` and `furrowly-rerank`. The build is signed ad hoc and not notarized, so macOS blocks the first launch: right-click > Open, or System Settings > Privacy & Security > Open Anyway.
+
+**Windows.** Download `Furrowly-<version>-windows-x64.msi` or `Furrowly-<version>-windows-x64-setup.exe`, or unzip `Furrowly-<version>-windows-x64.zip`. Each includes the desktop app (`furrowly-desktop.exe`), `furrowly.exe` and `furrowly-rerank.exe`. If SmartScreen warns, verify the download, then choose **More info** and **Run anyway**.
+
+**Linux (x86_64).** Download `Furrowly-<version>-linux-x86_64.AppImage`, `furrowly_<version>_amd64.deb`, or `furrowly-<version>-linux-x86_64.tar.gz`. Each includes `furrowly-desktop`, `furrowly` and `furrowly-rerank`.
+
+Prebuilt Linux (x86_64) downloads require glibc 2.39 or newer (Ubuntu 24.04+, Debian 13+, or current Arch Linux); see [docs/install.md](docs/install.md#linux-x86_64).
 
 **From source (any system with Rust 1.92 or newer):**
 

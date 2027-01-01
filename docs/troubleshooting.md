@@ -205,7 +205,7 @@ The apps talk to a local process started with `furrowly serve`. If an app says i
 
 ## The browser pages ask me to sign in
 
-The pages at `http://127.0.0.1:47615/` show your searches and saved pages, so each browser signs in once. Paste the token that `furrowly api token` prints (on macOS, the browser token in Furrowly › Settings). After `furrowly api token --rotate` or a rotate in Settings, sign in again. Links from other sites to these pages show the sign-in page, because the cookie is not sent across sites; open the page from the address bar instead. If address-bar suggestions from Furrowly stop appearing, your browser does not send the cookie with suggestion requests; searching still works.
+The pages at `http://127.0.0.1:47615/` show your searches and saved pages, so each browser signs in once. Paste the token that `furrowly api token` prints. The macOS app and the Windows and Linux desktop app can also reveal, copy and rotate that token in Settings. After `furrowly api token --rotate` or a rotate in Settings, sign in again. Links from other sites to these pages show the sign-in page, because the cookie is not sent across sites; open the page from the address bar instead. If address-bar suggestions from Furrowly stop appearing, your browser does not send the cookie with suggestion requests; searching still works.
 
 ## A named browser profile will not open on Windows
 

@@ -75,3 +75,5 @@ All of these call the same engine:
 | Command line and MCP server | `crates/furrowly-cli` |
 | Reranker and embedding helper | `crates/furrowly-rerank` |
 | Benchmarks and evaluation | `crates/furrowly-eval` |
+| macOS app | `apps/macos` |
+| Windows and Linux desktop app | `apps/desktop` |

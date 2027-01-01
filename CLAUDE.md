@@ -5,7 +5,7 @@ A lightweight, self-hosted web search engine that grows a private index of the w
 ## Decisions
 
 - Core: Rust (Tokio), SQLite FTS5, MCP over stdio. Runs on macOS, Windows and Linux; CI builds and tests all three from Phase 1.
-- Desktop UI: SwiftUI on macOS. Both the app and the CLI talk to the Rust core over local IPC.
+- Desktop UI: SwiftUI on macOS (`apps/macos`) and Tauri v2 on Windows and Linux (`apps/desktop`). Both apps and the CLI talk to the Rust core over local IPC.
 - No Electron, Docker, Python runtime or resident LLM in the standard install. Respect the resource budgets in the spec.
 
 ## How development runs

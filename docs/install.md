@@ -2,7 +2,7 @@
 
 Downloads are on the project's GitHub Releases page. Every release has a `SHA256SUMS` file; see [Verify a download](#verify-a-download).
 
-Status: the macOS app and CLI archive are built by the release workflow. Windows and Linux paths are written from the packaging definitions and have not been tested on a clean machine here; the package-manager channels (Homebrew tap, Scoop bucket, winget, AUR) are defined in `packaging/` but not necessarily published. Treat each section as the intended procedure and report what differs.
+Status: the [v1.2.1 release](https://github.com/Nexace/Furrowly/releases/tag/v1.2.1) publishes a macOS DMG, Windows MSI, setup.exe and zip, and Linux AppImage, deb and tarball. Clean-machine installs of those files are still recorded as not run in [launch-checklist.md](launch-checklist.md). The package-manager channels (Homebrew tap, Scoop bucket, winget, AUR) are defined in `packaging/` but not necessarily published. Treat each section as the intended procedure and report what differs.
 
 ## macOS (14 or later)
 
@@ -26,19 +26,19 @@ After that the app opens normally. The universal build runs on Apple Silicon and
 
 Windows builds are signed only if the release had signing secrets; otherwise SmartScreen may warn ("Windows protected your PC"; choose **More info**, then **Run anyway**, after verifying the download).
 
-- **Installer:** run `Furrowly-<version>-windows-x64.msi` (or the `-setup.exe`).
+- **Installer:** run `Furrowly-<version>-windows-x64.msi` (or the `-setup.exe`). Both install the desktop app (`furrowly-desktop.exe`) together with `furrowly.exe` and `furrowly-rerank.exe`.
 - **winget:** `winget install Furrowly.Furrowly`, once the manifest is accepted into the winget community repository.
 - **Scoop:** from the project's bucket, `scoop install furrowly` (manifest: `packaging/scoop`).
-- **Zip:** unzip `Furrowly-<version>-windows-x64.zip` anywhere and run `furrowly.exe`; `furrowly-rerank.exe` sits beside `furrowly.exe`.
+- **Zip:** unzip `Furrowly-<version>-windows-x64.zip` anywhere. The `furrowly` folder holds `furrowly-desktop.exe`, `furrowly.exe`, `furrowly-rerank.exe`, the licence files and the PowerToys Run plugin.
 
 ## Linux (x86_64)
 
 Prebuilt Linux packages (AppImage, `.deb`, AUR and tarball) require **glibc 2.39 or newer**, for example Ubuntu 24.04 or newer, Debian 13 or newer, or a current Arch Linux. Ubuntu 22.04 and Debian 12 are not supported.
 
-- **AppImage:** `chmod +x Furrowly-<version>-linux-x86_64.AppImage && ./Furrowly-<version>-linux-x86_64.AppImage` (needs `libfuse2t64` on Ubuntu 24.04, or the equivalent `libfuse2` package).
-- **Debian or Ubuntu:** `sudo apt install ./furrowly_<version>_amd64.deb`.
+- **AppImage:** `chmod +x Furrowly-<version>-linux-x86_64.AppImage && ./Furrowly-<version>-linux-x86_64.AppImage` (needs `libfuse2t64` on Ubuntu 24.04, or the equivalent `libfuse2` package). The AppImage starts the desktop app and also contains `furrowly` and `furrowly-rerank`.
+- **Debian or Ubuntu:** `sudo apt install ./furrowly_<version>_amd64.deb`. The package installs `furrowly-desktop`, `furrowly`, `furrowly-rerank` and `furrowly-krunner`.
 - **Arch (AUR):** the `furrowly-bin` package, built from `packaging/aur/PKGBUILD.in`.
-- **Tarball:** `furrowly-<version>-linux-x86_64.tar.gz` mirrors `/usr`. Extract it and copy the contents of `usr/` to `/usr/local`, or keep it where it is and put `usr/bin` on your PATH. Licence files are in `usr/share/licenses/furrowly/`.
+- **Tarball:** `furrowly-<version>-linux-x86_64.tar.gz` mirrors `/usr`. Extract it and copy the contents of `usr/` to `/usr/local`, or keep it where it is and put `usr/bin` on your PATH. `usr/bin` holds `furrowly-desktop`, `furrowly`, `furrowly-rerank` and `furrowly-krunner`. Licence files are in `usr/share/licenses/furrowly/`.
 
 ## Verify a download
 
@@ -60,7 +60,7 @@ Each file also has a single-line `<file>.sha256`. A checksum from the same relea
 
 ## Licences
 
-Every artifact carries `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE` and `THIRD_PARTY_LICENSES.md` (macOS: beside the app in the DMG; Windows zip: in the `furrowly` folder; Linux tarball: `usr/share/licenses/furrowly/`; AUR: `/usr/share/licenses/furrowly-bin/`; MSI, NSIS, deb and AppImage: a `licenses/` folder in the app's resources, which needs the bundle change described in [release-notes-for-desktop-bundles.md](release-notes-for-desktop-bundles.md)). The ONNX Runtime 1.31.0 licence and third-party notices (`ONNXRUNTIME-LICENSE`, `ONNXRUNTIME-THIRD-PARTY-NOTICES.txt`, from `third_party/onnxruntime-1.31.0/`) sit next to them in the DMG, zip, tarball, deb and AUR package; the Tauri bundles still need the change in the desktop-bundles note.
+Every artifact carries `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE` and `THIRD_PARTY_LICENSES.md` (macOS: beside the app in the DMG; Windows zip: in the `furrowly` folder; Linux tarball: `usr/share/licenses/furrowly/`; AUR: `/usr/share/licenses/furrowly-bin/`; MSI, NSIS, deb and AppImage: a `licenses/` folder in the app's resources). The ONNX Runtime 1.31.0 licence and third-party notices (`ONNXRUNTIME-LICENSE`, `ONNXRUNTIME-THIRD-PARTY-NOTICES.txt`, from `third_party/onnxruntime-1.31.0/`) sit next to them in those same places. What the v1.2.1 bundles contain is listed in [release-notes-for-desktop-bundles.md](release-notes-for-desktop-bundles.md).
 
 ## The two models (download after install) and the worker
 
@@ -68,9 +68,11 @@ No release download contains a model. Both optional models have to be downloaded
 
 Release downloads ship the `furrowly-rerank` worker next to `furrowly`; the models are not bundled. Install the reranker with `furrowly models install minilm-l6-int8` (downloads and checksums the model), then set `[rerank] enabled = true`; the embedding model installs the same way (see above). Because the worker is already present, the install does not need `--no-worker-check`. `furrowly models list` shows whether the worker is found. On macOS the worker is Apple Silicon only.
 
-## macOS CLI release archive
+## macOS CLI from the app, or a local CLI archive
 
-`scripts/macos/make-release-archive.sh <binary> <outdir> [worker]` writes a directory and a `.tar.gz` (with a `.sha256` file). The directory holds `furrowly`, `furrowly-rerank` when a worker is supplied or sits next to the binary, `uninstall.sh`, `manifest.txt`, `SHA256SUMS`, and the licence files (`LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE`, `THIRD_PARTY_LICENSES.md`). Check the `.tar.gz` against its `.sha256` file, extract it, run `shasum -a 256 -c SHA256SUMS` inside, then copy `furrowly` to `~/.local/bin/furrowly` and add that directory to your PATH. The binaries are stripped and ad-hoc signed when `codesign` is available; they are not Developer ID signed and not notarized, so Gatekeeper blocks them on first run: right-click and choose **Open**, or use **Privacy & Security > Open Anyway** after the first attempt. Do not disable Gatekeeper globally.
+The v1.2.1 GitHub release does not publish a separate macOS CLI `.tar.gz`. After you install the DMG, the command-line program is `/Applications/Furrowly.app/Contents/MacOS/furrowly` and the worker is beside it. Copy those two files to `~/.local/bin` if you want them on your PATH.
+
+`scripts/macos/make-release-archive.sh <binary> <outdir> [worker]` still builds a local CLI directory and a `.tar.gz` (with a `.sha256` file). The directory holds `furrowly`, `furrowly-rerank` when a worker is supplied or sits next to the binary, `uninstall.sh`, `manifest.txt`, `SHA256SUMS`, and the licence files (`LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE`, `THIRD_PARTY_LICENSES.md`). Check the `.tar.gz` against its `.sha256` file, extract it, run `shasum -a 256 -c SHA256SUMS` inside, then copy `furrowly` to `~/.local/bin/furrowly` and add that directory to your PATH. The binaries are stripped and ad-hoc signed when `codesign` is available; they are not Developer ID signed and not notarized, so Gatekeeper blocks them on first run: right-click and choose **Open**, or use **Privacy & Security > Open Anyway** after the first attempt. Do not disable Gatekeeper globally.
 
 For an upgrade, back up first with `furrowly backup create <file>` (see [upgrade-and-uninstall.md](upgrade-and-uninstall.md)), then replace the binary. You do not need the uninstall script for upgrades. The upgrade path has not been tested end to end (NOT RUN).
 
