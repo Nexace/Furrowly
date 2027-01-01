@@ -39,7 +39,12 @@ jobs:
           set -euo pipefail
           args=()
           if [ "$NO_GPU" = true ]; then args+=(--no-gpu); fi
-          xvfb-run -a scripts/measure-ui-memory.sh "${args[@]}" | tee measure-ui-linux.md >> "$GITHUB_STEP_SUMMARY"
+          # Show failures in the job log as well as writing the result to the job summary.
+          rc=0
+          xvfb-run -a scripts/measure-ui-memory.sh "${args[@]}" > measure-ui-linux.md 2> measure-ui-linux.err || rc=$?
+          cat measure-ui-linux.md measure-ui-linux.err
+          cat measure-ui-linux.md >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
       - uses: actions/upload-artifact@v4
         with:
           name: ui-memory-linux

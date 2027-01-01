@@ -39,7 +39,18 @@ descendants() {
 }
 
 app_pid=
-cleanup() { [ -n "$app_pid" ] && kill "$app_pid" 2>/dev/null || true; }
+app_log=$(mktemp)
+cleanup() {
+  local rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "measure-ui-memory.sh: process tree at failure:" >&2
+    ps -eo pid,ppid,stat,comm 2>/dev/null | grep -E 'PID|furrowly|WebKit|bwrap' >&2 || true
+    echo "measure-ui-memory.sh: app stderr:" >&2
+    tail -n 40 "$app_log" >&2 || true
+  fi
+  [ -n "$app_pid" ] && kill "$app_pid" 2>/dev/null || true
+  rm -f "$app_log"
+}
 trap cleanup EXIT
 
 # Prints "total app web gpu net other" in MB for the running app tree.
@@ -68,7 +79,7 @@ sample() {
 results=()
 for i in $(seq "$runs"); do
   echo "run $i/$runs: launching" >&2
-  "$bin" >/dev/null 2>&1 &
+  "$bin" >/dev/null 2>> "$app_log" &
   app_pid=$!
   sleep "$wait_s"
   kill -0 "$app_pid" 2>/dev/null || { echo "measure-ui-memory.sh: app exited early." >&2; exit 1; }
