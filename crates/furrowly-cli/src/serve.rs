@@ -127,6 +127,7 @@ pub async fn serve(
         println!("furrowly core already running");
         return Ok(());
     }
+    let signal = crate::signal::registered();
     let shutdown = CancellationToken::new();
     let http_busy = Arc::new(AtomicUsize::new(0));
     let jobs: Arc<Mutex<Option<RunnerActivity>>> = Arc::default();
@@ -193,7 +194,7 @@ pub async fn serve(
                     .as_ref()
                     .is_some_and(|any| any.load(Ordering::Relaxed))
         }, idle_timeout()) => None,
-        () = crate::signal::shutdown() => None,
+        () = signal => None,
     };
     let result = match ended {
         Some(result) => result,
