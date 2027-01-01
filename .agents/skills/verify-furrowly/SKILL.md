@@ -72,3 +72,7 @@ Stop only the PIDs recorded during Launch (`API_PID` and `FIXTURE_PID`) with `SI
 
 - [scripts/verify.sh](scripts/verify.sh): executable end-to-end runner (build, doctor, fixture server, all checks, evidence capture, cleanup). Supports `VERIFY_SKIP_BUILD=1`, `VERIFY_EVIDENCE_DIR`, `VERIFY_MARKER`, and `VERIFY_PUBLIC_URL`.
 - [scripts/fixture_server.py](scripts/fixture_server.py): zero-dependency Python 3 loopback HTTP server serving `/`, `/fixture.html`, `/robots.txt`, and `/health` with the deterministic marker phrase. Prints `PORT=<port>` once ready.
+
+## Linux release minimum
+
+Prebuilt Linux packages require glibc 2.39 or newer (Ubuntu 24.04+, Debian 13+). The CLI verification above builds from source on the local machine. To check the release workflow runners, run `python3 scripts/check-linux-runners.py`.

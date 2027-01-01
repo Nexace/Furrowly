@@ -33,7 +33,9 @@ Windows builds are signed only if the release had signing secrets; otherwise Sma
 
 ## Linux (x86_64)
 
-- **AppImage:** `chmod +x Furrowly-<version>-linux-x86_64.AppImage && ./Furrowly-<version>-linux-x86_64.AppImage` (needs `libfuse2`).
+Prebuilt Linux packages (AppImage, `.deb`, AUR and tarball) require **glibc 2.39 or newer**, for example Ubuntu 24.04 or newer, Debian 13 or newer, or a current Arch Linux. Ubuntu 22.04 and Debian 12 are not supported.
+
+- **AppImage:** `chmod +x Furrowly-<version>-linux-x86_64.AppImage && ./Furrowly-<version>-linux-x86_64.AppImage` (needs `libfuse2t64` on Ubuntu 24.04, or the equivalent `libfuse2` package).
 - **Debian or Ubuntu:** `sudo apt install ./furrowly_<version>_amd64.deb`.
 - **Arch (AUR):** the `furrowly-bin` package, built from `packaging/aur/PKGBUILD.in`.
 - **Tarball:** `furrowly-<version>-linux-x86_64.tar.gz` mirrors `/usr`. Extract it and copy the contents of `usr/` to `/usr/local`, or keep it where it is and put `usr/bin` on your PATH. Licence files are in `usr/share/licenses/furrowly/`.

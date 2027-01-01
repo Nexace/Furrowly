@@ -199,6 +199,8 @@ jobs:
       - run: bash scripts/release-checksums.sh --self-check
       - name: Container steps that run under sh use no bash-only syntax
         run: python3 scripts/check-workflow-shells.py
+      - name: Linux build and verification runners match
+        run: python3 scripts/check-linux-runners.py
 
   doc-links:
     runs-on: ubuntu-latest

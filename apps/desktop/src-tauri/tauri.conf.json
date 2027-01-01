@@ -47,6 +47,7 @@
     },
     "linux": {
       "deb": {
+        "depends": ["libc6 (>= 2.39)"],
         "files": {
           "/usr/bin/furrowly-krunner": "binaries/furrowly-krunner-x86_64-unknown-linux-gnu",
           "/usr/share/krunner/dbusplugins/furrowly.desktop": "../../../packaging/linux/krunner/furrowly.desktop",

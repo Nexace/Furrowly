@@ -30,6 +30,8 @@ Furrowly is a small, self-hosted search engine, written in Rust, that builds a p
 
 ## Install
 
+Prebuilt Linux (x86_64) downloads require glibc 2.39 or newer (Ubuntu 24.04+, Debian 13+, or current Arch Linux); see [docs/install.md](docs/install.md#linux-x86_64).
+
 **macOS (Apple silicon).** Download `furrowly-macos-arm64.tar.gz` from the [v1.0.0 GitHub release](https://github.com/Nexace/Furrowly/releases/tag/v1.0.0) and check it against the attached `.sha256`. Extract it and copy `furrowly` (and `furrowly-rerank`, the optional worker) to `~/.local/bin`. The build is signed ad hoc and not notarized, so macOS blocks the first launch: right-click > Open, or System Settings > Privacy & Security > Open Anyway ([docs/install.md](docs/install.md)).
 
 **From source (any system with Rust 1.92 or newer):**

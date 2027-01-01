@@ -60,7 +60,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: ["ubuntu:22.04", "debian:12"]
+        image: ["ubuntu:24.04", "debian:13"]
     container: ${{ matrix.image }}
     steps:
       - name: Download .deb
@@ -91,7 +91,7 @@ jobs:
           apt-get remove -y furrowly
 
   appimage:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04 # same as the Linux build in release-desktop.yml
     steps:
       - name: Download AppImage
         run: |
@@ -106,7 +106,7 @@ jobs:
           echo "APPIMAGE=$f" >> "$GITHUB_ENV"
       - name: Extract and check CLI
         run: |
-          sudo apt-get update && sudo apt-get install -y libfuse2 xvfb libwebkit2gtk-4.1-0
+          sudo apt-get update && sudo apt-get install -y libfuse2t64 xvfb libwebkit2gtk-4.1-0
           ./"$APPIMAGE" --appimage-extract >/dev/null
           squashfs-root/usr/bin/furrowly --version
       - name: Startup probe
