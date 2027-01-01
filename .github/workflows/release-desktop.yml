@@ -277,6 +277,13 @@ jobs:
           for p in ./usr/bin/furrowly ./usr/bin/furrowly-rerank ./usr/bin/furrowly-krunner ./usr/share/krunner/dbusplugins/furrowly.desktop; do
             grep -q " $p\$" deb.lst || { echo "deb is missing $p" >&2; exit 1; }
           done
+          dpkg-deb -f "$out/furrowly_${V}_amd64.deb" Depends | grep -q 'libc6 (>= 2.39)' \
+            || { echo "deb does not declare libc6 (>= 2.39)" >&2; exit 1; }
+          max=$( (for exe in target/release/furrowly target/release/furrowly-rerank target/release/furrowly-krunner "$(dirname "$b")/furrowly-desktop"; do objdump -T "$exe"; done) \
+            | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/^GLIBC_//' | sort -Vu | tail -1)
+          if [ -n "$max" ] && [ "$(printf '%s\n' "$max" 2.39 | sort -V | tail -1)" != "2.39" ]; then
+            echo "Linux binaries need GLIBC_$max, newer than the supported minimum 2.39" >&2; exit 1
+          fi
           # tar.gz mirrors the filesystem under usr/ (consumed by the AUR PKGBUILD)
           t="furrowly-$V-linux-x86_64"
           s="stage/$t/usr"

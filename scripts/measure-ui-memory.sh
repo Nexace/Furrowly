@@ -30,7 +30,13 @@ wait_s=10
 [ "$no_gpu" -eq 1 ] && export WEBKIT_DISABLE_COMPOSITING_MODE=1
 # The bubblewrap sandbox makes the web-view children non-dumpable, so a normal user cannot read their
 # /proc/<pid>/smaps_rollup and they were silently skipped (web content read 0.0 MB). Measure unsandboxed.
-export WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1
+if [ "${GITHUB_ACTIONS:-}" = true ]; then
+  # Every CI run failed after the sandbox was disabled here. Keep the normal sandbox in CI
+  # and read protected PSS files with passwordless sudo.
+  unset WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS
+else
+  export WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1
+fi
 
 descendants() {
   local c
@@ -38,17 +44,42 @@ descendants() {
   for c in $(pgrep -P "$1" || true); do descendants "$c"; done
 }
 
+# Include processes in the app's own process group, such as WebKit helpers that were reparented.
+app_pids() {
+  {
+    descendants "$app_pid"
+    ps -eo pid=,pgid= | awk -v g="$app_pid" '$2 == g {print $1}'
+  } | awk '!seen[$0]++'
+}
+
 app_pid=
-cleanup() { [ -n "$app_pid" ] && kill "$app_pid" 2>/dev/null || true; }
+app_log=$(mktemp)
+cleanup() {
+  local rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "measure-ui-memory.sh: process tree at failure:" >&2
+    ps -eo pid,ppid,pgid,stat,comm --forest >&2 2>/dev/null || true
+    echo "measure-ui-memory.sh: app stderr:" >&2
+    tail -n 40 "$app_log" >&2 || true
+  fi
+  if [ -n "$app_pid" ]; then
+    kill -- "-$app_pid" 2>/dev/null || true
+    kill "$app_pid" 2>/dev/null || true
+  fi
+  rm -f "$app_log"
+}
 trap cleanup EXIT
 
 # Prints "total app web gpu net other" in MB for the running app tree.
 sample() {
   local pid comm kb
   local total=0 app=0 web=0 gpu=0 net=0 other=0
-  for pid in $(descendants "$app_pid"); do
+  for pid in $(app_pids); do
     comm=$(cat "/proc/$pid/comm" 2>/dev/null) || continue
     kb=$(awk '/^Pss:/ {print $2}' "/proc/$pid/smaps_rollup" 2>/dev/null) || kb=
+    if [ -z "$kb" ] && [ "${GITHUB_ACTIONS:-}" = true ]; then
+      kb=$(sudo -n awk '/^Pss:/ {print $2}' "/proc/$pid/smaps_rollup" 2>/dev/null) || kb=
+    fi
     if [ -z "$kb" ]; then echo "measure-ui-memory.sh: cannot read PSS of $comm ($pid); skipped" >&2; continue; fi
     total=$((total + kb))
     if [ "$pid" = "$app_pid" ]; then app=$((app + kb))
@@ -68,8 +99,10 @@ sample() {
 results=()
 for i in $(seq "$runs"); do
   echo "run $i/$runs: launching" >&2
-  "$bin" >/dev/null 2>&1 &
+  set -m
+  "$bin" >/dev/null 2>> "$app_log" &
   app_pid=$!
+  set +m
   sleep "$wait_s"
   kill -0 "$app_pid" 2>/dev/null || { echo "measure-ui-memory.sh: app exited early." >&2; exit 1; }
   wid=$(xdotool search --onlyvisible --pid "$app_pid" 2>/dev/null | head -1 || true)
@@ -79,11 +112,19 @@ for i in $(seq "$runs"); do
   xdotool key Return
   sleep "$wait_s"
   row=$(sample)
+  # Give a slow runner more time to start the web process. The gate itself is unchanged.
+  for _ in $(seq 1 15); do
+    if awk -v w="$(echo "$row" | cut -d' ' -f3)" 'BEGIN {exit !(w > 0)}'; then break; fi
+    kill -0 "$app_pid" 2>/dev/null || break
+    sleep 2
+    row=$(sample)
+  done
   # A WebKitGTK app always has a web-content child; zero means the tree walk or /proc read failed.
   awk -v w="$(echo "$row" | cut -d' ' -f3)" 'BEGIN {exit !(w > 0)}' ||
     { echo "measure-ui-memory.sh: no WebKitWebProcess memory counted; refusing to report an undercount." >&2; exit 1; }
   results+=("$row")
-  cleanup
+  kill -- "-$app_pid" 2>/dev/null || true
+  kill "$app_pid" 2>/dev/null || true
   wait "$app_pid" 2>/dev/null || true
   app_pid=
 done

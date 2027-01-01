@@ -27,6 +27,7 @@ jobs:
         run: pacman -Syu --noconfirm base-devel git namcap sudo
       - uses: actions/checkout@v4
       - name: Render PKGBUILD
+        shell: bash
         run: |
           set -euo pipefail
           if [[ -n $EVENT_TAG ]]; then v=${EVENT_TAG#v}; else v=$INPUT_VERSION; fi
@@ -41,10 +42,12 @@ jobs:
           chown builder /home/builder/pkg/PKGBUILD
           echo "VERSION=$v" >> "$GITHUB_ENV"
       - name: namcap, build, install
+        shell: bash
         run: |
           # namcap prints warnings; only its exit status is checked.
           sudo -Hu builder bash -c 'cd /home/builder/pkg && namcap PKGBUILD && makepkg -si --noconfirm'
       - name: Assert install
+        shell: bash
         run: |
           furrowly --version | grep -F "$VERSION"
           test -f /usr/share/krunner/dbusplugins/furrowly.desktop
@@ -57,10 +60,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: ["ubuntu:22.04", "debian:12"]
+        image: ["ubuntu:24.04", "debian:13"]
     container: ${{ matrix.image }}
     steps:
       - name: Download .deb
+        # Container jobs default to sh, which is dash on Ubuntu/Debian and rejects "pipefail".
+        shell: bash
         run: |
           set -euo pipefail
           apt-get update && apt-get install -y curl ca-certificates
@@ -73,6 +78,7 @@ jobs:
           echo "$want  $f" | sha256sum -c -
           curl -fsSL "$base/SHA256SUMS" | grep -qx "$want  $f"
       - name: Install, check, remove
+        shell: bash
         run: |
           set -euo pipefail
           apt-get install -y ./furrowly_*.deb
@@ -85,7 +91,7 @@ jobs:
           apt-get remove -y furrowly
 
   appimage:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04 # same as the Linux build in release-desktop.yml
     steps:
       - name: Download AppImage
         run: |
@@ -100,7 +106,7 @@ jobs:
           echo "APPIMAGE=$f" >> "$GITHUB_ENV"
       - name: Extract and check CLI
         run: |
-          sudo apt-get update && sudo apt-get install -y libfuse2 xvfb libwebkit2gtk-4.1-0
+          sudo apt-get update && sudo apt-get install -y libfuse2t64 xvfb libwebkit2gtk-4.1-0
           ./"$APPIMAGE" --appimage-extract >/dev/null
           squashfs-root/usr/bin/furrowly --version
       - name: Startup probe

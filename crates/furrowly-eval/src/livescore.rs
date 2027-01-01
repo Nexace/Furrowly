@@ -80,7 +80,7 @@ pub fn cohen_kappa(a: &[u8], b: &[u8]) -> Option<f64> {
             pa * pb
         })
         .sum();
-    (expected < 1.0).then(|| (observed - expected) / (1.0 - expected))
+    (expected < 1.0).then_some((observed - expected) / (1.0 - expected))
 }
 
 /// Fleiss' kappa; every row holds one item's grades from the same number (>= 2) of judges.
@@ -107,7 +107,7 @@ pub fn fleiss_kappa(items: &[Vec<u8>]) -> Option<f64> {
         }
     }
     let expected: f64 = totals.iter().map(|t| (t / (n * m)).powi(2)).sum();
-    (expected < 1.0).then(|| (agreement / n - expected) / (1.0 - expected))
+    (expected < 1.0).then_some((agreement / n - expected) / (1.0 - expected))
 }
 
 /// Majority grade of the judges that graded a pair. No majority: the median for an odd

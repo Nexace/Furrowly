@@ -3,7 +3,7 @@ name: Measure UI memory
 on:
   # GitHub only dispatches workflows that exist on the default branch, so this file also runs when it changes.
   push:
-    paths: ['.github/workflows/measure-ui.yml']
+    paths: ['.github/workflows/measure-ui.yml', 'scripts/measure-ui-memory.sh', 'scripts/measure-ui-memory.ps1']
   workflow_dispatch:
     inputs:
       no_gpu:
@@ -19,7 +19,7 @@ env:
 
 jobs:
   linux:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -29,7 +29,9 @@ jobs:
       - name: Install system packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev xvfb xdotool
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev xvfb xdotool dbus dbus-daemon
+      - name: Allow WebKit sandbox user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: cargo install tauri-cli --version "^2" --locked
       - name: Build the spike
         working-directory: furrowly-tauri-spike
@@ -39,7 +41,12 @@ jobs:
           set -euo pipefail
           args=()
           if [ "$NO_GPU" = true ]; then args+=(--no-gpu); fi
-          xvfb-run -a scripts/measure-ui-memory.sh "${args[@]}" | tee measure-ui-linux.md >> "$GITHUB_STEP_SUMMARY"
+          # Show failures in the job log as well as writing the result to the job summary.
+          rc=0
+          dbus-run-session -- xvfb-run -a scripts/measure-ui-memory.sh "${args[@]}" > measure-ui-linux.md 2> measure-ui-linux.err || rc=$?
+          cat measure-ui-linux.md measure-ui-linux.err
+          cat measure-ui-linux.md >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
       - uses: actions/upload-artifact@v4
         with:
           name: ui-memory-linux

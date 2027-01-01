@@ -63,6 +63,7 @@ pub async fn api(engine: Engine, config: &Config, port: Option<u16>) -> Result<(
     }
     let token = load_or_create_token(&secrets_path(&config_dir()))?;
     let engine = Arc::new(engine);
+    let signal = crate::signal::registered();
     // Fail on a busy port before printing an address that would never answer.
     let listener = match bind_loopback(port).await {
         Ok(listener) => listener,
@@ -89,9 +90,10 @@ pub async fn api(engine: Engine, config: &Config, port: Option<u16>) -> Result<(
     tokio::pin!(server);
     let outcome = tokio::select! {
         result = &mut server => result,
-        () = crate::signal::shutdown() => {
+        () = signal => {
+            let second = crate::signal::registered();
             shutdown.cancel();
-            tokio::spawn(force_exit_on_second_signal(Arc::clone(&engine)));
+            tokio::spawn(force_exit_on_second_signal(Arc::clone(&engine), second));
             server.await
         }
     };
@@ -177,8 +179,11 @@ pub(crate) fn start_monitors(
 
 /// A second signal during the shutdown drain (requests, jobs, webhooks) ends the process at
 /// once; the browsers still get a short chance to stop, since an exit never runs their drop.
-async fn force_exit_on_second_signal(engine: Arc<Engine>) {
-    crate::signal::shutdown().await;
+async fn force_exit_on_second_signal(
+    engine: Arc<Engine>,
+    second: impl std::future::Future<Output = ()>,
+) {
+    second.await;
     eprintln!("second signal: exiting now");
     let _ = tokio::time::timeout(Duration::from_secs(2), engine.browser().shutdown()).await;
     std::process::exit(130);

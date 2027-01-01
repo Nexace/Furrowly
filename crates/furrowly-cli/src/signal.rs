@@ -36,3 +36,20 @@ pub async fn shutdown() {
         let _ = tokio::signal::ctrl_c().await;
     }
 }
+
+/// Installs the handlers before returning, so commands can call this before they expose a
+/// socket or report that they are ready. `tokio::select!` polls its branches in random order.
+pub(crate) fn registered() -> impl std::future::Future<Output = ()> + Send {
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    let mut future = Box::pin(shutdown());
+    let initial: Poll<()> = future
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()));
+    async move {
+        if initial.is_pending() {
+            future.await;
+        }
+    }
+}

@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- Linux packages now require glibc 2.39 or newer (Ubuntu 24.04+, Debian 13+). The Linux package verification workflows run on those systems, and the `.deb` and AUR packages declare this requirement.
+
 ## [1.2.1]
 
 - Linux release builds now run on `ubuntu-24.04`. The `ubuntu-22.04` runner's glibc and libstdc++ were too old to link the prebuilt ONNX Runtime used by `furrowly-rerank`, which made the v1.2.0 Linux release build fail.

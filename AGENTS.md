@@ -11,3 +11,7 @@ Rules:
 - Read graphify-out/GRAPH_REPORT.md only for broad architecture review or when query/path/explain do not surface enough context.
 - After modifying code, run `graphify update .` to keep the graph current (AST-only, no API cost).
 - A committed graphify-out/graph.json is rewritten whole on every build, so a large diff to it in a pull request is expected. Do not flag it as churn or suggest skipping the graph rebuild or its hooks.
+
+## Verification before done
+
+Before calling any code work done, run the `verify-furrowly` skill (`.agents/skills/verify-furrowly/SKILL.md`, mirrored at `.claude/skills/verify-furrowly` and `.cursor/skills/verify-furrowly`) and attach its evidence (terminal output, screenshots for UI). When a change adds or alters a user-facing feature, update that skill and its feature map in the same PR.

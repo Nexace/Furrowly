@@ -34,3 +34,7 @@ Rules:
 - If graphify-out/wiki/index.md exists, use it for broad navigation instead of raw source browsing.
 - Read graphify-out/GRAPH_REPORT.md only for broad architecture review or when query/path/explain do not surface enough context.
 - After modifying code, run `graphify update .` to keep the graph current (AST-only, no API cost).
+
+## Verification before done
+
+Before calling any code work done, run the `verify-furrowly` skill (`.agents/skills/verify-furrowly/SKILL.md`, mirrored at `.claude/skills/verify-furrowly` and `.cursor/skills/verify-furrowly`) and attach its evidence (terminal output, screenshots for UI). When a change adds or alters a user-facing feature, update that skill and its feature map in the same PR.

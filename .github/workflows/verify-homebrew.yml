@@ -41,6 +41,11 @@ jobs:
           brew tap-new local/furrowly --no-git
           mkdir -p "$(brew --repository local/furrowly)/Casks"
           cp furrowly.rb "$(brew --repository local/furrowly)/Casks/furrowly.rb"
+          # Homebrew 6+ refuses to load casks from non-official taps until they are trusted.
+          # Trust only this one cask, and only when this Homebrew has tap trust.
+          if brew trust --help >/dev/null 2>&1; then
+            brew trust --cask local/furrowly/furrowly
+          fi
           brew audit --cask --strict local/furrowly/furrowly
           brew install --cask local/furrowly/furrowly
 

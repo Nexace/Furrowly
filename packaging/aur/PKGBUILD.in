@@ -9,7 +9,7 @@ pkgdesc='Private, self-growing local web search'
 arch=('x86_64')
 url='https://github.com/Nexace/Furrowly'
 license=('MIT OR Apache-2.0')
-depends=('webkit2gtk-4.1' 'gtk3' 'libayatana-appindicator')
+depends=('glibc>=2.39' 'webkit2gtk-4.1' 'gtk3' 'libayatana-appindicator')
 optdepends=('plasma-workspace: KRunner integration')
 provides=('furrowly')
 conflicts=('furrowly')

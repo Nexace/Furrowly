@@ -38,6 +38,8 @@ Downloads are on the [latest GitHub release](https://github.com/Nexace/Furrowly/
 
 **Linux (x86_64).** Download `Furrowly-<version>-linux-x86_64.AppImage`, `furrowly_<version>_amd64.deb`, or `furrowly-<version>-linux-x86_64.tar.gz`. Each includes `furrowly-desktop`, `furrowly` and `furrowly-rerank`.
 
+Prebuilt Linux (x86_64) downloads require glibc 2.39 or newer (Ubuntu 24.04+, Debian 13+, or current Arch Linux); see [docs/install.md](docs/install.md#linux-x86_64).
+
 **From source (any system with Rust 1.92 or newer):**
 
 ```sh

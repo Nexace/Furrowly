@@ -19,13 +19,14 @@ use serde_json::Value;
 
 pub async fn serve(engine: Engine) -> anyhow::Result<()> {
     let engine = Arc::new(engine);
+    let signal = crate::signal::registered();
     let service = Server::new(Arc::clone(&engine)).serve(stdio()).await?;
     let signalled = tokio::select! {
         done = service.waiting() => {
             done?;
             false
         }
-        () = crate::signal::shutdown() => true,
+        () = signal => true,
     };
     // Killed by a signal, the process would leave its headless browsers running.
     engine.browser().shutdown().await;
